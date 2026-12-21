@@ -210,17 +210,15 @@ orlo/
 ├── workflows/              # 声明式 GraphIR v2.0 工作流与哨兵 Bot 示例
 ├── registry/               # ACP 引擎、插件总线、隐私脱敏与工具包注册表
 ├── knowledge/              # Skill 与插件配置说明
-├── docs/                   # 设计系统、记忆架构、多 ACP 编排与 Bot Swarm 文档
+├── docs/images/            # 架构图、界面截图与实操演示动图
 └── scripts/                # 本地质量门禁与桌面打包脚本
 ```
 
-## 更多文档
+## 参与贡献与安全
 
-- [设计系统与双主题规范](docs/DESIGN_SYSTEM.md)
-- [四层持久化记忆架构](docs/MEMORY_ARCHITECTURE.md)
-- [多 ACP 组合调用与角色路由](docs/MULTI_ACP_ORCHESTRATOR.md)
-- [Bot Swarm 架构设计](docs/BOT_SWARM_ARCHITECTURE.md)
-- [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
+- [贡献指南](CONTRIBUTING.md)
+- [安全策略](SECURITY.md)
+- [AI 协作与架构红线 (`AGENTS.md`)](AGENTS.md)
 
 ---
 

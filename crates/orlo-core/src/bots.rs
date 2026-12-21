@@ -1021,7 +1021,7 @@ impl BotManager {
             let p = expand_dir(sf, &self.data_dir);
             if p.is_file() { Some(p) } else { None }
         } else if sample_text.is_none() {
-            let fallback = self.data_dir.join("fixtures").join("ft_lot_f407_51core_sample.csv");
+            let fallback = self.data_dir.join("logs").join("sample.log");
             if fallback.is_file() { Some(fallback) } else { None }
         } else {
             None

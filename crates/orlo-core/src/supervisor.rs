@@ -4708,7 +4708,7 @@ process.stdin.on('end', () => {
             None,
             None,
             "user_message",
-            &json!({ "text": "INITIAL_GOAL_TOKEN_W6855_PHASE1: calibrate LDO trim" }),
+            &json!({ "text": "INITIAL_GOAL_TOKEN_DEMO_PHASE1: audit build pipeline" }),
         )
         .unwrap();
         for i in 1..=674 {
@@ -4775,7 +4775,7 @@ process.stdin.on('end', () => {
             e["payload"]["text"]
                 .as_str()
                 .unwrap_or("")
-                .contains("INITIAL_GOAL_TOKEN_W6855_PHASE1")
+                .contains("INITIAL_GOAL_TOKEN_DEMO_PHASE1")
         }));
 
         // 4. Mid-session IN-PLACE switch: mock-acp -> echo-cli (keeping SAME session_id!)

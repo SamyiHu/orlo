@@ -308,7 +308,7 @@ export const MemoryView: React.FC = () => {
             <Search size={14} className="mem-search-ico" />
             <input
               className="mem-search-input"
-              placeholder="混合检索记忆（支持中文关键词、实体型号如 W6855、标签）..."
+              placeholder="混合检索记忆（支持中文关键词、项目代号、标签）..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -463,7 +463,7 @@ export const MemoryView: React.FC = () => {
                 <label className="field-label">标题</label>
                 <input
                   className="input"
-                  placeholder="例如：W6855 固件编译链约定 / 代码风格偏好"
+                  placeholder="例如：Rust 工作区构建约定 / 代码风格偏好"
                   value={formTitle}
                   onChange={(e) => setFormTitle(e.target.value)}
                 />
@@ -545,7 +545,7 @@ export const MemoryView: React.FC = () => {
                 <label className="field-label">标签（逗号分隔，可选）</label>
                 <input
                   className="input"
-                  placeholder="例如：W6855, 编译链, Keil"
+                  placeholder="例如：build, release, style"
                   value={formTags}
                   onChange={(e) => setFormTags(e.target.value)}
                 />
