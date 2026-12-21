@@ -152,6 +152,16 @@ cargo run -p orlo-cli -- serve
 
 ---
 
+## 致谢与灵感来源
+
+Orlo 的设计与实现受益于多个优秀的开源项目与开放标准：
+
+- **记忆与上下文演进思路**：受 [Mem0](https://github.com/mem0ai/mem0)（作用域隔离与混合召回）与 [Graphiti](https://github.com/getzep/graphiti)（双时态有效期与软失效审计链）启发，并结合本地优先场景以纯 Rust + SQLite FTS5 独立实现。
+- **开放协议生态**：基于 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) 与 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 连接本地引擎与工具生态。
+- **核心开源基石**：[Rust](https://www.rust-lang.org/)、[Tauri](https://tauri.app/)、[Axum](https://github.com/tokio-rs/axum)、[SQLite](https://www.sqlite.org/)、[React](https://react.dev/) 与 [React Flow](https://reactflow.dev/)。
+
+---
+
 ## 开源许可
 
 Orlo 基于 [**Apache License 2.0**](LICENSE) 开源。欢迎查看 [技术开发指南](docs/DEVELOPMENT.md)、[贡献指南](CONTRIBUTING.md) 与 [安全策略](SECURITY.md)。
