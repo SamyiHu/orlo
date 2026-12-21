@@ -135,7 +135,7 @@ Orlo 内置 **4 套完整独立的设计系统**，每套均支持 **浅色 / �
 
 ### 方式二：从源码运行
 
-需要本机已安装 [Rust](https://rustup.rs/) 与 [Node.js](https://nodejs.org/) 20+：
+需要本机已安装 [Rust](https://rustup.rs/)（stable）与 [Node.js](https://nodejs.org/) 20+；在 Windows 下源码编译还需安装 C/C++ 编译工具链（[Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) 以提供 `link.exe` 并编译内置 SQLite，或切换至 `stable-x86_64-pc-windows-gnu` + MinGW）：
 
 ```powershell
 git clone https://github.com/SamyiHu/orlo.git

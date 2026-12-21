@@ -51,6 +51,7 @@ orlo/
 ### 环境要求
 - Rust stable（edition 2021）
 - Node.js 20+（仅构建/调试 `web/` 前端需要；运行时零 Node.js 依赖）
+- **Windows 源码编译需 C/C++ 工具链**：因 `orlo-core` 启用了 `rusqlite` 的 `bundled` 特性（需编译内置 SQLite C 源码）且 MSVC 目标依赖 `link.exe`，请预先安装 [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)（或使用 `stable-x86_64-pc-windows-gnu` + MinGW）
 
 ### 前后端联调（推荐 `--test-mode` 隔离沙箱）
 
