@@ -154,4 +154,4 @@ cargo run -p orlo-cli -- serve
 
 ## 开源许可
 
-Orlo 基于 [**Apache License 2.0**](LICENSE) 开源。欢迎查看 [贡献指南](CONTRIBUTING.md) 与 [安全策略](SECURITY.md)。
+Orlo 基于 [**Apache License 2.0**](LICENSE) 开源。欢迎查看 [技术开发指南](docs/DEVELOPMENT.md)、[贡献指南](CONTRIBUTING.md) 与 [安全策略](SECURITY.md)。

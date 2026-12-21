@@ -53,6 +53,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run Rust workspace tests
-        run: cargo test --workspace --exclude orlo
+        run: cargo test --workspace --exclude orlo-desktop
       - name: Build CLI binary (debug, reuses test cache)
         run: cargo build -p orlo-cli
