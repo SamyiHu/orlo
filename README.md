@@ -24,30 +24,43 @@
   <img src="docs/images/studio-dag-light.png" alt="Orlo 并行 DAG 实时监控与 L2 发布门禁" width="100%" />
 </p>
 
-## 界面预览
+## 核心工作台
 
 <table>
   <tr>
     <td width="50%">
       <img src="docs/images/daily-workbench-light.png" alt="日常多 ACP 对话工作台" />
-      <p align="center"><sub><b>日常多 ACP 对话工作台（Light）</b> · 多引擎切换、极简输入、Token/缓存监控</sub></p>
+      <p align="center"><sub><b>日常多 ACP 工作台</b> · 多引擎切换、时间轴导航、多图输入与 Token/缓存实时统计</sub></p>
     </td>
     <td width="50%">
       <img src="docs/images/l2-gate-review-light.png" alt="硬 L2 人工审批门与产物预览" />
-      <p align="center"><sub><b>硬 L2 人工审批门（Light）</b> · 交付产物内联预览、可编辑字段、批注打回与签字</sub></p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="docs/images/studio-dag-light.png" alt="并行 DAG 实时监控画布" />
-      <p align="center"><sub><b>真并行 DAG 监控画布（Light）</b> · 并发分支状态追踪、节点输出与关联产物检视</sub></p>
-    </td>
-    <td width="50%">
-      <img src="docs/images/studio-dark.png" alt="Obsidian-Graphite 暗色主题与 AI Swarm 扇出编排" />
-      <p align="center"><sub><b>Obsidian-Graphite 暗色主题（Dark）</b> · Foreach AI Swarm 并发扇出可视化编排</sub></p>
+      <p align="center"><sub><b>硬 L2 人工审批门</b> · 交付产物内联预览、可编辑字段、批注打回与强制人工签字</sub></p>
     </td>
   </tr>
 </table>
+
+## 设计系统与多主题（4 套视觉语言 × 明暗双色）
+
+Orlo 内置 **4 套完整且正交的设计系统**，均原生支持 **浅色 / 深色** 无闪烁即时切换（共计 8 种视觉形态），统一覆盖圆角几何、字体层级、按钮胶囊、阴影与画布表面：
+
+<p align="center">
+  <img src="docs/images/themes-showcase.gif" alt="Orlo 四套设计系统与明暗主题切换演示" width="96%" />
+</p>
+
+| 视觉风格 | 标识 (`data-style`) | 设计特点 |
+| :--- | :--- | :--- |
+| **Apple HIG** | `apple` | macOS 同心圆角（18/12/8px）、克制系统蓝与通透分层（默认） |
+| **Google M3** | `google` | Material 3 24/16px 容器、全胶囊控件与蓝调 Tonal 表面填充 |
+| **暖灰柔光** | `soft` | 暖米灰纸感底色、大圆角同心曲线与低对比度柔和弥散光 |
+| **极简工程师** | `graphite` | 对标 Linear / Raycast 的利落方角、1px 高对比细描边与密集排版 |
+
+<details>
+<summary>展开查看 Obsidian-Graphite 暗色主题下的 AI Swarm 并发扇出编排画布</summary>
+<br />
+<p align="center">
+  <img src="docs/images/studio-dark.png" alt="Obsidian-Graphite 暗色主题 AI Swarm 编排画布" width="100%" />
+</p>
+</details>
 
 ---
 
