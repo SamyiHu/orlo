@@ -6,6 +6,7 @@
 
 本地优先的纯 Rust 多 Agent 编排工作台与确定性 DAG 工作流底座
 
+[![CI](https://github.com/SamyiHu/orlo/actions/workflows/ci.yml/badge.svg)](https://github.com/SamyiHu/orlo/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](Cargo.toml)
 [![Tauri](https://img.shields.io/badge/Desktop-Tauri_v2-24C8DB.svg)](desktop-tauri)
@@ -18,6 +19,35 @@
 **Orlo**（**Or**chestrate + **Lo**cal）是一个零 Docker、零 Python、零云端强依赖的本地优先 AI 工程工作台。它将 **日常多 ACP 会话**、**可视化真并行 DAG 工作流**、**硬 L2 人工确认门禁**、**四段式后台哨兵 Bot**、**本地 FTS5 双时态记忆库** 与 **原生插件宿主** 整合在单一纯 Rust 运行时和 Tauri v2 桌面应用中。
 
 > 内置零 LLM 协议桩 `mock-acp` 与 3 套开箱即用的示例工作流——**无需配置任何 API Key**，30 秒即可完整体验流式对话、图片输入、并行 DAG 执行、AI Swarm 扇出、L2 人工审批与产物预览。
+
+<p align="center">
+  <img src="docs/images/studio-dag-light.png" alt="Orlo 并行 DAG 实时监控与 L2 发布门禁" width="100%" />
+</p>
+
+## 界面预览
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/daily-workbench-light.png" alt="日常多 ACP 对话工作台" />
+      <p align="center"><sub><b>日常多 ACP 对话工作台（Light）</b> · 多引擎切换、极简输入、Token/缓存监控</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/l2-gate-review-light.png" alt="硬 L2 人工审批门与产物预览" />
+      <p align="center"><sub><b>硬 L2 人工审批门（Light）</b> · 交付产物内联预览、可编辑字段、批注打回与签字</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/studio-dag-light.png" alt="并行 DAG 实时监控画布" />
+      <p align="center"><sub><b>真并行 DAG 监控画布（Light）</b> · 并发分支状态追踪、节点输出与关联产物检视</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/studio-dark.png" alt="Obsidian-Graphite 暗色主题与 AI Swarm 扇出编排" />
+      <p align="center"><sub><b>Obsidian-Graphite 暗色主题（Dark）</b> · Foreach AI Swarm 并发扇出可视化编排</sub></p>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -45,23 +75,9 @@
 
 ## 系统架构
 
-```mermaid
-flowchart LR
-    UI["Orlo Studio\nReact 19 + Vite + Tauri v2"] <-->|"HTTP / SSE + Token Auth"| SRV["orlo-server\nIn-Process Axum"]
-    CLI["orlo CLI / MCP Stdio\n(19 Tools)"] --> CORE
-    SRV --> CORE["orlo-core (Pure Rust)"]
-
-    subgraph CORE["orlo-core Engine"]
-        DAG["DAG & Foreach Swarm\n+ Builtin Audit Ops"]
-        SUP["Multi-ACP Supervisor\n& Orchestrator"]
-        BOT["4-Stage Sentinel Bots"]
-        MEM["SQLite WAL + FTS5\nBitemporal Memory"]
-        PRIV["Privacy Gate &\nWorkspace Confinement"]
-    end
-
-    SUP <-->|"ACP v1 JSON-RPC"| ACP["Local ACP Engines\nAGY / DSH / OpenCode / mock-acp"]
-    CORE <-->|"MCP / HTTP / Native UI"| PLUG["Plugin Ecosystem\nserialkit · dsh-visio · Custom"]
-```
+<p align="center">
+  <img src="docs/images/architecture.svg" alt="Orlo Architecture" width="100%" />
+</p>
 
 ---
 
@@ -111,11 +127,15 @@ cargo run -p orlo-cli -- run pr_code_audit
 cargo run -p orlo-cli -- approve <run_id> --yes
 ```
 
-### 4. 构建原生桌面安装包（Tauri v2）
+### 4. 构建原生桌面安装包（Tauri v2）与自动化 CI/CD
 
 ```powershell
 .\scripts\build-desktop.ps1
 ```
+
+仓库内置两套 GitHub Actions 流水线：
+- [**CI (`.github/workflows/ci.yml`)**](.github/workflows/ci.yml)：每次推送或 PR 自动执行 CSS 主题令牌门禁、Web Studio 构建、`cargo test --workspace` 与 `orlo.exe` 产物验证。
+- [**Release (`.github/workflows/release.yml`)**](.github/workflows/release.yml)：推送 `v*` 标签（如 `git tag v1.0.0 && git push origin v1.0.0`）时自动编译 Windows `orlo.exe`、NSIS/MSI 桌面安装包并生成 `SHA256SUMS.txt` 草稿 Release。
 
 > **提示（桌面端工作区指针）**：安装正式桌面端后，若希望双击桌面快捷方式与命令行共用指定仓库工作区，可执行：
 > ```powershell

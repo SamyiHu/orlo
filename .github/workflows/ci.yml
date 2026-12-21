@@ -6,9 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   web:
-    name: Web Studio (Typecheck & Build)
+    name: Web Studio (Hygiene, Typecheck & Build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,15 +21,22 @@ jobs:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: web/package-lock.json
+      - name: CSS theme token boundary check
+        shell: bash
+        run: |
+          if grep -rnE '^\s*(:root|\[data-theme=[^\]]+\])\s*\{' web/src/styles/views; then
+            echo "Theme token blocks must live only in web/src/styles/tokens.css"
+            exit 1
+          fi
       - name: Install dependencies
         working-directory: web
         run: npm ci
-      - name: Typecheck & build
+      - name: Typecheck & Vite build
         working-directory: web
         run: npm run build
 
   rust:
-    name: Rust Core, Server & CLI Tests
+    name: Rust Core, Server & CLI Tests (Windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,5 +44,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run Rust workspace tests
         run: cargo test --workspace --exclude orlo
-      - name: Build CLI binary
+      - name: Build release CLI (orlo.exe)
         run: cargo build --release -p orlo-cli
