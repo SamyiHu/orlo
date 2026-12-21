@@ -3,8 +3,18 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+      - "LICENSE"
+      - "NOTICE"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+      - "LICENSE"
+      - "NOTICE"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -44,5 +54,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run Rust workspace tests
         run: cargo test --workspace --exclude orlo
-      - name: Build release CLI (orlo.exe)
-        run: cargo build --release -p orlo-cli
+      - name: Build CLI binary (debug, reuses test cache)
+        run: cargo build -p orlo-cli
