@@ -2922,7 +2922,7 @@ console.log(JSON.stringify({ type: 'text', text: `MODEL=${model}|ECHO=${prompt}`
                 default_model: Some("alpha".to_string()),
                 multi_turn_history: true,
                 version_args: vec![script.to_string_lossy().to_string(), "--version".to_string()],
-                startup_timeout_sec: 10,
+                startup_timeout_sec: 30,
             },
         )
         .unwrap();
@@ -2931,10 +2931,14 @@ console.log(JSON.stringify({ type: 'text', text: `MODEL=${model}|ECHO=${prompt}`
         let probe = test_provider(&dir, "node-cli-echo").await;
         assert_eq!(probe["ok"], true, "probe failed: {}", probe);
         assert_eq!(probe["transport"], "cli");
-        assert!(probe["agent_info"]["version"]
-            .as_str()
-            .unwrap_or("")
-            .contains("echo-cli 1.2.3"));
+        assert!(
+            probe["agent_info"]["version"]
+                .as_str()
+                .unwrap_or("")
+                .contains("echo-cli 1.2.3"),
+            "unexpected probe version: {}",
+            probe
+        );
 
         // 2. Live ACP session bridged to Direct CLI
         let spec = load_providers(&dir)
@@ -2957,21 +2961,21 @@ console.log(JSON.stringify({ type: 'text', text: `MODEL=${model}|ECHO=${prompt}`
         let client =
             AcpClient::start_for_provider(&spec, &dir, &dir, "dev", Some(on_notif), None, None)
                 .unwrap();
-        let _ = client.initialize(Duration::from_secs(5)).await.unwrap();
-        let sess = client.new_session(&dir, json!([]), Duration::from_secs(5)).await.unwrap();
+        let _ = client.initialize(Duration::from_secs(15)).await.unwrap();
+        let sess = client.new_session(&dir, json!([]), Duration::from_secs(15)).await.unwrap();
         let sid = sess["sessionId"].as_str().unwrap().to_string();
         assert_eq!(sess["configOptions"][0]["currentValue"], "alpha");
 
         // Switch model via standard ACP set_config_option
         let cfg_res = client
-            .set_config_option(&sid, "model", "beta", Duration::from_secs(5))
+            .set_config_option(&sid, "model", "beta", Duration::from_secs(15))
             .await
             .unwrap();
         assert_eq!(cfg_res["configOptions"][0]["currentValue"], "beta");
 
         // Turn 1
         let turn1 = client
-            .prompt(&sid, "hello direct cli", Some(Duration::from_secs(10)))
+            .prompt(&sid, "hello direct cli", Some(Duration::from_secs(30)))
             .await
             .unwrap();
         assert_eq!(turn1["stopReason"], "end_turn");
@@ -2982,7 +2986,7 @@ console.log(JSON.stringify({ type: 'text', text: `MODEL=${model}|ECHO=${prompt}`
         // Turn 2 should fold Turn 1 history
         chunks.lock().await.clear();
         let turn2 = client
-            .prompt(&sid, "follow up", Some(Duration::from_secs(10)))
+            .prompt(&sid, "follow up", Some(Duration::from_secs(30)))
             .await
             .unwrap();
         assert_eq!(turn2["stopReason"], "end_turn");

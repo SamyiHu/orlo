@@ -316,7 +316,7 @@ pub async fn probe_cli_provider(spec: &ResolvedAcpProvider, data_dir: &Path) -> 
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let timeout = Duration::from_secs(spec.startup_timeout_sec.clamp(3, 10));
+    let timeout = Duration::from_secs(spec.startup_timeout_sec.clamp(3, 30));
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {

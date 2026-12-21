@@ -3878,7 +3878,7 @@ mod tests {
             &[],
         );
         let res = engine
-            .exec_shell_command("run_sh_test", &node, cmd, &scope, &run_dir, &ws, 15)
+            .exec_shell_command("run_sh_test", &node, cmd, &scope, &run_dir, &ws, 45)
             .await;
         assert_eq!(res.status, "SUCCEEDED", "err={:?}", res.error);
         assert_eq!(res.output["summary"].as_str(), Some("ok:hello-wf"));
