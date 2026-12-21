@@ -2,6 +2,8 @@
 
 Thank you for your interest in contributing to **Orlo**!
 
+For a complete breakdown of the pure-Rust crates, frontend design system, extension points (`builtin_op`, ACP providers, plugins), and security invariants, read the **[Developer & Architecture Guide](docs/DEVELOPMENT.md)** first.
+
 ## Development Workflow
 
 1. Fork the repository and create a feature branch from `main`.
