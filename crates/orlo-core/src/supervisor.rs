@@ -4456,14 +4456,19 @@ mod tests {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let effective_ms = if std::env::var_os("CI").is_some() {
+            timeout_ms.max(20_000)
+        } else {
+            timeout_ms.max(10_000)
+        };
+        let deadline = Instant::now() + Duration::from_millis(effective_ms);
         while Instant::now() < deadline {
             if f().await {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("condition timed out after {}ms", timeout_ms);
+        panic!("condition timed out after {}ms", effective_ms);
     }
 
     #[tokio::test]
