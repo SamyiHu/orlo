@@ -1,0 +1,378 @@
+import { create } from "zustand";
+import { api, appendAuthToken, waitForBackendReady } from "../api/client";
+import type { BotInfo, BotRunInfo, OverviewData, RunRecord, RunSummary } from "../types";
+import { useWorkbenchStore } from "./workbenchStore";
+
+export interface FsPickerRequest {
+  title: string;
+  initialPath?: string;
+  mode: "any" | "file" | "dir";
+  accept?: string[];
+  onPick: (path: string) => void;
+}
+
+export interface ToastItem {
+  id: number;
+  text: string;
+  tone: "info" | "ok" | "error";
+  duration: number;
+}
+
+interface RunState {
+  overview: OverviewData | null;
+  overviewError: string | null;
+  runs: RunSummary[];
+  runsTotal: number;
+  bots: BotInfo[];
+  botFeed: BotRunInfo[];
+  runSearch: string;
+  activeRun: RunRecord | null;
+  viewMode: "local" | "ai";
+  sseConnected: boolean;
+  toast: ToastItem | null;
+  toasts: ToastItem[];
+  launchWorkflowId: string | null;
+  skillImportOpen: boolean;
+  fsPicker: FsPickerRequest | null;
+  focusedBotId: string | null;
+  liveNodeSessions: Record<string, string>; // key = `${run_id}:${step_id}` -> session_id
+
+  showToast: (text: string, tone?: "info" | "ok" | "error") => void;
+  dismissToast: (id: number) => void;
+  setViewMode: (mode: "local" | "ai") => void;
+  setRunSearch: (q: string) => void;
+  openLaunchModal: (workflowId: string | null) => void;
+  setSkillImportOpen: (open: boolean) => void;
+  openFsPicker: (req: FsPickerRequest | null) => void;
+  focusBot: (botId: string | null) => void;
+
+  refreshOverview: () => Promise<OverviewData | null>;
+  refreshRuns: () => Promise<void>;
+  refreshBots: () => Promise<void>;
+  toggleBotEnabled: (botId: string, enabled: boolean) => Promise<boolean>;
+  selectRun: (runId: string) => Promise<RunRecord | null>;
+  startRun: (workflowId: string, params: Record<string, unknown>) => Promise<RunRecord | null>;
+  approveGate: (
+    runId: string,
+    decision: "approve" | "rework" | "reject",
+    note?: string,
+    editedData?: Record<string, unknown>
+  ) => Promise<RunRecord | null>;
+  retryRun: (runId: string, paramPatch: Record<string, unknown>, diagnosis?: string) => Promise<void>;
+  cancelRun: (runId: string) => Promise<void>;
+  rerunFromStep: (runId: string, stepId: string) => Promise<void>;
+  deleteRun: (runId: string) => Promise<void>;
+  reloadWorkflows: () => Promise<void>;
+  connectEvents: () => () => void;
+}
+
+let nextToastId = 1;
+let refreshDebounce: ReturnType<typeof setTimeout> | null = null;
+let threadRefreshDebounce: ReturnType<typeof setTimeout> | null = null;
+
+export const useRunStore = create<RunState>((set, get) => ({
+  overview: null,
+  overviewError: null,
+  runs: [],
+  runsTotal: 0,
+  bots: [],
+  botFeed: [],
+  runSearch: "",
+  activeRun: null,
+  viewMode: "local",
+  sseConnected: false,
+  toast: null,
+  toasts: [],
+  launchWorkflowId: null,
+  skillImportOpen: false,
+  fsPicker: null,
+  focusedBotId: null,
+  liveNodeSessions: {},
+
+  showToast: (text, tone = "info") => {
+    const id = nextToastId++;
+    const duration = tone === "error" ? 4800 : 3200;
+    const item: ToastItem = { id, text, tone, duration };
+    set((s) => {
+      const filtered = s.toasts.filter((t) => t.text !== text);
+      const next = [...filtered, item].slice(-4);
+      return { toasts: next, toast: item };
+    });
+  },
+
+  dismissToast: (id) => {
+    set((s) => {
+      const next = s.toasts.filter((t) => t.id !== id);
+      return { toasts: next, toast: next[next.length - 1] || null };
+    });
+  },
+
+  setViewMode: (viewMode) => {
+    set({ viewMode });
+    const active = get().activeRun;
+    if (active) void get().selectRun(active.run_id);
+  },
+
+  setRunSearch: (runSearch) => {
+    set({ runSearch });
+    void get().refreshRuns();
+  },
+
+  openLaunchModal: (launchWorkflowId) => set({ launchWorkflowId }),
+  setSkillImportOpen: (skillImportOpen) => set({ skillImportOpen }),
+  openFsPicker: (fsPicker) => set({ fsPicker }),
+  focusBot: (focusedBotId) => set({ focusedBotId }),
+
+  refreshOverview: async () => {
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const ov = await api.getOverview();
+        set({ overview: ov, overviewError: null });
+        return ov;
+      } catch (err) {
+        lastErr = err;
+        console.warn(`[Orlo] refreshOverview attempt ${attempt + 1} failed:`, err);
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+        }
+      }
+    }
+    const msg = lastErr?.message || "请检查本地后端";
+    set({ overviewError: msg });
+    get().showToast(`加载引擎与插件状态失败：${msg}`, "error");
+    return null;
+  },
+
+  refreshRuns: async () => {
+    try {
+      const q = get().runSearch.trim();
+      const res = await api.listRunSummaries({ limit: 40, search: q || undefined });
+      set({ runs: res.items || [], runsTotal: res.total || 0 });
+    } catch {
+      // non-fatal
+    }
+  },
+
+  refreshBots: async () => {
+    const [bRes, fRes] = await Promise.allSettled([
+      api.listBots(),
+      api.listBotFeed({ limit: 80 }),
+    ]);
+    const patch: Partial<RunState> = {};
+    if (bRes.status === "fulfilled") patch.bots = bRes.value.bots || [];
+    if (fRes.status === "fulfilled") patch.botFeed = fRes.value.feed || [];
+    if (Object.keys(patch).length > 0) set(patch);
+  },
+
+  toggleBotEnabled: async (botId, enabled) => {
+    const prev = get().bots;
+    set({
+      bots: prev.map((b) =>
+        b.id === botId ? { ...b, enabled, effective_enabled: enabled, runtime_status: enabled ? "watching" : "paused" } : b
+      ),
+    });
+    try {
+      await api.toggleBot(botId, enabled);
+      void get().refreshBots();
+      void get().refreshOverview();
+      get().showToast(enabled ? "已启用自动化 Bot" : "已暂停自动化 Bot", "ok");
+      return true;
+    } catch (err: any) {
+      set({ bots: prev });
+      get().showToast(err?.message || "切换 Bot 状态失败", "error");
+      return false;
+    }
+  },
+
+  selectRun: async (runId) => {
+    try {
+      const run = await api.getRun(runId, get().viewMode);
+      const nextSessions = { ...get().liveNodeSessions };
+      for (const st of run.steps || []) {
+        const sid = st.output?.session_id || st.suspend_payload?.snapshot?.session_id;
+        if (sid) nextSessions[`${run.run_id}:${st.step_id}`] = String(sid);
+      }
+      set({ activeRun: run, liveNodeSessions: nextSessions });
+      return run;
+    } catch (err: any) {
+      get().showToast(err?.message || "读取运行记录失败", "error");
+      return null;
+    }
+  },
+
+  startRun: async (workflowId, params) => {
+    try {
+      const run = await api.startRun(workflowId, params, true);
+      set({ activeRun: run, launchWorkflowId: null });
+      void get().refreshRuns();
+      get().showToast(`已启动运行 ${run.run_id}`, "ok");
+      return run;
+    } catch (err: any) {
+      get().showToast(err?.message || "启动失败", "error");
+      return null;
+    }
+  },
+
+  approveGate: async (runId, decision, note = "", editedData) => {
+    try {
+      const run = await api.approveGate(runId, {
+        decision,
+        note,
+        edited_data: editedData,
+        background: decision !== "reject",
+      });
+      await get().selectRun(runId);
+      void get().refreshRuns();
+      const label = decision === "approve" ? "已批准放行" : decision === "rework" ? "已打回重做" : "已拒绝中止";
+      get().showToast(label, "ok");
+      return run;
+    } catch (err: any) {
+      get().showToast(err?.message || "操作失败", "error");
+      return null;
+    }
+  },
+
+  retryRun: async (runId, paramPatch, diagnosis = "") => {
+    try {
+      await api.retryRun(runId, paramPatch, diagnosis, true);
+      await get().selectRun(runId);
+      void get().refreshRuns();
+      get().showToast("已恢复并继续执行", "ok");
+    } catch (err: any) {
+      get().showToast(err?.message || "恢复失败", "error");
+    }
+  },
+
+  cancelRun: async (runId) => {
+    try {
+      await api.cancelRun(runId, "Cancelled from Studio");
+      await get().selectRun(runId);
+      void get().refreshRuns();
+      get().showToast("已请求中止运行", "info");
+    } catch (err: any) {
+      get().showToast(err?.message || "中止失败", "error");
+    }
+  },
+
+  rerunFromStep: async (runId, stepId) => {
+    try {
+      await api.rerunFromStep(runId, stepId);
+      await get().selectRun(runId);
+      void get().refreshRuns();
+      get().showToast(`已从 ${stepId} 重新执行`, "ok");
+    } catch (err: any) {
+      get().showToast(err?.message || "重跑失败", "error");
+    }
+  },
+
+  deleteRun: async (runId) => {
+    try {
+      await api.deleteRun(runId);
+      if (get().activeRun?.run_id === runId) set({ activeRun: null });
+      void get().refreshRuns();
+      get().showToast(`已删除运行 ${runId}`, "info");
+    } catch (err: any) {
+      get().showToast(err?.message || "删除失败", "error");
+    }
+  },
+
+  reloadWorkflows: async () => {
+    try {
+      await api.reloadWorkflows();
+      await get().refreshOverview();
+      get().showToast("已热重载工作流目录", "ok");
+    } catch (err: any) {
+      get().showToast(err?.message || "重载失败", "error");
+    }
+  },
+
+  connectEvents: () => {
+    let es: EventSource | null = null;
+    let closed = false;
+    void waitForBackendReady().then(() => {
+      if (closed) return;
+      es = new EventSource(appendAuthToken("/api/events"));
+      es.onopen = () => set({ sseConnected: true });
+      es.onerror = () => set({ sseConnected: false });
+
+    const scheduleSync = (refreshOv = false) => {
+      if (refreshDebounce) clearTimeout(refreshDebounce);
+      refreshDebounce = setTimeout(() => {
+        void get().refreshRuns();
+        const active = get().activeRun;
+        if (active) void get().selectRun(active.run_id);
+        if (refreshOv) {
+          void get().refreshOverview();
+          void get().refreshBots();
+        }
+      }, 150);
+    };
+
+    es.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        const type = msg.type;
+        const payload = msg.payload || msg;
+
+        if (type === "connected") {
+          set({ sseConnected: true });
+          return;
+        }
+        if (type === "overview_updated") {
+          void get().refreshOverview();
+          return;
+        }
+        if (type === "supervisor_updated") {
+          const sid = typeof payload.session_id === "string" ? payload.session_id : "";
+          const st = typeof payload.status === "string" ? payload.status : "";
+          if (sid && st) {
+            useWorkbenchStore.getState().patchThreadStatus(sid, st);
+          }
+          if (threadRefreshDebounce) clearTimeout(threadRefreshDebounce);
+          threadRefreshDebounce = setTimeout(() => {
+            void useWorkbenchStore.getState().refreshThreads();
+          }, 180);
+          return;
+        }
+        if (type === "run_log") {
+          const cur = get().activeRun;
+          if (cur && payload.run_id === cur.run_id && payload.entry) {
+            set({
+              activeRun: {
+                ...cur,
+                logs: [...cur.logs, payload.entry],
+              },
+            });
+          }
+          return;
+        }
+        if (type === "node_acp_session" && payload.run_id && payload.step_id && payload.session_id) {
+          set((s) => ({
+            liveNodeSessions: {
+              ...s.liveNodeSessions,
+              [`${payload.run_id}:${payload.step_id}`]: String(payload.session_id),
+            },
+          }));
+          return;
+        }
+        if (type === "workflows_updated" || type === "proposal_updated") {
+          scheduleSync(true);
+          return;
+        }
+        if (type === "run_updated" || type === "run_created" || type === "run_deleted" || type === "external_db_changed") {
+          scheduleSync(true);
+        }
+        } catch {
+          // ignore keepalive / non-json
+        }
+      };
+    });
+
+    return () => {
+      closed = true;
+      es?.close();
+      set({ sseConnected: false });
+    };
+  },
+}));

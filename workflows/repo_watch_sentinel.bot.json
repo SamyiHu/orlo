@@ -1,0 +1,36 @@
+{
+  "id": "repo_watch_sentinel",
+  "name": "仓库定时审计哨兵 Bot",
+  "description": "四段式后台守护示例：按 Cron 计划或演练（Dry Run）触发，零成本预过滤后自动拉起 pr_code_audit 并在 L2 签字门禁推送到收件箱。",
+  "enabled": false,
+  "trigger": {
+    "kind": "cron",
+    "cron": "0 9 * * 1-5"
+  },
+  "prefilter": {
+    "enabled": false,
+    "filename_glob": "",
+    "keywords": [],
+    "regex": "",
+    "min_matches": 1
+  },
+  "target": {
+    "kind": "workflow",
+    "workflow_id": "pr_code_audit",
+    "params": {
+      "target_dir": "workflows",
+      "release_tag": "nightly-audit"
+    }
+  },
+  "delivery": {
+    "mode": "gate_review",
+    "notify_desktop": true
+  },
+  "policy": {
+    "tool_scope": "read_only",
+    "max_steps": 10,
+    "timeout_sec": 300,
+    "cooldown_sec": 120
+  },
+  "notify_on": ["waiting_human", "failed"]
+}

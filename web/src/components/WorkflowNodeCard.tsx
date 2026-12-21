@@ -1,0 +1,315 @@
+import React from "react";
+import { Handle, Position, type NodeProps } from "@xyflow/react";
+import {
+  AlertCircle,
+  Blocks,
+  Compass,
+  GitBranch,
+  HeartPulse,
+  Layers,
+  RotateCcw,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  SquareTerminal,
+  Terminal,
+  Bot,
+} from "lucide-react";
+import type { GraphNode, NodeKind, StepRecord } from "../types";
+
+export interface WorkflowFlowNodeData extends Record<string, unknown> {
+  node: GraphNode;
+  step?: StepRecord;
+  errorCount: number;
+  liveSessionId?: string;
+  isRunMode: boolean;
+  recentlyPatched?: boolean;
+  onOpenAcp?: (nodeId: string, providerId: string, sessionId?: string, titleOverride?: string) => void;
+  onOpenGate?: (nodeId: string) => void;
+}
+
+const KIND_META: Record<NodeKind, { label: string; color: string; bg: string; icon: React.FC<{ size?: number }> }> = {
+  input: { label: "前置输入", color: "var(--accent)", bg: "var(--accent-soft)", icon: SlidersHorizontal },
+  script: { label: "脚本", color: "var(--cyan)", bg: "var(--cyan-soft)", icon: Terminal },
+  mcp_tool: { label: "MCP 工具", color: "var(--text-secondary)", bg: "var(--bg-elevated)", icon: Blocks },
+  agent_skill: { label: "AI / Skill", color: "var(--violet)", bg: "var(--violet-soft)", icon: Sparkles },
+  agent_router: { label: "AI 规划路由", color: "var(--rose)", bg: "var(--rose-soft)", icon: Compass },
+  gate: { label: "确认门", color: "var(--amber)", bg: "var(--amber-soft)", icon: ShieldCheck },
+  condition: { label: "条件路由", color: "var(--emerald)", bg: "var(--emerald-soft)", icon: GitBranch },
+  foreach: { label: "AI 并行扇出", color: "var(--teal)", bg: "var(--teal-soft)", icon: Layers },
+  bot_unit: { label: "Bot 单元", color: "var(--accent)", bg: "var(--accent-soft)", icon: Bot },
+};
+
+const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
+  PENDING: { label: "待执行", cls: "" },
+  RUNNING: { label: "运行中", cls: "badge-accent" },
+  SUCCEEDED: { label: "通过", cls: "badge-emerald" },
+  WAITING_HUMAN: { label: "待审核", cls: "badge-amber" },
+  WAITING_AI: { label: "待干预", cls: "badge-danger" },
+  FAILED: { label: "失败", cls: "badge-danger" },
+  SKIPPED: { label: "已跳过", cls: "" },
+  REJECTED: { label: "已拒绝", cls: "badge-danger" },
+  CANCELLED: { label: "已中止", cls: "" },
+};
+
+export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
+  const { node, step, errorCount, liveSessionId, isRunMode, recentlyPatched, onOpenAcp, onOpenGate } =
+    data as WorkflowFlowNodeData;
+  const meta = KIND_META[node.kind] || KIND_META.script;
+  const Icon = meta.icon;
+  const stBadge = step ? STATUS_BADGE[step.status] : null;
+
+  const branchHandles: Array<{ handle: string; label: string }> =
+    node.kind === "condition"
+      ? [
+          ...(Array.isArray(node.config?.cases)
+            ? node.config.cases.map((c: any) => ({
+                handle: String(c.handle || "true"),
+                label: String(c.label || c.handle || "true"),
+              }))
+            : []),
+          {
+            handle: String(node.config?.default_handle || "false"),
+            label: String(node.config?.default_handle || "default"),
+          },
+        ]
+      : node.kind === "agent_router"
+      ? Array.isArray(node.config?.routes) && node.config.routes.length > 0
+        ? node.config.routes.map((r: any) => ({
+            handle: String(r.handle || "default"),
+            label: String(r.label || r.handle || "default"),
+          }))
+        : [{ handle: String(node.config?.default_handle || "default"), label: "default" }]
+      : [];
+
+  const skills: string[] =
+    node.kind === "agent_skill" || node.kind === "agent_router" || node.kind === "foreach"
+      ? node.config?.skills || []
+      : [];
+  const providerId: string = node.config?.provider_id || node.config?.self_heal?.provider_id || "agy-acp";
+  const providerPool: string[] = Array.isArray(node.config?.provider_pool) ? node.config.provider_pool : [];
+  const fieldsCount: number = node.kind === "input" ? (node.config?.fields || []).length : 0;
+  const reworkCount = step?.rework_count || 0;
+  const maxReworks = Number(node.config?.max_reworks ?? 5);
+  const selfHealEnabled = Boolean(node.config?.self_heal?.enabled);
+  const healedRounds = Number(step?.output?.heal_rounds || 0);
+  const aiPrereviewEnabled = Boolean(node.config?.ai_prereview?.enabled);
+  const subSessions: Array<any> = Array.isArray(step?.output?.sub_sessions) ? step.output.sub_sessions : [];
+  const chosenBranch = step?.output?.branch ? String(step.output.branch) : "";
+
+  const canOpenAcp =
+    isRunMode &&
+    onOpenAcp &&
+    (node.kind === "agent_skill" ||
+      node.kind === "agent_router" ||
+      healedRounds > 0 ||
+      step?.status === "WAITING_AI" ||
+      step?.status === "FAILED");
+  const canOpenGate = isRunMode && onOpenGate && node.kind === "gate" && step?.status === "WAITING_HUMAN";
+
+  return (
+    <div
+      className={`wf-node kind-${node.kind} ${selected ? "selected" : ""} ${recentlyPatched ? "recently-patched" : ""} ${step ? `status-${step.status}` : ""}`}
+    >
+      {errorCount > 0 && (
+        <div className="wf-node-err-badge" title={`${errorCount} 项静态校验错误`}>
+          <AlertCircle size={12} />
+        </div>
+      )}
+
+      {node.kind !== "input" && <Handle type="target" position={Position.Left} id="in" />}
+
+      <div className="wf-node-head" style={{ background: meta.bg }}>
+        <div className="wf-node-kind" style={{ color: meta.color }}>
+          <Icon size={13} />
+          <span>{meta.label}</span>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+          {node.risk === "L2" && (
+            <span className="badge badge-amber" style={{ height: 18, fontSize: 10 }}>
+              L2
+            </span>
+          )}
+          {stBadge && (
+            <span className={`badge ${stBadge.cls}`} style={{ height: 18, fontSize: 10 }}>
+              {stBadge.label}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="wf-node-body">
+        <div className="wf-node-title">{node.name}</div>
+
+        <div className="wf-node-meta">
+          <span className="badge mono" style={{ height: 18, fontSize: 10 }}>
+            {node.id}
+          </span>
+          {node.kind === "input" && (
+            <span className="badge" style={{ height: 18, fontSize: 10 }}>
+              {fieldsCount} 项参数
+            </span>
+          )}
+          {(node.kind === "agent_skill" || node.kind === "agent_router") && (
+            <span className="badge badge-violet mono" style={{ height: 18, fontSize: 10 }}>
+              {providerId}
+            </span>
+          )}
+          {node.kind === "foreach" && (
+            <span className="badge badge-teal" style={{ height: 18, fontSize: 10 }}>
+              {node.config?.max_concurrency || 3}x 并发 ·{" "}
+              {providerPool.length >= 2 ? `多 Harness (${providerPool.length})` : providerId}
+            </span>
+          )}
+          {node.kind === "bot_unit" && (
+            <>
+              <span className="badge badge-accent mono" style={{ height: 18, fontSize: 10 }}>
+                {String(node.config?.bot_type || "worker")}
+              </span>
+              <span className="badge" style={{ height: 18, fontSize: 10 }}>
+                {String(node.config?.autonomy || "bounded_auto")}
+              </span>
+              <span className="badge mono" style={{ height: 18, fontSize: 10 }}>
+                D{Number(node.config?.max_depth ?? 3)}·F{Number(node.config?.max_fanout ?? 5)}
+              </span>
+              {Array.isArray(node.config?.tool_packs) && node.config.tool_packs.length > 0 && (
+                <span className="badge badge-violet" style={{ height: 18, fontSize: 10 }}>
+                  {node.config.tool_packs.length} 工具包
+                </span>
+              )}
+            </>
+          )}
+          {selfHealEnabled && (
+            <span
+              className={`badge ${healedRounds > 0 ? "badge-emerald" : "badge-violet"}`}
+              style={{ height: 18, fontSize: 10 }}
+            >
+              <HeartPulse size={10} />
+              <span>{healedRounds > 0 ? `已自愈 ${healedRounds} 轮` : "AI 自愈"}</span>
+            </span>
+          )}
+          {aiPrereviewEnabled && (
+            <span className="badge badge-violet" style={{ height: 18, fontSize: 10 }}>
+              <Sparkles size={10} />
+              <span>AI 预审</span>
+            </span>
+          )}
+          {chosenBranch && node.kind === "agent_router" && (
+            <span className="badge badge-rose mono" style={{ height: 18, fontSize: 10 }}>
+              → {chosenBranch}
+            </span>
+          )}
+          {skills.slice(0, 1).map((sk) => (
+            <span key={sk} className="badge" style={{ height: 18, fontSize: 10 }}>
+              {sk}
+            </span>
+          ))}
+          {step?.duration_ms != null && (
+            <span className="badge mono" style={{ height: 18, fontSize: 10 }}>
+              {step.duration_ms}ms
+            </span>
+          )}
+          {reworkCount > 0 && (
+            <span className="badge badge-amber" style={{ height: 18, fontSize: 10 }}>
+              <RotateCcw size={10} />
+              {reworkCount}/{maxReworks}
+            </span>
+          )}
+        </div>
+
+        {/* Parallel Swarm live sub-worker session chips */}
+        {isRunMode && node.kind === "foreach" && subSessions.length > 0 && onOpenAcp && (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 4, paddingTop: 4, borderTop: "1px solid var(--border)" }}>
+            {subSessions.map((sub) => (
+              <button
+                key={sub.session_id}
+                type="button"
+                className="btn btn-xs nodrag nopan"
+                title={`打开并行子 Agent「${sub.label}」(${sub.provider_id || providerId}) 的 ACP 终端`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenAcp(
+                    sub.step_id || node.id,
+                    sub.provider_id || providerId,
+                    sub.session_id,
+                    `Swarm · ${sub.label} (${sub.provider_id || providerId})`
+                  );
+                }}
+              >
+                <span className={`dot ${sub.status === "SUCCEEDED" ? "online" : "error"}`} />
+                <span className="mono">{sub.item_id}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {(canOpenAcp || canOpenGate) && (
+          <div className="wf-node-actions">
+            {canOpenGate && (
+              <button
+                type="button"
+                className="btn btn-xs btn-amber nodrag nopan"
+                style={{ flex: 1 }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenGate(node.id);
+                }}
+              >
+                <ShieldCheck size={12} />
+                <span>打开审核门</span>
+              </button>
+            )}
+            {canOpenAcp && (
+              <button
+                type="button"
+                className="btn btn-xs btn-primary nodrag nopan"
+                style={{ flex: 1 }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenAcp(
+                    node.id,
+                    providerId,
+                    liveSessionId || step?.output?.session_id || step?.suspend_payload?.snapshot?.session_id
+                  );
+                }}
+              >
+                <SquareTerminal size={12} />
+                <span>{healedRounds > 0 ? "查看自愈终端" : "监督终端"}</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Output handles */}
+      {branchHandles.length > 0 ? (
+        branchHandles.map((h, idx) => {
+          const pct = Math.round(((idx + 1) / (branchHandles.length + 1)) * 100);
+          return (
+            <Handle
+              key={h.handle}
+              type="source"
+              position={Position.Right}
+              id={h.handle}
+              title={`分支: ${h.label}`}
+              style={{ top: `${pct}%` }}
+            />
+          );
+        })
+      ) : (
+        <Handle type="source" position={Position.Right} id="out" />
+      )}
+
+      {/* Gate rework output handle on bottom */}
+      {node.kind === "gate" && (
+        <Handle
+          type="source"
+          position={Position.Bottom}
+          id="rework"
+          className="handle-rework"
+          title="从此处拖出打回重做边 (rework)"
+        />
+      )}
+    </div>
+  );
+};

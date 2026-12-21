@@ -1,0 +1,31 @@
+//! Orlo pure-Rust core engine (zero Tauri dependency).
+
+pub mod acp;
+pub mod batch_tools;
+pub mod bots;
+pub mod cli_bridge;
+pub mod copilot;
+pub mod engine;
+pub mod evolution;
+pub mod git;
+pub mod ir;
+pub mod mcp;
+pub mod mcp_stdio;
+pub mod memory;
+pub mod mock_acp;
+pub mod orchestrator;
+pub mod paths;
+pub mod privacy;
+pub mod process_guard;
+pub mod project_audit;
+pub mod services;
+pub mod settings;
+pub mod skills;
+pub mod store;
+pub mod supervisor;
+pub mod swarm;
+pub mod sync;
+pub mod tool_packs;
+pub mod usage;
+pub mod workflows;
+pub mod workspace;

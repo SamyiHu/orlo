@@ -1,0 +1,99 @@
+{
+  "harnesses": {
+    "agy": {
+      "enabled": false,
+      "description": "Antigravity (AGY) global MCP & Skills sync",
+      "mcp_config_path": "${USER_HOME}/.gemini/config/mcp_config.json",
+      "mcp_root_key": "mcpServers",
+      "skills_dir": "${USER_HOME}/.gemini/config/skills"
+    },
+    "dsh": {
+      "enabled": false,
+      "description": "DeepSeek Harness (DSH) global MCP & Skills sync",
+      "mcp_config_path": "${USER_HOME}/.dsh/mcp_config.json",
+      "mcp_root_key": "mcpServers",
+      "skills_dir": "${USER_HOME}/.dsh/skills",
+      "note": "Copy registry/local.overrides.example.json to registry/local.overrides.json to customize paths and enable."
+    }
+  },
+  "acp_providers": {
+    "agy-acp": {
+      "enabled": true,
+      "label": "Antigravity (agy acp)",
+      "description": "Local Antigravity CLI standard ACP v1 session (model / effort / mode switching + orlo-runtime MCP)",
+      "command": "agy",
+      "fallback_commands": [
+        "${USER_HOME}/.gemini/bin/agy.exe",
+        "${USER_HOME}/.gemini/bin/agy"
+      ],
+      "args": ["acp"],
+      "triage_extra_args": ["--sandbox"],
+      "env": {},
+      "multiplex": true,
+      "pass_mcp_servers": true,
+      "startup_timeout_sec": 25
+    },
+    "dsh-acp": {
+      "enabled": true,
+      "label": "DeepSeek Harness (dsh acp)",
+      "description": "Local DSH standard ACP v1 session (multiplexing + automatic LLM patch overlay + MCP)",
+      "command": "dsh",
+      "args": ["--profile", "acp"],
+      "patch_overlay_source": "${USER_HOME}/.dsh/profiles/desktop/cordis.patch.yml",
+      "patch_overlay_ids": ["llm-*", "agent-default-model"],
+      "patch_overlay_flag": "--patch",
+      "patch_overlay_default_target": {
+        "from_id": "agent-default-model",
+        "target_id": "acp"
+      },
+      "env": {},
+      "multiplex": true,
+      "pass_mcp_servers": true,
+      "startup_timeout_sec": 30
+    },
+    "trae-acp": {
+      "enabled": true,
+      "label": "Trae CLI (traecli acp serve)",
+      "description": "Local Trae CLI standard ACP v1 session",
+      "command": "traecli",
+      "args": ["acp", "serve"],
+      "env": {},
+      "multiplex": false,
+      "pass_mcp_servers": true,
+      "startup_timeout_sec": 25
+    },
+    "codebuddy-acp": {
+      "enabled": true,
+      "label": "CodeBuddy (codebuddy --acp)",
+      "description": "Local CodeBuddy CLI standard ACP v1 session",
+      "command": "codebuddy",
+      "args": ["--acp"],
+      "env": {},
+      "multiplex": false,
+      "pass_mcp_servers": true,
+      "startup_timeout_sec": 25
+    },
+    "opencode-acp": {
+      "enabled": true,
+      "label": "OpenCode (opencode acp)",
+      "description": "Local OpenCode ACP v1 session (multi-model routing + MCP)",
+      "command": "opencode",
+      "args": ["acp"],
+      "env": {},
+      "multiplex": false,
+      "pass_mcp_servers": true,
+      "startup_timeout_sec": 25
+    },
+    "mock-acp": {
+      "enabled": true,
+      "label": "Built-in Mock Engine (mock-acp)",
+      "description": "Zero-LLM local ACP v1 protocol stub built into Orlo — test streaming, permissions, image input, and DAG runs with zero API keys",
+      "command": "orlo",
+      "args": ["mock-acp"],
+      "env": {},
+      "multiplex": true,
+      "pass_mcp_servers": false,
+      "startup_timeout_sec": 10
+    }
+  }
+}

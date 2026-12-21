@@ -1,0 +1,34 @@
+# Local runtime state, logs, and raw test data (never commit)
+runs/
+*.db
+*.db-wal
+*.db-shm
+
+# Machine-local secrets and path overrides
+registry/local.overrides.json
+registry/custom_providers.json
+.env
+.env.*
+
+# Python & tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+web/node_modules/
+desktop-tauri/node_modules/
+desktop-tauri/dist/
+/target/
+desktop-tauri/src-tauri/target/
+# Packaged desktop installers (NSIS .exe / MSI) are build outputs, never source
+dist-desktop/
+/dist/
+/build/
+*.egg-info/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

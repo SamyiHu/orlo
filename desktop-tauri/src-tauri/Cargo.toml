@@ -1,0 +1,28 @@
+[package]
+name = "orlo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Orlo - Local-First Pure-Rust AI Workflow & Multi-ACP Workbench (Tauri v2)"
+authors = ["SamyiHu"]
+
+[lib]
+name = "orlo_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+orlo-core = { path = "../../crates/orlo-core" }
+orlo-server = { path = "../../crates/orlo-server" }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-shell = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["process", "io-util", "sync", "time", "rt-multi-thread", "macros"] }
+uuid = { version = "1", features = ["v4"] }

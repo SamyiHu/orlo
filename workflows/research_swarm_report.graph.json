@@ -1,0 +1,153 @@
+{
+  "schema_version": "2.0",
+  "id": "research_swarm_report",
+  "name": "多维度并行调研与报告合成（AI Swarm 扇出）",
+  "version": "1.0.0",
+  "description": "演示动态任务扇出（Foreach Swarm）：自动拆解架构、风险与落地路线 3 个子视角并发调研，汇总后经 L2 编辑门禁输出报告。",
+  "tags": ["swarm", "foreach", "research", "parallel-ai"],
+  "editable": true,
+  "source_format": "graph_json",
+  "session_strategy": "isolated_per_node",
+  "workspace_policy": {
+    "mode": "isolated",
+    "workspace_dir_expr": "",
+    "readonly_paths": [],
+    "writable_paths": [],
+    "deny_paths": ["runs/", "runtime.db", "local.overrides.json"]
+  },
+  "nodes": [
+    {
+      "id": "topic_input",
+      "kind": "input",
+      "name": "调研主题设定",
+      "description": "填写调研主题与目标读者",
+      "risk": "L0",
+      "inputs": {},
+      "input_ports": [],
+      "outputs": [
+        { "key": "topic", "label": "调研主题", "type": "string", "required": true, "default": "Local-First AI 工程工作台演进趋势" },
+        { "key": "audience", "label": "目标读者", "type": "string", "required": false, "default": "基础架构与开发者工具团队" }
+      ],
+      "config": {
+        "fields": [
+          { "key": "topic", "label": "调研主题", "type": "string", "required": true, "default": "Local-First AI 工程工作台演进趋势" },
+          { "key": "audience", "label": "目标读者", "type": "string", "required": false, "default": "基础架构与开发者工具团队" }
+        ]
+      }
+    },
+    {
+      "id": "plan_slices",
+      "kind": "script",
+      "name": "生成并行子任务清单",
+      "description": "构建 3 路并行调研切片，供下游 Foreach Swarm 并发扇出执行",
+      "risk": "L0",
+      "inputs": {
+        "topic": "{{input.topic}}",
+        "audience": "{{input.audience}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "dynamic_tasks", "label": "并行切片列表", "type": "json" }
+      ],
+      "config": {
+        "builtin_op": "json_transform",
+        "summary": "已为「{{input.topic}}」拆解 3 个并发调研维度",
+        "output": {
+          "dynamic_tasks": [
+            { "id": "arch", "name": "核心架构与协议生态", "angle": "分析纯本地运行时、MCP 与多 ACP 协同架构" },
+            { "id": "risk", "name": "安全边界与隐私治理", "angle": "分析 L2 人工门禁、只读沙箱与 Privacy Gate 脱敏" },
+            { "id": "roadmap", "name": "落地路径与插件扩展", "angle": "分析零配置试用体验与跨工具插件宿主生态" }
+          ]
+        }
+      }
+    },
+    {
+      "id": "swarm_workers",
+      "kind": "foreach",
+      "name": "AI Swarm 并发调研",
+      "description": "按 dynamic_tasks 并发拉起最多 3 路 Worker 独立调研并汇总结果",
+      "risk": "L1",
+      "inputs": {
+        "topic": "{{input.topic}}",
+        "tasks": "{{nodes.plan_slices.outputs.dynamic_tasks}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "swarm_report", "label": "并行调研汇总", "type": "json" }
+      ],
+      "config": {
+        "items_expr": "{{nodes.plan_slices.outputs.dynamic_tasks}}",
+        "max_concurrency": 3,
+        "worker_kind": "agent_skill",
+        "provider_id": "mock-acp",
+        "supervision_mode": "triage",
+        "prompt_template": "围绕主题「{{input.topic}}」（读者：{{input.audience}}），从视角「{{item.name}}」出发，聚焦：{{item.angle}}，输出结构化要点。"
+      }
+    },
+    {
+      "id": "editorial_gate",
+      "kind": "gate",
+      "name": "L2 编辑复核门",
+      "description": "确认 Swarm 并发调研覆盖度与标题定稿",
+      "risk": "L2",
+      "inputs": {
+        "topic": "{{input.topic}}",
+        "audience": "{{input.audience}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "topic", "label": "定稿标题", "type": "string" },
+        { "key": "approved_data", "label": "审阅记录", "type": "json" }
+      ],
+      "config": {
+        "gate_level": "L2_hard",
+        "reason": "请确认 3 路并发调研摘要完整；批准后合成最终 Markdown 报告。",
+        "preview_keys": ["topic", "audience"],
+        "editable_fields": ["topic"],
+        "allow_rework": true,
+        "max_reworks": 2
+      }
+    },
+    {
+      "id": "synthesize_report",
+      "kind": "script",
+      "name": "合成最终调研报告",
+      "description": "产出结构化 Markdown 调研报告文件",
+      "risk": "L0",
+      "inputs": {
+        "topic": "{{nodes.editorial_gate.outputs.topic}}",
+        "audience": "{{input.audience}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "report_path", "label": "调研报告", "type": "report_ref" }
+      ],
+      "config": {
+        "builtin_op": "template_file",
+        "output_file": "research_swarm_report.md",
+        "output_key": "report_path",
+        "cloud_safe": true,
+        "summary": "已完成并行调研报告：{{inputs.topic}}",
+        "template": "# 并行调研报告：{{inputs.topic}}\n\n- **目标读者**：{{inputs.audience}}\n- **协同方式**：Orlo Foreach Swarm（3 路并发）+ L2 人工复核放行\n",
+        "timeout_sec": 30
+      }
+    }
+  ],
+  "edges": [
+    { "id": "e_in_plan", "source": "topic_input", "target": "plan_slices", "kind": "control" },
+    { "id": "e_plan_swarm", "source": "plan_slices", "target": "swarm_workers", "kind": "control" },
+    { "id": "e_swarm_gate", "source": "swarm_workers", "target": "editorial_gate", "kind": "control" },
+    { "id": "e_gate_rework", "source": "editorial_gate", "target": "swarm_workers", "kind": "rework", "label": "补充调研" },
+    { "id": "e_gate_out", "source": "editorial_gate", "target": "synthesize_report", "kind": "control" }
+  ],
+  "ui": {
+    "positions": {
+      "topic_input": { "x": 40, "y": 140 },
+      "plan_slices": { "x": 340, "y": 140 },
+      "swarm_workers": { "x": 640, "y": 140 },
+      "editorial_gate": { "x": 940, "y": 140 },
+      "synthesize_report": { "x": 1240, "y": 140 }
+    },
+    "viewport": { "x": 20, "y": 20, "zoom": 0.9 }
+  }
+}

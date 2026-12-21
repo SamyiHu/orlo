@@ -1,0 +1,40 @@
+{
+  "packs": [
+    {
+      "id": "pack_readonly_scout",
+      "name": "只读侦察工具包",
+      "description": "Default read-only MCP tool pack for scout / auditor nodes",
+      "version": "1.0.0",
+      "risk": "L0",
+      "mcp_tools": [
+        {
+          "server_id": "orlo-runtime",
+          "tool_names": ["orlo_list", "orlo_inspect", "orlo_query_knowledge"]
+        }
+      ],
+      "skills": [],
+      "workflows": [],
+      "pinned_params": {},
+      "rate_limit_per_min": 120,
+      "enabled": true
+    },
+    {
+      "id": "pack_worker_core",
+      "name": "执行核心工具包",
+      "description": "Standard execution tool pack for worker nodes",
+      "version": "1.0.0",
+      "risk": "L1",
+      "mcp_tools": [
+        {
+          "server_id": "orlo-runtime",
+          "tool_names": []
+        }
+      ],
+      "skills": [],
+      "workflows": [],
+      "pinned_params": {},
+      "rate_limit_per_min": 60,
+      "enabled": true
+    }
+  ]
+}

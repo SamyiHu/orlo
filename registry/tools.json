@@ -1,0 +1,53 @@
+{
+  "tools": {
+    "orlo-runtime": {
+      "enabled": true,
+      "label": "Orlo Core Runtime",
+      "description": "Local-first pure-Rust workflow runtime (stateful DAG runs, L2 human gates, FTS5 memory, batched workspace tools, multi-ACP delegation)",
+      "web_url": "http://127.0.0.1:8765",
+      "mcp": {
+        "command": "${ORLO_BIN}",
+        "args": ["mcp"],
+        "env": {
+          "ORLO_ROOT": "${ORLO_ROOT}"
+        }
+      }
+    },
+    "serialkit": {
+      "enabled": false,
+      "label": "Serial Console (serialkit)",
+      "description": "Open-source Rust UART daemon & MCP console (https://github.com/SamyiHu/serialkit) — native dock/floating widget with live waveforms & timing",
+      "web_url": "http://127.0.0.1:8787",
+      "api_url": "http://127.0.0.1:8787/api",
+      "uartd_bin": null,
+      "auto_start_hub": true,
+      "ui": {
+        "surface": ["dock", "floating", "inline"],
+        "renderer": "serialkit",
+        "dock_enabled": true,
+        "bubble_enabled": false,
+        "tool_prefixes": ["uart_", "serial"],
+        "default_width": 920,
+        "default_height": 620
+      },
+      "mcp": null
+    },
+    "dsh-visio": {
+      "enabled": false,
+      "label": "Architecture Diagrammer (dsh-visio)",
+      "description": "Open-source pure-Python .vsdx / SVG diagram engine (https://github.com/SamyiHu/dsh-visio) — native interactive canvas preview & shape editing",
+      "web_url": null,
+      "bridge_script": null,
+      "ui": {
+        "surface": ["dock", "floating", "inline"],
+        "renderer": "visio",
+        "dock_enabled": true,
+        "bubble_enabled": false,
+        "tool_prefixes": ["visio_"],
+        "default_width": 1140,
+        "default_height": 720
+      },
+      "mcp": null
+    }
+  }
+}

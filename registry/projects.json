@@ -1,0 +1,31 @@
+{
+  "projects": [
+    {
+      "id": "orlo-self",
+      "name": "Orlo",
+      "description": "Current Orlo workspace (supports isolated Git Worktree sessions and one-click engineering checks)",
+      "path": "${ORLO_ROOT}",
+      "default_branch": "main",
+      "quick_actions": [
+        {
+          "id": "cargo_test",
+          "label": "Run Rust Tests",
+          "command": "cargo test --workspace",
+          "timeout_sec": 120
+        },
+        {
+          "id": "sync_dry_run",
+          "label": "Preview MCP Sync",
+          "command": "orlo sync --dry-run",
+          "timeout_sec": 30
+        },
+        {
+          "id": "doctor",
+          "label": "Environment Doctor",
+          "command": "orlo doctor",
+          "timeout_sec": 30
+        }
+      ]
+    }
+  ]
+}

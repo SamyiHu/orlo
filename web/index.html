@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Orlo</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect x='3' y='3' width='58' height='58' rx='14.5' fill='%23f7f5f0' stroke='rgba(15,23,42,0.14)' stroke-width='1.2'/%3E%3Cpath d='M17.3 20.2L29.1 32L17.3 43.8' stroke='%23111317' stroke-width='5.6' stroke-linecap='butt' stroke-linejoin='miter'/%3E%3Cpath d='M23.7 26.6A12.16 12.16 0 1 1 27.1 41.6' stroke='%23111317' stroke-width='5.6' stroke-linecap='butt'/%3E%3Ccircle cx='46.7' cy='32' r='4.65' fill='%23111317'/%3E%3C/svg%3E"
+    />
+    <script>
+      (function () {
+        try {
+          var params = new URLSearchParams(window.location.search);
+          var urlTheme = params.get("theme");
+          var saved = window.localStorage.getItem("orlo_theme");
+          var sysLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+          var theme =
+            urlTheme === "light" || urlTheme === "dark"
+              ? urlTheme
+              : saved === "light" || saved === "dark"
+              ? saved
+              : sysLight
+              ? "light"
+              : "dark";
+          document.documentElement.setAttribute("data-theme", theme);
+          document.documentElement.style.backgroundColor = theme === "light" ? "#f7f8fa" : "#0c0e13";
+        } catch (e) {
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+      })();
+    </script>
+    <style>
+      #wf-boot-mask {
+        position: fixed;
+        inset: 0;
+        z-index: 99999;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 18px;
+        background: #0c0e13;
+        color: #eef2ff;
+        font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+        opacity: 1;
+        transition: opacity 180ms ease;
+        user-select: none;
+      }
+      html[data-theme="light"] #wf-boot-mask {
+        background: #f7f8fa;
+        color: #0f172a;
+      }
+      #wf-boot-mask.fade-out {
+        opacity: 0;
+        pointer-events: none;
+      }
+      #wf-boot-mask .bm-title {
+        font-size: 18px;
+        font-weight: 600;
+        letter-spacing: -0.025em;
+      }
+      #wf-boot-mask .bm-sub {
+        font-size: 12.5px;
+        color: #8b95a7;
+      }
+      html[data-theme="light"] #wf-boot-mask .bm-sub {
+        color: #64748b;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="wf-boot-mask" aria-hidden="true">
+      <svg width="60" height="60" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="wf-bm-bg" x1="3" y1="3" x2="61" y2="61" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#faf8f4" />
+            <stop offset="100%" stop-color="#efece5" />
+          </linearGradient>
+        </defs>
+        <rect x="3" y="3" width="58" height="58" rx="14.5" fill="url(#wf-bm-bg)" stroke="rgba(15,23,42,0.14)" stroke-width="1.2" />
+        <path d="M17.3 20.2L29.1 32L17.3 43.8" stroke="#111317" stroke-width="5.6" stroke-linecap="butt" stroke-linejoin="miter" />
+        <path d="M23.7 26.6A12.16 12.16 0 1 1 27.1 41.6" stroke="#111317" stroke-width="5.6" stroke-linecap="butt" />
+        <circle cx="46.7" cy="32" r="4.65" fill="#111317" />
+      </svg>
+      <div class="bm-title">Orlo</div>
+      <div class="bm-sub">正在渲染工作台...</div>
+    </div>
+    <div id="root"></div>
+    <script>
+      window.__hideBootMask = function () {
+        var mask = document.getElementById("wf-boot-mask");
+        if (!mask || mask.dataset.hiding) return;
+        mask.dataset.hiding = "1";
+        mask.classList.add("fade-out");
+        setTimeout(function () {
+          if (mask && mask.parentNode) mask.parentNode.removeChild(mask);
+        }, 200);
+      };
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

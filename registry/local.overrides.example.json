@@ -1,0 +1,36 @@
+{
+  "_comment": "Copy this file to registry/local.overrides.json (gitignored) and fill in machine-local paths for optional plugins or harnesses.",
+  "harnesses": {
+    "agy": {
+      "enabled": false,
+      "mcp_config_path": "${USER_HOME}/.gemini/config/mcp_config.json",
+      "skills_dir": "${USER_HOME}/.gemini/config/skills"
+    },
+    "dsh": {
+      "enabled": false,
+      "mcp_config_path": "${USER_HOME}/.dsh/mcp_config.json",
+      "skills_dir": "${USER_HOME}/.dsh/skills"
+    }
+  },
+  "tools": {
+    "serialkit": {
+      "enabled": false,
+      "web_url": "http://127.0.0.1:8787",
+      "api_url": "http://127.0.0.1:8787/api",
+      "uartd_bin": "C:/path/to/serialkit/uartd.exe",
+      "auto_start_hub": true,
+      "mcp": {
+        "command": "C:/path/to/serialkit/uartd.exe",
+        "args": ["stdio"],
+        "env": {
+          "UART_ORCHESTRATOR_PROFILES": "${ORLO_ROOT}/knowledge/serialkit_profiles"
+        }
+      }
+    },
+    "dsh-visio": {
+      "enabled": false,
+      "bridge_script": "C:/path/to/dsh-visio/engine/visio_bridge.py"
+    }
+  },
+  "readonly_roots": []
+}

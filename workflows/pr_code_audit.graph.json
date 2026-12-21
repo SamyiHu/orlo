@@ -1,0 +1,185 @@
+{
+  "schema_version": "2.0",
+  "id": "pr_code_audit",
+  "name": "仓库代码审计与发布门禁（并行 DAG）",
+  "version": "1.0.0",
+  "description": "演示真并行确定性审计 + 只读工作区隔离 + AI 独立只读审阅 + 硬 L2 发布门禁：两路并行执行编码/换行审计与发布清单生成，汇聚后经人工确认放行。",
+  "tags": ["audit", "parallel-dag", "release-gate", "zero-llm-ready"],
+  "editable": true,
+  "source_format": "graph_json",
+  "session_strategy": "isolated_per_node",
+  "workspace_policy": {
+    "mode": "readonly_external",
+    "workspace_dir_expr": "{{input.target_dir}}",
+    "readonly_paths": [],
+    "writable_paths": [],
+    "deny_paths": ["runs/", "runtime.db", "local.overrides.json", ".env*"]
+  },
+  "nodes": [
+    {
+      "id": "audit_input",
+      "kind": "input",
+      "name": "审计目标配置",
+      "description": "指定只读审计目录与目标发布版本号",
+      "risk": "L0",
+      "inputs": {},
+      "input_ports": [],
+      "outputs": [
+        { "key": "target_dir", "label": "审计目录", "type": "string", "required": true, "default": "workflows" },
+        { "key": "release_tag", "label": "发布标签", "type": "string", "required": true, "default": "v1.0.0-rc1" }
+      ],
+      "config": {
+        "fields": [
+          { "key": "target_dir", "label": "审计目录", "type": "string", "required": true, "default": "workflows" },
+          { "key": "release_tag", "label": "发布标签", "type": "string", "required": true, "default": "v1.0.0-rc1" }
+        ]
+      }
+    },
+    {
+      "id": "encoding_audit",
+      "kind": "script",
+      "name": "并行路 A · 编码与换行审计",
+      "description": "纯 Rust 内置算子 encoding_check：零拷贝原地只读扫描 UTF-8 / BOM / EOL 一致性",
+      "risk": "L0",
+      "inputs": {
+        "target_dir": "{{input.target_dir}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "summary", "label": "编码审计摘要", "type": "string" }
+      ],
+      "config": {
+        "builtin_op": "encoding_check",
+        "target_dir": "{{input.target_dir}}",
+        "expect_encoding": "utf8",
+        "expect_eol": "any",
+        "extensions": ["rs", "ts", "tsx", "json", "md"],
+        "max_files": 200
+      }
+    },
+    {
+      "id": "checklist_gen",
+      "kind": "script",
+      "name": "并行路 B · 发布检查清单",
+      "description": "纯 Rust 内置算子 json_transform：生成结构化发布预检清单产物",
+      "risk": "L0",
+      "inputs": {
+        "target_dir": "{{input.target_dir}}",
+        "release_tag": "{{input.release_tag}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "checklist_path", "label": "预检清单 JSON", "type": "report_ref" }
+      ],
+      "config": {
+        "builtin_op": "json_transform",
+        "summary": "已生成 {{input.release_tag}} 发布预检清单",
+        "artifact_name": "audit_checklist.json",
+        "output_key": "checklist_path",
+        "output": {
+          "release_tag": "{{input.release_tag}}",
+          "target_dir": "{{input.target_dir}}",
+          "checks": [
+            "encoding_and_eol_hygiene",
+            "readonly_workspace_confinement",
+            "l2_human_release_signoff"
+          ]
+        }
+      }
+    },
+    {
+      "id": "ai_auditor",
+      "kind": "agent_skill",
+      "name": "AI 独立只读审阅",
+      "description": "在只读 triage 模式下汇聚两路并行结果并给出发布风险评估",
+      "risk": "L1",
+      "inputs": {
+        "release_tag": "{{input.release_tag}}",
+        "encoding_summary": "{{nodes.encoding_audit.outputs.summary}}",
+        "checklist_path": "{{nodes.checklist_gen.outputs.checklist_path}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "review_verdict", "label": "审阅结论", "type": "string" }
+      ],
+      "config": {
+        "provider_id": "mock-acp",
+        "supervision_mode": "triage",
+        "permission_policy": "ask_all",
+        "exec_mode": "supervised",
+        "skills": [],
+        "prompt_template": "请复核版本 {{input.release_tag}} 的编码审计结果（{{nodes.encoding_audit.outputs.summary}}）与检查清单，输出是否建议进入 L2 发布签字。"
+      }
+    },
+    {
+      "id": "release_gate",
+      "kind": "gate",
+      "name": "L2 发布签字门禁",
+      "description": "硬人工门禁：所有正式发布必须由人工审阅产物后签字放行，任何 MCP 工具均无法绕过",
+      "risk": "L2",
+      "inputs": {
+        "release_tag": "{{input.release_tag}}",
+        "encoding_summary": "{{nodes.encoding_audit.outputs.summary}}",
+        "checklist_path": "{{nodes.checklist_gen.outputs.checklist_path}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "release_tag", "label": "最终发布标签", "type": "string" },
+        { "key": "approved_data", "label": "签字记录", "type": "json" }
+      ],
+      "config": {
+        "gate_level": "L2_hard",
+        "reason": "请确认编码审计、清单产物与 AI 审阅结论无阻塞项后签字放行。",
+        "preview_keys": ["release_tag", "encoding_summary", "checklist_path"],
+        "editable_fields": ["release_tag"],
+        "allow_rework": true,
+        "max_reworks": 3
+      }
+    },
+    {
+      "id": "release_report",
+      "kind": "script",
+      "name": "归档发布审计报告",
+      "description": "生成最终可追溯的 Markdown 发布审计报告",
+      "risk": "L0",
+      "inputs": {
+        "release_tag": "{{nodes.release_gate.outputs.release_tag}}",
+        "encoding_summary": "{{nodes.encoding_audit.outputs.summary}}",
+        "checklist_path": "{{nodes.checklist_gen.outputs.checklist_path}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "report_path", "label": "发布审计报告", "type": "report_ref" }
+      ],
+      "config": {
+        "builtin_op": "template_file",
+        "output_file": "release_audit_report.md",
+        "output_key": "report_path",
+        "cloud_safe": true,
+        "summary": "已归档 {{inputs.release_tag}} 发布审计报告",
+        "template": "# 发布审计报告 · {{inputs.release_tag}}\n\n- **放行状态**：已通过 L2 人工签字门禁\n- **编码审计**：{{inputs.encoding_summary}}\n- **检查清单**：`{{inputs.checklist_path}}`\n",
+        "timeout_sec": 30
+      }
+    }
+  ],
+  "edges": [
+    { "id": "e_in_enc", "source": "audit_input", "target": "encoding_audit", "kind": "control" },
+    { "id": "e_in_chk", "source": "audit_input", "target": "checklist_gen", "kind": "control" },
+    { "id": "e_enc_ai", "source": "encoding_audit", "target": "ai_auditor", "kind": "control" },
+    { "id": "e_chk_ai", "source": "checklist_gen", "target": "ai_auditor", "kind": "control" },
+    { "id": "e_ai_gate", "source": "ai_auditor", "target": "release_gate", "kind": "control" },
+    { "id": "e_gate_rework", "source": "release_gate", "target": "ai_auditor", "kind": "rework", "label": "打回复审" },
+    { "id": "e_gate_rep", "source": "release_gate", "target": "release_report", "kind": "control" }
+  ],
+  "ui": {
+    "positions": {
+      "audit_input": { "x": 40, "y": 170 },
+      "encoding_audit": { "x": 340, "y": 70 },
+      "checklist_gen": { "x": 340, "y": 270 },
+      "ai_auditor": { "x": 660, "y": 170 },
+      "release_gate": { "x": 960, "y": 170 },
+      "release_report": { "x": 1260, "y": 170 }
+    },
+    "viewport": { "x": 20, "y": 20, "zoom": 0.85 }
+  }
+}

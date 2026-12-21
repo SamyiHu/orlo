@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/orlo-core",
+    "crates/orlo-server",
+    "crates/orlo-cli",
+    "desktop-tauri/src-tauri",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/SamyiHu/orlo"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+[profile.release.build-override]
+debug = 2

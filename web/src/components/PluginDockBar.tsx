@@ -1,0 +1,360 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { CircleDot, Maximize2, Pin, SlidersHorizontal } from "lucide-react";
+import { useRunStore } from "../stores/runStore";
+import {
+  isPluginUiCapable,
+  resolveBubbleEnabled,
+  resolveDockVisible,
+  usePluginUiStore,
+} from "../stores/pluginUiStore";
+import { useWindowStore } from "../stores/windowStore";
+import type { PluginInfo } from "../types";
+import { getPluginProxyUrl, PluginGlyph, PluginWidgetCard } from "./PluginMiniWidget";
+
+function shortPluginLabel(p: PluginInfo): string {
+  const id = p.tool_id || p.id || "";
+  if (id === "serialkit") return "串口";
+  if (id === "dsh-visio") return "Visio";
+  if (id === "local-media") return "本地媒体";
+  const lbl = (p.label || id).trim();
+  return lbl.length > 10 ? `${lbl.slice(0, 10)}…` : lbl;
+}
+
+export function openPluginFloatingWindow(p: PluginInfo) {
+  const id = p.tool_id || p.id || "";
+  if (!id) return;
+  const saved = usePluginUiStore.getState().windowRects[id];
+  const defaultW = saved?.w ?? p.ui?.default_width ?? 920;
+  const defaultH = saved?.h ?? p.ui?.default_height ?? 620;
+  useWindowStore.getState().openWindow({
+    id: `plugin-console-${id}`,
+    kind: "plugin_console",
+    title: `${p.label || id} · 控制台`,
+    runId: "",
+    pluginId: id,
+    url: p.web_url || undefined,
+    w: defaultW,
+    h: defaultH,
+  });
+}
+
+export const PluginDockBar: React.FC<{
+  threadKey: string;
+  onShowToast?: (text: string, tone?: "info" | "ok" | "error") => void;
+}> = ({ threadKey, onShowToast }) => {
+  const overview = useRunStore((s) => s.overview);
+  const openWindows = useWindowStore((s) => s.windows);
+  const focusWindow = useWindowStore((s) => s.focusWindow);
+
+  const dockVisible = usePluginUiStore((s) => s.dockVisible);
+  const bubbleEnabled = usePluginUiStore((s) => s.bubbleEnabled);
+  const pinnedInThread = usePluginUiStore((s) => s.pinnedInThread);
+  const openPopoverId = usePluginUiStore((s) => s.openDockPopoverId);
+  const setOpenPopoverId = usePluginUiStore((s) => s.setOpenDockPopoverId);
+  const setDockVisible = usePluginUiStore((s) => s.setDockVisible);
+  const setBubbleEnabled = usePluginUiStore((s) => s.setBubbleEnabled);
+  const togglePinInThread = usePluginUiStore((s) => s.togglePinInThread);
+  const liveDockSummaries = usePluginUiStore((s) => s.liveDockSummaries);
+  const setLiveDockSummary = usePluginUiStore((s) => s.setLiveDockSummary);
+
+  const [manageOpen, setManageOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+
+  const capablePlugins = useMemo(() => {
+    const list = (overview?.plugins || []) as PluginInfo[];
+    return list.filter((p) => isPluginUiCapable(p));
+  }, [overview?.plugins]);
+
+  const visiblePlugins = useMemo(
+    () => capablePlugins.filter((p) => resolveDockVisible(p, dockVisible)),
+    [capablePlugins, dockVisible]
+  );
+
+  // Lightweight background status poll for serialkit when shown in dock (mirrors DSH DockSlot)
+  const serialkitInDock = useMemo(
+    () =>
+      visiblePlugins.find(
+        (p) => (p.tool_id || p.id) === "serialkit" && p.enabled
+      ) || null,
+    [visiblePlugins]
+  );
+
+  useEffect(() => {
+    if (!serialkitInDock) return;
+    let stopped = false;
+    let lastSeq: number | null = null;
+    let lastAt = Date.now();
+    let timerId: number | null = null;
+
+    const scheduleNext = (delayMs: number) => {
+      if (stopped) return;
+      timerId = window.setTimeout(() => void tick(), delayMs);
+    };
+
+    const tick = async () => {
+      if (stopped) return;
+      if (document.hidden) {
+        scheduleNext(5000);
+        return;
+      }
+      try {
+        const resp = await fetch(getPluginProxyUrl("serialkit", "api/status"));
+        if (!resp.ok) throw new Error(String(resp.status));
+        const data = await resp.json();
+        const active = data?.active ?? null;
+        const seq = Number(data?.seq ?? 0);
+        const now = Date.now();
+        const elapsed = Math.max(0.2, (now - lastAt) / 1000);
+        const rate =
+          lastSeq === null ? 0 : Math.max(0, Math.round((seq - lastSeq) / elapsed));
+        lastSeq = seq;
+        lastAt = now;
+        if (stopped) return;
+        const isConn = Boolean(active);
+        setLiveDockSummary("serialkit", {
+          online: true,
+          connected: isConn,
+          label: isConn
+            ? `${active?.config?.path ?? ""} · ${active?.config?.baudRate ?? ""}`
+            : "未连接",
+          rate,
+        });
+        scheduleNext(3000);
+      } catch {
+        if (!stopped) {
+          setLiveDockSummary("serialkit", {
+            online: false,
+            connected: false,
+            label: "Hub 离线",
+            rate: 0,
+          });
+          scheduleNext(15000);
+        }
+      }
+    };
+
+    void tick();
+    return () => {
+      stopped = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [serialkitInDock, setLiveDockSummary]);
+
+  // Close popover / manager on Escape or outside click
+  useEffect(() => {
+    if (!openPopoverId && !manageOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenPopoverId(null);
+        setManageOpen(false);
+      }
+    };
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && e.target instanceof Node && !wrapRef.current.contains(e.target)) {
+        setOpenPopoverId(null);
+        setManageOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onDown);
+    };
+  }, [openPopoverId, manageOpen, setOpenPopoverId]);
+
+  if (capablePlugins.length === 0) return null;
+
+  const activePopoverPlugin =
+    openPopoverId
+      ? capablePlugins.find((p) => (p.tool_id || p.id) === openPopoverId) || null
+      : null;
+
+  const pinnedList = pinnedInThread[threadKey] || [];
+
+  return (
+    <div className="ade-plugin-dock" ref={wrapRef}>
+      <div className="ade-plugin-dock-chips" role="toolbar" aria-label="插件快捷小窗">
+        {visiblePlugins.map((p) => {
+          const pid = p.tool_id || p.id || "";
+          const live = liveDockSummaries[pid];
+          const isOpen = openPopoverId === pid;
+          const win = openWindows.find((w) => w.id === `plugin-console-${pid}`);
+          const isFloatOpen = Boolean(win && !win.minimized);
+          const isOnline = live
+            ? live.connected || live.online
+            : p.status === "ONLINE" || p.status === "ACTIVE";
+          const dotClass = live
+            ? live.connected
+              ? "online"
+              : live.online
+                ? "warn"
+                : ""
+            : isOnline
+              ? "online"
+              : "";
+
+          const chipText =
+            pid === "serialkit" && live
+              ? live.connected
+                ? `${live.label}${live.rate ? ` ${live.rate}/s` : ""}`
+                : `${shortPluginLabel(p)} · ${live.label}`
+              : shortPluginLabel(p);
+
+          return (
+            <button
+              key={pid}
+              type="button"
+              className={`ade-plugin-dock-chip ${isOpen ? "is-open" : ""} ${isFloatOpen ? "is-floating" : ""}`}
+              aria-expanded={isOpen}
+              title={`单击展开「${p.label || pid}」小窗 · 双击弹出悬浮窗`}
+              onClick={() => {
+                setManageOpen(false);
+                setOpenPopoverId(isOpen ? null : pid);
+              }}
+              onDoubleClick={() => {
+                setOpenPopoverId(null);
+                if (win) {
+                  focusWindow(win.id);
+                } else {
+                  openPluginFloatingWindow(p);
+                }
+              }}
+            >
+              <span className="ade-plugin-dock-glyph">
+                <PluginGlyph pluginId={pid} size={12} />
+              </span>
+              <span className={`dot ${dotClass}`} style={{ width: 5, height: 5 }} />
+              <span className="ade-plugin-dock-label">{chipText}</span>
+            </button>
+          );
+        })}
+
+        <button
+          type="button"
+          className={`ade-plugin-dock-mgr-btn ${manageOpen ? "active" : ""}`}
+          title="管理底栏插件小窗与悬浮球"
+          onClick={() => {
+            setOpenPopoverId(null);
+            setManageOpen((v) => !v);
+          }}
+        >
+          <SlidersHorizontal size={11} />
+          {visiblePlugins.length === 0 && <span>插件小窗</span>}
+        </button>
+      </div>
+
+      {/* Upward Mini-Window Popover (DSH conversation.composer.dock equivalent) */}
+      {activePopoverPlugin && (() => {
+        const pid = activePopoverPlugin.tool_id || activePopoverPlugin.id || "";
+        const isPinned = pinnedList.includes(pid);
+        const isBubbleOn = resolveBubbleEnabled(activePopoverPlugin, bubbleEnabled);
+        return (
+          <div className="ade-plugin-dock-popover" role="dialog" aria-label={activePopoverPlugin.label || pid}>
+            <PluginWidgetCard
+              plugin={activePopoverPlugin}
+              mode="popover"
+              isPinned={isPinned}
+              isBubbleOn={isBubbleOn}
+              onTogglePin={() => {
+                const nowPinned = togglePinInThread(threadKey, pid);
+                onShowToast?.(
+                  nowPinned
+                    ? `已将「${activePopoverPlugin.label || pid}」钉入当前对话`
+                    : `已从当前对话移除「${activePopoverPlugin.label || pid}」`,
+                  "info"
+                );
+              }}
+              onToggleBubble={() => {
+                const next = !isBubbleOn;
+                setBubbleEnabled(pid, next);
+                onShowToast?.(
+                  next
+                    ? `已开启「${activePopoverPlugin.label || pid}」三态悬浮球`
+                    : `已关闭「${activePopoverPlugin.label || pid}」悬浮球`,
+                  "info"
+                );
+              }}
+              onOpenFloating={() => {
+                setOpenPopoverId(null);
+                openPluginFloatingWindow(activePopoverPlugin);
+              }}
+              onClose={() => setOpenPopoverId(null)}
+              onShowToast={onShowToast}
+            />
+          </div>
+        );
+      })()}
+
+      {/* Dock & Bubble Quick Configurator */}
+      {manageOpen && (
+        <div className="ade-plugin-dock-mgr-popover" role="dialog" aria-label="插件小窗配置">
+          <div className="ade-plugin-dock-mgr-head">
+            <span>插件小窗与悬浮球</span>
+            <span className="ade-plugin-dock-mgr-hint">实时控制底栏胶囊、对话钉住与桌面浮标</span>
+          </div>
+          <div className="ade-plugin-dock-mgr-list">
+            {capablePlugins.map((p) => {
+              const pid = p.tool_id || p.id || "";
+              const inDock = resolveDockVisible(p, dockVisible);
+              const inBubble = resolveBubbleEnabled(p, bubbleEnabled);
+              const isPinned = pinnedList.includes(pid);
+              return (
+                <div key={pid} className="ade-plugin-dock-mgr-row">
+                  <span className="ade-plugin-dock-glyph">
+                    <PluginGlyph pluginId={pid} size={13} />
+                  </span>
+                  <div className="ade-plugin-dock-mgr-info">
+                    <div className="ade-plugin-dock-mgr-name">{p.label || pid}</div>
+                    <div className="ade-plugin-dock-mgr-sub mono">
+                      {p.web_url || (p.has_bridge ? "原生本地桥接" : pid)}
+                    </div>
+                  </div>
+                  <div className="ade-plugin-dock-mgr-acts">
+                    <button
+                      type="button"
+                      className={`ade-mgr-toggle ${inDock ? "on" : ""}`}
+                      title="在输入框底栏显示快捷胶囊"
+                      onClick={() => setDockVisible(pid, !inDock)}
+                    >
+                      底栏
+                    </button>
+                    <button
+                      type="button"
+                      className={`ade-mgr-toggle ${isPinned ? "on" : ""}`}
+                      title="钉入当前对话上方"
+                      onClick={() => togglePinInThread(threadKey, pid)}
+                    >
+                      <Pin size={10} />
+                      <span>对话</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`ade-mgr-toggle ${inBubble ? "on" : ""}`}
+                      title="开启可拖动三态悬浮球"
+                      onClick={() => setBubbleEnabled(pid, !inBubble)}
+                    >
+                      <CircleDot size={10} />
+                      <span>浮球</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ade-mgr-toggle"
+                      title="直接弹出独立悬浮窗"
+                      onClick={() => {
+                        setManageOpen(false);
+                        openPluginFloatingWindow(p);
+                      }}
+                    >
+                      <Maximize2 size={10} />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

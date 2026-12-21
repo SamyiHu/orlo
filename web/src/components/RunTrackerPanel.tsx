@@ -1,0 +1,622 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  Activity,
+  AlertCircle,
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  ClipboardList,
+  Loader2,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Sparkles,
+  SquareTerminal,
+  Wrench,
+} from "lucide-react";
+import { api, appendAuthToken } from "../api/client";
+import { useGraphStore } from "../stores/graphStore";
+import { useRunStore } from "../stores/runStore";
+import { useWindowStore } from "../stores/windowStore";
+import type { SupervisorMessage, SupervisorPermission } from "../types";
+import {
+  eventsToMessages,
+  extractParamPatch,
+  extractTrackerAction,
+  rawEventToMessage,
+  stripSpecialFences,
+  type TrackerAction,
+} from "../utils/supervisorEvents";
+import { AgentComposer, type ConfigOptionItem, type SlashCommandDef } from "./AgentComposer";
+import { AgentMarkdown } from "./AgentMarkdown";
+
+const TRACKER_SLASH_COMMANDS: SlashCommandDef[] = [
+  { cmd: "status", label: "当前进展", desc: "总结各节点状态、卡点与已产出文件", template: "总结当前运行进度、卡点与已产出文件" },
+  { cmd: "why", label: "排查异常", desc: "解释自愈触发或失败报错根因", template: "分析刚才触发自愈或异常的具体原因" },
+  { cmd: "rerun", label: "断点重跑", desc: "给出建议重跑节点并生成重跑动作卡", template: "如需从中间某步重跑，推荐从哪一步开始？" },
+  { cmd: "review", label: "全流程复盘", desc: "总结整次运行的耗时与固化建议", template: "请对本次运行做一次全流程复盘并给出工作流改进建议" },
+];
+
+export const RunTrackerPanel: React.FC = () => {
+  const activeRun = useRunStore((s) => s.activeRun);
+  const overview = useRunStore((s) => s.overview);
+  const showToast = useRunStore((s) => s.showToast);
+  const selectRun = useRunStore((s) => s.selectRun);
+  const rerunFromStep = useRunStore((s) => s.rerunFromStep);
+
+  const activeGraph = useGraphStore((s) => s.activeGraph);
+  const openWindow = useWindowStore((s) => s.openWindow);
+
+  const providers = overview?.acp_providers || [];
+  const defaultPid = overview?.default_provider_id || providers[0]?.provider_id || "agy-acp";
+
+  const [providerId, setProviderId] = useState<string>("");
+  const [sessionId, setSessionId] = useState<string>("");
+  const [configOptions, setConfigOptions] = useState<ConfigOptionItem[]>([]);
+  const [isLive, setIsLive] = useState(false);
+  const [isSharedThread, setIsSharedThread] = useState(false);
+  const [autoTrack, setAutoTrack] = useState(false);
+  const [turning, setTurning] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [messages, setMessages] = useState<SupervisorMessage[]>([]);
+  const [streamBuf, setStreamBuf] = useState("");
+  const [thoughtBuf, setThoughtBuf] = useState("");
+  const [permissions, setPermissions] = useState<SupervisorPermission[]>([]);
+  const [openThoughts, setOpenThoughts] = useState<Record<number, boolean>>({});
+  const [lastPrompt, setLastPrompt] = useState("");
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!providerId && defaultPid) setProviderId(defaultPid);
+  }, [defaultPid, providerId]);
+
+  useEffect(() => {
+    if (!turning && !connecting) {
+      setElapsedSec(0);
+      return;
+    }
+    const t0 = Date.now();
+    const timer = setInterval(() => setElapsedSec(Math.floor((Date.now() - t0) / 100) / 10), 100);
+    return () => clearInterval(timer);
+  }, [turning, connecting]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages, streamBuf, permissions, turning]);
+
+  useEffect(() => {
+    setSessionId("");
+    setIsLive(false);
+    setIsSharedThread(false);
+    setAutoTrack(false);
+    setConfigOptions([]);
+    setMessages([]);
+    setStreamBuf("");
+    setThoughtBuf("");
+    setPermissions([]);
+    if (!activeRun?.run_id) return;
+
+    let cancelled = false;
+    void api.listRunSessions(activeRun.run_id).then((res) => {
+      if (cancelled) return;
+      const list = res.sessions || [];
+      const tracker = list.find((s: any) => s.step_id === "__run_tracker__");
+      if (tracker) {
+        setSessionId(tracker.session_id);
+        setProviderId(tracker.provider_id);
+        setIsLive(Boolean((tracker as any).is_live));
+        setIsSharedThread(Boolean((tracker as any).shared_run_thread));
+        setAutoTrack(Boolean((tracker as any).auto_track));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeRun?.run_id, activeRun?.status]);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    const es = new EventSource(appendAuthToken(`/api/supervisor/sessions/${encodeURIComponent(sessionId)}/stream`));
+    es.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "snapshot") {
+          const s = msg.session || {};
+          setIsLive(Boolean(s.is_live));
+          setIsSharedThread(Boolean(s.shared_run_thread));
+          setAutoTrack(Boolean(s.auto_track));
+          setConfigOptions(s.config_options || []);
+          setTurning(s.status === "RUNNING");
+          setPermissions(s.pending_permissions || []);
+          setMessages(eventsToMessages(msg.events));
+          setStreamBuf("");
+          setThoughtBuf("");
+          return;
+        }
+        if (msg.type === "delta" && msg.text) {
+          setTurning(true);
+          if (msg.channel === "thought") setThoughtBuf((prev) => prev + String(msg.text));
+          else setStreamBuf((prev) => prev + String(msg.text));
+          return;
+        }
+        if (msg.type === "event" && msg.event) {
+          const parsed = rawEventToMessage(msg.event);
+          if (msg.event.kind === "assistant_message") setStreamBuf("");
+          if (msg.event.kind === "assistant_thought") setThoughtBuf("");
+          if (msg.event.kind === "permission_decision" && msg.event.payload?.request_id) {
+            setPermissions((prev) => prev.filter((p) => p.request_id !== msg.event.payload.request_id));
+          }
+          if (parsed && parsed.content) setMessages((prev) => [...prev, parsed]);
+          return;
+        }
+        if (msg.type === "permission_request" && msg.permission) {
+          setPermissions((prev) => [
+            ...prev.filter((p) => p.request_id !== msg.permission.request_id),
+            msg.permission,
+          ]);
+          return;
+        }
+        if (msg.type === "config_options" && Array.isArray(msg.config_options)) {
+          setConfigOptions(msg.config_options);
+          return;
+        }
+        if (msg.type === "auto_track") {
+          setAutoTrack(Boolean(msg.enabled));
+          return;
+        }
+        if (msg.type === "status") {
+          setTurning(msg.status === "RUNNING");
+          if (msg.status === "CLOSED") setIsLive(false);
+          if (msg.status === "READY") {
+            setStreamBuf("");
+            setThoughtBuf("");
+          }
+          return;
+        }
+        if (msg.type === "closed") {
+          setIsLive(false);
+          setTurning(false);
+        }
+      } catch {
+        // ignore keepalive
+      }
+    };
+    return () => es.close();
+  }, [sessionId]);
+
+  if (!activeRun) {
+    return (
+      <div style={{ padding: 18, color: "var(--text-subtle)", fontSize: 12.5, lineHeight: 1.6 }}>
+        尚未选中运行记录。请在左侧「运行记录」中点选一次运行，或点击画布顶栏「运行」启动新任务，AI 全流程监工将自动挂载连续 Harness 会话进行全程跟踪。
+      </div>
+    );
+  }
+
+  const currentPid = providerId || defaultPid;
+  const fallbackProviders = providers
+    .filter((p) => (p.provider_id || p.id) !== currentPid && p.available)
+    .map((p) => p.provider_id || p.id || "");
+
+  const ensureTracker = async (overrideProvider?: string): Promise<string | null> => {
+    setConnecting(true);
+    try {
+      const targetPid = overrideProvider || currentPid;
+      const res = await api.ensureRunTracker(activeRun.run_id, {
+        provider_id: targetPid,
+        auto_track: autoTrack,
+      });
+      const s = res.session || {};
+      setSessionId(s.session_id);
+      setProviderId(s.provider_id || targetPid);
+      setIsLive(Boolean(s.is_live));
+      setIsSharedThread(Boolean(s.shared_run_thread));
+      setAutoTrack(Boolean(s.auto_track));
+      setConfigOptions(s.config_options || []);
+      setMessages(eventsToMessages(res.events));
+      return s.session_id;
+    } catch (err: any) {
+      showToast(err?.message || "连接全流程监工失败", "error");
+      return null;
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const handleToggleAutoTrack = async (next: boolean) => {
+    setAutoTrack(next);
+    try {
+      const res = await api.setRunAutoTrack(activeRun.run_id, next, currentPid);
+      const s = res.session || {};
+      if (s.session_id) setSessionId(s.session_id);
+      setIsLive(Boolean(s.is_live));
+      showToast(next ? "已开启关键里程碑 AI 主动盯盘播报" : "已切回静默上下文同步（零额外 Token）", "ok");
+    } catch (err: any) {
+      setAutoTrack(!next);
+      showToast(err?.message || "切换自动盯盘失败", "error");
+    }
+  };
+
+  const handleSend = async (composed: string, rawText: string, overrideProvider?: string) => {
+    if (!composed.trim() || turning) return;
+    setLastPrompt(rawText);
+    let sid = sessionId;
+    if (overrideProvider && overrideProvider !== currentPid) {
+      setProviderId(overrideProvider);
+      const switched = await ensureTracker(overrideProvider);
+      if (!switched) return;
+      sid = switched;
+    } else if (!sid || !isLive) {
+      const created = await ensureTracker();
+      if (!created) return;
+      sid = created;
+    }
+    try {
+      await api.sendPrompt(sid, composed, "__run_tracker__", true);
+    } catch (err: any) {
+      showToast(err?.message || "发送指令失败", "error");
+    }
+  };
+
+  const handlePostMortem = async () => {
+    setConnecting(true);
+    try {
+      const res = await api.reviewRunTracker(activeRun.run_id, currentPid, false);
+      if (res.session?.session_id) setSessionId(res.session.session_id);
+      showToast("已触发 Harness 全流程深度复盘", "ok");
+    } catch (err: any) {
+      showToast(err?.message || "触发复盘失败", "error");
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const handleActionCard = (act: TrackerAction) => {
+    if (act.action === "open_gate" && act.step_id) {
+      const n = activeGraph?.nodes.find((x) => x.id === act.step_id);
+      openWindow({
+        id: `gate:${activeRun.run_id}:${act.step_id}`,
+        kind: "gate",
+        title: `人工审核门 · ${n?.name || act.step_id}`,
+        runId: activeRun.run_id,
+        stepId: act.step_id,
+      });
+      return;
+    }
+    if (act.action === "rerun_from_step" && act.step_id) {
+      void rerunFromStep(activeRun.run_id, act.step_id);
+      return;
+    }
+    if (act.action === "open_node_terminal" && act.step_id) {
+      const n = activeGraph?.nodes.find((x) => x.id === act.step_id);
+      openWindow({
+        id: `acp:${activeRun.run_id}:${act.step_id}`,
+        kind: "acp",
+        title: `ACP 监督 · ${n?.name || act.step_id}`,
+        runId: activeRun.run_id,
+        stepId: act.step_id,
+        providerId: n?.config?.provider_id || currentPid,
+      });
+    }
+  };
+
+  const doneSteps = (activeRun.steps || []).filter((s) => s.status === "SUCCEEDED" || s.status === "SKIPPED").length;
+  const totalSteps = (activeRun.steps || []).length;
+  const healedSteps = (activeRun.steps || []).filter((s) => s.output?.healed_by_ai).length;
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
+      {/* Slim Live Run Progress + Auto-Track Bar */}
+      <div
+        style={{
+          padding: "7px 10px",
+          borderBottom: "1px solid var(--border)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+          flexWrap: "wrap",
+          background: "var(--bg-panel)",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+          <span className={`dot ${turning ? "running" : isLive ? "online" : ""}`} />
+          <span className="badge mono" style={{ height: 19, fontSize: 10.5 }}>
+            {doneSteps}/{totalSteps} 步
+          </span>
+          {isSharedThread && (
+            <span className="badge badge-violet" style={{ height: 19, fontSize: 10 }}>
+              Harness 共享主线程
+            </span>
+          )}
+          {healedSteps > 0 && (
+            <span className="badge badge-emerald" style={{ height: 19, fontSize: 10 }}>
+              自愈 {healedSteps}
+            </span>
+          )}
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              fontSize: 11.5,
+              color: autoTrack ? "var(--accent)" : "var(--text-muted)",
+              cursor: "pointer",
+            }}
+            title="开启后在门禁/报错/完工等关键节点由 Harness 自动播报；关闭时零额外 Token"
+          >
+            <input type="checkbox" checked={autoTrack} onChange={(e) => void handleToggleAutoTrack(e.target.checked)} />
+            <Radio size={11} />
+            <span>自动盯盘</span>
+          </label>
+
+          <button
+            type="button"
+            className="btn btn-xs"
+            disabled={connecting || turning}
+            onClick={() => void handlePostMortem()}
+          >
+            <ClipboardList size={11} />
+            <span>复盘</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Modern Full-Width Editorial Run Feed */}
+      <div ref={scrollRef} className="agent-feed">
+        {messages.length === 0 && !turning && !connecting && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 4 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13 }}>
+                <Activity size={14} style={{ color: "var(--emerald)" }} />
+                <span>全流程 AI 监工（Harness 承载连续记忆）</span>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                运行 <code className="md-inline-code mono">{activeRun.run_id}</code> · 当前状态{" "}
+                <strong>
+                  {({
+                    SUCCEEDED: "已成功",
+                    RUNNING: "运行中",
+                    PENDING: "排队中",
+                    FAILED: "执行失败",
+                    WAITING_HUMAN: "等待人工审批",
+                    WAITING_AI: "等待 AI 诊断",
+                    CANCELLED: "已取消",
+                    REJECTED: "已驳回",
+                  } as Record<string, string>)[activeRun.status] || activeRun.status}
+                </strong>
+                。随时输入 <code className="md-inline-code mono">@节点</code> 提问排查，或点击「复盘」生成全局总结。
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+              {TRACKER_SLASH_COMMANDS.map((cmd) => (
+                <button
+                  key={cmd.cmd}
+                  type="button"
+                  className="btn"
+                  style={{
+                    height: "auto",
+                    padding: "8px 9px",
+                    flexDirection: "column",
+                    alignItems: "flex-start",
+                    gap: 2,
+                    whiteSpace: "normal",
+                    textAlign: "left",
+                  }}
+                  onClick={() => {
+                    const tpl = cmd.template || `/${cmd.cmd}`;
+                    void handleSend(tpl, tpl);
+                  }}
+                >
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>{cmd.label}</span>
+                  <span style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 400 }}>{cmd.desc}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {messages.map((m, idx) => {
+          if (m.role === "user") {
+            return (
+              <div key={idx} className="agent-turn-user">
+                {m.content}
+              </div>
+            );
+          }
+          if (m.role === "thought") {
+            const exp = !!openThoughts[idx];
+            return (
+              <div key={idx} style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                <button
+                  type="button"
+                  className="agent-thought-toggle"
+                  onClick={() => setOpenThoughts((s) => ({ ...s, [idx]: !s[idx] }))}
+                >
+                  {exp ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                  <span>已思考 ({m.content.length} 字符)</span>
+                </button>
+                {exp && <div className="agent-thought-body">{m.content}</div>}
+              </div>
+            );
+          }
+          if (m.role === "tool") {
+            return (
+              <div key={idx} className="agent-thought-body mono" style={{ borderLeftColor: "var(--cyan)" }}>
+                [工具] {m.content}
+              </div>
+            );
+          }
+          if (m.kind === "error") {
+            return (
+              <div key={idx} className="agent-error-card">
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, color: "var(--danger)" }}>
+                  <AlertCircle size={14} />
+                  <span>{currentPid} 监工异常</span>
+                </div>
+                <div className="mono" style={{ fontSize: 11, wordBreak: "break-all" }}>
+                  {m.content}
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {fallbackProviders.slice(0, 2).map((alt) => (
+                    <button
+                      key={alt}
+                      type="button"
+                      className="btn btn-xs btn-tinted"
+                      onClick={() =>
+                        lastPrompt ? void handleSend(lastPrompt, lastPrompt, alt) : void ensureTracker(alt)
+                      }
+                    >
+                      <RefreshCw size={11} />
+                      <span>切换至 {alt} 接力</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          }
+
+          const actionCard = extractTrackerAction(m.content);
+          const patchObj = extractParamPatch(m.content);
+          const display = stripSpecialFences(m.content);
+
+          return (
+            <div key={idx} className="agent-turn-ai">
+              <div className="agent-turn-head">
+                <Sparkles size={12} style={{ color: "var(--emerald)" }} />
+                <span className="mono">{currentPid}</span>
+              </div>
+              {display && <AgentMarkdown content={display} />}
+              {actionCard && (
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className={`btn btn-xs ${actionCard.action === "open_gate" ? "btn-amber" : "btn-primary"}`}
+                    onClick={() => handleActionCard(actionCard)}
+                  >
+                    {actionCard.action === "open_gate" ? (
+                      <ShieldCheck size={12} />
+                    ) : actionCard.action === "rerun_from_step" ? (
+                      <RotateCcw size={12} />
+                    ) : (
+                      <SquareTerminal size={12} />
+                    )}
+                    <span>
+                      {actionCard.label ||
+                        (actionCard.action === "open_gate"
+                          ? `打开审核门 (${actionCard.step_id})`
+                          : actionCard.action === "rerun_from_step"
+                          ? `从 ${actionCard.step_id} 断点重跑`
+                          : `打开节点终端 (${actionCard.step_id})`)}
+                    </span>
+                  </button>
+                </div>
+              )}
+              {patchObj && sessionId && (
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-primary"
+                    onClick={async () => {
+                      try {
+                        await api.applyPatch(sessionId, patchObj, "Applied from Run Tracker");
+                        showToast("已应用参数补丁并重试", "ok");
+                        void selectRun(activeRun.run_id);
+                      } catch (err: any) {
+                        showToast(err?.message || "应用补丁失败", "error");
+                      }
+                    }}
+                  >
+                    <Wrench size={12} />
+                    <span>应用参数补丁并重试</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {(connecting || turning) && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div className="agent-thinking-bar">
+              <Loader2 size={13} className="spin" style={{ color: "var(--emerald)", flexShrink: 0 }} />
+              <span>{connecting ? `正在接入 ${currentPid}...` : `${currentPid} 分析运行轨迹中...`}</span>
+              <span className="mono" style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-subtle)" }}>
+                {elapsedSec.toFixed(1)}s
+              </span>
+            </div>
+            {thoughtBuf && <div className="agent-thought-body">{thoughtBuf.slice(-300)}</div>}
+            {streamBuf && (
+              <div className="agent-turn-ai">
+                <AgentMarkdown content={streamBuf} />
+              </div>
+            )}
+          </div>
+        )}
+
+        {permissions.map((perm) => (
+          <div key={perm.request_id} className={`perm-card ${perm.privacy_warning ? "privacy-danger" : ""}`}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 12 }}>
+              <AlertTriangle size={13} />
+              <span>权限请求：{perm.title || perm.kind || perm.request_id}</span>
+            </div>
+            {perm.privacy_warning && (
+              <div style={{ fontSize: 11.5, color: "var(--danger)", fontWeight: 500 }}>{perm.privacy_warning}</div>
+            )}
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+              {perm.options.map((opt) => (
+                <button
+                  key={opt.optionId}
+                  type="button"
+                  className={`btn btn-xs ${opt.kind?.includes("reject") ? "btn-danger" : "btn-primary"}`}
+                  onClick={() => sessionId && void api.resolvePermission(sessionId, perm.request_id, opt.optionId)}
+                >
+                  {opt.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Unified Modern Composer */}
+      <AgentComposer
+        placeholder="向全流程 AI 监工提问、排查或指挥重跑（@节点，/快捷命令）..."
+        providerId={currentPid}
+        onChangeProvider={(nextPid) => {
+          setProviderId(nextPid);
+          if (isLive) void ensureTracker(nextPid);
+        }}
+        configOptions={configOptions}
+        loadingModels={connecting}
+        onChangeConfig={(cid, val, label) => {
+          if (sessionId) {
+            void api
+              .setSessionConfig(sessionId, cid, val)
+              .then((s: any) => {
+                if (Array.isArray(s?.config_options)) setConfigOptions(s.config_options);
+                showToast(
+                  cid === "model" ? `已切换模型：${label || val}` : `已切换 ${cid}：${label || val}`,
+                  "ok"
+                );
+              })
+              .catch((err: any) => showToast(err?.message || "切换配置失败", "error"));
+          }
+        }}
+        turning={turning}
+        disabled={connecting}
+        slashCommands={TRACKER_SLASH_COMMANDS}
+        autoAttachSelectedNode
+        onSend={(composed, raw) => void handleSend(composed, raw)}
+        onStop={() => sessionId && void api.cancelSession(sessionId)}
+      />
+    </div>
+  );
+};

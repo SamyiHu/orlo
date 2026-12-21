@@ -1,0 +1,17 @@
+[package]
+name = "orlo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Orlo standalone pure-Rust CLI (`orlo`)"
+
+[[bin]]
+name = "orlo"
+path = "src/main.rs"
+
+[dependencies]
+orlo-core = { path = "../orlo-core" }
+orlo-server = { path = "../orlo-server" }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }

@@ -1,0 +1,828 @@
+export type NodeKind =
+  | "input"
+  | "script"
+  | "mcp_tool"
+  | "agent_skill"
+  | "agent_router"
+  | "gate"
+  | "condition"
+  | "foreach"
+  | "bot_unit";
+export type EdgeKind = "control" | "data" | "rework" | "handoff" | "spawn";
+export type BotArchetype = "scout" | "planner" | "worker" | "critic" | "operator" | "custom";
+export type RiskLevel = "L0" | "L1" | "L2";
+export type PortType =
+  | "file_path"
+  | "dir_path"
+  | "string"
+  | "number"
+  | "boolean"
+  | "enum"
+  | "json"
+  | "artifact_ref"
+  | "report_ref"
+  | "any";
+
+export interface PortDef {
+  key: string;
+  label?: string;
+  type: PortType;
+  required?: boolean;
+  default?: unknown;
+  accept?: string[];
+  enum_options?: string[];
+  description?: string;
+}
+
+export interface InputFieldDef {
+  key: string;
+  label: string;
+  type: PortType;
+  required?: boolean;
+  default?: unknown;
+  accept?: string[];
+  enum_options?: string[];
+  description?: string;
+}
+
+export interface WorkspacePolicy {
+  mode: "isolated" | "external_bound";
+  workspace_dir_expr: string;
+  readonly_paths: string[];
+  writable_paths: string[];
+  deny_paths: string[];
+}
+
+export interface GraphNode {
+  id: string;
+  kind: NodeKind;
+  name: string;
+  description: string;
+  risk: RiskLevel;
+  inputs: Record<string, unknown>;
+  input_ports: PortDef[];
+  outputs: PortDef[];
+  config: Record<string, any>;
+}
+
+export interface GraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  source_port?: string | null;
+  target_port?: string | null;
+  source_handle?: string | null;
+  target_handle?: string | null;
+  kind: EdgeKind;
+  label?: string;
+}
+
+export interface GraphUI {
+  positions: Record<string, { x: number; y: number }>;
+  viewport: { x: number; y: number; zoom: number };
+}
+
+export interface BotGroupDef {
+  id: string;
+  name: string;
+  bot_type: BotArchetype;
+  member_node_ids: string[];
+  allow_dynamic_members?: boolean;
+  collapsed?: boolean;
+  shared_tool_packs?: string[];
+  shared_context_namespace?: string;
+  group_policy?: Record<string, any>;
+  ui_bounds?: { x: number; y: number; width: number; height: number };
+}
+
+export interface ToolPack {
+  id: string;
+  name: string;
+  description?: string;
+  version?: string;
+  risk: RiskLevel;
+  mcp_tools: Array<{ server_id: string; tool_names: string[] }>;
+  skills: string[];
+  workflows: string[];
+  pinned_params?: Record<string, any>;
+  rate_limit_per_min?: number;
+  enabled?: boolean;
+}
+
+export interface GraphIR {
+  schema_version: string;
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  tags: string[];
+  editable: boolean;
+  source_format: "graph_json" | "python";
+  session_strategy?: "isolated_per_node" | "shared_run_thread";
+  canvas_mode?: "hybrid" | "bot_swarm";
+  default_tool_packs?: string[];
+  default_control_envelope?: Record<string, any>;
+  groups?: BotGroupDef[];
+  workspace_policy: WorkspacePolicy;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  ui: GraphUI;
+}
+
+export interface ValidationIssue {
+  severity: "error" | "warning";
+  code: string;
+  message: string;
+  node_id?: string | null;
+  edge_id?: string | null;
+  port_key?: string | null;
+}
+
+export interface ValidationResult {
+  valid: boolean;
+  issues: ValidationIssue[];
+}
+
+export interface WorkflowMeta {
+  id: string;
+  name: string;
+  description: string;
+  version?: string;
+  tags?: string[];
+  source_format?: "graph_json" | "python";
+  session_strategy?: "isolated_per_node" | "shared_run_thread";
+  editable?: boolean;
+  has_ai_nodes?: boolean;
+  content_hash?: string;
+  tools_used: string[];
+  has_parallel?: boolean;
+  stage_count?: number;
+  default_params: Record<string, unknown>;
+  params_schema?: Record<string, any>;
+  steps: Array<{
+    id: string;
+    name: string;
+    kind?: string;
+    risk: RiskLevel;
+    description?: string;
+    depends_on?: string[];
+    stage?: number;
+    execution_mode?: string;
+  }>;
+}
+
+export type RunStatus =
+  | "PENDING"
+  | "RUNNING"
+  | "WAITING_AI"
+  | "WAITING_HUMAN"
+  | "SUCCEEDED"
+  | "FAILED"
+  | "REJECTED"
+  | "CANCELLED";
+
+export type StepStatus =
+  | "PENDING"
+  | "RUNNING"
+  | "SUCCEEDED"
+  | "WAITING_AI"
+  | "WAITING_HUMAN"
+  | "FAILED"
+  | "SKIPPED"
+  | "REJECTED"
+  | "CANCELLED";
+
+export interface ToolCallRecord {
+  call_id: string;
+  run_id: string;
+  step_id: string;
+  tool_id: string;
+  action: string;
+  mode: string;
+  status: string;
+  duration_ms: number;
+  request: Record<string, unknown>;
+  response: Record<string, unknown>;
+  created_at?: string;
+}
+
+export interface StepRecord {
+  step_id: string;
+  name: string;
+  kind?: string;
+  risk: RiskLevel;
+  status: StepStatus;
+  attempt: number;
+  rework_count?: number;
+  depends_on?: string[];
+  stage?: number;
+  execution_mode?: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+  output: Record<string, any>;
+  tool_calls?: ToolCallRecord[];
+  error?: string | null;
+  suspend_reason?: string | null;
+  suspend_payload?: Record<string, any>;
+}
+
+export interface ArtifactRecord {
+  artifact_id: string;
+  run_id: string;
+  step_id: string;
+  name: string;
+  kind: string;
+  path: string;
+  cloud_safe: boolean;
+  summary: string;
+  created_at?: string;
+}
+
+export interface RunLogEntry {
+  ts: string;
+  step_id?: string | null;
+  level: string;
+  message: string;
+}
+
+export interface RunRecord {
+  run_id: string;
+  workflow_id: string;
+  workflow_name?: string;
+  status: RunStatus;
+  trigger_source: string;
+  params: Record<string, any>;
+  current_step_id?: string | null;
+  summary?: string;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+  steps: StepRecord[];
+  artifacts: ArtifactRecord[];
+  logs: RunLogEntry[];
+  suspend_info?: Record<string, any>;
+  graph_snapshot?: GraphIR | null;
+}
+
+export interface RunSummary {
+  run_id: string;
+  workflow_id: string;
+  workflow_name?: string;
+  status: RunStatus;
+  trigger_source: string;
+  current_step_id?: string | null;
+  summary?: string;
+  created_at: string;
+  duration_ms?: number | null;
+}
+
+export interface PluginUiConfig {
+  surface?: Array<"dock" | "floating" | "inline">;
+  renderer?: "serialkit" | "iframe" | string;
+  dock_enabled?: boolean;
+  bubble_enabled?: boolean;
+  tool_prefixes?: string[];
+  default_width?: number;
+  default_height?: number;
+}
+
+export interface PluginInfo {
+  tool_id: string;
+  id?: string;
+  label?: string;
+  kind?: string;
+  status: string;
+  enabled: boolean;
+  live_status?: string;
+  latency_ms?: number | null;
+  probe_detail?: string;
+  detail?: string;
+  api_url?: string;
+  web_url?: string;
+  has_bridge?: boolean;
+  has_client_bundle?: boolean;
+  ui?: PluginUiConfig | null;
+  has_mcp?: boolean;
+  description?: string;
+}
+
+export interface AcpProviderInfo {
+  provider_id: string;
+  id?: string;
+  label?: string;
+  name?: string;
+  description?: string;
+  transport?: "acp" | "cli";
+  command?: string;
+  fallback_commands?: string[];
+  args?: string[];
+  triage_extra_args?: string[];
+  env?: Record<string, string>;
+  multiplex?: boolean;
+  pass_mcp_servers?: boolean;
+  prompt_mode?: "auto" | "arg" | "stdin";
+  output_format?: "text" | "stream_json";
+  model_flag?: string | null;
+  models?: string[];
+  default_model?: string | null;
+  multi_turn_history?: boolean;
+  version_args?: string[];
+  startup_timeout_sec?: number;
+  source?: "builtin" | "override" | "custom";
+  builtin_mock?: boolean;
+  available: boolean;
+  installed?: boolean;
+  enabled?: boolean;
+  pool_warm?: boolean;
+  warm_modes?: string[];
+  resolved_argv?: string[] | null;
+}
+
+export interface AcpProviderUpsertPayload {
+  provider_id: string;
+  label?: string;
+  description?: string;
+  enabled?: boolean;
+  transport: "acp" | "cli";
+  command: string;
+  fallback_commands?: string[];
+  args?: string[];
+  triage_extra_args?: string[];
+  env?: Record<string, string>;
+  multiplex?: boolean;
+  pass_mcp_servers?: boolean;
+  prompt_mode?: "auto" | "arg" | "stdin";
+  output_format?: "text" | "stream_json";
+  model_flag?: string | null;
+  models?: string[];
+  default_model?: string | null;
+  multi_turn_history?: boolean;
+  version_args?: string[];
+  startup_timeout_sec?: number;
+}
+
+export interface AcpProviderTestResult {
+  ok: boolean;
+  provider_id: string;
+  transport?: "acp" | "cli";
+  latency_ms: number;
+  agent_info?: { name?: string; title?: string; version?: string };
+  config_options?: Array<{ id?: string; name?: string; currentValue?: string }>;
+  supports_resume?: boolean;
+  pooled?: boolean;
+  error?: string;
+}
+
+export interface LockRecord {
+  resource: string;
+  run_id: string;
+  step_id: string;
+  acquired_at: string;
+  expires_at?: string;
+}
+
+export interface ProposalRecord {
+  proposal_id: string;
+  workflow_id: string;
+  run_id: string;
+  title: string;
+  rationale: string;
+  status: string;
+  target_file?: string;
+  diff_preview?: string;
+  created_at: string;
+}
+
+export interface OverviewData {
+  workflows: WorkflowMeta[];
+  tools: Record<string, any>;
+  plugins: PluginInfo[];
+  acp_providers: AcpProviderInfo[];
+  default_provider_id?: string;
+  locks: LockRecord[];
+  pending_proposals: number;
+  skills_count?: number;
+  inbox_count?: number;
+  bots_count?: number;
+  projects_count?: number;
+}
+
+export interface CopilotProposal {
+  patch?: Record<string, any>;
+  next_graph?: GraphIR;
+  diff?: {
+    replaced?: boolean;
+    added_nodes?: string[];
+    updated_nodes?: string[];
+    deleted_nodes?: string[];
+    added_edges?: string[];
+    deleted_edges?: string[];
+    node_count?: number;
+    edge_count?: number;
+    summary_text?: string;
+  };
+  validation?: ValidationResult;
+  error?: string;
+}
+
+export interface CopilotMessage {
+  role: "user" | "assistant" | "thought" | "error";
+  content: string;
+  proposal?: CopilotProposal;
+  hint?: string;
+  failed_prompt?: string;
+  provider_id?: string;
+  chips?: Array<{ kind: string; label: string; value: string }>;
+}
+
+export interface CopilotSessionState {
+  session_id: string;
+  provider_id: string;
+  live: boolean;
+  turning: boolean;
+  config_options?: Array<{
+    id: string;
+    name: string;
+    currentValue?: string;
+    options?: Array<{ value: string; name: string }>;
+  }>;
+  messages: CopilotMessage[];
+}
+
+export interface SkillInfo {
+  name: string;
+  dir_name: string;
+  description: string;
+  source: string;
+  skill_file: string;
+  skill_dir: string;
+  references: string[];
+  scripts: string[];
+}
+
+export interface McpServerConfig {
+  name: string;
+  label: string;
+  description: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  enabled: boolean;
+  builtin?: boolean;
+  source?: string;
+}
+
+export interface FsEntry {
+  name: string;
+  path: string;
+  kind: "dir" | "file";
+  ext?: string;
+  size?: number;
+}
+
+export interface FsBrowseResult {
+  current: string;
+  parent: string | null;
+  drives: string[];
+  entries: FsEntry[];
+}
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mime_type: string;
+  path: string;
+  url: string;
+  size_bytes: number;
+  previewUrl?: string;
+  uploading?: boolean;
+}
+
+export interface SupervisorMessage {
+  id?: string | number;
+  role: string;
+  content: string;
+  kind?: string;
+  created_at?: string;
+  meta?: Record<string, any>;
+  attachments?: ChatAttachment[];
+  toolCall?: {
+    tool_call_id: string;
+    title: string;
+    kind?: string;
+    status?: string;
+    raw_input?: unknown;
+    result_text?: string;
+  };
+}
+
+export interface SupervisorPermission {
+  request_id: string;
+  tool_call_id?: string;
+  title?: string;
+  tool_title?: string;
+  kind?: string;
+  tool_kind?: string;
+  raw_input?: Record<string, any>;
+  privacy_warning?: string | null;
+  auto_approved?: boolean;
+  options: Array<{ optionId: string; name: string; kind?: string }>;
+}
+
+export interface SupervisorSessionSummary {
+  session_id: string;
+  run_id: string | null;
+  scope_kind?: string;
+  title?: string;
+  project_id?: string | null;
+  cwd?: string | null;
+  worktree_path?: string | null;
+  step_id?: string | null;
+  provider_id: string;
+  supervision_mode: "triage" | "dev";
+  permission_policy: string;
+  status: string;
+  is_live?: boolean;
+  can_resume?: boolean;
+  acp_session_id?: string | null;
+  error?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface SessionUsageInfo {
+  used?: number | null;
+  size?: number | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cached_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+  cache_hit_pct?: number | null;
+  last_turn_cache_hit_pct?: number | null;
+  cum_input_tokens?: number | null;
+  cum_cache_read_tokens?: number | null;
+  cum_cache_write_tokens?: number | null;
+  cum_output_tokens?: number | null;
+  cum_total_tokens?: number | null;
+  thought_tokens?: number | null;
+  total_tokens?: number | null;
+  instructions_tokens?: number | null;
+  conversation_tokens?: number | null;
+  tokens_per_sec?: number | null;
+  cost_usd?: number | null;
+}
+
+export interface QuotaBucket {
+  id: string;
+  label: string;
+  left_percent?: number | null;
+  used?: number | null;
+  limit?: number | null;
+  unit?: string;
+  reset_in?: string;
+  reset_at?: string;
+  value_text?: string;
+  sub_text?: string;
+}
+
+export interface UsageQuotaGroup {
+  provider_id: string;
+  group_id: string;
+  label: string;
+  source: string;
+  updated_at?: number;
+  error?: string | null;
+  buckets: QuotaBucket[];
+}
+
+export interface UsageQuotaProviderConfig {
+  id: string;
+  label: string;
+  kind: "http_json" | "command" | "manual_push";
+  builtin?: boolean;
+  enabled: boolean;
+  description?: string;
+  url?: string;
+  method?: string;
+  headers?: Record<string, string>;
+  json_path?: string;
+  command?: string;
+  args?: string[];
+  timeout_sec?: number;
+}
+
+export interface SupervisorSessionDetail extends SupervisorSessionSummary {
+  live?: boolean;
+  turning?: boolean;
+  usage?: SessionUsageInfo | null;
+  config_options?: Array<{
+    id: string;
+    name: string;
+    category?: string;
+    currentValue?: string;
+    options?: Array<{ value: string; name: string }>;
+  }>;
+  messages: SupervisorMessage[];
+  pending_permissions: SupervisorPermission[];
+  tool_calls?: Array<Record<string, any>>;
+}
+
+export interface InboxItem {
+  id: string;
+  kind: "waiting_human" | "pending_permission" | "pending_proposal" | "bot_failed";
+  severity: "high" | "medium" | "low";
+  title: string;
+  summary: string;
+  run_id?: string | null;
+  workflow_id?: string | null;
+  step_id?: string | null;
+  session_id?: string | null;
+  request_id?: string | null;
+  proposal_id?: string | null;
+  bot_id?: string | null;
+  bot_run_id?: string | null;
+  target_ref_id?: string | null;
+  options?: Array<{ optionId: string; name: string; kind?: string }>;
+  created_at?: string;
+}
+
+export interface ProjectInfo {
+  id: string;
+  name: string;
+  description: string;
+  path: string;
+  exists: boolean;
+  is_git: boolean;
+  default_branch: string;
+  quick_actions: Array<{ id: string; label: string; command: string; timeout_sec?: number }>;
+}
+
+export interface BotPrefilterConfig {
+  enabled: boolean;
+  filename_glob?: string | null;
+  keywords: string[];
+  regex?: string | null;
+  min_matches: number;
+  max_bytes?: number;
+}
+
+export interface BotDeliveryConfig {
+  mode: "silent_log" | "gate_review" | "open_session" | string;
+  session_provider_id?: string | null;
+  session_project_id?: string | null;
+  session_prompt_template?: string;
+  notify_desktop: boolean;
+}
+
+export interface BotRunInfo {
+  bot_run_id: string;
+  bot_id: string;
+  bot_name?: string;
+  workflow_id?: string | null;
+  trigger_kind: string;
+  trigger_detail: string;
+  status: string;
+  target_kind: string;
+  target_ref_id?: string | null;
+  summary: string;
+  error?: string | null;
+  prefilter_matched?: boolean;
+  prefilter_detail?: string;
+  duration_ms?: number | null;
+  delivery_mode?: string;
+  session_id?: string | null;
+  run_id?: string | null;
+  gate_id?: string | null;
+  is_dry_run?: boolean;
+  created_at: string;
+  finished_at?: string | null;
+}
+
+export interface BotInfo {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  effective_enabled: boolean;
+  runtime_status?: "watching" | "cooldown" | "running" | "paused" | "error" | string;
+  last_triggered_at?: string | null;
+  last_heartbeat_at?: string | null;
+  today_hits?: number;
+  last_error?: string | null;
+  trigger: {
+    kind: string;
+    cron?: string | null;
+    watch_dir?: string | null;
+    glob?: string;
+    debounce_sec?: number;
+    webhook_secret?: string | null;
+    git_repo_dir?: string | null;
+    git_branch?: string | null;
+  };
+  prefilter?: BotPrefilterConfig;
+  target: {
+    kind: string;
+    workflow_id?: string | null;
+    params?: Record<string, any>;
+    provider_id?: string | null;
+    project_id?: string | null;
+    skill_id?: string | null;
+    prompt_template?: string;
+    use_worktree?: boolean;
+  };
+  delivery?: BotDeliveryConfig;
+  policy: { tool_scope: string; max_steps: number; timeout_sec: number; cooldown_sec: number };
+  notify_on: string[];
+  recent_runs: BotRunInfo[];
+}
+
+export interface BotTemplateInfo {
+  template_id: string;
+  name: string;
+  category: string;
+  summary: string;
+  config: Record<string, any>;
+}
+
+export interface BotDryRunResult {
+  bot_run: BotRunInfo;
+  sample_file: string;
+  prefilter: {
+    matched: boolean;
+    match_count: number;
+    detail: string;
+    snippets: string[];
+  };
+  executed_target: boolean;
+  stages: Array<{ stage: string; status: string; detail: string }>;
+}
+
+export type MemoryScope = "global" | "project" | "agent" | "episode";
+export type MemoryKind = "preference" | "fact" | "decision" | "lesson" | "directive" | "episode";
+
+export interface MemoryItem {
+  id: string;
+  scope: MemoryScope;
+  project_id?: string | null;
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  entities: string[];
+  tags: string[];
+  confidence: number;
+  importance: number;
+  source_session_id?: string | null;
+  valid_from: string;
+  valid_until?: string | null;
+  superseded_by?: string | null;
+  is_active: boolean;
+  access_count: number;
+  last_accessed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+  score?: number;
+}
+
+export interface MemoryStats {
+  total: number;
+  active: number;
+  invalidated: number;
+  by_scope: Record<string, number>;
+  by_kind: Record<string, number>;
+  memory_dir: string;
+}
+
+export interface OrchestratorRoleBinding {
+  provider_id: string;
+  model?: string;
+  effort?: string;
+  supervision_mode?: "triage" | "dev" | string;
+}
+
+export interface OrchestratorProfile {
+  id: string;
+  name: string;
+  mode: "single" | "lead_worker" | "builder_reviewer" | "role_router" | string;
+  description?: string;
+  lead?: { provider_id: string; supervision_mode?: string } | null;
+  roles: Record<string, OrchestratorRoleBinding>;
+  auto_review_on_diff?: boolean;
+  system_instruction?: string;
+}
+
+export interface OrchestratorCatalog {
+  providers: Array<{
+    provider_id: string;
+    label: string;
+    available: boolean;
+    is_default: boolean;
+    modes: string[];
+  }>;
+  default_profile: string;
+  active_profile: string;
+  roles: Record<string, OrchestratorRoleBinding>;
+  profiles: OrchestratorProfile[];
+}

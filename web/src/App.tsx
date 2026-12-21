@@ -1,0 +1,455 @@
+import React, { Suspense, lazy, useEffect, useLayoutEffect, useState } from "react";
+import { WindowTitlebar } from "./components/WindowTitlebar";
+import {
+  AlertTriangle,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  ScrollText,
+  SlidersHorizontal,
+  Square,
+  Workflow,
+} from "lucide-react";
+import { AppSidebar } from "./components/AppSidebar";
+import { DailyWorkbench } from "./components/DailyWorkbench";
+import { LeftRail } from "./components/LeftRail";
+import { RightDock } from "./components/RightDock";
+import { WorkflowSwitcher } from "./components/WorkflowSwitcher";
+import { FloatingWindowHost } from "./components/FloatingWindowHost";
+import { PluginFloatingOrbs } from "./components/PluginFloatingOrbs";
+import { LaunchRunModal } from "./components/LaunchRunModal";
+import { FsPickerModal } from "./components/FsPickerModal";
+import { SkillImportModal } from "./components/SkillImportModal";
+import { QuickGuideModal } from "./components/QuickGuideModal";
+import { QuickSearchModal } from "./components/QuickSearchModal";
+import { ToastHost } from "./components/ToastHost";
+import { api } from "./api/client";
+import { notifyDesktopAppReady, persistDesktopTheme } from "./utils/desktopNotify";
+import { perfMonitor } from "./utils/perfMonitor";
+import { applyUiPrefsToDom, loadUiPrefs, resolveAutoUiScale, saveUiPrefs, withInstantThemeSwitch } from "./utils/uiPrefs";
+import { useGraphStore } from "./stores/graphStore";
+import { useRunStore } from "./stores/runStore";
+import { useWorkbenchStore } from "./stores/workbenchStore";
+import { useWindowStore } from "./stores/windowStore";
+
+const StudioCanvas = lazy(() => import("./components/StudioCanvas").then((m) => ({ default: m.StudioCanvas })));
+const HistoryView = lazy(() => import("./components/HistoryView").then((m) => ({ default: m.HistoryView })));
+const LocksView = lazy(() => import("./components/SecondaryViews").then((m) => ({ default: m.LocksView })));
+const PluginsView = lazy(() => import("./components/SecondaryViews").then((m) => ({ default: m.PluginsView })));
+const ProposalsView = lazy(() => import("./components/SecondaryViews").then((m) => ({ default: m.ProposalsView })));
+const MemoryView = lazy(() => import("./components/MemoryView").then((m) => ({ default: m.MemoryView })));
+const SettingsView = lazy(() => import("./components/SettingsView").then((m) => ({ default: m.SettingsView })));
+const BotsView = lazy(() => import("./components/WorkbenchViews").then((m) => ({ default: m.BotsView })));
+const InboxView = lazy(() => import("./components/WorkbenchViews").then((m) => ({ default: m.InboxView })));
+
+const ViewFallback: React.FC = () => (
+  <div className="wf-page" style={{ alignItems: "center", justifyContent: "center", minHeight: 240 }}>
+    <span className="wf-muted">正在加载视图...</span>
+  </div>
+);
+
+export const App: React.FC = () => {
+  const [paletteOpen, setPaletteOpen] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem("orlo_left_rail_v2") === "1";
+  });
+  const [runRailOpen, setRunRailOpen] = useState<boolean>(true);
+  const [rightDockOpen, setRightDockOpen] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    return window.localStorage.getItem("orlo_right_dock_v2") === "1";
+  });
+  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+  const selectedNodeId = useGraphStore((s) => s.selectedNodeId);
+
+  useEffect(() => {
+    window.localStorage.setItem("orlo_left_rail_v2", paletteOpen ? "1" : "0");
+  }, [paletteOpen]);
+
+  useEffect(() => {
+    window.localStorage.setItem("orlo_right_dock_v2", rightDockOpen ? "1" : "0");
+  }, [rightDockOpen]);
+
+  useEffect(() => {
+    if (selectedNodeId) setRightDockOpen(true);
+  }, [selectedNodeId]);
+
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    if (typeof window !== "undefined") {
+      const urlTheme = new URLSearchParams(window.location.search).get("theme");
+      if (urlTheme === "light" || urlTheme === "dark") return urlTheme;
+      const saved = window.localStorage.getItem("orlo_theme");
+      if (saved === "light" || saved === "dark") return saved;
+      if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+        return "light";
+      }
+    }
+    return "dark";
+  });
+
+  const activeTab = useGraphStore((s) => s.activeTab);
+  const mode = useGraphStore((s) => s.mode);
+  const setMode = useGraphStore((s) => s.setMode);
+  const activeGraph = useGraphStore((s) => s.activeGraph);
+  const isDirty = useGraphStore((s) => s.isDirty);
+  const saving = useGraphStore((s) => s.saving);
+  const validation = useGraphStore((s) => s.validation);
+  const saveCurrentGraph = useGraphStore((s) => s.saveCurrentGraph);
+  const loadGraph = useGraphStore((s) => s.loadGraph);
+  const loadSkills = useGraphStore((s) => s.loadSkills);
+
+  const activeRun = useRunStore((s) => s.activeRun);
+  const openLaunchModal = useRunStore((s) => s.openLaunchModal);
+  const cancelRun = useRunStore((s) => s.cancelRun);
+  const refreshOverview = useRunStore((s) => s.refreshOverview);
+  const refreshRuns = useRunStore((s) => s.refreshRuns);
+  const refreshBots = useRunStore((s) => s.refreshBots);
+  const reloadWorkflows = useRunStore((s) => s.reloadWorkflows);
+  const connectEvents = useRunStore((s) => s.connectEvents);
+  const showToast = useRunStore((s) => s.showToast);
+  const openWindow = useWindowStore((s) => s.openWindow);
+
+  const studioErrCount = (validation?.issues || []).filter((i) => i.severity === "error").length;
+  const runMatchesGraph = Boolean(activeRun && activeGraph && activeRun.workflow_id === activeGraph.id);
+
+  const handleSaveGraph = async () => {
+    const res = await saveCurrentGraph();
+    if (res.ok) {
+      showToast("工作流已校验并保存", "ok");
+      void refreshOverview();
+    } else {
+      showToast(res.error || "保存失败", "error");
+    }
+  };
+
+  useEffect(() => {
+    const onResize = () => {
+      const cur = loadUiPrefs();
+      if (!cur.uiScale || cur.uiScale <= 0) applyUiPrefsToDom(cur);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (e.key === "=" || e.key === "+" || e.code === "NumpadAdd") {
+        e.preventDefault();
+        const cur = loadUiPrefs();
+        const base = cur.uiScale > 0 ? cur.uiScale : resolveAutoUiScale();
+        const next = Math.min(1.4, Math.round((base + 0.05) * 100) / 100);
+        saveUiPrefs({ uiScale: next });
+        showToast(`界面缩放 ${Math.round(next * 100)}%（Ctrl+0 恢复自动）`, "info");
+      } else if (e.key === "-" || e.code === "NumpadSubtract") {
+        e.preventDefault();
+        const cur = loadUiPrefs();
+        const base = cur.uiScale > 0 ? cur.uiScale : resolveAutoUiScale();
+        const next = Math.max(0.85, Math.round((base - 0.05) * 100) / 100);
+        saveUiPrefs({ uiScale: next });
+        showToast(`界面缩放 ${Math.round(next * 100)}%（Ctrl+0 恢复自动）`, "info");
+      } else if (e.key === "0" || e.code === "Numpad0") {
+        e.preventDefault();
+        saveUiPrefs({ uiScale: 0 });
+        const auto = resolveAutoUiScale();
+        showToast(`已恢复自动缩放（${Math.round(auto * 100)}%）`, "info");
+      }
+    };
+    window.addEventListener("resize", onResize);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [showToast]);
+
+  const refreshWorkbench = useWorkbenchStore((s) => s.refreshAll);
+  const setPreferredProviderId = useWorkbenchStore((s) => s.setPreferredProviderId);
+  const setPreferredPermissionPolicy = useWorkbenchStore((s) => s.setPreferredPermissionPolicy);
+  const setUseWorktreeForNew = useWorkbenchStore((s) => s.setUseWorktreeForNew);
+
+  useLayoutEffect(() => {
+    withInstantThemeSwitch(() => {
+      document.documentElement.setAttribute("data-theme", theme);
+      applyUiPrefsToDom(loadUiPrefs());
+    });
+    window.localStorage.setItem("orlo_theme", theme);
+    void persistDesktopTheme(theme);
+  }, [theme]);
+
+  useEffect(() => {
+    perfMonitor.markBoot("app_mount", "React 应用挂载");
+    const prefs = loadUiPrefs();
+    applyUiPrefsToDom(prefs);
+    if (prefs.defaultTab && prefs.defaultTab !== "daily") {
+      useGraphStore.getState().setActiveTab(prefs.defaultTab);
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        const ws = useWindowStore.getState();
+        const existing = ws.windows.find((w) => w.id === "perf-hud");
+        if (existing && !existing.minimized) {
+          ws.closeWindow("perf-hud");
+        } else {
+          ws.openWindow({
+            id: "perf-hud",
+            kind: "perf",
+            title: "性能调试面板 (Ctrl+Shift+P)",
+            runId: "",
+            w: 620,
+            h: 470,
+          });
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+        if (useGraphStore.getState().activeTab !== "studio") {
+          e.preventDefault();
+          setQuickSearchOpen((v) => !v);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
+    const disconnect = connectEvents();
+    void loadSkills();
+    void refreshRuns();
+    void refreshBots();
+    const wbPromise = refreshWorkbench()
+      .then(() => perfMonitor.markBoot("workbench_ready", "会话与项目就绪"))
+      .catch(() => {});
+    void api.getSettings().then((cfg) => {
+      if (cfg?.general) {
+        if (cfg.general.default_provider_id) setPreferredProviderId(cfg.general.default_provider_id);
+        if (cfg.general.default_permission_policy) setPreferredPermissionPolicy(cfg.general.default_permission_policy);
+        setUseWorktreeForNew(Boolean(cfg.general.default_use_worktree));
+      }
+    }).catch(() => {});
+    void refreshOverview().then((ov) => {
+      perfMonitor.markBoot("overview_ready", "全局总览就绪");
+      const wfs = ov?.workflows || [];
+      if (wfs.length > 0) {
+        const preferred =
+          wfs.find((w) => w.id === "svd_agentic_pipeline") ||
+          wfs.find((w) => w.source_format === "graph_json") ||
+          wfs[0];
+        void loadGraph(preferred.id);
+      }
+    }).catch(() => {});
+
+    // Reveal as soon as fast workbench data (~20ms) paints; never block on /api/overview
+    let revealed = false;
+    const revealUi = () => {
+      if (revealed) return;
+      revealed = true;
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          perfMonitor.markBoot("boot_mask_hidden", "首屏遮罩淡出（可交互）");
+          (window as any).__hideBootMask?.();
+          void notifyDesktopAppReady();
+        });
+      });
+    };
+    const fallbackTimer = window.setTimeout(revealUi, 800);
+    void wbPromise.finally(() => {
+      window.clearTimeout(fallbackTimer);
+      revealUi();
+    });
+
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.clearTimeout(fallbackTimer);
+      disconnect();
+    };
+  }, [
+    connectEvents,
+    loadGraph,
+    loadSkills,
+    refreshBots,
+    refreshOverview,
+    refreshRuns,
+    refreshWorkbench,
+    setPreferredPermissionPolicy,
+    setPreferredProviderId,
+    setUseWorktreeForNew,
+  ]);
+
+  return (
+    <div className="ade-app-frame">
+      <WindowTitlebar />
+      <div className="ade-shell">
+        <AppSidebar
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+          onOpenQuickSearch={() => setQuickSearchOpen(true)}
+        />
+
+      <div className="ade-content-host">
+        {activeTab === "threads" && <DailyWorkbench />}
+
+        <Suspense fallback={<ViewFallback />}>
+          {activeTab === "studio" && (
+            <div className="ade-studio-stage">
+              <div className="ade-studio-subbar">
+                <div className="ade-studio-subbar-left">
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    style={(mode === "build" ? paletteOpen : runRailOpen) ? { background: "var(--bg-elevated)", color: "var(--text)" } : undefined}
+                    title={(mode === "build" ? paletteOpen : runRailOpen) ? (mode === "build" ? "收起节点库" : "收起运行记录") : (mode === "build" ? "展开节点组件库" : "展开运行记录")}
+                    onClick={() => (mode === "build" ? setPaletteOpen((v) => !v) : setRunRailOpen((v) => !v))}
+                  >
+                    {(mode === "build" ? paletteOpen : runRailOpen) ? <PanelLeftClose size={13} /> : (mode === "build" ? <Plus size={13} /> : <PanelLeftOpen size={13} />)}
+                    <span>{mode === "build" ? "节点库" : "记录"}</span>
+                  </button>
+                  <WorkflowSwitcher />
+                  <div className="seg-control">
+                    <button
+                      type="button"
+                      className={`seg-btn ${mode === "build" ? "active" : ""}`}
+                      onClick={() => setMode("build")}
+                    >
+                      <Workflow size={13} />
+                      <span>编排</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${mode === "run" ? "active" : ""}`}
+                      onClick={() => setMode("run")}
+                    >
+                      <Play size={13} />
+                      <span>监控</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="ade-studio-subbar-right">
+                  {isDirty && <span className="badge badge-amber">未保存</span>}
+                  {mode === "build" && activeGraph?.editable && studioErrCount > 0 && (
+                    <span className="badge badge-danger" title={`${studioErrCount} 项静态校验错误`}>
+                      <AlertTriangle size={11} />
+                      <span>{studioErrCount} 错</span>
+                    </span>
+                  )}
+                  {mode === "build" && activeGraph?.editable && (
+                    <button
+                      type="button"
+                      className={`btn btn-xs ${isDirty ? "btn-tinted" : "btn-secondary"}`}
+                      disabled={saving || studioErrCount > 0}
+                      onClick={() => void handleSaveGraph()}
+                    >
+                      <Save size={12} />
+                      <span>{saving ? "保存中" : "保存"}</span>
+                    </button>
+                  )}
+                  {mode === "run" && activeRun && runMatchesGraph && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        onClick={() =>
+                          openWindow({
+                            id: `logs:${activeRun.run_id}`,
+                            kind: "run_logs",
+                            title: `运行日志 · ${activeRun.run_id}`,
+                            runId: activeRun.run_id,
+                            w: 560,
+                            h: 420,
+                          })
+                        }
+                      >
+                        <ScrollText size={12} />
+                        <span>日志</span>
+                      </button>
+                      {activeRun.status === "RUNNING" && (
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-danger"
+                          onClick={() => void cancelRun(activeRun.run_id)}
+                        >
+                          <Square size={11} />
+                          <span>中止</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {activeGraph && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-primary"
+                      disabled={isDirty && activeGraph.editable}
+                      title={isDirty && activeGraph.editable ? "请先保存画布再运行" : "配置前置输入并启动运行"}
+                      onClick={() => openLaunchModal(activeGraph.id)}
+                    >
+                      <Play size={12} />
+                      <span>运行</span>
+                    </button>
+                  )}
+                  <span className="subbar-sep" />
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    title="重新扫描 workflows/ 目录"
+                    onClick={() => void reloadWorkflows()}
+                  >
+                    <RefreshCw size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    style={rightDockOpen ? { background: "var(--bg-elevated)", color: "var(--text)" } : undefined}
+                    title={rightDockOpen ? "收起属性面板" : (mode === "run" ? "展开运行监工与检视" : "展开属性面板")}
+                    onClick={() => setRightDockOpen((v) => !v)}
+                  >
+                    {rightDockOpen ? <PanelRightClose size={13} /> : <SlidersHorizontal size={13} />}
+                    <span>{mode === "run" ? "监工" : "属性"}</span>
+                  </button>
+                </div>
+              </div>
+
+              <main className="studio-body">
+                {(mode === "build" ? paletteOpen : runRailOpen) && (
+                  <LeftRail onCollapse={() => (mode === "build" ? setPaletteOpen(false) : setRunRailOpen(false))} />
+                )}
+                <StudioCanvas />
+                {rightDockOpen && <RightDock onCollapse={() => setRightDockOpen(false)} />}
+              </main>
+            </div>
+          )}
+
+          {activeTab === "history" && <HistoryView />}
+          {activeTab === "inbox" && <InboxView />}
+          {activeTab === "bots" && <BotsView />}
+          {activeTab === "plugins" && <PluginsView />}
+          {activeTab === "memory" && <MemoryView />}
+          {activeTab === "proposals" && <ProposalsView />}
+          {activeTab === "locks" && <LocksView />}
+          {activeTab === "settings" && (
+            <SettingsView
+              theme={theme}
+              onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            />
+          )}
+        </Suspense>
+      </div>
+
+      <FloatingWindowHost />
+      <PluginFloatingOrbs />
+      <LaunchRunModal />
+      <SkillImportModal />
+      <FsPickerModal />
+      <QuickGuideModal />
+      <QuickSearchModal
+        open={quickSearchOpen}
+        onClose={() => setQuickSearchOpen(false)}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+      />
+
+      <ToastHost />
+      </div>
+    </div>
+  );
+};
+
+export default App;

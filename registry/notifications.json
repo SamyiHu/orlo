@@ -1,0 +1,40 @@
+{
+  "channels": [
+    {
+      "id": "local-log",
+      "kind": "log",
+      "enabled": true,
+      "events": [
+        "waiting_human",
+        "permission_required",
+        "bot_waiting_human",
+        "bot_failed",
+        "bot_succeeded"
+      ]
+    },
+    {
+      "id": "wecom-bot",
+      "kind": "wecom",
+      "enabled": false,
+      "webhook_url": "",
+      "events": [
+        "waiting_human",
+        "permission_required",
+        "bot_waiting_human",
+        "bot_failed"
+      ]
+    },
+    {
+      "id": "feishu-bot",
+      "kind": "feishu",
+      "enabled": false,
+      "webhook_url": "",
+      "events": [
+        "waiting_human",
+        "permission_required",
+        "bot_waiting_human",
+        "bot_failed"
+      ]
+    }
+  ]
+}

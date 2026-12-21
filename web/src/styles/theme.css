@@ -1,0 +1,4 @@
+/* Deprecated monolith entry — split into tokens.css, primitives.css, base.css, and views/*.css.
+ * Kept as a backwards-compatible forwarding shim for any external references.
+ */
+@import "./index.css";

@@ -1,0 +1,883 @@
+/* ============================================================================
+ * Orlo — Global Visual Style Presets (Layer 8: Authoritative Cascade)
+ *
+ * 4 Complete, Internally Consistent Design Systems (each supports Light & Dark):
+ *   1. apple    — Apple HIG (macOS / Liquid Glass): Concentric 18/12/8px, System Blue
+ *   2. google   — Google Material 3: 24/16px containers, 999px pill controls, tonal fills
+ *   3. soft     — Warm Airy: 22/16/10px squircles, warm alabaster & diffused glow
+ *   4. graphite — Sharp Pro (Linear/Raycast): 10/8/6px precision, crisp 1px borders
+ *
+ * Scope: Governs ALL visible UI — typography, headings, shell, sidebar, top header
+ * pills & actions, buttons, inputs, selects, dropdowns, segmented controls, switches,
+ * tabs, badges, chat bubbles, modals, settings cards, and Studio floating surfaces.
+ * ============================================================================ */
+
+/* ============================================================================
+ * 1. APPLE HIG (Default — macOS Desktop Concentric System)
+ * ============================================================================ */
+:root,
+:root[data-style="apple"] {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Inter", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-heading: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Inter", system-ui, sans-serif;
+  --heading-weight: 600;
+  --heading-tracking: -0.015em;
+
+  --radius-shell: 18px;
+  --radius-card: 12px;
+  --radius-control: 8px;
+  --radius-btn: 8px;
+  --radius-input: 8px;
+  --radius-chip: 6px;
+  --radius-seg: 8px;
+  --radius-seg-item: 6px;
+  --radius-bubble: 14px;
+  --radius-popover: 12px;
+  --radius-composer: 20px;
+  --radius-composer-btn: 999px;
+  --radius-pill: 999px;
+  --shell-radius: var(--radius-shell);
+  --glass-blur: blur(20px) saturate(180%);
+
+  --tonal-active-bg: var(--shell-card-bg);
+  --tonal-active-text: var(--text);
+  --tonal-active-border: var(--shell-card-border);
+  --tonal-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+:root[data-style="apple"][data-theme="light"] {
+  --shell-rail-bg: #f5f5f7;
+  --shell-card-bg: #ffffff;
+  --shell-card-border: rgba(0, 0, 0, 0.065);
+  --shell-card-shadow: 0 2px 16px rgba(0, 0, 0, 0.045), 0 1px 2px rgba(0, 0, 0, 0.03);
+  --bg-canvas: #fafafa;
+  --bg-panel: #ffffff;
+  --bg-card: #ffffff;
+  --bg-elevated: #f5f5f7;
+  --bg-hover: rgba(0, 0, 0, 0.045);
+  --bg-input: #f5f5f7;
+  --surface-rail: #f5f5f7;
+  --surface-card: #ffffff;
+  --border-subtle: rgba(0, 0, 0, 0.045);
+  --border: rgba(0, 0, 0, 0.08);
+  --border-elevated: rgba(0, 0, 0, 0.11);
+  --border-strong: rgba(0, 0, 0, 0.13);
+  --text: #1d1d1f;
+  --text-secondary: #424245;
+  --text-muted: #6e6e73;
+  --text-subtle: #86868b;
+  --accent: #2f75c3;
+  --accent-hover: #2663a8;
+  --accent-soft: rgba(47, 117, 195, 0.11);
+  --accent-rgb: 47, 117, 195;
+  --border-focus: #2f75c3;
+  --composer-border: rgba(0, 0, 0, 0.08);
+  --composer-shadow: 0 0 0 3px rgba(0, 0, 0, 0.025), 0 6px 20px rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0, 0, 0, 0.03);
+  --composer-shadow-focus: 0 0 0 3.5px rgba(var(--accent-rgb), 0.13), 0 8px 24px rgba(0, 0, 0, 0.07);
+}
+
+:root[data-style="apple"][data-theme="dark"] {
+  --shell-rail-bg: #161618;
+  --shell-card-bg: #1e1e22;
+  --shell-card-border: rgba(255, 255, 255, 0.085);
+  --bg-canvas: #18181b;
+  --bg-panel: #1e1e22;
+  --bg-card: #252529;
+  --bg-elevated: #2c2c31;
+  --bg-hover: rgba(255, 255, 255, 0.07);
+  --bg-input: #1a1a1e;
+  --surface-rail: #161618;
+  --surface-card: #252529;
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border: rgba(255, 255, 255, 0.09);
+  --border-elevated: rgba(255, 255, 255, 0.13);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --text: #f5f5f7;
+  --text-secondary: #d2d2d7;
+  --text-muted: #98989d;
+  --text-subtle: #6e6e73;
+  --accent: #4c8de0;
+  --accent-hover: #65a0ea;
+  --accent-soft: rgba(76, 141, 224, 0.16);
+  --accent-rgb: 76, 141, 224;
+  --border-focus: #4c8de0;
+  --composer-border: rgba(255, 255, 255, 0.09);
+  --composer-shadow: 0 0 0 3px rgba(255, 255, 255, 0.024), 0 10px 26px rgba(0, 0, 0, 0.34), 0 2px 6px rgba(0, 0, 0, 0.22);
+  --composer-shadow-focus: 0 0 0 3.5px rgba(var(--accent-rgb), 0.18), 0 12px 30px rgba(0, 0, 0, 0.42);
+}
+
+/* ============================================================================
+ * 2. GOOGLE MATERIAL 3 (Tonal Surfaces, Stadium Pill Controls, M3 Expressive)
+ * ============================================================================ */
+:root[data-style="google"] {
+  --font-sans: "Google Sans", "Google Sans Text", "Roboto", "Noto Sans SC", "Inter", "Microsoft YaHei", system-ui, sans-serif;
+  --font-heading: "Google Sans", "Roboto", "Noto Sans SC", "Inter", system-ui, sans-serif;
+  --heading-weight: 500;
+  --heading-tracking: 0em;
+
+  --radius-shell: 24px;
+  --radius-card: 16px;
+  --radius-control: 999px;
+  --radius-btn: 999px;
+  --radius-input: 14px;
+  --radius-chip: 8px;
+  --radius-seg: 999px;
+  --radius-seg-item: 999px;
+  --radius-bubble: 20px;
+  --radius-popover: 16px;
+  --radius-composer: 26px;
+  --radius-composer-btn: 999px;
+  --radius-pill: 999px;
+  --shell-radius: var(--radius-shell);
+  --glass-blur: blur(18px) saturate(150%);
+}
+
+:root[data-style="google"][data-theme="light"] {
+  --shell-rail-bg: #f0f4f9;
+  --shell-card-bg: #ffffff;
+  --shell-card-border: rgba(11, 87, 208, 0.06);
+  --shell-card-shadow: 0 2px 12px rgba(11, 87, 208, 0.045), 0 1px 2px rgba(0, 0, 0, 0.025);
+  --bg-canvas: #f8fafd;
+  --bg-panel: #ffffff;
+  --bg-card: #f0f4f9;
+  --bg-elevated: #e9eef6;
+  --bg-hover: #e2e8f2;
+  --bg-input: #f0f4f9;
+  --surface-rail: #f0f4f9;
+  --surface-card: #f8fafd;
+  --border-subtle: rgba(31, 31, 31, 0.06);
+  --border: rgba(31, 31, 31, 0.10);
+  --border-elevated: rgba(31, 31, 31, 0.14);
+  --border-strong: rgba(31, 31, 31, 0.16);
+  --text: #1f1f1f;
+  --text-secondary: #444746;
+  --text-muted: #5f6368;
+  --text-subtle: #747775;
+  --accent: #2f75c3;
+  --accent-hover: #2561a6;
+  --accent-soft: #dce8f8;
+  --accent-rgb: 47, 117, 195;
+  --border-focus: #2f75c3;
+
+  /* Material 3 Tonal Active Container */
+  --tonal-active-bg: #d3e3fd;
+  --tonal-active-text: #041e49;
+  --tonal-active-border: transparent;
+  --tonal-active-shadow: none;
+  --composer-border: rgba(31, 31, 31, 0.09);
+  --composer-shadow: 0 0 0 4px rgba(11, 87, 208, 0.032), 0 6px 22px rgba(11, 87, 208, 0.06), 0 2px 6px rgba(0, 0, 0, 0.03);
+  --composer-shadow-focus: 0 0 0 4px rgba(var(--accent-rgb), 0.14), 0 8px 26px rgba(11, 87, 208, 0.085);
+}
+
+:root[data-style="google"][data-theme="dark"] {
+  --shell-rail-bg: #131314;
+  --shell-card-bg: #1e1f20;
+  --shell-card-border: rgba(168, 199, 250, 0.08);
+  --bg-canvas: #131314;
+  --bg-panel: #1e1f20;
+  --bg-card: #282a2c;
+  --bg-elevated: #333537;
+  --bg-hover: #333537;
+  --bg-input: #282a2c;
+  --surface-rail: #131314;
+  --surface-card: #282a2c;
+  --border-subtle: rgba(227, 227, 227, 0.07);
+  --border: rgba(227, 227, 227, 0.11);
+  --border-elevated: rgba(227, 227, 227, 0.15);
+  --border-strong: rgba(227, 227, 227, 0.18);
+  --text: #e3e3e3;
+  --text-secondary: #c4c7c5;
+  --text-muted: #9aa0a6;
+  --text-subtle: #747775;
+  --accent: #a8c7fa;
+  --accent-hover: #d3e3fd;
+  --accent-soft: rgba(168, 199, 250, 0.16);
+  --accent-rgb: 168, 199, 250;
+  --border-focus: #a8c7fa;
+
+  /* Material 3 Dark Tonal Active Container */
+  --tonal-active-bg: #004a77;
+  --tonal-active-text: #c2e7ff;
+  --tonal-active-border: transparent;
+  --tonal-active-shadow: none;
+  --composer-border: rgba(227, 227, 227, 0.10);
+  --composer-shadow: 0 0 0 4px rgba(168, 199, 250, 0.035), 0 10px 28px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.24);
+  --composer-shadow-focus: 0 0 0 4px rgba(var(--accent-rgb), 0.18), 0 12px 32px rgba(0, 0, 0, 0.44);
+}
+
+/* ============================================================================
+ * 3. WARM AIRY (Soft Concentric Curves, Warm Alabaster & Diffused Glow)
+ * ============================================================================ */
+:root[data-style="soft"] {
+  --font-sans: "Inter", "PingFang SC", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-heading: "Inter", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+  --heading-weight: 560;
+  --heading-tracking: -0.01em;
+
+  --radius-shell: 22px;
+  --radius-card: 16px;
+  --radius-control: 10px;
+  --radius-btn: 10px;
+  --radius-input: 12px;
+  --radius-chip: 999px;
+  --radius-seg: 999px;
+  --radius-seg-item: 999px;
+  --radius-bubble: 18px;
+  --radius-popover: 16px;
+  --radius-composer: 24px;
+  --radius-composer-btn: 999px;
+  --radius-pill: 999px;
+  --shell-radius: var(--radius-shell);
+  --glass-blur: blur(22px) saturate(160%);
+
+  --tonal-active-bg: var(--shell-card-bg);
+  --tonal-active-text: var(--text);
+  --tonal-active-border: var(--shell-card-border);
+  --tonal-active-shadow: 0 2px 8px rgba(28, 25, 23, 0.05);
+}
+
+:root[data-style="soft"][data-theme="light"] {
+  --shell-rail-bg: #f4f3ef;
+  --shell-card-bg: #ffffff;
+  --shell-card-border: rgba(28, 25, 23, 0.055);
+  --shell-card-shadow: 0 6px 28px rgba(28, 25, 23, 0.05), 0 1px 3px rgba(28, 25, 23, 0.025);
+  --bg-canvas: #faf9f6;
+  --bg-panel: #ffffff;
+  --bg-card: #f7f6f2;
+  --bg-elevated: #f1efe9;
+  --bg-hover: rgba(28, 25, 23, 0.045);
+  --bg-input: #f4f3ef;
+  --surface-rail: #f4f3ef;
+  --surface-card: #ffffff;
+  --border-subtle: rgba(28, 25, 23, 0.045);
+  --border: rgba(28, 25, 23, 0.075);
+  --border-elevated: rgba(28, 25, 23, 0.11);
+  --border-strong: rgba(28, 25, 23, 0.13);
+  --text: #1c1917;
+  --text-secondary: #44403c;
+  --text-muted: #78716c;
+  --text-subtle: #a8a29e;
+  --accent: #2f75c3;
+  --accent-hover: #2663a8;
+  --accent-soft: rgba(47, 117, 195, 0.10);
+  --accent-rgb: 47, 117, 195;
+  --border-focus: #2f75c3;
+  --composer-border: rgba(28, 25, 23, 0.075);
+  --composer-shadow: 0 0 0 4px rgba(28, 25, 23, 0.028), 0 8px 26px rgba(28, 25, 23, 0.055), 0 2px 5px rgba(28, 25, 23, 0.025);
+  --composer-shadow-focus: 0 0 0 4px rgba(var(--accent-rgb), 0.12), 0 10px 28px rgba(28, 25, 23, 0.075);
+}
+
+:root[data-style="soft"][data-theme="dark"] {
+  --shell-rail-bg: #141413;
+  --shell-card-bg: #1c1c1a;
+  --shell-card-border: rgba(255, 255, 255, 0.075);
+  --bg-canvas: #171715;
+  --bg-panel: #1c1c1a;
+  --bg-card: #232320;
+  --bg-elevated: #2a2a26;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-input: #191917;
+  --surface-rail: #141413;
+  --surface-card: #232320;
+  --text: #f5f5f4;
+  --text-secondary: #d6d3d1;
+  --text-muted: #a8a29e;
+  --text-subtle: #78716c;
+  --accent: #60a5fa;
+  --accent-hover: #3b82f6;
+  --accent-soft: rgba(96, 165, 250, 0.15);
+  --accent-rgb: 96, 165, 250;
+  --border-focus: #60a5fa;
+  --composer-border: rgba(255, 255, 255, 0.08);
+  --composer-shadow: 0 0 0 4px rgba(255, 255, 255, 0.022), 0 10px 28px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.22);
+  --composer-shadow-focus: 0 0 0 4px rgba(var(--accent-rgb), 0.16), 0 12px 32px rgba(0, 0, 0, 0.44);
+}
+
+/* ============================================================================
+ * 4. SHARP PRO (Linear / Raycast Precision Engineering)
+ * ============================================================================ */
+:root[data-style="graphite"] {
+  --font-sans: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-heading: "Inter", "Segoe UI", "PingFang SC", system-ui, sans-serif;
+  --heading-weight: 600;
+  --heading-tracking: -0.02em;
+
+  --radius-shell: 10px;
+  --radius-card: 8px;
+  --radius-control: 6px;
+  --radius-btn: 6px;
+  --radius-input: 6px;
+  --radius-chip: 4px;
+  --radius-seg: 6px;
+  --radius-seg-item: 4px;
+  --radius-bubble: 8px;
+  --radius-popover: 8px;
+  --radius-composer: 12px;
+  --radius-composer-btn: 8px;
+  --radius-pill: 999px;
+  --shell-radius: var(--radius-shell);
+  --glass-blur: blur(12px) saturate(120%);
+
+  --tonal-active-bg: var(--bg-elevated);
+  --tonal-active-text: var(--text);
+  --tonal-active-border: var(--border-strong);
+  --tonal-active-shadow: none;
+}
+
+:root[data-style="graphite"][data-theme="light"] {
+  --shell-rail-bg: #f1f3f5;
+  --shell-card-bg: #ffffff;
+  --shell-card-border: rgba(15, 23, 42, 0.11);
+  --shell-card-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+  --bg-canvas: #f8f9fa;
+  --bg-panel: #ffffff;
+  --bg-card: #ffffff;
+  --bg-elevated: #f1f3f5;
+  --bg-hover: #e9ecef;
+  --bg-input: #f8f9fa;
+  --surface-rail: #f1f3f5;
+  --surface-card: #ffffff;
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border: rgba(15, 23, 42, 0.12);
+  --border-elevated: rgba(15, 23, 42, 0.16);
+  --border-strong: rgba(15, 23, 42, 0.20);
+  --text: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --text-subtle: #94a3b8;
+  --accent: #2e6ab3;
+  --accent-hover: #255896;
+  --accent-soft: rgba(46, 106, 179, 0.11);
+  --accent-rgb: 46, 106, 179;
+  --border-focus: #2e6ab3;
+  --composer-border: rgba(15, 23, 42, 0.14);
+  --composer-shadow: 0 2px 8px rgba(15, 23, 42, 0.055), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --composer-shadow-focus: 0 0 0 2.5px rgba(var(--accent-rgb), 0.16), 0 4px 14px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-style="graphite"][data-theme="dark"] {
+  --shell-rail-bg: #090b10;
+  --shell-card-bg: #11141c;
+  --shell-card-border: rgba(255, 255, 255, 0.11);
+  --bg-canvas: #0b0d12;
+  --bg-panel: #11141c;
+  --bg-card: #161a24;
+  --bg-elevated: #1e2330;
+  --bg-hover: #252b3b;
+  --bg-input: #0e1017;
+  --surface-rail: #0f1219;
+  --surface-card: #161a24;
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border: rgba(255, 255, 255, 0.10);
+  --border-elevated: rgba(255, 255, 255, 0.15);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --text: #eff2f7;
+  --text-secondary: #c4ccd9;
+  --text-muted: #8b94a6;
+  --text-subtle: #60697a;
+  --accent: #4c8bf5;
+  --accent-hover: #3a7ae8;
+  --accent-soft: rgba(76, 139, 245, 0.15);
+  --accent-rgb: 76, 139, 245;
+  --border-focus: #5b9cf6;
+  --composer-border: rgba(255, 255, 255, 0.12);
+  --composer-shadow: 0 4px 14px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.28);
+  --composer-shadow-focus: 0 0 0 2.5px rgba(var(--accent-rgb), 0.22), 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+/* ============================================================================
+ * GLOBAL UI BINDINGS — 100% Coverage Across All Controls, Text & Views
+ * ============================================================================ */
+
+/* A. Typography & Headings */
+html,
+body,
+#root,
+button,
+input,
+select,
+textarea {
+  font-family: var(--font-sans);
+}
+
+h1, h2, h3, h4,
+.ade-page-head h1,
+.ade-settings-card-head h3,
+.ade-thread-heading,
+.ade-brand-name,
+.ade-starter-title,
+.wf-node-title {
+  font-family: var(--font-heading);
+  font-weight: var(--heading-weight);
+  letter-spacing: var(--heading-tracking);
+}
+
+/* B. Shell Containers, Modals & Floating Panels */
+.ade-content-host,
+.modal,
+.modal-card,
+.left-rail,
+.inspector,
+.copilot-float-card {
+  border-radius: var(--radius-shell);
+}
+
+/* C. All Cards, Composer, Popovers & Chat Bubbles */
+.info-card,
+.ade-settings-card,
+.ade-page-container .ade-settings-card,
+.secondary-view .info-card,
+.ade-starter-card,
+.dw-starter-card,
+.dw-composer-box,
+.ade-thread-item,
+.wf-node,
+.ade-wf-quick-card,
+.inspector-param-item,
+.wf-item,
+.palette-item,
+.bot-card,
+.mem-card,
+.orch-card,
+.hist-kpi-card,
+.hist-panel-card,
+.hist-list-card,
+.ade-dir-item,
+.wf-toast {
+  border-radius: var(--radius-card);
+}
+
+.dw-composer-box,
+.dw-starter-card {
+  border-radius: var(--radius-card) !important;
+}
+
+.composer-popover,
+.composer-plus-menu,
+.ade-usage-popover,
+.ade-thread-menu,
+.sp-popover,
+.ade-cmd-popover,
+.ade-pin-picker,
+.ade-qsearch-dialog,
+.wf-switcher-popover,
+.model-picker-popover {
+  border-radius: var(--radius-popover);
+}
+
+.composer-card,
+.composer-variant-hero .composer-card,
+.composer-variant-main .composer-card {
+  border-radius: var(--radius-composer);
+  border-color: var(--composer-border, var(--border));
+  box-shadow: var(--composer-shadow);
+}
+
+.composer-card:focus-within,
+.composer-variant-hero .composer-card:focus-within,
+.composer-variant-main .composer-card:focus-within {
+  border-color: color-mix(in srgb, var(--border-focus) 52%, var(--composer-border, var(--border)));
+  box-shadow: var(--composer-shadow-focus);
+}
+
+.composer-plus-btn {
+  border-radius: var(--radius-composer-btn);
+}
+
+.ade-usage-ring-btn,
+.ade-usage-quota-pill,
+.ade-thread-act-btn,
+.ade-fx-ring-chip {
+  border-radius: var(--radius-control);
+}
+
+.ade-quota-prov-row,
+.ade-quota-form-box,
+.ade-quota-schema-box,
+.ade-fx-preview {
+  border-radius: var(--radius-card);
+}
+
+/* Subtle tactile elevation to separate interactive controls & settings cards */
+.ade-page-container .ade-settings-card,
+.secondary-view .info-card {
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.035), 0 1px 2px rgba(15, 23, 42, 0.025);
+}
+
+.sp-trigger,
+.btn-secondary {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.045);
+}
+
+.sp-trigger:hover:not(:disabled),
+.btn-secondary:hover:not(:disabled) {
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.07);
+}
+
+.ade-msg-user-bubble,
+.ade-msg-user-wrap .ade-msg-user-bubble,
+.msg-bubble {
+  border-radius: var(--radius-bubble);
+}
+
+/* D. Chat Top Header — Thread Title, Branch, Status, Actions & Mode Selector */
+.ade-thread-heading,
+.ade-project-select,
+.ade-reconnect-btn,
+.ade-cmd-btn,
+.ade-workspace-toggle,
+.ade-header-orch,
+.ade-header-drawer-btn,
+.ade-header-right .btn,
+.ade-header-right .sp-trigger {
+  border-radius: var(--radius-btn);
+}
+
+.ade-context-pill,
+.ade-status-pill,
+.ade-diff-badge,
+.badge,
+.ctx-chip,
+.mem-chip,
+.ade-wt-tag {
+  border-radius: var(--radius-chip);
+}
+
+.mem-chip.active {
+  background: var(--tonal-active-bg);
+  color: var(--tonal-active-text);
+  border-color: var(--tonal-active-border);
+  box-shadow: var(--tonal-active-shadow);
+}
+
+/* E. All Buttons, Sidebar Items & Interactive Triggers */
+.btn,
+.btn-sm,
+.btn-xs,
+.btn-icon,
+.icon-btn,
+.ade-icon-btn,
+.ade-pill-btn,
+.ade-dir-btn,
+.ade-dir-icon-btn,
+.ade-mini-action,
+.ade-project-add,
+.ade-thread-del,
+.composer-mini-btn,
+.composer-pill-select,
+.model-picker-trigger,
+.sp-trigger,
+.ade-wf-nav-item,
+.ade-project-row,
+.ade-pin-row,
+.ade-footer-link,
+.ade-sys-chip,
+.nav-tab {
+  border-radius: var(--radius-control);
+}
+
+.sp-option,
+.ade-cmd-popover-item,
+.ade-thread-menu-item,
+.ade-md-split-tab {
+  border-radius: var(--radius-chip);
+}
+
+.ade-new-thread-btn,
+.ade-nav-item {
+  border-radius: var(--radius-control) !important;
+}
+
+/* F. All Form Inputs & Search Bars */
+.input,
+.textarea,
+.select,
+.ade-search-pill,
+.ade-log-search,
+.ade-csv-search,
+.mem-search-input {
+  border-radius: var(--radius-input);
+}
+
+/* G. Segmented Controls, Pill Tabs & Settings Controls */
+.ag-seg-pill,
+.seg-control,
+.ade-pill-tabs {
+  border-radius: var(--radius-seg);
+}
+
+.ag-seg-opt,
+.seg-btn,
+.ade-pill-tab,
+.dock-tab,
+.ade-drawer-tab {
+  border-radius: var(--radius-seg-item);
+}
+
+/* H. Active State Surface Harmonization (Keep sidebar calm rail-tint items across presets) */
+.ade-nav-item.active,
+.ade-thread-item.active,
+.ade-wf-nav-item.active,
+.ade-pin-row.active,
+.ade-footer-link.active,
+.ade-sys-chip.active {
+  background: color-mix(in srgb, var(--text) 7.5%, transparent) !important;
+  color: var(--text) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+:root[data-theme="dark"] .ade-nav-item.active,
+:root[data-theme="dark"] .ade-thread-item.active,
+:root[data-theme="dark"] .ade-wf-nav-item.active,
+:root[data-theme="dark"] .ade-pin-row.active,
+:root[data-theme="dark"] .ade-footer-link.active,
+:root[data-theme="dark"] .ade-sys-chip.active {
+  background: rgba(255, 255, 255, 0.095) !important;
+}
+
+.ag-seg-opt.active,
+.seg-btn.active,
+.ade-pill-tab.active {
+  background: var(--tonal-active-bg);
+  color: var(--tonal-active-text);
+  border-color: var(--tonal-active-border);
+  box-shadow: var(--tonal-active-shadow);
+}
+
+/* Google Material 3 signature tonal fills & borderless softness */
+:root[data-style="google"] .btn-tinted {
+  background: var(--tonal-active-bg);
+  color: var(--tonal-active-text);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+:root[data-style="google"] .btn-tinted:hover:not(:disabled) {
+  filter: brightness(0.95);
+  border-color: transparent;
+}
+
+:root[data-style="google"] .ade-msg-user-bubble,
+:root[data-style="google"] .ade-msg-user-wrap .ade-msg-user-bubble {
+  background: var(--bg-card);
+  border-color: transparent;
+}
+
+:root[data-style="google"] .ade-header-right .sp-trigger,
+:root[data-style="google"] .ade-context-pill,
+:root[data-style="google"] .ade-status-pill {
+  background: var(--bg-card);
+  border-color: transparent;
+}
+
+:root[data-style="google"][data-theme="dark"] .btn-primary,
+:root[data-style="google"][data-theme="dark"] .wf-btn-primary,
+:root[data-style="google"][data-theme="dark"] .ade-icon-btn.primary,
+:root[data-style="google"][data-theme="dark"] .ade-dir-btn.primary:hover:not(:disabled),
+:root[data-style="google"][data-theme="dark"] .composer-send-btn:not(:disabled):not(.stop) {
+  color: #041e49 !important;
+}
+
+/* I. Unified 9-Page Header Typography & Hierarchy */
+.ade-page-head h1,
+.ade-clean-title,
+.bot-monitor-title h2 {
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+}
+
+/* J. Subtle Tactile Elevation on Chat User Bubble & Clickable Bot KPI Cards */
+.ade-msg-user-bubble {
+  box-shadow: var(--shadow-xs, 0 1px 2px rgba(15, 23, 42, 0.05));
+}
+
+:root[data-style="google"] .ade-msg-user-bubble {
+  box-shadow: none;
+}
+
+.bot-kpi-card.is-clickable {
+  border-radius: var(--radius-card);
+  transition: border-color 160ms ease, box-shadow 180ms ease, transform 160ms ease, background-color 160ms ease;
+}
+
+.bot-kpi-card.is-clickable:hover {
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+  box-shadow: var(--shadow-sm);
+  transform: translateY(-1px);
+}
+
+/* K. Colored Ambient Button Elevation & Tonal Secondary Calmness */
+.btn-primary,
+.wf-btn-primary {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 1px 2px color-mix(in srgb, var(--accent) 26%, transparent),
+    0 3px 9px color-mix(in srgb, var(--accent) 16%, transparent);
+  transition: transform 140ms ease, box-shadow 160ms ease, filter 140ms ease;
+}
+
+.btn-primary:hover:not(:disabled),
+.wf-btn-primary:hover:not(:disabled) {
+  transform: translateY(-0.5px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 2px 4px color-mix(in srgb, var(--accent) 30%, transparent),
+    0 6px 14px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.btn-primary:active:not(:disabled),
+.wf-btn-primary:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+:root[data-style="google"] .btn-secondary {
+  background: var(--bg-card);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+:root[data-style="google"] .btn-secondary:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: transparent;
+}
+
+/* L. Directional Multi-Layer Ambient Popovers (Upward vs Downward Light Physics) */
+.sp-popover,
+.ade-cmd-popover,
+.wf-switcher-popover,
+.model-picker-popover.is-below {
+  border-color: color-mix(in srgb, var(--border) 82%, transparent);
+  box-shadow:
+    0 0 0 1px rgba(15, 23, 42, 0.05),
+    0 4px 12px rgba(15, 23, 42, 0.06),
+    0 14px 32px rgba(15, 23, 42, 0.09);
+}
+
+.model-picker-popover.is-above {
+  border-color: color-mix(in srgb, var(--border) 82%, transparent);
+  box-shadow:
+    0 0 0 1px rgba(15, 23, 42, 0.055),
+    0 -4px 14px rgba(15, 23, 42, 0.055),
+    0 -14px 34px rgba(15, 23, 42, 0.075),
+    0 4px 12px rgba(15, 23, 42, 0.045);
+}
+
+:root[data-theme="dark"] .sp-popover,
+:root[data-theme="dark"] .ade-cmd-popover,
+:root[data-theme="dark"] .wf-switcher-popover,
+:root[data-theme="dark"] .model-picker-popover.is-below {
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.06),
+    0 6px 18px rgba(0, 0, 0, 0.36),
+    0 18px 42px rgba(0, 0, 0, 0.44);
+}
+
+:root[data-theme="dark"] .model-picker-popover.is-above {
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.07),
+    0 -6px 20px rgba(0, 0, 0, 0.34),
+    0 -16px 40px rgba(0, 0, 0, 0.42),
+    0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+/* M. Custom Light & Dark Theme Color Palette Editor (Settings) */
+.ade-theme-palette-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ade-theme-palette-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.ade-theme-palette-card {
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+.ade-theme-palette-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+}
+
+.ade-theme-palette-row:last-child {
+  border-bottom: none;
+}
+
+.ade-theme-palette-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.ade-color-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 11px 0 8px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ade-color-pill:hover,
+.ade-color-pill:focus-within {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.ade-color-swatch-input {
+  position: absolute;
+  left: 6px;
+  width: 18px;
+  height: 18px;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.ade-color-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  flex-shrink: 0;
+}
+
+.ade-color-hex {
+  width: 68px;
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  padding: 0;
+}
+
+/* Suppress staggered color/surface transitions during theme or preset switches
+   so every container, card, border, and label updates atomically in one frame. */
+:root[data-theme-switching="1"] *,
+:root[data-theme-switching="1"] *::before,
+:root[data-theme-switching="1"] *::after {
+  transition: none !important;
+}

@@ -1,0 +1,151 @@
+{
+  "schema_version": "2.0",
+  "id": "quickstart_demo",
+  "name": "快速入门 · 人机协同示例流水线",
+  "version": "1.0.0",
+  "description": "零外部依赖的入门工作流示例：表单输入 -> 确定性预处理 -> AI 摘要分析 -> L2 人工确认门 -> 最终交付报告（内置 mock-acp，无需 API Key 即可跑通）。",
+  "tags": ["quickstart", "demo", "human-in-the-loop"],
+  "editable": true,
+  "source_format": "graph_json",
+  "session_strategy": "isolated_per_node",
+  "workspace_policy": {
+    "mode": "isolated",
+    "workspace_dir_expr": "",
+    "readonly_paths": [],
+    "writable_paths": [],
+    "deny_paths": ["runs/", "runtime.db", "local.overrides.json"]
+  },
+  "nodes": [
+    {
+      "id": "input_setup",
+      "kind": "input",
+      "name": "任务参数输入",
+      "description": "填写本次演练的主题与关注重点",
+      "risk": "L0",
+      "inputs": {},
+      "input_ports": [],
+      "outputs": [
+        { "key": "task_title", "label": "任务名称", "type": "string", "required": true, "default": "周度工程巡检演示" },
+        { "key": "focus_note", "label": "关注重点", "type": "string", "required": false, "default": "检查输入、AI 分析与 L2 人工确认门闭环" }
+      ],
+      "config": {
+        "fields": [
+          { "key": "task_title", "label": "任务名称", "type": "string", "required": true, "default": "周度工程巡检演示" },
+          { "key": "focus_note", "label": "关注重点", "type": "string", "required": false, "default": "检查输入、AI 分析与 L2 人工确认门闭环" }
+        ]
+      }
+    },
+    {
+      "id": "prepare_brief",
+      "kind": "script",
+      "name": "确定性摘要生成",
+      "description": "零 LLM 确定性脚本节点：生成结构化任务输入单",
+      "risk": "L0",
+      "inputs": {
+        "task_title": "{{input.task_title}}",
+        "focus_note": "{{input.focus_note}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "brief_path", "label": "输入摘要文件", "type": "report_ref" }
+      ],
+      "config": {
+        "builtin_op": "template_file",
+        "output_file": "quickstart_brief.md",
+        "output_key": "brief_path",
+        "cloud_safe": true,
+        "summary": "已生成任务输入单：{{input.task_title}}",
+        "template": "# 任务输入单\n\n- 任务名称：{{input.task_title}}\n- 关注重点：{{input.focus_note}}\n",
+        "timeout_sec": 30
+      }
+    },
+    {
+      "id": "ai_review",
+      "kind": "agent_skill",
+      "name": "AI 引擎分析",
+      "description": "调用选定的 ACP 引擎（默认内置 mock-acp，可随时在节点属性切换为本机真实引擎）",
+      "risk": "L1",
+      "inputs": {
+        "task_title": "{{input.task_title}}",
+        "brief_path": "{{nodes.prepare_brief.outputs.brief_path}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "analysis_note", "label": "AI 分析结论", "type": "string" }
+      ],
+      "config": {
+        "provider_id": "mock-acp",
+        "supervision_mode": "triage",
+        "permission_policy": "ask_all",
+        "exec_mode": "supervised",
+        "skills": [],
+        "prompt_template": "请基于任务「{{input.task_title}}」给出精简执行要点与风险提示。"
+      }
+    },
+    {
+      "id": "human_gate",
+      "kind": "gate",
+      "name": "L2 人工确认门",
+      "description": "高风险或最终交付前由人工复核放行，支持附批注打回重做",
+      "risk": "L2",
+      "inputs": {
+        "task_title": "{{input.task_title}}",
+        "brief_path": "{{nodes.prepare_brief.outputs.brief_path}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "task_title", "label": "确认后标题", "type": "string" },
+        { "key": "approved_data", "label": "确认记录", "type": "json" }
+      ],
+      "config": {
+        "gate_level": "L2_hard",
+        "reason": "请确认输入摘要与 AI 分析无误；点击批准后生成最终交付报告。",
+        "preview_keys": ["task_title", "brief_path"],
+        "editable_fields": ["task_title"],
+        "allow_rework": true,
+        "max_reworks": 3
+      }
+    },
+    {
+      "id": "final_report",
+      "kind": "script",
+      "name": "生成最终交付报告",
+      "description": "汇总人工放行后的最终交付文档",
+      "risk": "L0",
+      "inputs": {
+        "task_title": "{{nodes.human_gate.outputs.task_title}}",
+        "brief_path": "{{nodes.prepare_brief.outputs.brief_path}}"
+      },
+      "input_ports": [],
+      "outputs": [
+        { "key": "report_path", "label": "交付报告", "type": "report_ref" }
+      ],
+      "config": {
+        "builtin_op": "template_file",
+        "output_file": "quickstart_final_report.md",
+        "output_key": "report_path",
+        "cloud_safe": true,
+        "summary": "已完成交付报告：{{inputs.task_title}}",
+        "template": "# 最终交付报告：{{inputs.task_title}}\n\n- 状态：**已通过 L2 人工确认并完成交付**\n- 输入摘要：`{{inputs.brief_path}}`\n",
+        "timeout_sec": 30
+      }
+    }
+  ],
+  "edges": [
+    { "id": "e_in_prep", "source": "input_setup", "target": "prepare_brief", "kind": "control" },
+    { "id": "e_prep_ai", "source": "prepare_brief", "target": "ai_review", "kind": "control" },
+    { "id": "e_ai_gate", "source": "ai_review", "target": "human_gate", "kind": "control" },
+    { "id": "e_gate_rework", "source": "human_gate", "target": "ai_review", "kind": "rework", "label": "批注打回" },
+    { "id": "e_gate_done", "source": "human_gate", "target": "final_report", "kind": "control" }
+  ],
+  "ui": {
+    "positions": {
+      "input_setup": { "x": 40, "y": 140 },
+      "prepare_brief": { "x": 340, "y": 140 },
+      "ai_review": { "x": 640, "y": 140 },
+      "human_gate": { "x": 940, "y": 140 },
+      "final_report": { "x": 1240, "y": 140 }
+    },
+    "viewport": { "x": 20, "y": 20, "zoom": 0.9 }
+  }
+}

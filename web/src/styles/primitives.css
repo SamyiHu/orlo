@@ -1,0 +1,344 @@
+/* ============================================================================
+ * Orlo Design System — Reusable UI Primitives (.wf-*)
+ *
+ * Compose new pages, cards, forms, and empty states using these classes so
+ * layout rhythm, border radius, typography, and dark/light contrast stay
+ * consistent automatically.
+ * ============================================================================ */
+
+/* ---- Page Container (Standard 960px centered workbench view) ---- */
+.wf-page {
+  width: 100%;
+  max-width: var(--page-max-width);
+  margin: 0 auto;
+  padding: var(--page-pad-y) var(--page-pad-x) var(--page-pad-bottom);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.wf-page-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+}
+
+.wf-page-title {
+  margin: 0;
+  font-size: var(--text-2xl);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+  letter-spacing: -0.02em;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.wf-page-subtitle {
+  margin: 4px 0 0;
+  font-size: var(--text-base);
+  line-height: var(--leading-normal);
+  color: var(--text-muted);
+}
+
+.wf-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.wf-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.wf-section-title {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+/* ---- Surfaces & Cards ---- */
+.wf-card {
+  background: var(--surface-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  padding: var(--space-4);
+  box-shadow: var(--shadow-sm);
+}
+
+.wf-card-interactive {
+  background: var(--surface-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  padding: var(--space-4);
+  transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+.wf-card-interactive:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.wf-panel {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3);
+}
+
+/* ---- KPI Row ---- */
+.wf-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-3);
+}
+
+.wf-kpi-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wf-kpi-label {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
+.wf-kpi-value {
+  font-size: var(--text-xl);
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Dashed Empty State ---- */
+.wf-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: var(--space-2);
+  padding: 40px 24px;
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius-xl);
+  background: var(--surface-card);
+  color: var(--text-muted);
+}
+
+/* ---- Buttons ---- */
+.wf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-card);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.wf-btn:hover:not(:disabled) {
+  background: var(--state-hover);
+  border-color: var(--border-strong);
+}
+
+.wf-btn:active:not(:disabled) {
+  background: var(--state-active);
+}
+
+.wf-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  border-color: var(--border-focus);
+}
+
+.wf-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.wf-btn-sm {
+  height: 26px;
+  padding: 0 9px;
+  font-size: var(--text-xs);
+  border-radius: var(--radius-sm);
+}
+
+.wf-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.wf-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: #ffffff;
+}
+
+.wf-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
+}
+
+.wf-btn-ghost:hover:not(:disabled) {
+  background: var(--state-hover);
+  border-color: transparent;
+  color: var(--text);
+}
+
+.wf-btn-danger {
+  background: var(--danger-soft);
+  border-color: rgba(var(--danger-rgb), 0.25);
+  color: var(--danger);
+}
+
+.wf-btn-danger:hover:not(:disabled) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+
+/* ---- Inputs ---- */
+.wf-input,
+.wf-textarea,
+.wf-select {
+  width: 100%;
+  font-family: inherit;
+  font-size: var(--text-base);
+  color: var(--text);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 7px 11px;
+  outline: none;
+  transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease, background-color var(--dur-fast) ease;
+}
+
+.wf-input:focus,
+.wf-textarea:focus,
+.wf-select:focus {
+  border-color: var(--border-focus);
+  box-shadow: var(--focus-ring);
+  background: var(--surface-card);
+}
+
+/* ---- Pills & Badges ---- */
+.wf-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.wf-pill:hover {
+  background: var(--state-hover);
+  color: var(--text);
+}
+
+.wf-pill.is-active {
+  background: var(--accent-soft);
+  border-color: rgba(var(--accent-rgb), 0.28);
+  color: var(--accent);
+}
+
+.wf-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+}
+
+.wf-badge.is-accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: transparent;
+}
+
+.wf-badge.is-success {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  border-color: transparent;
+}
+
+.wf-badge.is-warn {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border-color: transparent;
+}
+
+.wf-badge.is-danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: transparent;
+}
+
+/* ---- Layout Utilities ---- */
+.wf-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.wf-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.wf-divider {
+  height: 1px;
+  width: 100%;
+  background: var(--border);
+  border: none;
+  margin: 0;
+}
+
+.wf-muted {
+  color: var(--text-muted);
+}
+
+.wf-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}

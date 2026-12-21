@@ -1,0 +1,113 @@
+{
+  "default_profile": "single",
+  "profiles": [
+    {
+      "description": "Use the currently selected ACP engine directly without automatic cross-ACP delegation.",
+      "id": "single",
+      "mode": "single",
+      "name": "单引擎直连",
+      "roles": {},
+      "system_instruction": ""
+    },
+    {
+      "description": "Lead ACP handles planning, architecture, and final review; worker ACP handles parallel search, localized edits, and docs.",
+      "id": "lead_worker_agy_dsh",
+      "lead": {
+        "provider_id": "agy-acp",
+        "supervision_mode": "dev"
+      },
+      "mode": "lead_worker",
+      "name": "主从委派（AGY 规划 + DSH 执行）",
+      "roles": {
+        "coder": {
+          "effort": "high",
+          "model": "",
+          "provider_id": "dsh-acp",
+          "supervision_mode": "dev"
+        },
+        "planner": {
+          "effort": "high",
+          "model": "",
+          "provider_id": "agy-acp",
+          "supervision_mode": "triage"
+        },
+        "researcher": {
+          "effort": "default",
+          "model": "",
+          "provider_id": "dsh-acp",
+          "supervision_mode": "triage"
+        },
+        "reviewer": {
+          "effort": "high",
+          "model": "",
+          "provider_id": "agy-acp",
+          "supervision_mode": "triage"
+        }
+      },
+      "system_instruction": "You are acting as the lead orchestrator: handle planning, interface boundaries, and final verification; delegate batched code search, focused edits, or documentation via `orlo_acp_delegate(role='coder'|'researcher', ...)` or `orlo_acp_fanout(...)`."
+    },
+    {
+      "auto_review_on_diff": true,
+      "description": "After code edits, invoke an independent read-only ACP reviewer to check edge cases and regression risks.",
+      "id": "builder_reviewer",
+      "lead": {
+        "provider_id": "dsh-acp",
+        "supervision_mode": "dev"
+      },
+      "mode": "builder_reviewer",
+      "name": "写审分离（编码 + 只读审阅）",
+      "roles": {
+        "coder": {
+          "effort": "high",
+          "model": "",
+          "provider_id": "dsh-acp",
+          "supervision_mode": "dev"
+        },
+        "reviewer": {
+          "effort": "high",
+          "model": "",
+          "provider_id": "agy-acp",
+          "supervision_mode": "triage"
+        }
+      },
+      "system_instruction": "Builder/Reviewer mode is active: after significant changes, call `orlo_acp_delegate(role='reviewer', ...)` to run an independent read-only review before finalizing."
+    },
+    {
+      "description": "Route planning, coding, research, and review across local ACP engines (AGY / DSH / OpenCode).",
+      "id": "role_router_multi",
+      "lead": {
+        "provider_id": "agy-acp",
+        "supervision_mode": "dev"
+      },
+      "mode": "role_router",
+      "name": "多角色路由（AGY / DSH / OpenCode）",
+      "roles": {
+        "coder": {
+          "effort": "default",
+          "model": "",
+          "provider_id": "opencode-acp",
+          "supervision_mode": "dev"
+        },
+        "planner": {
+          "effort": "high",
+          "model": "",
+          "provider_id": "agy-acp",
+          "supervision_mode": "triage"
+        },
+        "researcher": {
+          "effort": "default",
+          "model": "",
+          "provider_id": "dsh-acp",
+          "supervision_mode": "triage"
+        },
+        "reviewer": {
+          "effort": "high",
+          "model": "",
+          "provider_id": "agy-acp",
+          "supervision_mode": "triage"
+        }
+      },
+      "system_instruction": "Multi-role routing is active: call `orlo_acp_catalog()` to inspect role bindings and coordinate via `orlo_acp_delegate` / `orlo_acp_fanout`."
+    }
+  ]
+}
