@@ -424,3 +424,22 @@
   --accent-rgb: 76, 139, 245;
   --border-focus: #5b9cf6;
 }
+
+/* Generic Native DSH Plugin Host Surface (--dsw-alias-* Theme Token Bridge) */
+:root {
+  --dsw-alias-bg-base: var(--bg-canvas);
+  --dsw-alias-bg-layer-1: var(--bg-card);
+  --dsw-alias-bg-layer-2: var(--bg-subtle);
+  --dsw-alias-bg-overlay: var(--bg-elevated, var(--bg-card));
+  --dsw-alias-label-primary: var(--text);
+  --dsw-alias-label-secondary: var(--text-muted);
+  --dsw-alias-label-on-color: #ffffff;
+  --dsw-alias-brand-primary: var(--accent);
+  --dsw-alias-link: var(--accent);
+  --dsw-alias-border-l1: var(--border);
+  --dsw-alias-border-l2: var(--border-strong);
+  --dsw-alias-state-error: var(--danger);
+  --dsw-alias-state-error-primary: var(--danger);
+  --dsw-alias-state-success-primary: var(--emerald);
+  --dsw-alias-state-warn-primary: var(--amber);
+}
