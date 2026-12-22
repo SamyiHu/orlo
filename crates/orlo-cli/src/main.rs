@@ -5,13 +5,16 @@
 
 use orlo_core::bots::BotManager;
 use orlo_core::engine::RunEngine;
+use orlo_core::harness_evo::{self, EvolveMode, EvolveOptions};
 use orlo_core::ir::{self, CreateWorkflowInput};
 use orlo_core::mcp_stdio;
+use orlo_core::orchestrator::OrchestratorManager;
 use orlo_core::paths::{
     clear_workspace_pointer, norm_slash, resolve_initial_data_dir_with_info,
     write_workspace_pointer,
 };
 use orlo_core::process_guard::init_process_guard;
+use orlo_core::program::{self, ConveneBoardInput, DispatchProgramOpts, ProgramCreateInput};
 use orlo_core::settings::NotifierManager;
 use orlo_core::store::{self, RunRecord};
 use orlo_core::supervisor::SupervisorManager;
@@ -71,6 +74,7 @@ fn prepare_test_mode_sandbox(source_root: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to create test sandbox runs dir: {}", e))?;
     fs::create_dir_all(sandbox.join("registry"))
         .map_err(|e| format!("Failed to create test sandbox registry dir: {}", e))?;
+    let _ = fs::write(sandbox.join(".orlo-test-mode"), "1\n");
 
     // Copy read-only template definitions without touching user local overrides or runtime DB
     copy_dir_recursive_shallow(&source_root.join("workflows"), &sandbox.join("workflows"), &[]);
@@ -250,7 +254,7 @@ async fn main() {
                     "warning": if data_dir_source == "cli_root" { None } else { resolved_info.warning.clone() },
                     "cwd": std::env::current_dir().ok().map(|p| norm_slash(&p)),
                     "env": {
-                        "ORLO_DATA_DIR": std::env::var("ORLO_DATA_DIR").ok(),
+                        "WORKFLOW_ADE_DATA_DIR": std::env::var("WORKFLOW_ADE_DATA_DIR").ok(),
                         "ORLO_ROOT": std::env::var("ORLO_ROOT").ok(),
                         "ORLO_ALLOWED_READONLY_ROOTS": std::env::var("ORLO_ALLOWED_READONLY_ROOTS").ok(),
                     },
@@ -833,7 +837,7 @@ async fn main() {
         "serve" => {
             let mut host = "127.0.0.1".to_string();
             let mut port: u16 = 8765;
-            let mut token: Option<String> = std::env::var("ORLO_ACCESS_TOKEN").ok();
+            let mut token: Option<String> = std::env::var("WF_ACCESS_TOKEN").ok();
             let mut proxy_upstream: Option<String> = None;
             let mut proxy_token: Option<String> = None;
             let mut test_mode = false;
@@ -884,7 +888,7 @@ async fn main() {
             let token_non_empty = token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false);
             if !is_loopback_bind && !token_non_empty {
                 eprintln!(
-                    "Refusing to bind non-loopback host '{}' without --token / ORLO_ACCESS_TOKEN",
+                    "Refusing to bind non-loopback host '{}' without --token / WF_ACCESS_TOKEN",
                     host
                 );
                 std::process::exit(2);
@@ -945,10 +949,338 @@ async fn main() {
                 let _ = fs::remove_dir_all(&sb);
             }
         }
+        "evolve" => {
+            let Some(run_id) = sub.first() else {
+                eprintln!("Usage: orlo evolve <run_id> [--mode parallel|sequential] [--k 1] [--provider <id>] [--dry-run] [--json]");
+                std::process::exit(2);
+            };
+            let mut mode = EvolveMode::Parallel;
+            let mut k: usize = 1;
+            let mut provider_id: Option<String> = None;
+            let mut dry_run = false;
+            let mut as_json = false;
+            let mut i = 1;
+            while i < sub.len() {
+                match sub[i].as_str() {
+                    "--mode" => mode = EvolveMode::from_str_lossy(&next_flag_val(sub, &mut i, "--mode")),
+                    "--k" => {
+                        let raw_k = next_flag_val(sub, &mut i, "--k");
+                        k = raw_k.parse::<usize>().unwrap_or(1);
+                    }
+                    "--provider" => provider_id = Some(next_flag_val(sub, &mut i, "--provider")),
+                    "--dry-run" => dry_run = true,
+                    "--json" => as_json = true,
+                    other => {
+                        eprintln!("Unknown flag for evolve: {}", other);
+                        std::process::exit(2);
+                    }
+                }
+                i += 1;
+            }
+            let (engine, _sup, _bots) = build_engine(data_dir.clone());
+            let opts = EvolveOptions {
+                mode,
+                k,
+                provider_id,
+                dry_run,
+                ..Default::default()
+            };
+            match harness_evo::evolve_run(&engine, run_id, opts).await {
+                Ok(res) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        let l = &res.ledger;
+                        println!("Harness² Evolution Ledger : {}", l.ledger_id);
+                        println!("Source Run / Workflow     : {} / {}", l.source_run_id, l.workflow_id);
+                        println!(
+                            "Mode / k / DryRun         : {} / k={} / dry_run={}",
+                            l.mode, l.k, l.dry_run
+                        );
+                        println!("Base -> Final Hash        : {} -> {}", &l.base_hash[..10.min(l.base_hash.len())], &l.final_hash[..10.min(l.final_hash.len())]);
+                        println!("Kept Base / Model Calls   : {} / {}", l.kept_base, res.model_calls);
+                        println!("Comparison (4-Column):");
+                        let c = &l.comparison;
+                        println!(
+                            "  Base      : status={} steps={}/{} score={:.1} dur={}ms",
+                            c.base.metrics.status, c.base.metrics.succeeded_steps, c.base.metrics.total_steps, c.base.score, c.base.metrics.duration_ms
+                        );
+                        if let Some(ref inv) = c.invariant {
+                            println!(
+                                "  Invariant : status={} steps={}/{} score={:.1} fell_back={}",
+                                inv.metrics.status, inv.metrics.succeeded_steps, inv.metrics.total_steps, inv.score, inv.fell_back
+                            );
+                        }
+                        if let Some(ref dom) = c.domain {
+                            println!(
+                                "  Domain    : status={} steps={}/{} score={:.1} fell_back={}",
+                                dom.metrics.status, dom.metrics.succeeded_steps, dom.metrics.total_steps, dom.score, dom.fell_back
+                            );
+                        }
+                        println!(
+                            "  Composed  : status={} steps={}/{} score={:.1} kept_base={}",
+                            c.composed.metrics.status, c.composed.metrics.succeeded_steps, c.composed.metrics.total_steps, c.composed.score, c.composed.kept_base
+                        );
+                        if let Some(ref pid) = l.proposal_id {
+                            println!("Queued L2 Proposal        : {} (approve via Web UI or `wf proposal-review {} --accept`)", pid, pid);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Evolve failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "program" => {
+            let subcmd = sub.first().map(String::as_str).unwrap_or("list");
+            let as_json = sub.iter().any(|a| a == "--json");
+            match subcmd {
+                "list" => match program::list_programs(&data_dir, 50) {
+                    Ok(items) => {
+                        if as_json {
+                            println!("{}", serde_json::to_string_pretty(&items).unwrap_or_default());
+                        } else if items.is_empty() {
+                            println!("No programs found.");
+                        } else {
+                            for p in items {
+                                println!(
+                                    "{} | {} | {} | units={}/{} | boards={}",
+                                    p["program_id"].as_str().unwrap_or(""),
+                                    p["status"].as_str().unwrap_or(""),
+                                    p["title"].as_str().unwrap_or(""),
+                                    p["succeeded_units"].as_i64().unwrap_or(0),
+                                    p["total_units"].as_i64().unwrap_or(0),
+                                    p["pending_board_reviews"].as_i64().unwrap_or(0),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to list programs: {}", e);
+                        std::process::exit(1);
+                    }
+                },
+                "create" => {
+                    let mut title = String::new();
+                    let mut goal = String::new();
+                    let mut project_ids: Vec<String> = Vec::new();
+                    let mut workflow_id: Option<String> = None;
+                    let mut cross_iface = false;
+                    let mut i = 1;
+                    while i < sub.len() {
+                        match sub[i].as_str() {
+                            "--title" => title = next_flag_val(sub, &mut i, "--title"),
+                            "--goal" => goal = next_flag_val(sub, &mut i, "--goal"),
+                            "--projects" => {
+                                let raw = next_flag_val(sub, &mut i, "--projects");
+                                project_ids.extend(raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+                            }
+                            "--workflow" => workflow_id = Some(next_flag_val(sub, &mut i, "--workflow")),
+                            "--cross-interface" => cross_iface = true,
+                            "--json" => {}
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    let input = ProgramCreateInput {
+                        title,
+                        goal,
+                        project_ids,
+                        workflow_id,
+                        cross_interface_change: cross_iface,
+                        ..Default::default()
+                    };
+                    match program::create_program(&data_dir, input) {
+                        Ok(detail) => {
+                            if as_json {
+                                println!("{}", serde_json::to_string_pretty(&detail).unwrap_or_default());
+                            } else {
+                                println!(
+                                    "Created program {} ({}) with {} units.",
+                                    detail.program.program_id,
+                                    detail.program.title,
+                                    detail.units.len()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Create program failed: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "inspect" => {
+                    let Some(pid) = sub.get(1) else {
+                        eprintln!("Usage: orlo program inspect <program_id> [--json]");
+                        std::process::exit(2);
+                    };
+                    match program::get_program_detail(&data_dir, pid) {
+                        Ok(Some(detail)) => {
+                            if as_json {
+                                println!("{}", serde_json::to_string_pretty(&detail).unwrap_or_default());
+                            } else {
+                                println!(
+                                    "Program {} [{}] - {}",
+                                    detail.program.program_id, detail.program.status, detail.program.title
+                                );
+                                for row in &detail.l0_matrix {
+                                    println!(
+                                        "  - {} ({}) [{}] slices={} mode={} green={}",
+                                        row.project_name,
+                                        row.project_id,
+                                        row.status,
+                                        row.slice_progress,
+                                        row.access_mode,
+                                        row.collapsed_green
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            eprintln!("Program not found: {}", pid);
+                            std::process::exit(1);
+                        }
+                        Err(e) => {
+                            eprintln!("Inspect program failed: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "dispatch" => {
+                    let Some(pid) = sub.get(1) else {
+                        eprintln!("Usage: orlo program dispatch <program_id> [--provider <id>] [--json]");
+                        std::process::exit(2);
+                    };
+                    let mut provider_id: Option<String> = None;
+                    let mut i = 2;
+                    while i < sub.len() {
+                        if sub[i] == "--provider" {
+                            provider_id = Some(next_flag_val(sub, &mut i, "--provider"));
+                        }
+                        i += 1;
+                    }
+                    let (engine, sup, _bots) = build_engine(data_dir.clone());
+                    let orch = OrchestratorManager::new(data_dir.clone(), Arc::clone(&sup));
+                    match program::dispatch_program(
+                        &engine,
+                        &orch,
+                        pid,
+                        DispatchProgramOpts {
+                            provider_id,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    {
+                        Ok(detail) => {
+                            if as_json {
+                                println!("{}", serde_json::to_string_pretty(&detail).unwrap_or_default());
+                            } else {
+                                println!(
+                                    "Dispatched {} -> status={} | {}",
+                                    detail.program.program_id, detail.program.status, detail.program.summary
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Dispatch program failed: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "board" => {
+                    let Some(pid) = sub.get(1) else {
+                        eprintln!("Usage: orlo program board <program_id> --topic <text> [--cross-interface] [--provider <id>] [--json]");
+                        std::process::exit(2);
+                    };
+                    let mut topic = "跨子项目技术方案联席评审".to_string();
+                    let mut cross_iface = false;
+                    let mut provider_id: Option<String> = None;
+                    let mut i = 2;
+                    while i < sub.len() {
+                        match sub[i].as_str() {
+                            "--topic" => topic = next_flag_val(sub, &mut i, "--topic"),
+                            "--cross-interface" => cross_iface = true,
+                            "--provider" => provider_id = Some(next_flag_val(sub, &mut i, "--provider")),
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    let (_engine, sup, _bots) = build_engine(data_dir.clone());
+                    let orch = OrchestratorManager::new(data_dir.clone(), Arc::clone(&sup));
+                    match program::convene_board_review(
+                        &data_dir,
+                        &orch,
+                        pid,
+                        ConveneBoardInput {
+                            topic,
+                            cross_project_interface: cross_iface,
+                            provider_id,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    {
+                        Ok(rec) => {
+                            if as_json {
+                                println!("{}", serde_json::to_string_pretty(&rec).unwrap_or_default());
+                            } else {
+                                println!(
+                                    "Board {} [{}] rounds={} tokens={} | {}",
+                                    rec.review_id, rec.status, rec.rounds_run, rec.token_cost, rec.decision_summary
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Board review failed: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "decide" => {
+                    let (Some(pid), Some(rid)) = (sub.get(1), sub.get(2)) else {
+                        eprintln!("Usage: orlo program decide <program_id> <review_id> [--option option_a] [--approve|--reject] [--note <text>] [--json]");
+                        std::process::exit(2);
+                    };
+                    let mut opt: Option<String> = None;
+                    let mut approve = true;
+                    let mut note = String::new();
+                    let mut i = 3;
+                    while i < sub.len() {
+                        match sub[i].as_str() {
+                            "--option" => opt = Some(next_flag_val(sub, &mut i, "--option")),
+                            "--approve" => approve = true,
+                            "--reject" => approve = false,
+                            "--note" => note = next_flag_val(sub, &mut i, "--note"),
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    match program::decide_board_review(&data_dir, pid, rid, opt.as_deref(), approve, &note, "human") {
+                        Ok(rec) => {
+                            if as_json {
+                                println!("{}", serde_json::to_string_pretty(&rec).unwrap_or_default());
+                            } else {
+                                println!("Board {} -> {} ({})", rec.review_id, rec.status, rec.decision_summary);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Decide board failed: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("Usage: orlo program <list|create|inspect|dispatch|board|decide> ...");
+                    std::process::exit(2);
+                }
+            }
+        }
         _ => {
-            println!("Orlo Pure-Rust CLI (wf)");
+            println!("Orlo Pure-Rust CLI (orlo)");
             println!("Usage: orlo [--root <dir>] <command> [args]");
-            println!("Commands: health | workspace | list | new | run | runs | inspect | approve | retry | locks | proposals | proposal-review | bots | doctor | sync | serve | mcp | mock-acp");
+            println!("Commands: health | workspace | list | new | run | runs | inspect | evolve | program | approve | retry | locks | proposals | proposal-review | bots | doctor | sync | serve | mcp | mock-acp");
         }
     }
 }

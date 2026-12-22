@@ -7,7 +7,7 @@ use crate::paths::norm_slash;
 use crate::settings::{augmented_search_dirs, find_executable_in_dirs};
 use crate::store;
 use futures_util::future::join_all;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -85,8 +85,573 @@ pub struct McpServerPatchInput {
     pub env: Option<HashMap<String, String>>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ExternalPluginUpsertInput {
+    #[serde(alias = "id")]
+    pub tool_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub web_url: Option<String>,
+    #[serde(default)]
+    pub api_url: Option<String>,
+    #[serde(default)]
+    pub bridge_script: Option<String>,
+    #[serde(default)]
+    pub client_script: Option<String>,
+    #[serde(default)]
+    pub ui: Option<Value>,
+    #[serde(default)]
+    pub mcp: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ExternalPluginPatchInput {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub web_url: Option<String>,
+    #[serde(default)]
+    pub api_url: Option<String>,
+    #[serde(default)]
+    pub bridge_script: Option<String>,
+    #[serde(default)]
+    pub client_script: Option<String>,
+    #[serde(default)]
+    pub ui: Option<Value>,
+    #[serde(default)]
+    pub mcp: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ExternalPluginImportInput {
+    #[serde(default)]
+    pub json: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
 fn default_true() -> bool {
     true
+}
+
+pub fn load_builtin_tool_ids(data_dir: &Path) -> HashSet<String> {
+    let p = data_dir.join("registry").join("tools.json");
+    let Ok(text) = fs::read_to_string(&p) else {
+        return HashSet::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return HashSet::new();
+    };
+    val.get("tools")
+        .and_then(|v| v.as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn validate_plugin_id(raw: &str) -> Result<String, McpError> {
+    let tid = raw.trim();
+    if tid.is_empty() {
+        return Err(McpError::bad_request("插件 ID 不能为空"));
+    }
+    if tid == "orlo-runtime" {
+        return Err(McpError::bad_request("内置核心引擎 orlo-runtime 不可修改或覆盖"));
+    }
+    if tid.len() > 64 || tid.starts_with('.') || tid.contains("..") {
+        return Err(McpError::bad_request("插件 ID 格式不合法（仅允许 1-64 位英文、数字、-、_、.）"));
+    }
+    if !tid
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err(McpError::bad_request("插件 ID 仅允许英文、数字、-、_、."));
+    }
+    Ok(tid.to_string())
+}
+
+fn sanitize_optional_url(raw: Option<&str>) -> Result<Option<String>, McpError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(McpError::bad_request(format!(
+            "服务地址必须以 http:// 或 https:// 开头: {}",
+            trimmed
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn read_local_overrides_doc(data_dir: &Path) -> Result<Map<String, Value>, McpError> {
+    let p = data_dir.join("registry").join("local.overrides.json");
+    if !p.exists() {
+        return Ok(Map::new());
+    }
+    let text = fs::read_to_string(&p)
+        .map_err(|e| McpError::internal(format!("读取 local.overrides.json 失败: {}", e)))?;
+    if text.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let val: Value = serde_json::from_str(&text)
+        .map_err(|e| McpError::bad_request(format!("local.overrides.json JSON 格式错误: {}", e)))?;
+    val.as_object()
+        .cloned()
+        .ok_or_else(|| McpError::bad_request("local.overrides.json 根节点必须为 JSON 对象"))
+}
+
+fn write_local_overrides_doc(data_dir: &Path, doc: &Map<String, Value>) -> Result<(), McpError> {
+    let reg_dir = data_dir.join("registry");
+    fs::create_dir_all(&reg_dir)
+        .map_err(|e| McpError::internal(format!("创建 registry 目录失败: {}", e)))?;
+    let p = reg_dir.join("local.overrides.json");
+    let text = serde_json::to_string_pretty(&Value::Object(doc.clone()))
+        .map_err(|e| McpError::internal(e.to_string()))?;
+    fs::write(&p, format!("{}\n", text))
+        .map_err(|e| McpError::internal(format!("写入 local.overrides.json 失败: {}", e)))
+}
+
+fn resolve_relative_script_field(obj: &mut Map<String, Value>, field: &str, base_dir: &Path) {
+    if let Some(raw) = obj
+        .get(field)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    {
+        let p = PathBuf::from(&raw);
+        if !p.is_absolute() {
+            let joined = base_dir.join(&p);
+            if joined.exists() {
+                obj.insert(field.to_string(), json!(joined.to_string_lossy().to_string()));
+            }
+        }
+    }
+}
+
+fn normalize_imported_tool_entry(
+    raw_id: &str,
+    raw_obj: &Map<String, Value>,
+    base_dir: Option<&Path>,
+) -> Result<(String, Map<String, Value>), McpError> {
+    let tid = validate_plugin_id(raw_id)?;
+    let mut cleaned = raw_obj.clone();
+    cleaned.remove("tool_id");
+    cleaned.remove("id");
+
+    if let Some(u) = cleaned.get("web_url").and_then(|v| v.as_str()) {
+        if let Some(ok_url) = sanitize_optional_url(Some(u))? {
+            cleaned.insert("web_url".to_string(), json!(ok_url));
+        } else {
+            cleaned.insert("web_url".to_string(), Value::Null);
+        }
+    }
+    if let Some(u) = cleaned.get("api_url").and_then(|v| v.as_str()) {
+        if let Some(ok_url) = sanitize_optional_url(Some(u))? {
+            cleaned.insert("api_url".to_string(), json!(ok_url));
+        } else {
+            cleaned.insert("api_url".to_string(), Value::Null);
+        }
+    }
+    if let Some(dir) = base_dir {
+        resolve_relative_script_field(&mut cleaned, "bridge_script", dir);
+        resolve_relative_script_field(&mut cleaned, "client_script", dir);
+        if let Some(Value::Object(ui_obj)) = cleaned.get_mut("ui") {
+            resolve_relative_script_field(ui_obj, "client_script", dir);
+        }
+    }
+    if !cleaned.contains_key("enabled") {
+        cleaned.insert("enabled".to_string(), json!(true));
+    }
+    if cleaned
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        let fallback = cleaned
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&tid)
+            .to_string();
+        cleaned.insert("label".to_string(), json!(fallback));
+    }
+    Ok((tid, cleaned))
+}
+
+fn slugify_folder_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '-' || ch == '_' || ch == ' ' || ch == '.') && !prev_dash && !out.is_empty()
+        {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "local-plugin".to_string()
+    } else if trimmed.len() > 48 {
+        trimmed[..48].trim_matches('-').to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn discover_bridge_script_in_dir(dir: &Path) -> Option<PathBuf> {
+    let candidates = [
+        dir.join("bridge.py"),
+        dir.join("engine").join("bridge.py"),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    for sub in [dir.to_path_buf(), dir.join("engine")] {
+        if let Ok(rd) = fs::read_dir(&sub) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        let lower = name.to_ascii_lowercase();
+                        if lower.ends_with("_bridge.py") || lower.ends_with("-bridge.py") {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_plugins_json_entries(
+    raw_json: &str,
+    base_dir: Option<&Path>,
+) -> Result<Vec<(String, Map<String, Value>)>, McpError> {
+    let val: Value = serde_json::from_str(raw_json.trim())
+        .map_err(|e| McpError::bad_request(format!("插件 JSON 解析失败: {}", e)))?;
+
+    let mut entries: Vec<(String, Map<String, Value>)> = Vec::new();
+    if let Some(tools_obj) = val.get("tools").and_then(|v| v.as_object()) {
+        for (tid, cfg) in tools_obj {
+            if tid == "orlo-runtime" {
+                continue;
+            }
+            if let Some(obj) = cfg.as_object() {
+                entries.push(normalize_imported_tool_entry(tid, obj, base_dir)?);
+            }
+        }
+    } else if let Some(arr) = val.as_array() {
+        for item in arr {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| McpError::bad_request("插件数组元素必须为 JSON 对象"))?;
+            let raw_id = obj
+                .get("tool_id")
+                .or_else(|| obj.get("id"))
+                .or_else(|| obj.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if raw_id == "orlo-runtime" {
+                continue;
+            }
+            entries.push(normalize_imported_tool_entry(raw_id, obj, base_dir)?);
+        }
+    } else if let Some(obj) = val.as_object() {
+        let raw_id = obj
+            .get("tool_id")
+            .or_else(|| obj.get("id"))
+            .or_else(|| obj.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !raw_id.is_empty() {
+            entries.push(normalize_imported_tool_entry(raw_id, obj, base_dir)?);
+        } else {
+            // Map of { "<plugin_id>": { "label": ..., "web_url": ... } }
+            for (k, v) in obj {
+                if k == "orlo-runtime" {
+                    continue;
+                }
+                if let Some(child) = v.as_object() {
+                    entries.push(normalize_imported_tool_entry(k, child, base_dir)?);
+                }
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return Err(McpError::bad_request(
+            "未识别到有效插件条目（支持 { \"tools\": { ... } }、单插件 JSON 对象或插件数组）",
+        ));
+    }
+    Ok(entries)
+}
+
+pub fn upsert_external_plugin(
+    data_dir: &Path,
+    input: ExternalPluginUpsertInput,
+) -> Result<String, McpError> {
+    let tid = validate_plugin_id(&input.tool_id)?;
+    let web_url = sanitize_optional_url(input.web_url.as_deref())?;
+    let api_url = sanitize_optional_url(input.api_url.as_deref())?;
+
+    let mut doc = read_local_overrides_doc(data_dir)?;
+    let tools_val = doc
+        .entry("tools".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !tools_val.is_object() {
+        *tools_val = Value::Object(Map::new());
+    }
+    let tools_map = tools_val.as_object_mut().unwrap();
+    let entry_val = tools_map
+        .entry(tid.clone())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry_val.is_object() {
+        *entry_val = Value::Object(Map::new());
+    }
+    let obj = entry_val.as_object_mut().unwrap();
+
+    if let Some(enabled) = input.enabled {
+        obj.insert("enabled".to_string(), json!(enabled));
+    } else if !obj.contains_key("enabled") {
+        obj.insert("enabled".to_string(), json!(true));
+    }
+    if let Some(label) = input.label {
+        let lt = label.trim();
+        if !lt.is_empty() {
+            obj.insert("label".to_string(), json!(lt));
+        }
+    }
+    if let Some(desc) = input.description {
+        obj.insert("description".to_string(), json!(desc.trim()));
+    }
+    if input.web_url.is_some() {
+        obj.insert(
+            "web_url".to_string(),
+            web_url.map(|u| json!(u)).unwrap_or(Value::Null),
+        );
+    }
+    if input.api_url.is_some() {
+        obj.insert(
+            "api_url".to_string(),
+            api_url.map(|u| json!(u)).unwrap_or(Value::Null),
+        );
+    }
+    if let Some(bs) = input.bridge_script {
+        let trimmed = bs.trim();
+        obj.insert(
+            "bridge_script".to_string(),
+            if trimmed.is_empty() {
+                Value::Null
+            } else {
+                json!(trimmed)
+            },
+        );
+    }
+    if let Some(cs) = input.client_script {
+        let trimmed = cs.trim();
+        obj.insert(
+            "client_script".to_string(),
+            if trimmed.is_empty() {
+                Value::Null
+            } else {
+                json!(trimmed)
+            },
+        );
+    }
+    if let Some(ui_val) = input.ui {
+        obj.insert("ui".to_string(), ui_val);
+    }
+    if let Some(mcp_val) = input.mcp {
+        obj.insert("mcp".to_string(), mcp_val);
+    }
+
+    write_local_overrides_doc(data_dir, &doc)?;
+    Ok(tid)
+}
+
+pub fn patch_external_plugin(
+    data_dir: &Path,
+    tool_id: &str,
+    patch: ExternalPluginPatchInput,
+) -> Result<String, McpError> {
+    let tid = validate_plugin_id(tool_id)?;
+    let merged = load_tools_merged(data_dir);
+    if !merged.contains_key(&tid) {
+        return Err(McpError::not_found(format!("未找到插件: {}", tid)));
+    }
+    upsert_external_plugin(
+        data_dir,
+        ExternalPluginUpsertInput {
+            tool_id: tid,
+            label: patch.label,
+            description: patch.description,
+            enabled: patch.enabled,
+            web_url: patch.web_url,
+            api_url: patch.api_url,
+            bridge_script: patch.bridge_script,
+            client_script: patch.client_script,
+            ui: patch.ui,
+            mcp: patch.mcp,
+        },
+    )
+}
+
+pub fn delete_external_plugin(data_dir: &Path, tool_id: &str) -> Result<(), McpError> {
+    let tid = validate_plugin_id(tool_id)?;
+    let builtin_ids = load_builtin_tool_ids(data_dir);
+    if builtin_ids.contains(&tid) {
+        return Err(McpError::bad_request("内置插件模板不可删除，可通过卡片开关停用"));
+    }
+    let mut doc = read_local_overrides_doc(data_dir)?;
+    let removed = doc
+        .get_mut("tools")
+        .and_then(|v| v.as_object_mut())
+        .and_then(|m| m.remove(&tid))
+        .is_some();
+    if !removed {
+        return Err(McpError::not_found(format!("未找到自定义插件: {}", tid)));
+    }
+    write_local_overrides_doc(data_dir, &doc)?;
+    Ok(())
+}
+
+pub fn import_external_plugins(
+    data_dir: &Path,
+    input: ExternalPluginImportInput,
+) -> Result<Vec<String>, McpError> {
+    let mut entries: Vec<(String, Map<String, Value>)> = Vec::new();
+
+    if let Some(raw_path) = input
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(raw_path);
+        if !p.exists() {
+            return Err(McpError::not_found(format!("路径不存在: {}", raw_path)));
+        }
+        if p.is_file() {
+            let text = fs::read_to_string(&p)
+                .map_err(|e| McpError::bad_request(format!("读取配置文件失败: {}", e)))?;
+            entries = parse_plugins_json_entries(&text, p.parent())?;
+        } else if p.is_dir() {
+            let manifest_candidates = [
+                p.join("plugin.json"),
+                p.join("manifest.json"),
+                p.join("tools.json"),
+            ];
+            if let Some(mf) = manifest_candidates.into_iter().find(|c| c.is_file()) {
+                let text = fs::read_to_string(&mf)
+                    .map_err(|e| McpError::bad_request(format!("读取清单失败: {}", e)))?;
+                entries = parse_plugins_json_entries(&text, Some(&p))?;
+            } else {
+                // Auto-discover local plugin directory (client.js / *_bridge.py / package.json)
+                let client_js = p.join("client.js");
+                let bridge_py = discover_bridge_script_in_dir(&p);
+                if !client_js.is_file() && bridge_py.is_none() {
+                    return Err(McpError::bad_request(
+                        "该目录中未找到 plugin.json / tools.json / client.js / *_bridge.py",
+                    ));
+                }
+                let pkg_val = fs::read_to_string(p.join("package.json"))
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+                let folder_name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("local-plugin");
+                let raw_name = pkg_val
+                    .as_ref()
+                    .and_then(|v| v.get("name").and_then(|s| s.as_str()))
+                    .unwrap_or(folder_name);
+                let tid = validate_plugin_id(&slugify_folder_id(raw_name))?;
+                let desc = pkg_val
+                    .as_ref()
+                    .and_then(|v| v.get("description").and_then(|s| s.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("从本地目录导入的外部插件");
+                let mut obj = Map::new();
+                obj.insert("enabled".to_string(), json!(true));
+                obj.insert("label".to_string(), json!(folder_name));
+                obj.insert("description".to_string(), json!(desc));
+                if let Some(bp) = bridge_py {
+                    obj.insert("bridge_script".to_string(), json!(bp.to_string_lossy().to_string()));
+                }
+                if client_js.is_file() {
+                    obj.insert("client_script".to_string(), json!(client_js.to_string_lossy().to_string()));
+                }
+                obj.insert(
+                    "ui".to_string(),
+                    json!({
+                        "surface": ["dock", "floating", "inline"],
+                        "renderer": if client_js.is_file() { "client_js" } else { "iframe" },
+                        "dock_enabled": true,
+                        "bubble_enabled": false,
+                        "default_width": 980,
+                        "default_height": 640
+                    }),
+                );
+                entries.push((tid, obj));
+            }
+        }
+    } else if let Some(raw_json) = input
+        .json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        entries = parse_plugins_json_entries(raw_json, None)?;
+    } else {
+        return Err(McpError::bad_request("请提供插件 JSON 配置或本地文件/目录路径"));
+    }
+
+    let mut doc = read_local_overrides_doc(data_dir)?;
+    let tools_val = doc
+        .entry("tools".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !tools_val.is_object() {
+        *tools_val = Value::Object(Map::new());
+    }
+    let tools_map = tools_val.as_object_mut().unwrap();
+
+    let mut imported_ids = Vec::with_capacity(entries.len());
+    for (tid, cfg_obj) in entries {
+        if let Some(Value::Object(existing)) = tools_map.get_mut(&tid) {
+            for (k, v) in cfg_obj {
+                existing.insert(k, v);
+            }
+        } else {
+            tools_map.insert(tid.clone(), Value::Object(cfg_obj));
+        }
+        imported_ids.push(tid);
+    }
+
+    write_local_overrides_doc(data_dir, &doc)?;
+    Ok(imported_ids)
 }
 
 pub fn load_tools_merged(data_dir: &Path) -> Map<String, Value> {
@@ -409,7 +974,7 @@ pub fn load_mcp_servers(data_dir: &Path) -> Vec<Value> {
     let root_str = norm_slash(&fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()));
     let mut servers: Vec<Value> = vec![json!({
         "name": "orlo-runtime",
-        "label": "Workflow 核心引擎",
+        "label": "Orlo 核心引擎",
         "description": "内置工作流运行、状态检视、知识库检索与进化提案 MCP（所有对话自动挂载）",
         "command": "orlo",
         "args": ["mcp"],
@@ -511,6 +1076,10 @@ pub fn load_mcp_servers(data_dir: &Path) -> Vec<Value> {
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
+        let mcp_enabled = cfg_obj
+            .get("mcp_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| cfg_obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false));
         servers.push(json!({
             "name": tid,
             "label": cfg_obj.get("label").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(&tid),
@@ -518,7 +1087,7 @@ pub fn load_mcp_servers(data_dir: &Path) -> Vec<Value> {
             "command": cmd,
             "args": args,
             "env": env_map,
-            "enabled": cfg_obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            "enabled": mcp_enabled,
             "builtin": false,
             "source": "tools.json",
         }));
@@ -647,43 +1216,204 @@ pub fn patch_mcp_server(
         .into_iter()
         .filter(|s| s.get("source").and_then(|v| v.as_str()) == Some("custom"))
         .collect();
-    let target = existing
+    if let Some(target) = existing
         .iter_mut()
         .find(|s| s.get("name").and_then(|v| v.as_str()) == Some(name))
-        .ok_or_else(|| McpError::not_found(format!("未找到自定义 MCP 服务: {}", name)))?;
-    let obj = target.as_object_mut().expect("mcp object");
+    {
+        let obj = target.as_object_mut().expect("mcp object");
+        if let Some(en) = patch.enabled {
+            obj.insert("enabled".to_string(), json!(en));
+        }
+        if let Some(lbl) = patch.label {
+            let v = if lbl.trim().is_empty() { name } else { lbl.trim() };
+            obj.insert("label".to_string(), json!(v));
+        }
+        if let Some(desc) = patch.description {
+            obj.insert("description".to_string(), json!(desc.trim()));
+        }
+        if let Some(cmd) = patch.command {
+            let ct = cmd.trim();
+            if !ct.is_empty() {
+                obj.insert("command".to_string(), json!(ct));
+            }
+        }
+        if let Some(args) = patch.args {
+            let cleaned: Vec<String> = args.into_iter().filter(|a| !a.is_empty()).collect();
+            obj.insert("args".to_string(), json!(cleaned));
+        }
+        if let Some(env) = patch.env {
+            let mut env_map = Map::new();
+            for (k, v) in env {
+                let kt = k.trim();
+                if !kt.is_empty() {
+                    env_map.insert(kt.to_string(), json!(v));
+                }
+            }
+            obj.insert("env".to_string(), Value::Object(env_map));
+        }
+        save_custom_mcp_servers(data_dir, &existing)?;
+        return Ok(load_mcp_servers(data_dir));
+    }
+
+    // Support toggling/patching MCP entries originating from tools.json via local.overrides.json
+    let merged_tools = load_tools_merged(data_dir);
+    let has_tool_mcp = merged_tools
+        .get(name)
+        .and_then(|v| v.get("mcp"))
+        .map(|m| m.is_object())
+        .unwrap_or(false);
+    if !has_tool_mcp {
+        return Err(McpError::not_found(format!("未找到 MCP 服务: {}", name)));
+    }
+    let mut doc = read_local_overrides_doc(data_dir)?;
+    let tools_val = doc
+        .entry("tools".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !tools_val.is_object() {
+        *tools_val = Value::Object(Map::new());
+    }
+    let tools_map = tools_val.as_object_mut().unwrap();
+    let entry = tools_map
+        .entry(name.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    let obj = entry.as_object_mut().unwrap();
     if let Some(en) = patch.enabled {
-        obj.insert("enabled".to_string(), json!(en));
+        obj.insert("mcp_enabled".to_string(), json!(en));
     }
     if let Some(lbl) = patch.label {
-        let v = if lbl.trim().is_empty() { name } else { lbl.trim() };
-        obj.insert("label".to_string(), json!(v));
+        if !lbl.trim().is_empty() {
+            obj.insert("label".to_string(), json!(lbl.trim()));
+        }
     }
     if let Some(desc) = patch.description {
         obj.insert("description".to_string(), json!(desc.trim()));
     }
-    if let Some(cmd) = patch.command {
-        let ct = cmd.trim();
-        if !ct.is_empty() {
-            obj.insert("command".to_string(), json!(ct));
+    write_local_overrides_doc(data_dir, &doc)?;
+    Ok(load_mcp_servers(data_dir))
+}
+
+pub fn import_mcp_servers(
+    data_dir: &Path,
+    raw_json: &str,
+) -> Result<(Vec<String>, Vec<Value>), McpError> {
+    let val: Value = serde_json::from_str(raw_json.trim())
+        .map_err(|e| McpError::bad_request(format!("MCP JSON 解析失败: {}", e)))?;
+
+    let mut parsed_items: Vec<McpServerUpsertInput> = Vec::new();
+    let parse_obj = |name_hint: &str, obj: &Map<String, Value>| -> Option<McpServerUpsertInput> {
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name_hint)
+            .trim();
+        let command = obj
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() || name == "orlo-runtime" || command.is_empty() {
+            return None;
         }
-    }
-    if let Some(args) = patch.args {
-        let cleaned: Vec<String> = args.into_iter().filter(|a| !a.is_empty()).collect();
-        obj.insert("args".to_string(), json!(cleaned));
-    }
-    if let Some(env) = patch.env {
-        let mut env_map = Map::new();
-        for (k, v) in env {
-            let kt = k.trim();
-            if !kt.is_empty() {
-                env_map.insert(kt.to_string(), json!(v));
+        let args: Vec<String> = obj
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut env = HashMap::new();
+        if let Some(em) = obj.get("env").and_then(|v| v.as_object()) {
+            for (k, v) in em {
+                if !k.trim().is_empty() {
+                    env.insert(
+                        k.trim().to_string(),
+                        v.as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| v.to_string()),
+                    );
+                }
             }
         }
-        obj.insert("env".to_string(), Value::Object(env_map));
+        Some(McpServerUpsertInput {
+            name: name.to_string(),
+            label: obj
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or(name)
+                .to_string(),
+            description: obj
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            command: command.to_string(),
+            args,
+            env,
+            enabled: obj
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        })
+    };
+
+    if let Some(map) = val
+        .get("mcpServers")
+        .or_else(|| val.get("mcp_servers"))
+        .and_then(|v| v.as_object())
+    {
+        for (k, v) in map {
+            if let Some(obj) = v.as_object() {
+                if let Some(item) = parse_obj(k, obj) {
+                    parsed_items.push(item);
+                }
+            }
+        }
+    } else if let Some(arr) = val
+        .get("servers")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array())
+    {
+        for v in arr {
+            if let Some(obj) = v.as_object() {
+                if let Some(item) = parse_obj("", obj) {
+                    parsed_items.push(item);
+                }
+            }
+        }
+    } else if let Some(obj) = val.as_object() {
+        if let Some(item) = parse_obj("", obj) {
+            parsed_items.push(item);
+        } else {
+            for (k, v) in obj {
+                if let Some(child) = v.as_object() {
+                    if let Some(item) = parse_obj(k, child) {
+                        parsed_items.push(item);
+                    }
+                }
+            }
+        }
     }
-    save_custom_mcp_servers(data_dir, &existing)?;
-    Ok(load_mcp_servers(data_dir))
+
+    if parsed_items.is_empty() {
+        return Err(McpError::bad_request(
+            "未识别到有效 MCP 服务配置（支持 mcpServers / servers / 单对象 JSON）",
+        ));
+    }
+
+    let mut imported_names = Vec::with_capacity(parsed_items.len());
+    let mut latest = Vec::new();
+    for item in parsed_items {
+        imported_names.push(item.name.clone());
+        latest = upsert_mcp_server(data_dir, item)?;
+    }
+    Ok((imported_names, latest))
 }
 
 pub fn delete_mcp_server(data_dir: &Path, name: &str) -> Result<Vec<Value>, McpError> {
@@ -876,7 +1606,7 @@ impl PluginProbeManager {
             return ProbeOutcome {
                 status: "STANDBY_MOCK".to_string(),
                 latency_ms: None,
-                detail: "未启用实时端口，走本地模拟".to_string(),
+                detail: "已停用".to_string(),
             };
         }
         if let Some(script) = cfg
@@ -885,6 +1615,16 @@ impl PluginProbeManager {
             .filter(|s| !s.is_empty())
         {
             return Self::probe_visio_bridge(data_dir, script, do_live).await;
+        }
+        if resolve_plugin_client_script(data_dir, tid).is_some()
+            && cfg.get("web_url").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").is_empty()
+            && cfg.get("api_url").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").is_empty()
+        {
+            return ProbeOutcome {
+                status: "ONLINE".to_string(),
+                latency_ms: Some(0),
+                detail: "原生模块就绪".to_string(),
+            };
         }
         let api_url = cfg
             .get("api_url")
@@ -1050,6 +1790,7 @@ impl PluginProbeManager {
             map
         };
 
+        let builtin_ids = load_builtin_tool_ids(data_dir);
         let mut results = Vec::with_capacity(tools.len());
         for (tid, cfg) in &tools {
             let enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1068,9 +1809,13 @@ impl PluginProbeManager {
                 "label": cfg.get("label").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or(tid),
                 "description": cfg.get("description").and_then(|v| v.as_str()).unwrap_or(""),
                 "enabled": enabled,
+                "builtin": tid == "orlo-runtime",
+                "is_custom": !builtin_ids.contains(tid),
                 "has_mcp": cfg.get("mcp").map(|m| !m.is_null()).unwrap_or(false),
                 "web_url": cfg.get("web_url").cloned().unwrap_or(Value::Null),
                 "api_url": cfg.get("api_url").cloned().unwrap_or(Value::Null),
+                "bridge_script": cfg.get("bridge_script").cloned().unwrap_or(Value::Null),
+                "client_script": cfg.get("client_script").cloned().unwrap_or(Value::Null),
                 "has_bridge": cfg.get("bridge_script").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false),
                 "has_client_bundle": resolve_plugin_client_script(data_dir, tid).is_some(),
                 "ui": cfg.get("ui").cloned().unwrap_or(Value::Null),
@@ -1260,6 +2005,143 @@ mod tests {
                 .status_code,
             404
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_plugin_crud_toggle_and_import_works() {
+        let dir = std::env::temp_dir().join(format!("ade_ext_plugin_test_{}", uuid::Uuid::new_v4()));
+        let reg = dir.join("registry");
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(
+            reg.join("tools.json"),
+            serde_json::to_string_pretty(&json!({
+                "tools": {
+                    "orlo-runtime": { "enabled": true, "label": "Core" },
+                    "sample-builtin": { "enabled": false, "label": "Sample Builtin", "web_url": "http://127.0.0.1:9001" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Pre-populate unrelated key in local.overrides.json to confirm preservation
+        fs::write(
+            reg.join("local.overrides.json"),
+            serde_json::to_string_pretty(&json!({ "acp_providers": { "custom": {} } })).unwrap(),
+        )
+        .unwrap();
+
+        // Protect orlo-runtime
+        assert_eq!(
+            patch_external_plugin(
+                &dir,
+                "orlo-runtime",
+                ExternalPluginPatchInput { enabled: Some(false), ..Default::default() }
+            )
+            .unwrap_err()
+            .status_code,
+            400
+        );
+        // Protect built-in template from deletion
+        assert_eq!(
+            delete_external_plugin(&dir, "sample-builtin")
+                .unwrap_err()
+                .status_code,
+            400
+        );
+
+        // Toggle built-in plugin ON via local.overrides.json
+        patch_external_plugin(
+            &dir,
+            "sample-builtin",
+            ExternalPluginPatchInput { enabled: Some(true), ..Default::default() },
+        )
+        .unwrap();
+        let merged = load_tools_merged(&dir);
+        assert_eq!(merged["sample-builtin"]["enabled"], true);
+
+        // Import via JSON snippet
+        let ids = import_external_plugins(
+            &dir,
+            ExternalPluginImportInput {
+                json: Some(
+                    r#"{"tools":{"demo-web":{"label":"Demo Web","web_url":"http://127.0.0.1:9123","enabled":true}}}"#
+                        .to_string(),
+                ),
+                path: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(ids, vec!["demo-web".to_string()]);
+
+        // Import via local plugin directory auto-discovery (client.js + bridge)
+        let ext_dir = dir.join("my-dsh-tool");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(ext_dir.join("client.js"), "// module").unwrap();
+        fs::write(ext_dir.join("my_bridge.py"), "# bridge").unwrap();
+        let dir_ids = import_external_plugins(
+            &dir,
+            ExternalPluginImportInput {
+                json: None,
+                path: Some(ext_dir.to_string_lossy().to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(dir_ids, vec!["my-dsh-tool".to_string()]);
+        let merged2 = load_tools_merged(&dir);
+        assert!(merged2["my-dsh-tool"]["client_script"].as_str().unwrap().ends_with("client.js"));
+        assert!(merged2["my-dsh-tool"]["bridge_script"].as_str().unwrap().ends_with("my_bridge.py"));
+
+        // Verify sibling acp_providers key was preserved in local.overrides.json
+        let raw_ov: Value =
+            serde_json::from_str(&fs::read_to_string(reg.join("local.overrides.json")).unwrap())
+                .unwrap();
+        assert!(raw_ov.get("acp_providers").is_some());
+
+        // Delete custom plugin cleanly
+        delete_external_plugin(&dir, "demo-web").unwrap();
+        assert!(!load_tools_merged(&dir).contains_key("demo-web"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_tools_json_toggle_and_import_works() {
+        let dir = std::env::temp_dir().join(format!("ade_mcp_toggle_test_{}", uuid::Uuid::new_v4()));
+        let reg = dir.join("registry");
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(
+            reg.join("tools.json"),
+            serde_json::to_string_pretty(&json!({
+                "tools": {
+                    "tool-mcp": {
+                        "enabled": false,
+                        "label": "Tool MCP",
+                        "mcp": { "command": "node", "args": ["tool.js"] }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let patched = patch_mcp_server(
+            &dir,
+            "tool-mcp",
+            McpServerPatchInput { enabled: Some(true), ..Default::default() },
+        )
+        .unwrap();
+        let entry = patched.iter().find(|s| s["name"] == "tool-mcp").unwrap();
+        assert_eq!(entry["enabled"], true);
+
+        let (names, all) = import_mcp_servers(
+            &dir,
+            r#"{"mcpServers":{"fs":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","."]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(names, vec!["fs".to_string()]);
+        assert!(all.iter().any(|s| s["name"] == "fs" && s["enabled"] == true));
 
         let _ = fs::remove_dir_all(&dir);
     }

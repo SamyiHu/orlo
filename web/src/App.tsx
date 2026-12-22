@@ -25,18 +25,27 @@ import { LaunchRunModal } from "./components/LaunchRunModal";
 import { FsPickerModal } from "./components/FsPickerModal";
 import { SkillImportModal } from "./components/SkillImportModal";
 import { QuickGuideModal } from "./components/QuickGuideModal";
+import { SectionGuideFloat } from "./components/SectionGuideFloat";
 import { QuickSearchModal } from "./components/QuickSearchModal";
 import { ToastHost } from "./components/ToastHost";
 import { api } from "./api/client";
 import { notifyDesktopAppReady, persistDesktopTheme } from "./utils/desktopNotify";
 import { perfMonitor } from "./utils/perfMonitor";
-import { applyUiPrefsToDom, loadUiPrefs, resolveAutoUiScale, saveUiPrefs, withInstantThemeSwitch } from "./utils/uiPrefs";
+import {
+  applyActiveThemeFromBackend,
+  applyUiPrefsToDom,
+  loadUiPrefs,
+  resolveAutoUiScale,
+  saveUiPrefs,
+  withInstantThemeSwitch,
+} from "./utils/uiPrefs";
 import { useGraphStore } from "./stores/graphStore";
 import { useRunStore } from "./stores/runStore";
 import { useWorkbenchStore } from "./stores/workbenchStore";
 import { useWindowStore } from "./stores/windowStore";
 
 const StudioCanvas = lazy(() => import("./components/StudioCanvas").then((m) => ({ default: m.StudioCanvas })));
+const ProgramsView = lazy(() => import("./components/ProgramsView").then((m) => ({ default: m.ProgramsView })));
 const HistoryView = lazy(() => import("./components/HistoryView").then((m) => ({ default: m.HistoryView })));
 const LocksView = lazy(() => import("./components/SecondaryViews").then((m) => ({ default: m.LocksView })));
 const PluginsView = lazy(() => import("./components/SecondaryViews").then((m) => ({ default: m.PluginsView })));
@@ -55,22 +64,22 @@ const ViewFallback: React.FC = () => (
 export const App: React.FC = () => {
   const [paletteOpen, setPaletteOpen] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
-    return window.localStorage.getItem("orlo_left_rail_v2") === "1";
+    return window.localStorage.getItem("wf_studio_left_rail_v2") === "1";
   });
   const [runRailOpen, setRunRailOpen] = useState<boolean>(true);
   const [rightDockOpen, setRightDockOpen] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
-    return window.localStorage.getItem("orlo_right_dock_v2") === "1";
+    return window.localStorage.getItem("wf_studio_right_dock_v2") === "1";
   });
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
   const selectedNodeId = useGraphStore((s) => s.selectedNodeId);
 
   useEffect(() => {
-    window.localStorage.setItem("orlo_left_rail_v2", paletteOpen ? "1" : "0");
+    window.localStorage.setItem("wf_studio_left_rail_v2", paletteOpen ? "1" : "0");
   }, [paletteOpen]);
 
   useEffect(() => {
-    window.localStorage.setItem("orlo_right_dock_v2", rightDockOpen ? "1" : "0");
+    window.localStorage.setItem("wf_studio_right_dock_v2", rightDockOpen ? "1" : "0");
   }, [rightDockOpen]);
 
   useEffect(() => {
@@ -81,7 +90,7 @@ export const App: React.FC = () => {
     if (typeof window !== "undefined") {
       const urlTheme = new URLSearchParams(window.location.search).get("theme");
       if (urlTheme === "light" || urlTheme === "dark") return urlTheme;
-      const saved = window.localStorage.getItem("orlo_theme");
+      const saved = window.localStorage.getItem("wf_studio_theme");
       if (saved === "light" || saved === "dark") return saved;
       if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
         return "light";
@@ -171,9 +180,87 @@ export const App: React.FC = () => {
       document.documentElement.setAttribute("data-theme", theme);
       applyUiPrefsToDom(loadUiPrefs());
     });
-    window.localStorage.setItem("orlo_theme", theme);
+    window.localStorage.setItem("wf_studio_theme", theme);
     void persistDesktopTheme(theme);
   }, [theme]);
+
+  // R5: Global toggle helper that keeps backend runs/themes.json synced
+  const handleToggleTheme = () => {
+    setTheme((prev) => {
+      const next = prev === "dark" ? "light" : "dark";
+      void api.applyTheme({ mode: next }).catch(() => {});
+      return next;
+    });
+  };
+
+  // R5: Initial theme hydration from backend, live SSE sync, and window.__WORKFLOW_THEME_API__ bridge
+  useEffect(() => {
+    const urlTheme = new URLSearchParams(window.location.search).get("theme");
+    void api
+      .listThemes()
+      .then((res) => {
+        if (!res?.active) return;
+        const hasCustom =
+          Boolean(res.active.custom_theme_id) ||
+          Boolean(res.active.wallpaper?.image_url) ||
+          Object.keys(res.active.tokens || {}).length > 0 ||
+          Boolean(
+            res.active.custom_colors?.dark?.background ||
+              res.active.custom_colors?.dark?.accent ||
+              res.active.custom_colors?.light?.background ||
+              res.active.custom_colors?.light?.accent
+          );
+        const serverMode = res.active.mode === "light" ? "light" : "dark";
+        if (hasCustom || (!urlTheme && (serverMode !== "dark" || res.active.style !== "apple"))) {
+          applyActiveThemeFromBackend(res.active, (m) => setTheme(m));
+        }
+      })
+      .catch(() => {});
+
+    const onThemeUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.active) {
+        applyActiveThemeFromBackend(detail.active, (m) => setTheme(m));
+      }
+    };
+    window.addEventListener("wf:theme_updated", onThemeUpdated);
+
+    const bridge = {
+      getActive: () => api.getActiveTheme(),
+      listThemes: () => api.listThemes(),
+      applyTheme: async (patch: Parameters<typeof api.applyTheme>[0]) => {
+        const res = await api.applyTheme(patch);
+        if (res?.active) applyActiveThemeFromBackend(res.active, (m) => setTheme(m));
+        return res;
+      },
+      saveTheme: async (payload: Parameters<typeof api.saveTheme>[0]) => {
+        const res = await api.saveTheme(payload);
+        if (res?.active && payload.apply !== false) {
+          applyActiveThemeFromBackend(res.active, (m) => setTheme(m));
+        }
+        return res;
+      },
+      deleteTheme: async (themeId: string) => {
+        const res = await api.deleteTheme(themeId);
+        if (res?.active) applyActiveThemeFromBackend(res.active, (m) => setTheme(m));
+        return res;
+      },
+      resetTheme: async () => {
+        const res = await api.resetTheme();
+        if (res?.active) applyActiveThemeFromBackend(res.active, (m) => setTheme(m));
+        return res;
+      },
+      uploadWallpaper: (file: File) => api.uploadThemeWallpaper(file),
+    };
+    (window as any).__WORKFLOW_THEME_API__ = bridge;
+
+    return () => {
+      window.removeEventListener("wf:theme_updated", onThemeUpdated);
+      if ((window as any).__WORKFLOW_THEME_API__ === bridge) {
+        delete (window as any).__WORKFLOW_THEME_API__;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     perfMonitor.markBoot("app_mount", "React 应用挂载");
@@ -230,7 +317,7 @@ export const App: React.FC = () => {
       const wfs = ov?.workflows || [];
       if (wfs.length > 0) {
         const preferred =
-          wfs.find((w) => w.id === "svd_agentic_pipeline") ||
+          wfs.find((w) => w.id === "quickstart_demo") ||
           wfs.find((w) => w.source_format === "graph_json") ||
           wfs[0];
         void loadGraph(preferred.id);
@@ -280,7 +367,7 @@ export const App: React.FC = () => {
       <div className="ade-shell">
         <AppSidebar
           theme={theme}
-          onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+          onToggleTheme={handleToggleTheme}
           onOpenQuickSearch={() => setQuickSearchOpen(true)}
         />
 
@@ -417,6 +504,7 @@ export const App: React.FC = () => {
             </div>
           )}
 
+          {activeTab === "programs" && <ProgramsView />}
           {activeTab === "history" && <HistoryView />}
           {activeTab === "inbox" && <InboxView />}
           {activeTab === "bots" && <BotsView />}
@@ -427,7 +515,7 @@ export const App: React.FC = () => {
           {activeTab === "settings" && (
             <SettingsView
               theme={theme}
-              onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+              onToggleTheme={handleToggleTheme}
             />
           )}
         </Suspense>
@@ -438,12 +526,13 @@ export const App: React.FC = () => {
       <LaunchRunModal />
       <SkillImportModal />
       <FsPickerModal />
+      <SectionGuideFloat />
       <QuickGuideModal />
       <QuickSearchModal
         open={quickSearchOpen}
         onClose={() => setQuickSearchOpen(false)}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+        onToggleTheme={handleToggleTheme}
       />
 
       <ToastHost />

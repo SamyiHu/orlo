@@ -22,6 +22,7 @@ import {
   HelpCircle,
   History,
   Inbox,
+  Layers,
   Loader2,
   Lock,
   Moon,
@@ -35,6 +36,8 @@ import {
   Plus,
   Search,
   Settings,
+  Shield,
+  ShieldOff,
   SlidersHorizontal,
   Sparkles,
   SquarePen,
@@ -45,6 +48,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { loadUiPrefs, subscribeUiPrefs } from "../utils/uiPrefs";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { NO_PROJECT_ID, useWorkbenchStore } from "../stores/workbenchStore";
@@ -204,6 +208,52 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   const openFsPicker = useRunStore((s) => s.openFsPicker);
   const showToast = useRunStore((s) => s.showToast);
   const openWindow = useWindowStore((s) => s.openWindow);
+  const [showSidebarPerfHud, setShowSidebarPerfHud] = useState<boolean>(() => Boolean(loadUiPrefs().showSidebarPerfHud));
+  const [privacyEnabled, setPrivacyEnabled] = useState<boolean>(true);
+  const [togglingPrivacy, setTogglingPrivacy] = useState<boolean>(false);
+
+  useEffect(() => subscribeUiPrefs((next) => setShowSidebarPerfHud(Boolean(next.showSidebarPerfHud))), []);
+
+  useEffect(() => {
+    void api
+      .getSettings()
+      .then((res) => {
+        if (typeof res?.privacy?.enabled === "boolean") {
+          setPrivacyEnabled(res.privacy.enabled);
+        }
+      })
+      .catch(() => {});
+    const onPrivacyUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<{ enabled?: boolean }>).detail;
+      if (typeof detail?.enabled === "boolean") {
+        setPrivacyEnabled(detail.enabled);
+      }
+    };
+    window.addEventListener("wf:privacy-updated", onPrivacyUpdated);
+    return () => window.removeEventListener("wf:privacy-updated", onPrivacyUpdated);
+  }, []);
+
+  const handleTogglePrivacy = async () => {
+    if (togglingPrivacy) return;
+    const next = !privacyEnabled;
+    setTogglingPrivacy(true);
+    setPrivacyEnabled(next);
+    try {
+      await api.updateSettings({ privacy: { enabled: next } });
+      window.dispatchEvent(new CustomEvent("wf:privacy-updated", { detail: { enabled: next } }));
+      showToast(
+        next
+          ? "隐私门禁已开启：AI 视图与外发消息将自动脱敏"
+          : "隐私门禁已关闭：可随时再次点击开启",
+        next ? "ok" : "info"
+      );
+    } catch (err: any) {
+      setPrivacyEnabled(!next);
+      showToast(err?.message || "切换隐私门禁失败", "error");
+    } finally {
+      setTogglingPrivacy(false);
+    }
+  };
 
   const projects = useWorkbenchStore((s) => s.projects);
   const threads = useWorkbenchStore((s) => s.threads);
@@ -298,6 +348,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   const locksCount = overview?.locks?.length || 0;
   const workflows = overview?.workflows || [];
   const workflowsCount = workflows.length;
+  const programsCount = overview?.programs_count || 0;
   const botsCount = Math.max(overview?.bots_count || 0, bots.length);
   const plugins = (overview?.plugins || []).filter((p) => (p.tool_id || p.id) !== "orlo-runtime");
   const onlinePlugins = plugins.filter((p) => {
@@ -636,6 +687,15 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           </button>
           <button
             type="button"
+            className={`ade-icon-btn ${activeTab === "programs" ? "active" : ""}`}
+            title="多工程统筹"
+            tabIndex={sidebarCollapsed ? 0 : -1}
+            onClick={() => setActiveTab("programs")}
+          >
+            <Layers size={16} />
+          </button>
+          <button
+            type="button"
             className={`ade-icon-btn ${activeTab === "history" ? "active" : ""}`}
             title="运行历史与统计"
             tabIndex={sidebarCollapsed ? 0 : -1}
@@ -673,6 +733,18 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
         </nav>
 
         <div className="ade-sidebar-bottom collapsed">
+          <button
+            type="button"
+            className="ade-icon-btn"
+            style={{ color: privacyEnabled ? "var(--emerald)" : "var(--amber)" }}
+            title={privacyEnabled ? "隐私门禁已开启（点击快捷关闭）" : "隐私门禁已关闭（点击快捷开启）"}
+            disabled={togglingPrivacy}
+            aria-pressed={privacyEnabled}
+            tabIndex={sidebarCollapsed ? 0 : -1}
+            onClick={() => void handleTogglePrivacy()}
+          >
+            {privacyEnabled ? <Shield size={15} /> : <ShieldOff size={15} />}
+          </button>
           <button
             type="button"
             className={`ade-icon-btn ${activeTab === "settings" ? "active" : ""}`}
@@ -801,6 +873,16 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
             <Workflow size={14} />
             <span>工作流</span>
             <span className="ade-nav-count mono">{workflowsCount}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`ade-nav-item ${activeTab === "programs" ? "active" : ""}`}
+            onClick={() => setActiveTab("programs")}
+          >
+            <Layers size={14} />
+            <span>多工程统筹</span>
+            <span className="ade-nav-count mono">{programsCount}</span>
           </button>
 
           <button
@@ -1284,63 +1366,73 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           <div className="ade-footer-bar">
             <button
               type="button"
-              className={`ade-pill-toggle ${viewMode === "ai" ? "active" : ""}`}
-              title={viewMode === "local" ? "当前为本地视图，点击切换脱敏 AI 视图" : "当前为脱敏 AI 视图，点击切回本地视图"}
-              onClick={() => setViewMode(viewMode === "local" ? "ai" : "local")}
+              className={`ade-privacy-pill ${privacyEnabled ? "privacy-on" : "privacy-off"}`}
+              data-testid="sidebar-privacy-toggle-btn"
+              disabled={togglingPrivacy}
+              aria-pressed={privacyEnabled}
+              title={
+                privacyEnabled
+                  ? "点击快捷关闭隐私门禁（当前已开启脱敏保护，写操作与敏感目录仍需人工授权）"
+                  : "点击快捷开启隐私门禁（当前已关闭敏感词脱敏）"
+              }
+              onClick={() => void handleTogglePrivacy()}
             >
-              {viewMode === "local" ? <Eye size={12} /> : <EyeOff size={12} />}
-              <span>{viewMode === "local" ? "本地视图" : "脱敏视图"}</span>
+              {privacyEnabled ? <Shield size={12} /> : <ShieldOff size={12} />}
+              <span>{privacyEnabled ? "隐私门禁已开启" : "隐私门禁已关闭"}</span>
             </button>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 3 }}>
-              <button
-                type="button"
-                className="ade-icon-btn sm"
-                title={
-                  overviewError
-                    ? `连接异常：${overviewError}（点击重试）`
-                    : `${health24h.statusLabel} · 最近 24h ${health24h.total24h} 次运行${
-                        inboxCount > 0
-                          ? ` · ${inboxCount} 待审`
-                          : health24h.attentionCount > 0
-                          ? ` · ${health24h.attentionCount} 重试`
-                          : ""
-                      } · ${sseConnected ? "实时事件流已连接" : "事件流重连中"}（点击打开性能调试面板）`
-                }
-                onClick={() => {
-                  if (overviewError) {
-                    void refreshOverview();
-                    return;
+            <div style={{ display: "flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
+              {showSidebarPerfHud && (
+                <button
+                  type="button"
+                  className="ade-icon-btn sm"
+                  data-testid="sidebar-perf-hud-btn"
+                  title={
+                    overviewError
+                      ? `连接异常：${overviewError}（点击重试）`
+                      : `${health24h.statusLabel} · 最近 24h ${health24h.total24h} 次运行${
+                          inboxCount > 0
+                            ? ` · ${inboxCount} 待审`
+                            : health24h.attentionCount > 0
+                            ? ` · ${health24h.attentionCount} 重试`
+                            : ""
+                        } · ${sseConnected ? "实时事件流已连接" : "事件流重连中"}（点击打开性能调试面板）`
                   }
-                  openWindow({
-                    id: "perf-hud",
-                    kind: "perf",
-                    title: "性能调试面板 (Ctrl+Shift+P)",
-                    runId: "",
-                    w: 620,
-                    h: 470,
-                  });
-                }}
-                style={{ position: "relative" }}
-              >
-                <Activity size={13} />
-                <span
-                  style={{
-                    position: "absolute",
-                    top: 4,
-                    right: 4,
-                    width: 5,
-                    height: 5,
-                    borderRadius: "50%",
-                    background:
-                      health24h.state === "err"
-                        ? "var(--danger)"
-                        : health24h.state === "warn"
-                        ? "var(--amber)"
-                        : "var(--emerald)",
+                  onClick={() => {
+                    if (overviewError) {
+                      void refreshOverview();
+                      return;
+                    }
+                    openWindow({
+                      id: "perf-hud",
+                      kind: "perf",
+                      title: "性能调试面板 (Ctrl+Shift+P)",
+                      runId: "",
+                      w: 620,
+                      h: 470,
+                    });
                   }}
-                />
-              </button>
+                  style={{ position: "relative" }}
+                >
+                  <Activity size={13} />
+                  <span
+                    style={{
+                      position: "absolute",
+                      top: 4,
+                      right: 4,
+                      width: 5,
+                      height: 5,
+                      borderRadius: "50%",
+                      background:
+                        health24h.state === "err"
+                          ? "var(--danger)"
+                          : health24h.state === "warn"
+                          ? "var(--amber)"
+                          : "var(--emerald)",
+                    }}
+                  />
+                </button>
+              )}
               <button
                 type="button"
                 className="ade-icon-btn sm"

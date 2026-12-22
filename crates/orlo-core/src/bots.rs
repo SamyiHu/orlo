@@ -572,13 +572,13 @@ pub fn get_bot_templates() -> Vec<Value> {
                 "enabled": false,
                 "trigger": {
                     "kind": "file_watch",
-                    "watch_dir": "${ORLO_ROOT}/logs",
-                    "glob": "*.log",
+                    "watch_dir": "${ORLO_ROOT}/fixtures",
+                    "glob": "*.csv",
                     "debounce_sec": 2.0
                 },
                 "prefilter": {
                     "enabled": true,
-                    "filename_glob": "*.log",
+                    "filename_glob": "*.csv",
                     "keywords": ["FAIL", "ERROR", "TIMEOUT"],
                     "regex": "",
                     "min_matches": 1
@@ -1321,6 +1321,7 @@ impl BotManager {
                     let created = self
                         .supervisor
                         .create_thread_session(crate::supervisor::CreateThreadOpts {
+                            session_id: None,
                             provider_id: bot.target.provider_id.clone(),
                             title: Some(format!("[Bot] {}", bot.name)),
                             project_id: bot.target.project_id.clone(),
@@ -1332,6 +1333,7 @@ impl BotManager {
                             initial_prompt: Some(prompt),
                             inject_memory: Some(true),
                             extra_preamble: None,
+                            disabled_mcp_servers: None,
                             attachments: Vec::new(),
                         })
                         .await
@@ -1386,6 +1388,7 @@ impl BotManager {
             if let Ok(created) = self
                 .supervisor
                 .create_thread_session(crate::supervisor::CreateThreadOpts {
+                    session_id: None,
                     provider_id: bot
                         .delivery
                         .session_provider_id
@@ -1412,6 +1415,7 @@ impl BotManager {
                     initial_prompt: Some(seed),
                     inject_memory: Some(true),
                     extra_preamble: None,
+                    disabled_mcp_servers: None,
                     attachments: Vec::new(),
                 })
                 .await

@@ -1,6 +1,6 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, ChevronUp } from "lucide-react";
+import { Check, ChevronDown } from "lucide-react";
 
 export type SelectStatusDot = "online" | "offline" | "warn" | "accent" | "none";
 
@@ -30,6 +30,7 @@ export interface SelectPopoverProps {
   mono?: boolean;
   leadingIcon?: React.ReactNode;
   ariaLabel?: string;
+  testId?: string;
 }
 
 export const SelectPopover: React.FC<SelectPopoverProps> = ({
@@ -48,9 +49,16 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
   mono = false,
   leadingIcon,
   ariaLabel,
+  testId,
 }) => {
   const [open, setOpen] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(-1);
+  const [hoverPill, setHoverPill] = useState<{ y: number; h: number; visible: boolean; instant: boolean }>({
+    y: 0,
+    h: 32,
+    visible: false,
+    instant: true,
+  });
   const [placement, setPlacement] = useState<"up" | "down">("down");
   const [coords, setCoords] = useState<{ left: number; top?: number; bottom?: number; width: number }>({
     left: 12,
@@ -60,7 +68,38 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pillReadyRef = useRef(false);
+
+  const updateScrollFade = useCallback(() => {
+    const listEl = listRef.current;
+    if (!listEl) return;
+    const maxScroll = listEl.scrollHeight - listEl.clientHeight;
+    if (maxScroll <= 2) {
+      listEl.style.setProperty("--sp-fade-top", "0px");
+      listEl.style.setProperty("--sp-fade-bot", "0px");
+      return;
+    }
+    const topFade = Math.min(22, Math.max(0, listEl.scrollTop));
+    const botFade = Math.min(22, Math.max(0, maxScroll - listEl.scrollTop));
+    listEl.style.setProperty("--sp-fade-top", `${topFade}px`);
+    listEl.style.setProperty("--sp-fade-bot", `${botFade}px`);
+  }, []);
+
+  const syncHoverPill = useCallback((idx: number, instant = false) => {
+    const listEl = listRef.current;
+    const optEl = idx >= 0 ? optionRefs.current[idx] : null;
+    if (!listEl || !optEl) {
+      setHoverPill((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    const listRect = listEl.getBoundingClientRect();
+    const optRect = optEl.getBoundingClientRect();
+    const y = optRect.top - listRect.top + listEl.scrollTop;
+    const h = optEl.offsetHeight;
+    setHoverPill({ y, h, visible: h > 0, instant });
+  }, []);
 
   const selectedOption = useMemo(
     () => options.find((opt) => opt.value === value),
@@ -111,17 +150,27 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
   useLayoutEffect(() => {
     if (!open) return;
     updatePosition();
-    const onScrollOrResize = () => updatePosition();
-    window.addEventListener("resize", onScrollOrResize);
-    window.addEventListener("scroll", onScrollOrResize, true);
+    const onResize = () => updatePosition();
+    const onScroll = (ev: Event) => {
+      if (menuRef.current && ev.target instanceof Node && menuRef.current.contains(ev.target)) {
+        return;
+      }
+      updatePosition();
+    };
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
-      window.removeEventListener("resize", onScrollOrResize);
-      window.removeEventListener("scroll", onScrollOrResize, true);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
     };
   }, [open, options.length, preferDirection]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      pillReadyRef.current = false;
+      setHoverPill((prev) => (prev.visible ? { ...prev, visible: false, instant: true } : prev));
+      return;
+    }
     const selectedIndex = options.findIndex((o) => o.value === value && !o.disabled);
     const firstEnabled = options.findIndex((o) => !o.disabled);
     const startIdx = selectedIndex >= 0 ? selectedIndex : firstEnabled;
@@ -130,10 +179,22 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
       if (startIdx >= 0) {
         optionRefs.current[startIdx]?.scrollIntoView({ block: "nearest" });
       }
+      updateScrollFade();
+      syncHoverPill(startIdx, true);
+      pillReadyRef.current = true;
       menuRef.current?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(raf);
-  }, [open, value, options]);
+    // Intentionally initialize highlight & focus only when opening or value changes,
+    // avoiding resets when parent passes fresh inline `options` array literals.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, value]);
+
+  useLayoutEffect(() => {
+    if (!open || !pillReadyRef.current || highlightIdx < 0) return;
+    syncHoverPill(highlightIdx, false);
+    updateScrollFade();
+  }, [open, highlightIdx, syncHoverPill, updateScrollFade]);
 
   useEffect(() => {
     if (!open) return;
@@ -159,15 +220,17 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
 
   const moveHighlight = (delta: 1 | -1) => {
     if (options.length === 0) return;
-    let idx = highlightIdx;
-    for (let step = 0; step < options.length; step++) {
-      idx = (idx + delta + options.length) % options.length;
-      if (!options[idx]?.disabled) {
-        setHighlightIdx(idx);
-        optionRefs.current[idx]?.scrollIntoView({ block: "nearest" });
-        return;
+    setHighlightIdx((prevIdx) => {
+      let idx = prevIdx < 0 ? (delta === 1 ? -1 : 0) : prevIdx;
+      for (let step = 0; step < options.length; step++) {
+        idx = (idx + delta + options.length) % options.length;
+        if (!options[idx]?.disabled) {
+          optionRefs.current[idx]?.scrollIntoView({ block: "nearest" });
+          return idx;
+        }
       }
-    }
+      return prevIdx;
+    });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -195,6 +258,7 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
       if (idx >= 0) {
         setHighlightIdx(idx);
         optionRefs.current[idx]?.scrollIntoView({ block: "nearest" });
+        syncHoverPill(idx, false);
       }
     } else if (e.key === "End") {
       e.preventDefault();
@@ -202,6 +266,7 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
         if (!options[i]?.disabled) {
           setHighlightIdx(i);
           optionRefs.current[i]?.scrollIntoView({ block: "nearest" });
+          syncHoverPill(i, false);
           break;
         }
       }
@@ -234,6 +299,7 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
         ref={triggerRef}
         type="button"
         role="combobox"
+        data-testid={testId}
         aria-expanded={open}
         aria-haspopup="listbox"
         aria-label={ariaLabel || title || selectedOption?.label || placeholder}
@@ -257,11 +323,7 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
         <span className={`sp-trigger-label ${!selectedOption ? "placeholder" : ""}`}>
           {selectedOption ? selectedOption.label : placeholder}
         </span>
-        {open ? (
-          <ChevronUp size={size === "pill" || size === "xs" ? 11 : 13} className="sp-chevron" />
-        ) : (
-          <ChevronDown size={size === "pill" || size === "xs" ? 11 : 13} className="sp-chevron" />
-        )}
+        <ChevronDown size={size === "pill" || size === "xs" ? 11 : 13} className="sp-chevron" />
       </button>
 
       {open &&
@@ -279,7 +341,23 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
             }}
             onKeyDown={handleKeyDown}
           >
-            <div className="sp-list">
+            <div
+              ref={listRef}
+              className="sp-list"
+              onScroll={updateScrollFade}
+              onMouseLeave={() => setHoverPill((prev) => (prev.visible ? { ...prev, visible: false } : prev))}
+            >
+              {options.length > 0 && (
+                <div
+                  aria-hidden="true"
+                  className={`sp-hover-pill ${hoverPill.instant ? "is-instant" : ""}`}
+                  style={{
+                    opacity: hoverPill.visible ? 1 : 0,
+                    height: hoverPill.h,
+                    transform: `translate3d(0, ${hoverPill.y}px, 0)`,
+                  }}
+                />
+              )}
               {options.length === 0 ? (
                 <div className="sp-empty">暂无可选项</div>
               ) : (
@@ -301,7 +379,10 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
                           disabled={opt.disabled}
                           className={`sp-option ${isSelected ? "selected" : ""} ${isHighlighted ? "highlighted" : ""} ${opt.disabled ? "disabled" : ""}`}
                           onMouseEnter={() => {
-                            if (!opt.disabled) setHighlightIdx(flatIdx);
+                            if (!opt.disabled) {
+                              setHighlightIdx(flatIdx);
+                              syncHoverPill(flatIdx, false);
+                            }
                           }}
                           onClick={() => commitOption(opt)}
                         >

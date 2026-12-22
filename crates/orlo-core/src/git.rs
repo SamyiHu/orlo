@@ -88,6 +88,9 @@ const IGNORED_UNTRACKED_SEGMENTS: &[&str] = &[
     "__pycache__",
     ".pytest_cache",
     ".ruff_cache",
+    "%SystemDrive%",
+    ".next",
+    "dist",
 ];
 
 fn safe_branch_re() -> &'static Regex {
@@ -265,7 +268,7 @@ fn is_binary_file(file_path: &Path) -> bool {
     let Ok(mut fh) = File::open(file_path) else {
         return false;
     };
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 1024];
     let Ok(n) = fh.read(&mut buf) else {
         return false;
     };
@@ -366,12 +369,12 @@ pub fn load_projects_registry(data_dir: &Path) -> Vec<Value> {
     if projects_order.is_empty() {
         let fallback = json!({
             "id": "workflow-self",
-            "name": "Orlo Runtime",
+            "name": "Workflow Runtime",
             "path": "${ORLO_ROOT}",
             "description": "Current workflow runtime repository",
             "quick_actions": [
                 { "id": "cargo_test", "label": "Run cargo test", "command": "cargo test --workspace" },
-                { "id": "sync", "label": "Sync harnesses", "command": "wf sync" }
+                { "id": "sync", "label": "Sync harnesses", "command": "orlo sync" }
             ]
         });
         if let Some(obj) = fallback.as_object() {
@@ -792,83 +795,120 @@ pub async fn list_diff_files(
         }
     }
 
-    let mut files: Vec<Value> = Vec::new();
-    let mut total_add: u64 = 0;
-    let mut total_del: u64 = 0;
+    let cwd_owned = cwd.clone();
+    let project_id_owned = project_id.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        const MAX_UNTRACKED_BINARY_PROBES: usize = 200;
+        const MAX_UNTRACKED_LINE_COUNT_FILES: usize = 120;
+        const MAX_UNTRACKED_FILE_BYTES: u64 = 128 * 1024;
+        const MAX_TOTAL_UNTRACKED_READ_BYTES: u64 = 4 * 1024 * 1024;
 
-    for raw_line in st_out.lines() {
-        if raw_line.len() < 4 {
-            continue;
-        }
-        let xy = &raw_line[..2];
-        let mut raw_path = raw_line[3..].trim();
-        if let Some((_, rhs)) = raw_path.split_once(" -> ") {
-            raw_path = rhs.trim();
-        }
-        let rel = raw_path.trim_matches('"').replace('\\', "/");
-        if rel.is_empty() {
-            continue;
-        }
+        let mut files: Vec<Value> = Vec::new();
+        let mut total_add: u64 = 0;
+        let mut total_del: u64 = 0;
+        let mut untracked_probed: usize = 0;
+        let mut untracked_counted: usize = 0;
+        let mut total_read_bytes: u64 = 0;
 
-        let status = if xy == "??" {
-            if rel
-                .split('/')
-                .any(|seg| IGNORED_UNTRACKED_SEGMENTS.contains(&seg))
-            {
+        for raw_line in st_out.lines() {
+            if raw_line.len() < 4 {
                 continue;
             }
-            "?"
-        } else if xy.contains('D') {
-            "D"
-        } else if xy.contains('A') {
-            "A"
-        } else if xy.contains('R') {
-            "R"
-        } else {
-            "M"
-        };
-
-        let full_path = cwd.join(&rel);
-        let (file_size, file_bin) = if full_path.is_file() {
-            let sz = fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
-            (sz, is_binary_file(&full_path))
-        } else {
-            (0, false)
-        };
-
-        let (mut add_n, del_n, git_bin) = stats_map.get(&rel).copied().unwrap_or((0, 0, false));
-        let is_binary = file_bin || git_bin;
-        let is_lock = is_lockfile(&rel);
-
-        if status == "?" && !is_binary && !is_lock && full_path.is_file() && file_size <= 512 * 1024
-        {
-            if let Ok(bytes) = fs::read(&full_path) {
-                let text = String::from_utf8_lossy(&bytes);
-                add_n = text.lines().count() as u64;
+            let xy = &raw_line[..2];
+            let mut raw_path = raw_line[3..].trim();
+            if let Some((_, rhs)) = raw_path.split_once(" -> ") {
+                raw_path = rhs.trim();
             }
+            let rel = raw_path.trim_matches('"').replace('\\', "/");
+            if rel.is_empty() {
+                continue;
+            }
+
+            let status = if xy == "??" {
+                if rel.split('/').any(|seg| {
+                    IGNORED_UNTRACKED_SEGMENTS
+                        .iter()
+                        .any(|ig| ig.eq_ignore_ascii_case(seg))
+                }) {
+                    continue;
+                }
+                "?"
+            } else if xy.contains('D') {
+                "D"
+            } else if xy.contains('A') {
+                "A"
+            } else if xy.contains('R') {
+                "R"
+            } else {
+                "M"
+            };
+
+            let full_path = cwd_owned.join(&rel);
+            let ext_bin = is_binary_ext(&rel);
+            let (file_size, file_bin) = if full_path.is_file() {
+                let sz = fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
+                let probed_bin = if ext_bin {
+                    true
+                } else if status != "?" || untracked_probed < MAX_UNTRACKED_BINARY_PROBES {
+                    if status == "?" {
+                        untracked_probed += 1;
+                    }
+                    is_binary_file(&full_path)
+                } else {
+                    false
+                };
+                (sz, probed_bin)
+            } else {
+                (0, ext_bin)
+            };
+
+            let (mut add_n, del_n, git_bin) =
+                stats_map.get(&rel).copied().unwrap_or((0, 0, false));
+            let is_binary = file_bin || git_bin;
+            let is_lock = is_lockfile(&rel);
+
+            if status == "?"
+                && !is_binary
+                && !is_lock
+                && full_path.is_file()
+                && untracked_counted < MAX_UNTRACKED_LINE_COUNT_FILES
+                && file_size <= MAX_UNTRACKED_FILE_BYTES
+                && total_read_bytes.saturating_add(file_size) <= MAX_TOTAL_UNTRACKED_READ_BYTES
+            {
+                untracked_counted += 1;
+                total_read_bytes = total_read_bytes.saturating_add(file_size);
+                if let Ok(bytes) = fs::read(&full_path) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    add_n = text.lines().count() as u64;
+                }
+            }
+
+            total_add = total_add.saturating_add(add_n);
+            total_del = total_del.saturating_add(del_n);
+            files.push(json!({
+                "path": rel,
+                "status": status,
+                "language": detect_language(&rel),
+                "additions": add_n,
+                "deletions": del_n,
+                "is_binary": is_binary,
+                "is_lockfile": is_lock,
+                "file_size": file_size,
+            }));
         }
 
-        total_add = total_add.saturating_add(add_n);
-        total_del = total_del.saturating_add(del_n);
-        files.push(json!({
-            "path": rel,
-            "status": status,
-            "language": detect_language(&rel),
-            "additions": add_n,
-            "deletions": del_n,
-            "is_binary": is_binary,
-            "is_lockfile": is_lock,
-            "file_size": file_size,
-        }));
-    }
+        json!({
+            "project_id": project_id_owned,
+            "cwd": norm_slash(&cwd_owned),
+            "files": files,
+            "total_additions": total_add,
+            "total_deletions": total_del,
+        })
+    })
+    .await
+    .map_err(|e| GitError::bad_request(format!("diff list join error: {}", e)))?;
 
-    Ok(json!({
-        "project_id": project_id,
-        "cwd": norm_slash(&cwd),
-        "files": files,
-        "total_additions": total_add,
-        "total_deletions": total_del,
-    }))
+    Ok(res)
 }
 
 pub async fn get_file_diff(

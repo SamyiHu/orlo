@@ -1,8 +1,13 @@
+import { appendAuthToken } from "../api/client";
+import type { ThemeWallpaperConfig } from "../types";
+
 export type DefaultLandingTab = "daily" | "inbox" | "studio" | "bots";
 export type UiDensity = "compact" | "default" | "comfortable";
 export type UiStylePreset = "apple" | "google" | "soft" | "graphite";
 export type UiFontPreset = "theme" | "inter" | "noto" | "harmony" | "serif" | "mono";
 export type SendShortcutMode = "enter" | "ctrl_enter";
+export type ChatWidthPreset = "narrow" | "standard" | "wide";
+export type CanvasEdgeStyle = "ortho" | "bezier";
 
 export const UI_FONT_STACKS: Record<Exclude<UiFontPreset, "theme">, string> = {
   inter: '"Inter", "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif',
@@ -36,8 +41,12 @@ export interface UiPrefs {
   customFont: string;
   uiDensity: UiDensity;
   uiScale: number;
+  chatWidth: ChatWidthPreset;
   reduceMotion: boolean;
   chatEffects: boolean;
+  showSidebarPerfHud: boolean;
+  sectionGuidesEnabled: boolean;
+  canvasEdgeStyle: CanvasEdgeStyle;
   sendShortcut: SendShortcutMode;
   slowApiThresholdMs: number;
   notifyOnlyWhenHidden: boolean;
@@ -59,8 +68,12 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   customFont: "",
   uiDensity: "default",
   uiScale: 0,
+  chatWidth: "standard",
   reduceMotion: false,
   chatEffects: true,
+  showSidebarPerfHud: false,
+  sectionGuidesEnabled: true,
+  canvasEdgeStyle: "ortho",
   sendShortcut: "enter",
   slowApiThresholdMs: 200,
   notifyOnlyWhenHidden: false,
@@ -154,10 +167,24 @@ export function applyCustomThemeColors(prefs: UiPrefs, explicitTheme?: "light" |
     setOrClear("--bg-panel", hex);
     setOrClear("--shell-card-bg", hex);
     setOrClear("--bg-canvas", shiftHexLuminance(bgRgb, activeMode === "dark" ? -6 : -4));
+    setOrClear("--shell-rail-bg", shiftHexLuminance(bgRgb, activeMode === "dark" ? -8 : -9));
+    setOrClear("--surface-rail", shiftHexLuminance(bgRgb, activeMode === "dark" ? -8 : -9));
+    setOrClear("--bg-input", shiftHexLuminance(bgRgb, activeMode === "dark" ? -4 : -8));
+    setOrClear("--bg-card", activeMode === "dark" ? shiftHexLuminance(bgRgb, 8) : hex);
+    setOrClear("--surface-card", activeMode === "dark" ? shiftHexLuminance(bgRgb, 8) : hex);
+    setOrClear("--bg-elevated", shiftHexLuminance(bgRgb, activeMode === "dark" ? 14 : -10));
+    setOrClear("--surface-popover", activeMode === "dark" ? shiftHexLuminance(bgRgb, 12) : hex);
   } else {
     setOrClear("--bg-panel", null);
     setOrClear("--shell-card-bg", null);
     setOrClear("--bg-canvas", null);
+    setOrClear("--shell-rail-bg", null);
+    setOrClear("--surface-rail", null);
+    setOrClear("--bg-input", null);
+    setOrClear("--bg-card", null);
+    setOrClear("--surface-card", null);
+    setOrClear("--bg-elevated", null);
+    setOrClear("--surface-popover", null);
   }
 
   const fgRgb = pal.foreground ? parseHexColor(pal.foreground) : null;
@@ -216,11 +243,158 @@ export function withInstantThemeSwitch(apply: () => void): void {
   });
 }
 
+export const DEFAULT_THEME_WALLPAPER: ThemeWallpaperConfig = {
+  image_url: "",
+  opacity: 0.24,
+  blur_px: 0,
+  fit: "cover",
+  scope: "all",
+  scrim: 0.35,
+};
+
+const appliedCustomTokenKeys = new Set<string>();
+let lastCustomTokens: Record<string, string> = {};
+let lastAppliedWallpaper: ThemeWallpaperConfig = { ...DEFAULT_THEME_WALLPAPER };
+
+export function getActiveCustomTokens(): Record<string, string> {
+  return { ...lastCustomTokens };
+}
+
+export function getActiveThemeWallpaper(): ThemeWallpaperConfig {
+  return { ...lastAppliedWallpaper };
+}
+
+export function applyThemeWallpaperToDom(wallpaper?: ThemeWallpaperConfig | null): void {
+  const wp: ThemeWallpaperConfig = {
+    ...DEFAULT_THEME_WALLPAPER,
+    ...(wallpaper || {}),
+  };
+  lastAppliedWallpaper = wp;
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  const cleanUrl = (wp.image_url || "").trim();
+  if (!cleanUrl) {
+    root.removeAttribute("data-has-wallpaper");
+    root.style.removeProperty("--wf-wallpaper-url");
+    root.style.removeProperty("--wf-wallpaper-opacity");
+    root.style.removeProperty("--wf-wallpaper-blur");
+    root.style.removeProperty("--wf-wallpaper-size");
+    root.style.removeProperty("--wf-wallpaper-repeat");
+    root.style.removeProperty("--wf-wallpaper-scrim-pct");
+    root.style.removeProperty("--wf-wallpaper-shell-pct");
+    return;
+  }
+  const authed = appendAuthToken(cleanUrl);
+  const scope = wp.scope === "chat" ? "chat" : "all";
+  const opacity = Math.max(0.05, Math.min(1, Number(wp.opacity) || 0.24));
+  const blurPx = Math.max(0, Math.min(32, Number(wp.blur_px) || 0));
+  const scrim = Math.max(0, Math.min(0.85, Number(wp.scrim ?? 0.35)));
+  const size = wp.fit === "tile" ? "auto" : wp.fit === "contain" ? "contain" : "cover";
+  const repeat = wp.fit === "tile" ? "repeat" : "no-repeat";
+  // Convert scrim (0..0.85) to surface mix percentages so wallpaper visibly shines through
+  const shellMixPct = Math.round(52 + scrim * 44);
+  const chatScrimPct = Math.round(scrim * 100);
+
+  root.setAttribute("data-has-wallpaper", scope);
+  root.style.setProperty("--wf-wallpaper-url", `url("${authed.replace(/"/g, "")}")`);
+  root.style.setProperty("--wf-wallpaper-opacity", String(opacity));
+  root.style.setProperty("--wf-wallpaper-blur", `${blurPx}px`);
+  root.style.setProperty("--wf-wallpaper-size", size);
+  root.style.setProperty("--wf-wallpaper-repeat", repeat);
+  root.style.setProperty("--wf-wallpaper-scrim-pct", `${chatScrimPct}%`);
+  root.style.setProperty("--wf-wallpaper-shell-pct", `${shellMixPct}%`);
+}
+
+export function clearCustomThemeTokens(): void {
+  lastCustomTokens = {};
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  for (const k of appliedCustomTokenKeys) {
+    root.style.removeProperty(k);
+  }
+  appliedCustomTokenKeys.clear();
+}
+
+export function applyCustomThemeTokens(tokens: Record<string, string> | undefined | null): void {
+  lastCustomTokens = tokens && typeof tokens === "object" ? { ...tokens } : {};
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  // Remove previously applied custom theme tokens so reset/switch leaves zero stale variables
+  for (const prev of appliedCustomTokenKeys) {
+    root.style.removeProperty(prev);
+  }
+  appliedCustomTokenKeys.clear();
+  for (const [k, v] of Object.entries(lastCustomTokens)) {
+    if (!k.startsWith("--") || typeof v !== "string" || !v.trim()) continue;
+    root.style.setProperty(k, v.trim());
+    appliedCustomTokenKeys.add(k);
+    // Bridge short token aliases to ADE surface variables so custom themes visually paint full chrome
+    if (k === "--bg") {
+      root.style.setProperty("--bg-canvas", v.trim());
+      root.style.setProperty("--surface-canvas", v.trim());
+      appliedCustomTokenKeys.add("--bg-canvas");
+      appliedCustomTokenKeys.add("--surface-canvas");
+    } else if (k === "--panel") {
+      root.style.setProperty("--bg-panel", v.trim());
+      root.style.setProperty("--shell-card-bg", v.trim());
+      appliedCustomTokenKeys.add("--bg-panel");
+      appliedCustomTokenKeys.add("--shell-card-bg");
+    } else if (k === "--bg-elev") {
+      root.style.setProperty("--bg-elevated", v.trim());
+      root.style.setProperty("--surface-elevated", v.trim());
+      appliedCustomTokenKeys.add("--bg-elevated");
+      appliedCustomTokenKeys.add("--surface-elevated");
+    }
+  }
+}
+
+export function applyActiveThemeFromBackend(
+  active: import("../types").ActiveThemeConfig,
+  onModeChange?: (mode: "dark" | "light") => void
+): void {
+  if (!active || typeof document === "undefined") return;
+  const nextMode: "dark" | "light" = active.mode === "light" ? "light" : "dark";
+  const nextStyle: UiStylePreset =
+    active.style === "google" || active.style === "soft" || active.style === "graphite"
+      ? active.style
+      : "apple";
+
+  withInstantThemeSwitch(() => {
+    document.documentElement.setAttribute("data-theme", nextMode);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("wf_studio_theme", nextMode);
+    }
+    // Clear previous custom tokens BEFORE saveUiPrefs so customColors for `nextMode` aren't wiped out
+    clearCustomThemeTokens();
+    const nextColors: CustomThemeColors = {
+      light: {
+        background: active.custom_colors?.light?.background || "",
+        foreground: active.custom_colors?.light?.foreground || "",
+        accent: active.custom_colors?.light?.accent || "",
+      },
+      dark: {
+        background: active.custom_colors?.dark?.background || "",
+        foreground: active.custom_colors?.dark?.foreground || "",
+        accent: active.custom_colors?.dark?.accent || "",
+      },
+    };
+    saveUiPrefs({ uiStyle: nextStyle, customColors: nextColors });
+    if (active.tokens && Object.keys(active.tokens).length > 0) {
+      applyCustomThemeTokens(active.tokens);
+    }
+    applyThemeWallpaperToDom(active.wallpaper || null);
+  });
+  if (onModeChange) {
+    onModeChange(nextMode);
+  }
+}
+
 export function applyUiPrefsToDom(prefs: UiPrefs): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   root.setAttribute("data-style", prefs.uiStyle || "apple");
   root.setAttribute("data-density", prefs.uiDensity || "default");
+  root.setAttribute("data-chat-width", prefs.chatWidth || "standard");
   if (prefs.reduceMotion) {
     root.setAttribute("data-perf-mode", "lite");
   } else {
@@ -244,6 +418,9 @@ export function applyUiPrefsToDom(prefs: UiPrefs): void {
     root.style.removeProperty("--font-heading");
   }
   applyCustomThemeColors(prefs);
+  if (Object.keys(lastCustomTokens).length > 0) {
+    applyCustomThemeTokens(lastCustomTokens);
+  }
 
   const rawScale = typeof prefs.uiScale === "number" && prefs.uiScale > 0 ? prefs.uiScale : resolveAutoUiScale();
   const clamped = Math.max(0.85, Math.min(1.4, Number(rawScale.toFixed(2))));

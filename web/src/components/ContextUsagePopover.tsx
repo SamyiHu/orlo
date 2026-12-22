@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Activity,
@@ -112,6 +112,64 @@ function MiniRing({ percent, size = 15, strokeWidth = 2.2, tone = "default" }: M
   );
 }
 
+interface MiniLiquidPoolProps {
+  percent: number;
+  size?: number;
+  tone?: "default" | "good" | "warn" | "danger" | "idle";
+}
+
+function MiniLiquidPool({ percent, size = 16, tone = "good" }: MiniLiquidPoolProps) {
+  const clipId = useId();
+  const clamped = Math.max(0, Math.min(100, percent));
+  // Keep meniscus clearly visible across 5%..96% while 0% empties and 100% fills to rim.
+  const levelY =
+    clamped <= 0
+      ? 18.4
+      : clamped >= 100
+        ? 1.1
+        : 17.2 - (clamped / 100) * 14.4;
+
+  return (
+    <svg
+      className={`ade-liquid-pool tone-${tone}`}
+      width={size}
+      height={size}
+      viewBox="0 0 20 20"
+      aria-hidden="true"
+    >
+      <defs>
+        <clipPath id={clipId}>
+          <circle cx="10" cy="10" r="8.1" />
+        </clipPath>
+      </defs>
+      <circle className="ade-liquid-pool-bg" cx="10" cy="10" r="8.3" />
+      <g clipPath={`url(#${clipId})`}>
+        <g
+          className="ade-liquid-pool-level"
+          style={{ transform: `translateY(${levelY.toFixed(2)}px)` }}
+        >
+          <path
+            className="ade-liquid-wave back"
+            d="M 0 0 Q 5 -1.7 10 0 T 20 0 T 30 0 T 40 0 V 22 H 0 Z"
+          />
+          <path
+            className="ade-liquid-wave front"
+            d="M 0 0 Q 5 1.6 10 0 T 20 0 T 30 0 T 40 0 V 22 H 0 Z"
+          />
+        </g>
+      </g>
+      <path
+        className="ade-liquid-pool-gloss"
+        d="M 5.6 6.4 A 5.8 5.8 0 0 1 9.5 4.2"
+        fill="none"
+        strokeWidth="1.05"
+        strokeLinecap="round"
+      />
+      <circle className="ade-liquid-pool-rim" cx="10" cy="10" r="8.5" fill="none" strokeWidth="1.25" />
+    </svg>
+  );
+}
+
 const PUSH_SCHEMA_SNIPPET = JSON.stringify(
   {
     provider_id: "agy",
@@ -125,6 +183,10 @@ const PUSH_SCHEMA_SNIPPET = JSON.stringify(
   2
 );
 
+let moduleQuotaCache: UsageQuotaGroup[] | null = null;
+let moduleQuotaFetchedAt = 0;
+const MODULE_QUOTA_FRESH_MS = 60_000;
+
 export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
   providerId,
   modelName,
@@ -135,9 +197,9 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
   centerSlot,
   onShowToast,
 }) => {
-  const [open, setOpen] = useState(false);
+  const [openPanel, setOpenPanel] = useState<"context" | "quota" | null>(null);
   const [configOpen, setConfigOpen] = useState(false);
-  const [groups, setGroups] = useState<UsageQuotaGroup[]>([]);
+  const [groups, setGroups] = useState<UsageQuotaGroup[]>(() => moduleQuotaCache || []);
   const [providers, setProviders] = useState<UsageQuotaProviderConfig[]>([]);
   const [loadingQuotas, setLoadingQuotas] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -153,17 +215,50 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
   const [savingProvider, setSavingProvider] = useState(false);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const followUpTimerRef = useRef<number | null>(null);
 
-  const loadQuotas = useCallback(async (refresh = false) => {
+  const loadQuotas = useCallback(async (refresh = false, forceNetwork = false) => {
+    if (
+      !refresh &&
+      !forceNetwork &&
+      moduleQuotaCache &&
+      Date.now() - moduleQuotaFetchedAt < MODULE_QUOTA_FRESH_MS
+    ) {
+      setGroups(moduleQuotaCache);
+      return;
+    }
     setLoadingQuotas(true);
     try {
       const res = await api.getUsageQuotas(refresh);
-      setGroups(Array.isArray(res?.groups) ? res.groups : []);
+      const nextGroups = Array.isArray(res?.groups) ? res.groups : [];
+      moduleQuotaCache = nextGroups;
+      moduleQuotaFetchedAt = Date.now();
+      setGroups(nextGroups);
+      if (
+        !refresh &&
+        (res as any)?.refreshing &&
+        nextGroups.length === 0 &&
+        followUpTimerRef.current === null
+      ) {
+        followUpTimerRef.current = window.setTimeout(() => {
+          followUpTimerRef.current = null;
+          void loadQuotas(false, true);
+        }, 6500);
+      }
     } catch {
       // keep existing groups on transient failure
     } finally {
       setLoadingQuotas(false);
     }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (followUpTimerRef.current !== null) {
+        window.clearTimeout(followUpTimerRef.current);
+        followUpTimerRef.current = null;
+      }
+    };
   }, []);
 
   const loadProviders = useCallback(async () => {
@@ -179,16 +274,16 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
     void loadQuotas(false);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        void loadQuotas(false);
+        void loadQuotas(false, true);
       }
     }, 180_000);
     return () => window.clearInterval(timer);
   }, [loadQuotas]);
 
   useEffect(() => {
-    if (!open) return;
+    if (openPanel !== "quota") return;
     void loadQuotas(false);
-  }, [open, loadQuotas]);
+  }, [openPanel, loadQuotas]);
 
   useEffect(() => {
     if (!configOpen) return;
@@ -196,17 +291,17 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
   }, [configOpen, loadProviders]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!openPanel) return;
     const onDocDown = (e: MouseEvent) => {
       if (configOpen) return;
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
+        setOpenPanel(null);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (configOpen) setConfigOpen(false);
-        else setOpen(false);
+        else setOpenPanel(null);
       }
     };
     document.addEventListener("mousedown", onDocDown);
@@ -215,7 +310,7 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
       document.removeEventListener("mousedown", onDocDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, configOpen]);
+  }, [openPanel, configOpen]);
 
   const metrics = useMemo(() => {
     const turns = messages.filter((m) => m.role === "user").length;
@@ -294,11 +389,13 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
         ? Math.min(100, Math.max(0, Math.round(usage.last_turn_cache_hit_pct * 10) / 10))
         : null;
     const freshInputTokens =
-      typeof cacheReadTokens === "number" && typeof inputBase === "number"
-        ? cacheReadTokens > inputBase
-          ? inputBase
-          : Math.max(0, inputBase - cacheReadTokens)
-        : null;
+      typeof usage?.uncached_input_tokens === "number" && usage.uncached_input_tokens >= 0
+        ? usage.uncached_input_tokens
+        : typeof cacheReadTokens === "number" && typeof inputBase === "number"
+          ? cacheReadTokens > inputBase
+            ? inputBase
+            : Math.max(0, inputBase - cacheReadTokens - (typeof cacheWriteTokens === "number" && cacheWriteTokens > 0 ? cacheWriteTokens : 0))
+          : null;
 
     const tokPerSec =
       typeof usage?.tokens_per_sec === "number" && usage.tokens_per_sec > 0
@@ -438,10 +535,10 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
             className={`ade-usage-cache-pill tone-${
               metrics.cacheHitPct >= 75 ? "good" : metrics.cacheHitPct >= 40 ? "mid" : "low"
             }`}
-            onClick={() => setOpen((v) => !v)}
+            onClick={() => setOpenPanel((cur) => (cur === "context" ? null : "context"))}
             title={`Prompt 缓存命中率 ${metrics.cacheHitPct}%（命中 ${formatTokens(
               metrics.cacheReadTokens
-            )} / 新增 ${formatTokens(metrics.freshInputTokens)}）· 点击查看明细`}
+            )} / 新增 ${formatTokens(metrics.freshInputTokens)}）· 点击查看上下文与缓存明细`}
           >
             <Zap size={11.5} />
             <span>缓存 {Math.round(metrics.cacheHitPct)}%</span>
@@ -463,7 +560,8 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
             validGroups.filter(pred).flatMap((g) => g.buckets || []);
 
           let pillText = "额度 · 配置";
-          let quotaTone: "good" | "warn" | "idle" = "idle";
+          let quotaTone: "good" | "warn" | "danger" | "idle" = "idle";
+          let quotaPercent = 30;
           let hasData = pctBuckets.length > 0 || balBuckets.length > 0;
 
           if (hasData) {
@@ -496,40 +594,51 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
             if (isDeepSeek && dsBuckets.length > 0) {
               const b = dsBuckets[0];
               pillText = `余额 ${b.value_text}`;
-              quotaTone =
-                typeof b.used === "number" && b.used <= 1.0 ? "warn" : "good";
+              const lowBal = typeof b.used === "number" && b.used <= 1.0;
+              quotaTone = lowBal ? "warn" : "good";
+              quotaPercent = lowBal ? 18 : 76;
             } else if (isClaudeOrGpt && claudeBuckets.length > 0) {
               const minP = Math.min(...claudeBuckets.map((b) => Math.round(b.left_percent as number)));
               pillText = `额度 ${minP}%`;
-              quotaTone = minP <= 15 ? "warn" : "good";
+              quotaTone = minP <= 5 ? "danger" : minP <= 15 ? "warn" : "good";
+              quotaPercent = minP;
             } else if (isGeminiOrAgy && geminiBuckets.length > 0) {
               const minP = Math.min(...geminiBuckets.map((b) => Math.round(b.left_percent as number)));
               pillText = `额度 ${minP}%`;
-              quotaTone = minP <= 15 ? "warn" : "good";
+              quotaTone = minP <= 5 ? "danger" : minP <= 15 ? "warn" : "good";
+              quotaPercent = minP;
             } else if (pctBuckets.length > 0) {
               const minP = Math.min(...pctBuckets.map((b) => Math.round(b.left_percent as number)));
               pillText = `额度 ${minP}%`;
-              quotaTone = minP <= 15 ? "warn" : "good";
+              quotaTone = minP <= 5 ? "danger" : minP <= 15 ? "warn" : "good";
+              quotaPercent = minP;
             } else if (balBuckets.length > 0) {
               const b = balBuckets[0];
               pillText = `余额 ${b.value_text}`;
-              quotaTone =
-                typeof b.used === "number" && b.used <= 1.0 ? "warn" : "good";
+              const lowBal = typeof b.used === "number" && b.used <= 1.0;
+              quotaTone = lowBal ? "warn" : "good";
+              quotaPercent = lowBal ? 18 : 76;
             }
           }
 
           return (
             <button
               type="button"
-              className={`ade-usage-quota-pill tone-${quotaTone}`}
-              onClick={() => (hasData ? setOpen((v) => !v) : setConfigOpen(true))}
+              className={`ade-usage-quota-pill tone-${quotaTone} ${openPanel === "quota" ? "open" : ""}`}
+              data-testid="usage-quota-pill"
+              aria-expanded={openPanel === "quota"}
+              onClick={() =>
+                hasData
+                  ? setOpenPanel((cur) => (cur === "quota" ? null : "quota"))
+                  : setConfigOpen(true)
+              }
               title={
                 hasData
                   ? "点击查看各模型实时额度、重置倒计时与余额明细"
                   : "配置 AGY / DeepSeek / 自定义额度数据源"
               }
             >
-              <span className="ade-usage-quota-dot" />
+              <MiniLiquidPool percent={quotaPercent} size={16} tone={quotaTone} />
               <span>{pillText}</span>
             </button>
           );
@@ -537,17 +646,24 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
 
         <button
           type="button"
-          className={`ade-usage-ring-btn ${open ? "open" : ""}`}
-          onClick={() => setOpen((v) => !v)}
-          title="查看上下文窗口占比与模型额度统计"
+          className={`ade-usage-ring-btn ${openPanel === "context" ? "open" : ""}`}
+          data-testid="usage-context-ring-btn"
+          aria-expanded={openPanel === "context"}
+          onClick={() => setOpenPanel((cur) => (cur === "context" ? null : "context"))}
+          title="查看当前会话上下文窗口占比与提示词缓存明细"
         >
           <MiniRing percent={metrics.usedPct} size={15} strokeWidth={2.2} tone={contextTone} />
           <span className="ade-usage-ring-pct">{metrics.usedPct}%</span>
         </button>
       </div>
 
-      {open && (
-        <div className="ade-usage-popover is-above" role="dialog" aria-label="上下文与额度统计">
+      {openPanel === "context" && (
+        <div
+          className="ade-usage-popover is-above"
+          data-testid="usage-context-popover"
+          role="dialog"
+          aria-label="上下文窗口与提示词缓存"
+        >
           {/* Section 1: Context Window */}
           <div className="ade-usage-sec">
             <div className="ade-usage-sec-head">
@@ -648,13 +764,20 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
               </div>
             )}
           </div>
+        </div>
+      )}
 
-          <div className="ade-usage-divider" />
-
-          {/* Section 2: Usage Quotas */}
+      {openPanel === "quota" && (
+        <div
+          className="ade-usage-popover is-above"
+          data-testid="usage-quota-popover"
+          role="dialog"
+          aria-label="模型额度与余额统计"
+        >
+          {/* Usage Quotas */}
           <div className="ade-usage-sec">
             <div className="ade-usage-sec-head">
-              <span>Usage</span>
+              <span>Usage（模型额度与余额）</span>
               <div className="ade-usage-sec-actions">
                 <button
                   type="button"
@@ -726,7 +849,7 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                               {pct !== null ? (
                                 <>
                                   <span className={`ade-quota-pct tone-${tone}`}>{pct}% 剩余</span>
-                                  <MiniRing percent={pct} size={15} strokeWidth={2.2} tone={tone} />
+                                  <MiniLiquidPool percent={pct} size={17} tone={tone} />
                                 </>
                               ) : b.value_text ? (
                                 <span className={`ade-quota-pct mono tone-${balTone}`}>

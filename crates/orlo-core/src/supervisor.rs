@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::{broadcast, oneshot, Mutex};
 
 pub const SAFE_WF_READ_TOOLS: &[&str] = &[
@@ -90,6 +90,8 @@ pub struct PromptAttachment {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateThreadOpts {
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub provider_id: Option<String>,
     pub title: Option<String>,
     pub project_id: Option<String>,
@@ -103,6 +105,8 @@ pub struct CreateThreadOpts {
     pub inject_memory: Option<bool>,
     #[serde(default)]
     pub extra_preamble: Option<String>,
+    #[serde(default)]
+    pub disabled_mcp_servers: Option<Vec<String>>,
     #[serde(default)]
     pub attachments: Vec<PromptAttachment>,
 }
@@ -1109,6 +1113,162 @@ pub(crate) fn merge_acp_usage(
     changed
 }
 
+fn is_dsh_provider(provider_id: &str) -> bool {
+    provider_id.to_ascii_lowercase().contains("dsh")
+}
+
+fn is_safe_session_filename(acp_session_id: &str) -> bool {
+    let s = acp_session_id.trim();
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn dsh_projcache_session_path(acp_session_id: &str) -> Option<PathBuf> {
+    if !is_safe_session_filename(acp_session_id) {
+        return None;
+    }
+    if cfg!(test) && std::env::var_os("DSH_HOME").is_none() {
+        return None;
+    }
+    let dsh_home = std::env::var("DSH_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(crate::paths::user_home_dir()).join(".dsh"));
+    Some(
+        dsh_home
+            .join("storages")
+            .join("session_projcache")
+            .join("sessions")
+            .join(format!("{}.json", acp_session_id.trim())),
+    )
+}
+
+fn enrich_dsh_projcache_usage_from_path(
+    next: &mut serde_json::Map<String, Value>,
+    path: &Path,
+) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 512 * 1024 {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(token_row) = root
+        .get("record")
+        .and_then(|r| r.get("rows"))
+        .and_then(|rows| rows.get("tokenUsage"))
+    else {
+        return false;
+    };
+
+    let seq = token_row.get("seq").and_then(|v| v.as_u64());
+    if let Some(s) = seq {
+        if next.get("_dsh_projcache_seq").and_then(|v| v.as_u64()) == Some(s)
+            && next.get("cache_hit_pct").is_some()
+        {
+            return false;
+        }
+    }
+
+    let Some(val) = token_row.get("val") else {
+        return false;
+    };
+    let Some(totals) = val.get("totals").and_then(|v| v.as_object()) else {
+        return false;
+    };
+
+    let uncached_in = extract_u64_keys(totals, &["uncachedInputTokens", "uncached_input_tokens"]).unwrap_or(0);
+    let cache_read = extract_u64_keys(totals, &["cacheReadTokens", "cache_read_tokens"]).unwrap_or(0);
+    let cache_write = extract_u64_keys(totals, &["cacheWriteTokens", "cache_write_tokens"]).unwrap_or(0);
+    let out_tok = extract_u64_keys(totals, &["outputTokens", "output_tokens"]).unwrap_or(0);
+    let total_in = uncached_in
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    let total_all = total_in.saturating_add(out_tok);
+    if total_in == 0 && out_tok == 0 {
+        return false;
+    }
+
+    next.insert("uncached_input_tokens".to_string(), json!(uncached_in));
+    next.insert("cum_input_tokens".to_string(), json!(total_in));
+    next.insert("input_tokens".to_string(), json!(total_in));
+    next.insert("cum_cache_read_tokens".to_string(), json!(cache_read));
+    next.insert("cache_read_tokens".to_string(), json!(cache_read));
+    next.insert("cached_tokens".to_string(), json!(cache_read));
+    next.insert("cum_cache_write_tokens".to_string(), json!(cache_write));
+    next.insert("cache_write_tokens".to_string(), json!(cache_write));
+    next.insert("cum_output_tokens".to_string(), json!(out_tok));
+    next.insert("output_tokens".to_string(), json!(out_tok));
+    next.insert("cum_total_tokens".to_string(), json!(total_all));
+    next.insert("total_tokens".to_string(), json!(total_all));
+
+    if let Some(pct) = compute_cache_hit_pct(total_in, cache_read, cache_write) {
+        next.insert("cache_hit_pct".to_string(), json!(pct));
+    }
+
+    if let Some(last_buckets) = val
+        .get("last")
+        .and_then(|l| l.get("buckets"))
+        .and_then(|b| b.as_object())
+    {
+        let l_uncached = extract_u64_keys(
+            last_buckets,
+            &["uncachedInputTokens", "uncached_input_tokens"],
+        )
+        .unwrap_or(0);
+        let l_cr = extract_u64_keys(last_buckets, &["cacheReadTokens", "cache_read_tokens"])
+            .unwrap_or(0);
+        let l_cw = extract_u64_keys(last_buckets, &["cacheWriteTokens", "cache_write_tokens"])
+            .unwrap_or(0);
+        let l_in = l_uncached.saturating_add(l_cr).saturating_add(l_cw);
+        if l_in > 0 {
+            next.insert("last_turn_input_tokens".to_string(), json!(l_in));
+            next.insert("last_turn_cache_read_tokens".to_string(), json!(l_cr));
+            next.insert("last_turn_cache_write_tokens".to_string(), json!(l_cw));
+            if let Some(lpct) = compute_cache_hit_pct(l_in, l_cr, l_cw) {
+                next.insert("last_turn_cache_hit_pct".to_string(), json!(lpct));
+            }
+        }
+    }
+
+    if let Some(s) = seq {
+        next.insert("_dsh_projcache_seq".to_string(), json!(s));
+    }
+    true
+}
+
+/// `@deepseek-ai/dsh-acp` currently emits only `{ used, size }` on ACP `usage_update`
+/// and `{ stopReason }` on `session/prompt`, omitting per-turn prompt cache token buckets
+/// on the wire. DSH persists authoritative cumulative & latest-step cache stats in
+/// `~/.dsh/storages/session_projcache/sessions/<acp_session_id>.json`; read that tiny
+/// local projection when available so DeepSeek prompt-cache hit rates display accurately.
+pub(crate) fn enrich_dsh_projcache_usage(
+    next: &mut serde_json::Map<String, Value>,
+    provider_id: &str,
+    acp_session_id: Option<&str>,
+) -> bool {
+    if !is_dsh_provider(provider_id) {
+        return false;
+    }
+    let Some(sid) = acp_session_id else {
+        return false;
+    };
+    let Some(path) = dsh_projcache_session_path(sid) else {
+        return false;
+    };
+    enrich_dsh_projcache_usage_from_path(next, &path)
+}
+
 struct PooledConnection {
     pool_key: (String, String),
     client: Arc<AcpClient>,
@@ -1130,6 +1290,8 @@ struct LiveSessionState {
     turn_index: u32,
     read_file_cache: HashMap<(PathBuf, usize, Option<usize>), ReadFileFingerprint>,
     active_turn: Option<tokio::task::JoinHandle<()>>,
+    cancel_requested_at: Option<Instant>,
+    suppress_autonomous_until: Option<Instant>,
 }
 
 struct LiveSession {
@@ -1329,6 +1491,7 @@ impl SupervisorManager {
         &self,
         workspace_cwd: Option<&Path>,
         supervision_mode: &str,
+        disabled_mcp: Option<&HashSet<String>>,
     ) -> Value {
         let root_str = self.data_dir.to_string_lossy().to_string();
         let (api_url, api_token) = self.api_endpoint.lock().await.clone();
@@ -1341,13 +1504,13 @@ impl SupervisorManager {
                 let is_wf = exe
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .map(|s| s.eq_ignore_ascii_case("orlo"))
+                    .map(|s| s.eq_ignore_ascii_case("wf"))
                     .unwrap_or(false);
                 if is_wf {
                     return Some(exe);
                 }
                 let parent = exe.parent()?;
-                for name in ["orlo.exe", "orlo"] {
+                for name in ["orlo.exe", "wf"] {
                     let cand = parent.join(name);
                     if cand.is_file() {
                         return Some(cand);
@@ -1356,7 +1519,7 @@ impl SupervisorManager {
                 None
             })
             .or_else(|| {
-                for rel in ["target/release/orlo.exe", "target/debug/orlo.exe", "target/release/orlo", "target/debug/orlo"] {
+                for rel in ["target/release/orlo.exe", "target/debug/orlo.exe", "target/release/wf", "target/debug/wf"] {
                     let cand = self.data_dir.join(rel);
                     if cand.is_file() {
                         return Some(cand);
@@ -1365,7 +1528,7 @@ impl SupervisorManager {
                 None
             })
             .map(|p| norm_slash(&p))
-            .unwrap_or_else(|| "orlo".to_string());
+            .unwrap_or_else(|| "wf".to_string());
         let mut env_list = vec![json!({ "name": "ORLO_ROOT", "value": root_str })];
         if let Some(ws_cwd) = workspace_cwd {
             env_list.push(json!({
@@ -1392,67 +1555,63 @@ impl SupervisorManager {
             "env": env_list,
         }));
 
-        // Attach enabled custom MCP servers from registry/mcp_servers.json
-        let custom_path = self.data_dir.join("registry").join("mcp_servers.json");
-        if let Ok(raw) = fs::read_to_string(&custom_path) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                let arr_opt = parsed
-                    .get("servers")
-                    .and_then(|v| v.as_array())
-                    .or_else(|| parsed.as_array());
-                if let Some(arr) = arr_opt {
-                    for srv in arr {
-                        let enabled = srv.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                        let builtin = srv.get("builtin").and_then(|v| v.as_bool()).unwrap_or(false);
-                        if builtin || !enabled {
-                            continue;
-                        }
-                        let name = srv
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim();
-                        let raw_cmd = srv
-                            .get("command")
-                            .and_then(|v| v.as_str())
+        // Attach all enabled MCP servers (custom mcp_servers.json + tools.json), respecting per-session disables
+        for srv in crate::mcp::load_mcp_servers(&self.data_dir) {
+            let enabled = srv.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let builtin = srv.get("builtin").and_then(|v| v.as_bool()).unwrap_or(false);
+            if builtin || !enabled {
+                continue;
+            }
+            let name = srv
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if name.is_empty()
+                || disabled_mcp
+                    .map(|set| set.contains(name))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let raw_cmd = srv
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .replace("${ORLO_ROOT}", &root_str);
+            if raw_cmd.trim().is_empty() || raw_cmd.contains("${") {
+                continue;
+            }
+            let args: Vec<Value> = srv
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| {
+                            x.as_str()
+                                .map(|s| json!(s.replace("${ORLO_ROOT}", &root_str)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut env_list = Vec::new();
+            if let Some(eobj) = srv.get("env").and_then(|v| v.as_object()) {
+                for (k, v) in eobj {
+                    if !k.trim().is_empty() {
+                        let val_str = v
+                            .as_str()
                             .unwrap_or("")
                             .replace("${ORLO_ROOT}", &root_str);
-                        if name.is_empty() || raw_cmd.trim().is_empty() || raw_cmd.contains("${") {
-                            continue;
-                        }
-                        let args: Vec<Value> = srv
-                            .get("args")
-                            .and_then(|v| v.as_array())
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|x| {
-                                        x.as_str()
-                                            .map(|s| json!(s.replace("${ORLO_ROOT}", &root_str)))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let mut env_list = Vec::new();
-                        if let Some(eobj) = srv.get("env").and_then(|v| v.as_object()) {
-                            for (k, v) in eobj {
-                                if !k.trim().is_empty() {
-                                    let val_str = v
-                                        .as_str()
-                                        .unwrap_or("")
-                                        .replace("${ORLO_ROOT}", &root_str);
-                                    env_list.push(json!({ "name": k, "value": val_str }));
-                                }
-                            }
-                        }
-                        servers.push(json!({
-                            "name": name,
-                            "command": raw_cmd,
-                            "args": args,
-                            "env": env_list,
-                        }));
+                        env_list.push(json!({ "name": k, "value": val_str }));
                     }
                 }
             }
+            servers.push(json!({
+                "name": name,
+                "command": raw_cmd,
+                "args": args,
+                "env": env_list,
+            }));
         }
         Value::Array(servers)
     }
@@ -1698,6 +1857,24 @@ impl SupervisorManager {
             .unwrap_or("");
 
         let mut st = live.state.lock().await;
+        let has_inflight_prompt = st
+            .active_turn
+            .as_ref()
+            .map(|h| !h.is_finished())
+            .unwrap_or(false);
+        let suppress_autonomous = !has_inflight_prompt
+            && st
+                .suppress_autonomous_until
+                .map(|until| Instant::now() < until)
+                .unwrap_or(false);
+        if suppress_autonomous
+            && matches!(
+                utype,
+                "agent_thought_chunk" | "agent_message_chunk" | "tool_call" | "tool_call_update"
+            )
+        {
+            return;
+        }
         match utype {
             "agent_thought_chunk" => {
                 let text = extract_chunk_text(update);
@@ -1798,6 +1975,11 @@ impl SupervisorManager {
                 if let Some(nested) = update.get("usage") {
                     changed |= merge_acp_usage(&mut next, nested, false);
                 }
+                changed |= enrich_dsh_projcache_usage(
+                    &mut next,
+                    &st.record.provider_id,
+                    st.record.acp_session_id.as_deref(),
+                );
                 if changed {
                     st.record.usage = Value::Object(next);
                     let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
@@ -1898,6 +2080,107 @@ impl SupervisorManager {
 
         rx.await
             .unwrap_or_else(|_| json!({ "outcome": { "outcome": "cancelled" } }))
+    }
+
+    /// Requests interactive human approval on an active supervisor session (used by R3 multi-agent approval).
+    /// Returns:
+    /// - `Ok(Some(true))` if approved by human (or previously granted `allow_always` in this session)
+    /// - `Ok(Some(false))` if rejected, cancelled, timed out, or session has `deny_all`
+    /// - `Ok(None)` if `session_id` is not an active live interactive session
+    pub async fn request_external_permission(
+        &self,
+        session_id: &str,
+        tool_title: &str,
+        tool_kind: &str,
+        raw_input: Value,
+        timeout_secs: u64,
+    ) -> Result<Option<bool>, SupervisorError> {
+        let Some(live) = self.live.lock().await.get(session_id).cloned() else {
+            return Ok(None);
+        };
+        let perm_key = permission_approval_key(tool_kind, tool_title);
+        let prev_status = {
+            let st = live.state.lock().await;
+            if st.record.permission_policy == "deny_all" {
+                return Ok(Some(false));
+            }
+            if st.session_allow_always.contains(&perm_key) {
+                return Ok(Some(true));
+            }
+            if st.session_reject_always.contains(&perm_key) {
+                return Ok(Some(false));
+            }
+            st.record.status.clone()
+        };
+
+        let tc_id = format!("ext_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let options = vec![
+            json!({ "optionId": "allow_once", "name": "允许一次", "kind": "allow_once" }),
+            json!({ "optionId": "allow_always", "name": "本会话始终允许", "kind": "allow_always" }),
+            json!({ "optionId": "reject_once", "name": "拒绝", "kind": "reject_once" }),
+        ];
+
+        let outcome_val = match tokio::time::timeout(
+            Duration::from_secs(timeout_secs.clamp(5, 600)),
+            self.wait_for_human_permission(
+                &live,
+                session_id,
+                tc_id.clone(),
+                tool_title.to_string(),
+                tool_kind.to_string(),
+                raw_input,
+                options,
+                None,
+            ),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                let mut st = live.state.lock().await;
+                let expired: Vec<String> = st
+                    .pending_permissions
+                    .iter()
+                    .filter(|(_, p)| p.public.tool_call_id == tc_id)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in expired {
+                    st.pending_permissions.remove(&k);
+                }
+                if st.pending_permissions.is_empty() && st.record.status == "WAITING_PERMISSION" {
+                    st.record.status = prev_status;
+                    let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+                    let _ = live
+                        .stream_tx
+                        .send(json!({ "type": "status", "status": st.record.status }));
+                    self.publish_global_status(&st.record);
+                }
+                return Ok(Some(false));
+            }
+        };
+
+        {
+            let mut st = live.state.lock().await;
+            if st.pending_permissions.is_empty()
+                && st.active_turn.is_none()
+                && prev_status != "RUNNING"
+                && (st.record.status == "RUNNING" || st.record.status == "WAITING_PERMISSION")
+            {
+                st.record.status = prev_status;
+                let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+                let _ = live
+                    .stream_tx
+                    .send(json!({ "type": "status", "status": st.record.status }));
+                self.publish_global_status(&st.record);
+            }
+        }
+
+        let outcome = outcome_val.get("outcome").unwrap_or(&outcome_val);
+        let opt_id = outcome
+            .get("optionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        Ok(Some(opt_id == "allow_once" || opt_id == "allow_always"))
     }
 
     async fn handle_pooled_request(
@@ -2412,7 +2695,13 @@ impl SupervisorManager {
             self.data_dir.clone()
         };
         let cwd_norm = norm_slash(&effective_cwd);
-        let session_id = format!("thr_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let session_id = opts
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("thr_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]));
         let title = opts
             .title
             .map(|s| s.trim().to_string())
@@ -2503,8 +2792,15 @@ impl SupervisorManager {
             }
         };
 
+        let disabled_mcp_set: Option<HashSet<String>> = opts.disabled_mcp_servers.as_ref().map(|v| {
+            v.iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
         let mcp_servers = if spec.pass_mcp_servers && !spec.is_builtin_mock {
-            self.build_mcp_servers(Some(&effective_cwd), &mode).await
+            self.build_mcp_servers(Some(&effective_cwd), &mode, disabled_mcp_set.as_ref())
+                .await
         } else {
             json!([])
         };
@@ -2569,6 +2865,8 @@ impl SupervisorManager {
                 turn_index: 0,
                 read_file_cache: HashMap::new(),
                 active_turn: None,
+                cancel_requested_at: None,
+                suppress_autonomous_until: None,
             }),
         });
         if !acp_sid.is_empty() {
@@ -2656,7 +2954,16 @@ impl SupervisorManager {
             store::list_latest_supervisor_events(&self.data_dir, session_id, 1200)
                 .map_err(SupervisorError::internal)?;
         if let Some(live) = live_opt {
-            let st = live.state.lock().await;
+            let mut st = live.state.lock().await;
+            let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
+            if enrich_dsh_projcache_usage(
+                &mut next,
+                &st.record.provider_id,
+                st.record.acp_session_id.as_deref(),
+            ) {
+                st.record.usage = Value::Object(next);
+                let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+            }
             return Ok(json!({
                 "session": Self::serialize_session(&st.record, Some(&live), Some(&st)),
                 "events": events,
@@ -2677,6 +2984,15 @@ impl SupervisorManager {
         };
         if rec.status != "CLOSED" && rec.status != "ERROR" {
             rec.status = "CLOSED".to_string();
+        }
+        let mut next = rec.usage.as_object().cloned().unwrap_or_default();
+        if enrich_dsh_projcache_usage(
+            &mut next,
+            &rec.provider_id,
+            rec.acp_session_id.as_deref(),
+        ) {
+            rec.usage = Value::Object(next);
+            let _ = store::save_supervisor_session(&self.data_dir, &mut rec);
         }
         Ok(json!({
             "session": Self::serialize_session(&rec, None, None),
@@ -2843,7 +3159,8 @@ impl SupervisorManager {
             self.data_dir.clone()
         };
         let mcp_servers = if spec.pass_mcp_servers && !spec.is_builtin_mock {
-            self.build_mcp_servers(Some(&effective_cwd), &rec.supervision_mode).await
+            self.build_mcp_servers(Some(&effective_cwd), &rec.supervision_mode, None)
+                .await
         } else {
             json!([])
         };
@@ -2949,6 +3266,8 @@ impl SupervisorManager {
                 turn_index: 0,
                 read_file_cache: HashMap::new(),
                 active_turn: None,
+                cancel_requested_at: None,
+                suppress_autonomous_until: None,
             }),
         });
         if !acp_sid.is_empty() {
@@ -3021,7 +3340,8 @@ impl SupervisorManager {
             self.data_dir.clone()
         };
         let mcp_servers = if spec.pass_mcp_servers && !spec.is_builtin_mock {
-            self.build_mcp_servers(Some(&effective_cwd), &rec.supervision_mode).await
+            self.build_mcp_servers(Some(&effective_cwd), &rec.supervision_mode, None)
+                .await
         } else {
             json!([])
         };
@@ -3097,6 +3417,8 @@ impl SupervisorManager {
                 turn_index: 0,
                 read_file_cache: HashMap::new(),
                 active_turn: None,
+                cancel_requested_at: None,
+                suppress_autonomous_until: None,
             }),
         });
         if !acp_sid.is_empty() {
@@ -3253,6 +3575,73 @@ impl SupervisorManager {
         Ok((target_canon, mime))
     }
 
+    pub async fn is_session_live(&self, session_id: &str) -> bool {
+        let live_opt = self.live.lock().await.get(session_id).cloned();
+        let Some(live) = live_opt else {
+            return false;
+        };
+        let st = live.state.lock().await;
+        st.record.status == "READY"
+    }
+
+    pub async fn queue_session_preamble(&self, session_id: &str, preamble: String) {
+        let live_opt = self.live.lock().await.get(session_id).cloned();
+        if let Some(live) = live_opt {
+            let mut st = live.state.lock().await;
+            st.context_preamble = preamble;
+            st.context_sent = false;
+        }
+    }
+
+    pub async fn emit_user_and_assistant_messages(
+        &self,
+        session_id: &str,
+        user_text: &str,
+        assistant_text: &str,
+    ) {
+        let live_opt = self.live.lock().await.get(session_id).cloned();
+        if let Some(live) = live_opt {
+            let st = live.state.lock().await;
+            if !user_text.trim().is_empty() {
+                self.persist_and_emit(
+                    &live,
+                    &st.record,
+                    "user_message",
+                    json!({ "text": user_text.trim() }),
+                );
+            }
+            if !assistant_text.trim().is_empty() {
+                self.persist_and_emit(
+                    &live,
+                    &st.record,
+                    "assistant_message",
+                    json!({ "text": assistant_text.trim() }),
+                );
+            }
+        } else if let Ok(Some(rec)) = store::get_supervisor_session(&self.data_dir, session_id) {
+            if !user_text.trim().is_empty() {
+                let _ = store::append_supervisor_event(
+                    &self.data_dir,
+                    &rec.session_id,
+                    rec.run_id.as_deref(),
+                    rec.step_id.as_deref(),
+                    "user_message",
+                    &json!({ "text": user_text.trim() }),
+                );
+            }
+            if !assistant_text.trim().is_empty() {
+                let _ = store::append_supervisor_event(
+                    &self.data_dir,
+                    &rec.session_id,
+                    rec.run_id.as_deref(),
+                    rec.step_id.as_deref(),
+                    "assistant_message",
+                    &json!({ "text": assistant_text.trim() }),
+                );
+            }
+        }
+    }
+
     pub async fn send_prompt(
         &self,
         session_id: &str,
@@ -3322,6 +3711,8 @@ impl SupervisorManager {
                 st.record.step_id = Some(sid.to_string());
             }
             st.rejection_streak.clear();
+            st.cancel_requested_at = None;
+            st.suppress_autonomous_until = None;
             st.turn_index = st.turn_index.saturating_add(1);
             let step_clone = st.record.step_id.clone();
             self.persist_and_emit(
@@ -3416,16 +3807,59 @@ impl SupervisorManager {
             mgr.flush_buffers(&live_turn, &mut st);
             match res {
                 Ok(val) => {
+                    let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
+                    let mut usage_changed = false;
                     if let Some(usage_obj) = val.get("usage").filter(|v| v.is_object()) {
-                        let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
-                        if merge_acp_usage(&mut next, usage_obj, true) {
-                            st.record.usage = Value::Object(next);
-                            let _ = store::save_supervisor_session(&mgr.data_dir, &mut st.record);
-                            let _ = live_turn.stream_tx.send(json!({
-                                "type": "usage",
-                                "usage": st.record.usage,
-                            }));
-                        }
+                        usage_changed |= merge_acp_usage(&mut next, usage_obj, true);
+                    }
+                    usage_changed |= enrich_dsh_projcache_usage(
+                        &mut next,
+                        &st.record.provider_id,
+                        Some(acp_sid.as_str()),
+                    );
+                    if usage_changed {
+                        st.record.usage = Value::Object(next);
+                        let _ = store::save_supervisor_session(&mgr.data_dir, &mut st.record);
+                        let _ = live_turn.stream_tx.send(json!({
+                            "type": "usage",
+                            "usage": st.record.usage,
+                        }));
+                    }
+                    // DSH flushes `session_projcache` asynchronously with a short debounce;
+                    // schedule one lightweight post-turn check so final-step cache stats
+                    // appear immediately even on single-step turns.
+                    if is_dsh_provider(&st.record.provider_id) {
+                        let weak_post = Arc::downgrade(&mgr);
+                        let live_post = Arc::clone(&live_turn);
+                        let acp_sid_post = acp_sid.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            let Some(mgr_post) = weak_post.upgrade() else {
+                                return;
+                            };
+                            let mut st_post = live_post.state.lock().await;
+                            let mut next_post = st_post
+                                .record
+                                .usage
+                                .as_object()
+                                .cloned()
+                                .unwrap_or_default();
+                            if enrich_dsh_projcache_usage(
+                                &mut next_post,
+                                &st_post.record.provider_id,
+                                Some(acp_sid_post.as_str()),
+                            ) {
+                                st_post.record.usage = Value::Object(next_post);
+                                let _ = store::save_supervisor_session(
+                                    &mgr_post.data_dir,
+                                    &mut st_post.record,
+                                );
+                                let _ = live_post.stream_tx.send(json!({
+                                    "type": "usage",
+                                    "usage": st_post.record.usage,
+                                }));
+                            }
+                        });
                     }
                     let stop_reason = val
                         .get("stopReason")
@@ -3438,6 +3872,7 @@ impl SupervisorManager {
                         json!({ "stop_reason": stop_reason }),
                     );
                     if st.record.status != "CLOSED" {
+                        st.cancel_requested_at = None;
                         st.record.status = "READY".to_string();
                         let _ = store::save_supervisor_session(&mgr.data_dir, &mut st.record);
                         let _ = live_turn
@@ -3481,19 +3916,48 @@ impl SupervisorManager {
     }
 
     pub async fn cancel_turn(&self, session_id: &str) -> Result<Value, SupervisorError> {
-        let live = self
-            .live
-            .lock()
-            .await
-            .get(session_id)
-            .cloned()
-            .ok_or_else(|| {
-                SupervisorError::not_found(format!(
-                    "Supervisor session '{}' is not active/connected",
-                    session_id
-                ))
-            })?;
-        let (acp_sid, serialized) = {
+        self.cancel_turn_with_options(session_id, false).await
+    }
+
+    /// Cancels an active turn — covering three real-world cases:
+    /// 1. **Autonomous background round** (e.g. DSH `goal-round-driver` continuing after
+    ///    `session/prompt` already returned `end_turn`): sends `session/cancel` to abort the
+    ///    autonomous agent round, suppresses late trailing chunks, and emits `turn_end` + `READY`
+    ///    so the UI unlocks immediately instead of staying stuck forever.
+    /// 2. **Graceful first-click cancel** (`force == false`) on an in-flight `session/prompt`:
+    ///    sends `session/cancel`, cancels pending permissions, emits `cancel_requested`, and runs
+    ///    a 4s watchdog that re-sends cancel + notifies `cancel_slow` if the engine hangs.
+    /// 3. **Force interrupt** (`force == true`, e.g. second click while stopping): aborts the
+    ///    in-flight `active_turn`, resets the wedged ACP session so the next message cleanly
+    ///    auto-resumes, emits `turn_end (force_cancelled)` + `READY`, and immediately unblocks UI.
+    pub async fn cancel_turn_with_options(
+        &self,
+        session_id: &str,
+        force: bool,
+    ) -> Result<Value, SupervisorError> {
+        let live_opt = self.live.lock().await.get(session_id).cloned();
+        let Some(live) = live_opt else {
+            if let Some(mut rec) = store::get_supervisor_session(&self.data_dir, session_id)
+                .map_err(SupervisorError::internal)?
+            {
+                if rec.status == "RUNNING" || rec.status == "WAITING_PERMISSION" {
+                    rec.status = "CLOSED".to_string();
+                    let _ = store::save_supervisor_session(&self.data_dir, &mut rec);
+                    self.publish_global_status(&rec);
+                }
+                let mut val = Self::serialize_session(&rec, None, None);
+                if let Some(m) = val.as_object_mut() {
+                    m.insert("settled".to_string(), json!(true));
+                }
+                return Ok(val);
+            }
+            return Err(SupervisorError::not_found(format!(
+                "Supervisor session '{}' is not active/connected",
+                session_id
+            )));
+        };
+
+        let (acp_sid, has_inflight_prompt, turn_idx) = {
             let mut st = live.state.lock().await;
             let entries: Vec<(String, PendingPermissionEntry)> =
                 st.pending_permissions.drain().collect();
@@ -3514,16 +3978,146 @@ impl SupervisorManager {
                     }),
                 );
             }
+            let inflight = st
+                .active_turn
+                .as_ref()
+                .map(|h| !h.is_finished())
+                .unwrap_or(false);
+            if inflight && !force {
+                st.cancel_requested_at = Some(Instant::now());
+            }
             (
                 st.record.acp_session_id.clone().unwrap_or_default(),
-                Self::serialize_session(&st.record, Some(&live), Some(&st)),
+                inflight,
+                st.turn_index,
             )
         };
+
         if !acp_sid.is_empty() && live.conn.client.is_running() {
             let _ = live.conn.client.cancel(&acp_sid).await;
         }
-        let _ = live.stream_tx.send(json!({ "type": "cancel_requested" }));
-        Ok(serialized)
+
+        // Case 1: No `session/prompt` in flight (e.g. DSH autonomous Goal Round after turn_end)
+        if !has_inflight_prompt {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let mut st = live.state.lock().await;
+            st.cancel_requested_at = None;
+            st.suppress_autonomous_until = Some(Instant::now() + Duration::from_secs(4));
+            self.flush_buffers(&live, &mut st);
+            self.persist_and_emit(
+                &live,
+                &st.record,
+                "turn_end",
+                json!({ "stop_reason": "cancelled", "autonomous": true }),
+            );
+            if st.record.status != "CLOSED" {
+                st.record.status = "READY".to_string();
+                let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+            }
+            let _ = live
+                .stream_tx
+                .send(json!({ "type": "status", "status": st.record.status }));
+            self.publish_global_status(&st.record);
+            let mut val = Self::serialize_session(&st.record, Some(&live), Some(&st));
+            if let Some(m) = val.as_object_mut() {
+                m.insert("settled".to_string(), json!(true));
+                m.insert("cancelled_autonomous".to_string(), json!(true));
+            }
+            return Ok(val);
+        }
+
+        // Case 2: Force interrupt an unresponsive in-flight turn (2nd Stop click)
+        if force {
+            let mut rec_snapshot = {
+                let mut st = live.state.lock().await;
+                if let Some(handle) = st.active_turn.take() {
+                    handle.abort();
+                }
+                st.cancel_requested_at = None;
+                st.suppress_autonomous_until = Some(Instant::now() + Duration::from_secs(4));
+                self.flush_buffers(&live, &mut st);
+                self.persist_and_emit(
+                    &live,
+                    &st.record,
+                    "turn_end",
+                    json!({ "stop_reason": "force_cancelled" }),
+                );
+                st.record.status = "READY".to_string();
+                let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+                st.record.clone()
+            };
+
+            self.live.lock().await.remove(session_id);
+            if !acp_sid.is_empty() {
+                live.conn.acp_to_sup.lock().await.remove(&acp_sid);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    live.conn.client.close_session(&acp_sid),
+                )
+                .await;
+            }
+            if !live.conn.multiplex {
+                live.conn.client.close().await;
+            }
+
+            let _ = live.stream_tx.send(json!({
+                "type": "status",
+                "status": "READY",
+                "live": false,
+                "force_cancelled": true,
+            }));
+            rec_snapshot.status = "READY".to_string();
+            self.publish_global_status(&rec_snapshot);
+            let mut val = Self::serialize_session(&rec_snapshot, None, None);
+            if let Some(m) = val.as_object_mut() {
+                m.insert("settled".to_string(), json!(true));
+                m.insert("force_cancelled".to_string(), json!(true));
+            }
+            return Ok(val);
+        }
+
+        // Case 3: Graceful 1st-click cancel on in-flight `session/prompt` + 4s escalation watchdog
+        let _ = live.stream_tx.send(json!({
+            "type": "cancel_requested",
+            "force_available": true,
+        }));
+        let weak_wd = self.self_weak.lock().await.clone();
+        let live_wd = Arc::clone(&live);
+        let acp_sid_wd = acp_sid.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            if weak_wd.upgrade().is_none() {
+                return;
+            }
+            let still_stuck = {
+                let st = live_wd.state.lock().await;
+                st.turn_index == turn_idx
+                    && st.cancel_requested_at.is_some()
+                    && st
+                        .active_turn
+                        .as_ref()
+                        .map(|h| !h.is_finished())
+                        .unwrap_or(false)
+            };
+            if still_stuck {
+                if !acp_sid_wd.is_empty() && live_wd.conn.client.is_running() {
+                    let _ = live_wd.conn.client.cancel(&acp_sid_wd).await;
+                }
+                let _ = live_wd.stream_tx.send(json!({
+                    "type": "cancel_slow",
+                    "force_available": true,
+                    "message": "引擎仍在执行中，再点一次红色停止按钮可强制中断",
+                }));
+            }
+        });
+
+        let st = live.state.lock().await;
+        let mut val = Self::serialize_session(&st.record, Some(&live), Some(&st));
+        if let Some(m) = val.as_object_mut() {
+            m.insert("settled".to_string(), json!(false));
+            m.insert("force_available".to_string(), json!(true));
+        }
+        Ok(val)
     }
 
     pub async fn resolve_permission(
@@ -3926,7 +4520,7 @@ impl SupervisorManager {
         serde_json::from_str::<Value>(cap[1].trim()).ok()
     }
 
-    async fn run_one_shot_acp_prompt(
+    pub async fn run_one_shot_acp_prompt(
         &self,
         provider_id: Option<&str>,
         prompt: &str,
@@ -4118,6 +4712,7 @@ impl SupervisorManager {
         });
         let created = self
             .create_thread_session(CreateThreadOpts {
+                session_id: None,
                 provider_id: provider_id.map(String::from),
                 title: Some(
                     title
@@ -4134,6 +4729,7 @@ impl SupervisorManager {
                 initial_prompt: initial_prompt.map(String::from),
                 inject_memory: Some(true),
                 extra_preamble: extra,
+                disabled_mcp_servers: None,
                 attachments: Vec::new(),
             })
             .await?;
@@ -4713,7 +5309,7 @@ process.stdin.on('end', () => {
             None,
             None,
             "user_message",
-            &json!({ "text": "INITIAL_GOAL_TOKEN_DEMO_PHASE1: audit build pipeline" }),
+            &json!({ "text": "INITIAL_GOAL_TOKEN_DEMO_PHASE1: audit config schema" }),
         )
         .unwrap();
         for i in 1..=674 {
@@ -5438,5 +6034,107 @@ process.stdin.on('end', () => {
             false
         ));
         assert_eq!(oai["cache_hit_pct"], json!(75.0));
+    }
+
+    #[test]
+    fn enrich_dsh_projcache_extracts_cumulative_and_last_turn_cache_hit_rate() {
+        assert!(is_safe_session_filename("d397a405-4ef1-4b0f-b676-525b30e1bf0e"));
+        assert!(!is_safe_session_filename("../escape"));
+        assert!(!is_safe_session_filename("a/b"));
+        assert!(!is_safe_session_filename(""));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ade_dsh_projcache_{}.json",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let fixture = json!({
+            "version": 1,
+            "record": {
+                "rows": {
+                    "tokenUsage": {
+                        "ver": 2,
+                        "seq": 619,
+                        "val": {
+                            "totals": {
+                                "uncachedInputTokens": 159678,
+                                "outputTokens": 60406,
+                                "cacheReadTokens": 11383808,
+                                "cacheWriteTokens": 0
+                            },
+                            "last": {
+                                "turn": 2,
+                                "step": 77,
+                                "buckets": {
+                                    "uncachedInputTokens": 1061,
+                                    "outputTokens": 1599,
+                                    "cacheReadTokens": 316928,
+                                    "cacheWriteTokens": 0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        fs::write(&tmp, fixture.to_string()).unwrap();
+
+        let mut usage = serde_json::Map::new();
+        usage.insert("used".to_string(), json!(176995));
+        usage.insert("size".to_string(), json!(1000000));
+
+        assert!(enrich_dsh_projcache_usage_from_path(&mut usage, &tmp));
+        // Context occupancy preserved
+        assert_eq!(usage["used"], json!(176995));
+        assert_eq!(usage["size"], json!(1000000));
+        // Cumulative: 11383808 / (159678 + 11383808) = 98.6%
+        assert_eq!(usage["uncached_input_tokens"], json!(159678));
+        assert_eq!(usage["cum_cache_read_tokens"], json!(11383808));
+        assert_eq!(usage["cum_input_tokens"], json!(11543486));
+        assert_eq!(usage["cum_output_tokens"], json!(60406));
+        assert_eq!(usage["cache_hit_pct"], json!(98.6));
+        // Last step: 316928 / (1061 + 316928) = 99.7%
+        assert_eq!(usage["last_turn_cache_hit_pct"], json!(99.7));
+
+        // Same seq -> idempotent no-op (avoids redundant SQLite writes & SSE pushes)
+        assert!(!enrich_dsh_projcache_usage_from_path(&mut usage, &tmp));
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cancel_turn_settles_autonomous_round_immediately() {
+        let dir = make_test_repo();
+        let (tx, _) = broadcast::channel(32);
+        let mgr = SupervisorManager::new(dir.clone(), tx);
+
+        let created = mgr
+            .create_thread_session(CreateThreadOpts {
+                provider_id: Some("mock-acp".to_string()),
+                title: Some("Auto Round Cancel Test".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+
+        // Simulate an autonomous background round where no `session/prompt` is in flight:
+        // cancel_turn must immediately settle (`settled=true`, `status=READY`) and emit `turn_end`.
+        let cancelled = mgr.cancel_turn_with_options(&sid, false).await.unwrap();
+        assert_eq!(cancelled["settled"], json!(true));
+        assert_eq!(cancelled["cancelled_autonomous"], json!(true));
+        assert_eq!(cancelled["status"], json!("READY"));
+
+        let detail = mgr.get_session_detail(&sid).await.unwrap();
+        let evs = detail["events"].as_array().unwrap();
+        assert!(
+            evs.iter().any(|e| {
+                e["kind"] == "turn_end" && e["payload"]["stop_reason"] == "cancelled"
+            }),
+            "expected turn_end(cancelled) event, got: {:?}",
+            evs
+        );
+
+        let _ = mgr.close_session(&sid).await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

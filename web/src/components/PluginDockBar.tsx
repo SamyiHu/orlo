@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { CircleDot, Maximize2, Pin, SlidersHorizontal } from "lucide-react";
 import { useRunStore } from "../stores/runStore";
 import {
@@ -59,6 +60,8 @@ export const PluginDockBar: React.FC<{
 
   const [manageOpen, setManageOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [anchorPos, setAnchorPos] = useState<{ left: number; bottom: number } | null>(null);
 
   const capablePlugins = useMemo(() => {
     const list = (overview?.plugins || []) as PluginInfo[];
@@ -140,6 +143,32 @@ export const PluginDockBar: React.FC<{
     };
   }, [serialkitInDock, setLiveDockSummary]);
 
+  // Position portal popover cleanly above the dock bar, clamped within viewport
+  useLayoutEffect(() => {
+    if (!openPopoverId && !manageOpen) {
+      setAnchorPos(null);
+      return;
+    }
+    const updatePos = () => {
+      const el = wrapRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const popW = Math.min(openPopoverId ? 440 : 420, window.innerWidth - 24);
+      const half = popW / 2;
+      const centerX = rect.left + rect.width / 2;
+      const clampedX = Math.max(12 + half, Math.min(window.innerWidth - 12 - half, centerX));
+      const bottom = Math.max(12, window.innerHeight - rect.top + 10);
+      setAnchorPos({ left: clampedX, bottom });
+    };
+    updatePos();
+    window.addEventListener("resize", updatePos);
+    window.addEventListener("scroll", updatePos, true);
+    return () => {
+      window.removeEventListener("resize", updatePos);
+      window.removeEventListener("scroll", updatePos, true);
+    };
+  }, [openPopoverId, manageOpen]);
+
   // Close popover / manager on Escape or outside click
   useEffect(() => {
     if (!openPopoverId && !manageOpen) return;
@@ -150,10 +179,12 @@ export const PluginDockBar: React.FC<{
       }
     };
     const onDown = (e: MouseEvent) => {
-      if (wrapRef.current && e.target instanceof Node && !wrapRef.current.contains(e.target)) {
-        setOpenPopoverId(null);
-        setManageOpen(false);
-      }
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      if (wrapRef.current?.contains(target)) return;
+      if (popoverRef.current?.contains(target)) return;
+      setOpenPopoverId(null);
+      setManageOpen(false);
     };
     window.addEventListener("keydown", onKey);
     document.addEventListener("mousedown", onDown);
@@ -233,6 +264,8 @@ export const PluginDockBar: React.FC<{
         <button
           type="button"
           className={`ade-plugin-dock-mgr-btn ${manageOpen ? "active" : ""}`}
+          data-testid="plugin-dock-mgr-btn"
+          aria-expanded={manageOpen}
           title="管理底栏插件小窗与悬浮球"
           onClick={() => {
             setOpenPopoverId(null);
@@ -244,117 +277,136 @@ export const PluginDockBar: React.FC<{
         </button>
       </div>
 
-      {/* Upward Mini-Window Popover (DSH conversation.composer.dock equivalent) */}
-      {activePopoverPlugin && (() => {
-        const pid = activePopoverPlugin.tool_id || activePopoverPlugin.id || "";
-        const isPinned = pinnedList.includes(pid);
-        const isBubbleOn = resolveBubbleEnabled(activePopoverPlugin, bubbleEnabled);
-        return (
-          <div className="ade-plugin-dock-popover" role="dialog" aria-label={activePopoverPlugin.label || pid}>
-            <PluginWidgetCard
-              plugin={activePopoverPlugin}
-              mode="popover"
-              isPinned={isPinned}
-              isBubbleOn={isBubbleOn}
-              onTogglePin={() => {
-                const nowPinned = togglePinInThread(threadKey, pid);
-                onShowToast?.(
-                  nowPinned
-                    ? `已将「${activePopoverPlugin.label || pid}」钉入当前对话`
-                    : `已从当前对话移除「${activePopoverPlugin.label || pid}」`,
-                  "info"
-                );
-              }}
-              onToggleBubble={() => {
-                const next = !isBubbleOn;
-                setBubbleEnabled(pid, next);
-                onShowToast?.(
-                  next
-                    ? `已开启「${activePopoverPlugin.label || pid}」三态悬浮球`
-                    : `已关闭「${activePopoverPlugin.label || pid}」悬浮球`,
-                  "info"
-                );
-              }}
-              onOpenFloating={() => {
-                setOpenPopoverId(null);
-                openPluginFloatingWindow(activePopoverPlugin);
-              }}
-              onClose={() => setOpenPopoverId(null)}
-              onShowToast={onShowToast}
-            />
-          </div>
-        );
-      })()}
+      {/* Upward Mini-Window Popover (Portaled to body so ancestor overflow never clips it) */}
+      {activePopoverPlugin && anchorPos &&
+        createPortal(
+          (() => {
+            const pid = activePopoverPlugin.tool_id || activePopoverPlugin.id || "";
+            const isPinned = pinnedList.includes(pid);
+            const isBubbleOn = resolveBubbleEnabled(activePopoverPlugin, bubbleEnabled);
+            return (
+              <div
+                ref={popoverRef}
+                className="ade-plugin-dock-popover"
+                role="dialog"
+                aria-label={activePopoverPlugin.label || pid}
+                style={{ left: anchorPos.left, bottom: anchorPos.bottom }}
+              >
+                <PluginWidgetCard
+                  plugin={activePopoverPlugin}
+                  mode="popover"
+                  isPinned={isPinned}
+                  isBubbleOn={isBubbleOn}
+                  onTogglePin={() => {
+                    const nowPinned = togglePinInThread(threadKey, pid);
+                    onShowToast?.(
+                      nowPinned
+                        ? `已将「${activePopoverPlugin.label || pid}」钉入当前对话`
+                        : `已从当前对话移除「${activePopoverPlugin.label || pid}」`,
+                      "info"
+                    );
+                  }}
+                  onToggleBubble={() => {
+                    const next = !isBubbleOn;
+                    setBubbleEnabled(pid, next);
+                    onShowToast?.(
+                      next
+                        ? `已开启「${activePopoverPlugin.label || pid}」三态悬浮球`
+                        : `已关闭「${activePopoverPlugin.label || pid}」悬浮球`,
+                      "info"
+                    );
+                  }}
+                  onOpenFloating={() => {
+                    setOpenPopoverId(null);
+                    openPluginFloatingWindow(activePopoverPlugin);
+                  }}
+                  onClose={() => setOpenPopoverId(null)}
+                  onShowToast={onShowToast}
+                />
+              </div>
+            );
+          })(),
+          document.body
+        )}
 
-      {/* Dock & Bubble Quick Configurator */}
-      {manageOpen && (
-        <div className="ade-plugin-dock-mgr-popover" role="dialog" aria-label="插件小窗配置">
-          <div className="ade-plugin-dock-mgr-head">
-            <span>插件小窗与悬浮球</span>
-            <span className="ade-plugin-dock-mgr-hint">实时控制底栏胶囊、对话钉住与桌面浮标</span>
-          </div>
-          <div className="ade-plugin-dock-mgr-list">
-            {capablePlugins.map((p) => {
-              const pid = p.tool_id || p.id || "";
-              const inDock = resolveDockVisible(p, dockVisible);
-              const inBubble = resolveBubbleEnabled(p, bubbleEnabled);
-              const isPinned = pinnedList.includes(pid);
-              return (
-                <div key={pid} className="ade-plugin-dock-mgr-row">
-                  <span className="ade-plugin-dock-glyph">
-                    <PluginGlyph pluginId={pid} size={13} />
-                  </span>
-                  <div className="ade-plugin-dock-mgr-info">
-                    <div className="ade-plugin-dock-mgr-name">{p.label || pid}</div>
-                    <div className="ade-plugin-dock-mgr-sub mono">
-                      {p.web_url || (p.has_bridge ? "原生本地桥接" : pid)}
+      {/* Dock & Bubble Quick Configurator (Portaled to body) */}
+      {manageOpen && anchorPos &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            className="ade-plugin-dock-mgr-popover"
+            data-testid="plugin-dock-mgr-popover"
+            role="dialog"
+            aria-label="插件小窗配置"
+            style={{ left: anchorPos.left, bottom: anchorPos.bottom }}
+          >
+            <div className="ade-plugin-dock-mgr-head">
+              <span>插件小窗与悬浮球</span>
+              <span className="ade-plugin-dock-mgr-hint">实时控制底栏胶囊、对话钉住与桌面浮标</span>
+            </div>
+            <div className="ade-plugin-dock-mgr-list">
+              {capablePlugins.map((p) => {
+                const pid = p.tool_id || p.id || "";
+                const inDock = resolveDockVisible(p, dockVisible);
+                const inBubble = resolveBubbleEnabled(p, bubbleEnabled);
+                const isPinned = pinnedList.includes(pid);
+                return (
+                  <div key={pid} className="ade-plugin-dock-mgr-row">
+                    <span className="ade-plugin-dock-glyph">
+                      <PluginGlyph pluginId={pid} size={13} />
+                    </span>
+                    <div className="ade-plugin-dock-mgr-info">
+                      <div className="ade-plugin-dock-mgr-name">{p.label || pid}</div>
+                      <div className="ade-plugin-dock-mgr-sub mono">
+                        {p.web_url || (p.has_bridge ? "原生本地桥接" : pid)}
+                      </div>
+                    </div>
+                    <div className="ade-plugin-dock-mgr-acts">
+                      <button
+                        type="button"
+                        className={`ade-mgr-toggle ${inDock ? "on" : ""}`}
+                        title="在输入框底栏显示快捷胶囊"
+                        onClick={() => setDockVisible(pid, !inDock)}
+                      >
+                        底栏
+                      </button>
+                      <button
+                        type="button"
+                        className={`ade-mgr-toggle ${isPinned ? "on" : ""}`}
+                        title="钉入当前对话上方"
+                        onClick={() => togglePinInThread(threadKey, pid)}
+                      >
+                        <Pin size={10} />
+                        <span>对话</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`ade-mgr-toggle ${inBubble ? "on" : ""}`}
+                        title="开启可拖动三态悬浮球"
+                        onClick={() => setBubbleEnabled(pid, !inBubble)}
+                      >
+                        <CircleDot size={10} />
+                        <span>浮球</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ade-mgr-toggle"
+                        title="直接弹出独立悬浮窗"
+                        onClick={() => {
+                          setManageOpen(false);
+                          openPluginFloatingWindow(p);
+                        }}
+                      >
+                        <Maximize2 size={10} />
+                      </button>
                     </div>
                   </div>
-                  <div className="ade-plugin-dock-mgr-acts">
-                    <button
-                      type="button"
-                      className={`ade-mgr-toggle ${inDock ? "on" : ""}`}
-                      title="在输入框底栏显示快捷胶囊"
-                      onClick={() => setDockVisible(pid, !inDock)}
-                    >
-                      底栏
-                    </button>
-                    <button
-                      type="button"
-                      className={`ade-mgr-toggle ${isPinned ? "on" : ""}`}
-                      title="钉入当前对话上方"
-                      onClick={() => togglePinInThread(threadKey, pid)}
-                    >
-                      <Pin size={10} />
-                      <span>对话</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`ade-mgr-toggle ${inBubble ? "on" : ""}`}
-                      title="开启可拖动三态悬浮球"
-                      onClick={() => setBubbleEnabled(pid, !inBubble)}
-                    >
-                      <CircleDot size={10} />
-                      <span>浮球</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="ade-mgr-toggle"
-                      title="直接弹出独立悬浮窗"
-                      onClick={() => {
-                        setManageOpen(false);
-                        openPluginFloatingWindow(p);
-                      }}
-                    >
-                      <Maximize2 size={10} />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
+                );
+              })}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

@@ -199,7 +199,7 @@ pub struct RunEngine {
     pub supervisor: Arc<SupervisorManager>,
     pub swarm: Arc<SwarmEngine>,
     pub evolution: EvolutionManager,
-    extra_readonly_roots: Vec<PathBuf>,
+    pub(crate) extra_readonly_roots: Vec<PathBuf>,
     global_events_tx: broadcast::Sender<Value>,
     active_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
@@ -2764,19 +2764,19 @@ impl RunEngine {
         };
         let ws_dir_env = ws.bound_workspace_dir().unwrap_or(&self.data_dir);
         cmd.current_dir(&shell_cwd)
-            .env("ORLO_RUN_ID", run_id)
-            .env("ORLO_NODE_ID", &node.id)
-            .env("ORLO_OUTPUT_DIR", run_dir)
-            .env("ORLO_STEP_DIR", &step_dir)
-            .env("ORLO_DATA_DIR", &self.data_dir)
-            .env("ORLO_WORKSPACE_DIR", ws_dir_env)
-            .env("ORLO_WORKSPACE_POLICY_MODE", &ws.mode)
+            .env("WF_RUN_ID", run_id)
+            .env("WF_NODE_ID", &node.id)
+            .env("WF_OUTPUT_DIR", run_dir)
+            .env("WF_STEP_DIR", &step_dir)
+            .env("WF_DATA_DIR", &self.data_dir)
+            .env("WF_WORKSPACE_DIR", ws_dir_env)
+            .env("WF_WORKSPACE_POLICY_MODE", &ws.mode)
             .env(
-                "ORLO_WORKSPACE_WRITABLE",
+                "WF_WORKSPACE_WRITABLE",
                 if ws.is_bound_workspace_writable() { "1" } else { "0" },
             )
-            .env("ORLO_INPUTS_FILE", &inputs_file)
-            .env("ORLO_PARAMS_FILE", &params_file)
+            .env("WF_INPUTS_FILE", &inputs_file)
+            .env("WF_PARAMS_FILE", &params_file)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -3866,7 +3866,7 @@ mod tests {
         let script_path = tmp.join("echo_test.mjs");
         fs::write(
             &script_path,
-            "import fs from 'node:fs';\nimport path from 'node:path';\nconst inp = JSON.parse(fs.readFileSync(process.env.ORLO_INPUTS_FILE, 'utf8'));\nconst outF = path.join(process.env.ORLO_STEP_DIR, 'out.txt');\nfs.writeFileSync(outF, inp.greeting);\nconsole.log(JSON.stringify({ summary: 'ok:' + inp.greeting, echo: inp.greeting, artifacts: [{ name: 'out.txt', path: outF, kind: 'text' }] }));\n",
+            "import fs from 'node:fs';\nimport path from 'node:path';\nconst inp = JSON.parse(fs.readFileSync(process.env.WF_INPUTS_FILE, 'utf8'));\nconst outF = path.join(process.env.WF_STEP_DIR, 'out.txt');\nfs.writeFileSync(outF, inp.greeting);\nconsole.log(JSON.stringify({ summary: 'ok:' + inp.greeting, echo: inp.greeting, artifacts: [{ name: 'out.txt', path: outF, kind: 'text' }] }));\n",
         )
         .unwrap();
         let cmd = "node echo_test.mjs";

@@ -7,6 +7,7 @@ import {
   ChevronRight,
   ExternalLink,
   Eye,
+  EyeOff,
   FolderOpen,
   PanelRightClose,
   SquareTerminal,
@@ -64,6 +65,8 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
 
   const overview = useRunStore((s) => s.overview);
   const activeRun = useRunStore((s) => s.activeRun);
+  const viewMode = useRunStore((s) => s.viewMode);
+  const setViewMode = useRunStore((s) => s.setViewMode);
   const liveNodeSessions = useRunStore((s) => s.liveNodeSessions);
   const openFsPicker = useRunStore((s) => s.openFsPicker);
   const rerunFromStep = useRunStore((s) => s.rerunFromStep);
@@ -197,7 +200,18 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
               {selectedNode.id} · {activeStep?.status || "PENDING"}
             </div>
           </div>
-          {activeStep?.duration_ms != null && <span className="badge mono">{activeStep.duration_ms}ms</span>}
+          <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+            <button
+              type="button"
+              className={`btn btn-xs ${viewMode === "ai" ? "btn-tinted" : "btn-ghost"}`}
+              title={viewMode === "local" ? "当前查看本地原始输出，点击切换 AI 脱敏预览" : "当前查看 AI 脱敏预览，点击切回本地原始输出"}
+              onClick={() => setViewMode(viewMode === "local" ? "ai" : "local")}
+            >
+              {viewMode === "local" ? <Eye size={11} /> : <EyeOff size={11} />}
+              <span>{viewMode === "local" ? "原始" : "脱敏"}</span>
+            </button>
+            {activeStep?.duration_ms != null && <span className="badge mono">{activeStep.duration_ms}ms</span>}
+          </div>
         </div>
 
         <div className="inspector-body" key={selectedNode.id} ref={inspectorBodyRef}>
@@ -1347,7 +1361,7 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
               <input
                 className="input mono"
                 disabled={readOnly}
-                placeholder="如 node scripts/run_check.mjs --json"
+                placeholder="如 node scripts/step_runner.mjs ingest"
                 value={selectedNode.config.command || ""}
                 onChange={(e) => patchConfig({ command: e.target.value || undefined })}
               />

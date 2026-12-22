@@ -109,7 +109,10 @@ impl EvolutionManager {
         payload: Value,
         run_id: Option<&str>,
     ) -> Result<ProposalRecord, String> {
-        if !matches!(kind, "playbook_rule" | "playbook_note" | "retire_rule") {
+        if !matches!(
+            kind,
+            "playbook_rule" | "playbook_note" | "retire_rule" | "harness_upgrade"
+        ) {
             return Err(format!("Unsupported proposal kind: {}", kind));
         }
         self.resolve_target(target_file)?;
@@ -295,6 +298,9 @@ impl EvolutionManager {
                 let updated = format!("{}{}", existing.trim_end(), block);
                 fs::write(&target, updated)
                     .map_err(|e| format!("write playbook note failed: {}", e))?;
+            }
+            "harness_upgrade" => {
+                crate::harness_evo::validate_and_apply_approved_upgrade(&self.data_dir, proposal)?;
             }
             other => return Err(format!("Unsupported proposal kind: {}", other)),
         }

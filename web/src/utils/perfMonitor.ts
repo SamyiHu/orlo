@@ -21,8 +21,10 @@ const bootMarks = new Map<string, BootMilestone>();
 let longTaskCount = 0;
 let maxLongTaskMs = 0;
 const listeners = new Set<() => void>();
+let notifyTimer: ReturnType<typeof setTimeout> | null = null;
 
-function notify(): void {
+function flushNotify(): void {
+  notifyTimer = null;
   listeners.forEach((fn) => {
     try {
       fn();
@@ -30,6 +32,20 @@ function notify(): void {
       // ignore listener errors
     }
   });
+}
+
+function notify(immediate = false): void {
+  if (immediate) {
+    if (notifyTimer !== null) {
+      clearTimeout(notifyTimer);
+      notifyTimer = null;
+    }
+    flushNotify();
+    return;
+  }
+  if (notifyTimer === null) {
+    notifyTimer = setTimeout(flushNotify, 250);
+  }
 }
 
 // Observe main-thread long tasks (>50ms) when supported by WebView2/Chromium
@@ -112,7 +128,7 @@ export const perfMonitor = {
 
   clearApiRecords(): void {
     apiRecords.length = 0;
-    notify();
+    notify(true);
   },
 
   getSummary(slowThresholdMs = 200): {

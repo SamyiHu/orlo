@@ -21,24 +21,49 @@ import {
   Map as MapIcon,
   Redo2,
   RotateCcw,
+  Spline,
+  Tag,
   Undo2,
+  Waypoints,
 } from "lucide-react";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
 import type { NodeKind, StepRecord } from "../types";
+import { loadUiPrefs, saveUiPrefs, subscribeUiPrefs, type CanvasEdgeStyle } from "../utils/uiPrefs";
 import { StudioCopilotFloat } from "./StudioCopilotFloat";
 import { WorkflowNodeCard, type WorkflowFlowNodeData } from "./WorkflowNodeCard";
+import { SmartWorkflowEdge, type SmartWorkflowEdgeData } from "./SmartWorkflowEdge";
+import { computeSmartEdgeRoutes, type NodeBox } from "../utils/smartEdgeRouter";
 
 const nodeTypes = {
   workflowNode: WorkflowNodeCard,
+};
+
+const edgeTypes = {
+  smart: SmartWorkflowEdge,
 };
 
 const CanvasInner: React.FC = () => {
   const reactFlow = useReactFlow();
   const wrapperRef = useRef<HTMLDivElement>(null);
   const [showMiniMap, setShowMiniMap] = useState(false);
+  const [showAllEdgeLabels, setShowAllEdgeLabels] = useState(true);
+  const [edgeStyle, setEdgeStyle] = useState<CanvasEdgeStyle>(() => loadUiPrefs().canvasEdgeStyle || "ortho");
+  const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [nodeDims, setNodeDims] = useState<Record<string, { width: number; height: number }>>({});
+
+  useEffect(() => {
+    return subscribeUiPrefs((next) => {
+      setEdgeStyle(next.canvasEdgeStyle || "ortho");
+    });
+  }, []);
+
+  const handleEdgeStyleChange = useCallback((nextStyle: CanvasEdgeStyle) => {
+    setEdgeStyle(nextStyle);
+    saveUiPrefs({ canvasEdgeStyle: nextStyle });
+  }, []);
 
   const activeGraph = useGraphStore((s) => s.activeGraph);
   const validation = useGraphStore((s) => s.validation);
@@ -132,24 +157,49 @@ const CanvasInner: React.FC = () => {
     [activeGraph, activeRun, openWindow]
   );
 
+  const focusNodeId = hoveredNodeId || selectedNodeId;
+  const focusEdgeId = hoveredEdgeId || selectedEdgeId;
+
+  const connectedNodeIds = useMemo(() => {
+    if (!activeGraph || (!focusNodeId && !focusEdgeId)) return null;
+    const set = new Set<string>();
+    if (focusNodeId) {
+      set.add(focusNodeId);
+      for (const e of activeGraph.edges) {
+        if (e.source === focusNodeId) set.add(e.target);
+        if (e.target === focusNodeId) set.add(e.source);
+      }
+    }
+    if (focusEdgeId) {
+      const ed = activeGraph.edges.find((x) => x.id === focusEdgeId);
+      if (ed) {
+        set.add(ed.source);
+        set.add(ed.target);
+      }
+    }
+    return set;
+  }, [activeGraph, focusNodeId, focusEdgeId]);
+
   const rfNodes: Node<WorkflowFlowNodeData>[] = useMemo(() => {
     if (!activeGraph) return [];
     return activeGraph.nodes.map((node, idx) => {
       const pos = activeGraph.ui?.positions?.[node.id] || {
-        x: 60 + (idx % 4) * 310,
-        y: 120 + Math.floor(idx / 4) * 200,
+        x: 60 + (idx % 4) * 370,
+        y: 120 + Math.floor(idx / 4) * 215,
       };
       const step = stepMap.get(node.id);
       const liveSid = activeRun ? liveNodeSessions[`${activeRun.run_id}:${node.id}`] : undefined;
       const dims = nodeDims[node.id];
+      const dimmed = Boolean(connectedNodeIds && !connectedNodeIds.has(node.id));
       return {
         id: node.id,
         type: "workflowNode",
         position: pos,
-        initialWidth: dims?.width ?? 244,
-        initialHeight: dims?.height ?? 116,
+        initialWidth: dims?.width ?? 252,
+        initialHeight: dims?.height ?? 120,
         measured: dims ? { width: dims.width, height: dims.height } : undefined,
         selected: selectedNodeId === node.id,
+        className: dimmed ? "wf-node-dimmed" : undefined,
         data: {
           node,
           step,
@@ -165,6 +215,7 @@ const CanvasInner: React.FC = () => {
   }, [
     activeGraph,
     activeRun,
+    connectedNodeIds,
     errorCountByNode,
     handleOpenAcp,
     handleOpenGate,
@@ -177,8 +228,40 @@ const CanvasInner: React.FC = () => {
     stepMap,
   ]);
 
-  const rfEdges: Edge[] = useMemo(() => {
+  const smartRoutePlans = useMemo(() => {
+    if (!activeGraph) return {};
+    const boxes: NodeBox[] = activeGraph.nodes.map((n, idx) => {
+      const pos = activeGraph.ui?.positions?.[n.id] || {
+        x: 60 + (idx % 4) * 370,
+        y: 120 + Math.floor(idx / 4) * 215,
+      };
+      const d = nodeDims[n.id];
+      return {
+        id: n.id,
+        x: pos.x,
+        y: pos.y,
+        width: d?.width ?? 252,
+        height: d?.height ?? 120,
+      };
+    });
+    return computeSmartEdgeRoutes(
+      boxes,
+      activeGraph.edges.map((e) => ({
+        id: e.id,
+        source: e.source,
+        target: e.target,
+        kind: e.kind,
+        label: e.label || (e.kind === "data" && e.source_port ? e.source_port : undefined),
+        sourceHandle: e.kind === "rework" ? "rework" : e.source_handle || "out",
+        targetHandle: e.target_handle || "in",
+      })),
+      edgeStyle
+    );
+  }, [activeGraph, edgeStyle, nodeDims]);
+
+  const rfEdges: Edge<SmartWorkflowEdgeData>[] = useMemo(() => {
     if (!activeGraph) return [];
+    const hasFocus = Boolean(focusNodeId || focusEdgeId);
     return activeGraph.edges.map((e) => {
       const isRework = e.kind === "rework";
       const isData = e.kind === "data";
@@ -188,13 +271,22 @@ const CanvasInner: React.FC = () => {
         mode === "run" &&
         runMatchesGraph &&
         (dstStep?.status === "RUNNING" || (srcStep?.status === "SUCCEEDED" && dstStep?.status === "WAITING_HUMAN"));
+      const isHighlighted =
+        selectedEdgeId === e.id ||
+        hoveredEdgeId === e.id ||
+        (Boolean(focusNodeId) && (e.source === focusNodeId || e.target === focusNodeId));
+      const emphasis: "normal" | "highlighted" | "dimmed" = !hasFocus
+        ? "normal"
+        : isHighlighted
+          ? "highlighted"
+          : "dimmed";
       const stroke = isRework
         ? "var(--amber)"
         : isData
-        ? "var(--accent)"
-        : selectedEdgeId === e.id
-        ? "var(--accent)"
-        : "var(--text-subtle)";
+          ? "var(--accent)"
+          : isHighlighted
+            ? "var(--accent)"
+            : "var(--text-subtle)";
 
       return {
         id: e.id,
@@ -202,28 +294,46 @@ const CanvasInner: React.FC = () => {
         target: e.target,
         sourceHandle: isRework ? "rework" : e.source_handle || "out",
         targetHandle: e.target_handle || "in",
-        type: "smoothstep",
-        animated: isRework || isFlowing,
+        type: "smart",
+        animated: isFlowing,
         selected: selectedEdgeId === e.id,
-        label: e.label || (isData && e.source_port ? e.source_port : undefined),
-        labelStyle: { fill: isRework ? "var(--amber)" : "var(--text-muted)", fontSize: 11, fontWeight: 500 },
-        labelBgStyle: { fill: "var(--bg-panel)", fillOpacity: 0.92 },
-        labelBgPadding: [6, 3] as [number, number],
-        labelBgBorderRadius: 4,
+        zIndex: isHighlighted ? 20 : isRework ? 10 : 1,
+        data: {
+          plan: smartRoutePlans[e.id],
+          edgeStyle,
+          label: e.label || (isData && e.source_port ? e.source_port : undefined),
+          isRework,
+          isData,
+          isFlowing,
+          emphasis,
+          showLabel: showAllEdgeLabels,
+        },
         style: {
           stroke,
-          strokeWidth: selectedEdgeId === e.id ? 2.5 : isRework ? 2 : 1.75,
-          strokeDasharray: isRework ? "6 4" : undefined,
+          strokeWidth: isHighlighted ? 2.2 : isRework ? 1.8 : isData ? 1.8 : 1.6,
+          strokeDasharray: isRework ? "5 4" : undefined,
         },
         markerEnd: {
           type: MarkerType.ArrowClosed,
           color: stroke,
-          width: 16,
-          height: 16,
+          width: 13,
+          height: 13,
         },
       };
     });
-  }, [activeGraph, mode, runMatchesGraph, selectedEdgeId, stepMap]);
+  }, [
+    activeGraph,
+    edgeStyle,
+    focusEdgeId,
+    focusNodeId,
+    hoveredEdgeId,
+    mode,
+    runMatchesGraph,
+    selectedEdgeId,
+    showAllEdgeLabels,
+    smartRoutePlans,
+    stepMap,
+  ]);
 
   const handleNodesChange = useCallback(
     (changes: NodeChange[]) => {
@@ -286,6 +396,7 @@ const CanvasInner: React.FC = () => {
     <div
       ref={wrapperRef}
       className="canvas-wrap"
+      data-edge-style={edgeStyle}
       onDragOver={(e) => {
         e.preventDefault();
         e.dataTransfer.dropEffect = "move";
@@ -295,16 +406,39 @@ const CanvasInner: React.FC = () => {
       <div className="canvas-flow-host">
 
       {/* Floating Bottom-Center Canvas Dock (Figma-style) */}
-      {mode === "build" && activeGraph?.editable && (
+      {activeGraph && (
         <div className="canvas-float-dock">
-          <button type="button" className="btn btn-xs btn-icon btn-ghost" title="撤销" disabled={!past.length} onClick={undo}>
-            <Undo2 size={13} />
-          </button>
-          <button type="button" className="btn btn-xs btn-icon btn-ghost" title="重做" disabled={!future.length} onClick={redo}>
-            <Redo2 size={13} />
-          </button>
-          <button type="button" className="btn btn-xs btn-icon btn-ghost" title="自动整理布局" onClick={autoLayout}>
-            <LayoutGrid size={13} />
+          {mode === "build" && activeGraph.editable && (
+            <>
+              <button type="button" className="btn btn-xs btn-icon btn-ghost" title="撤销" disabled={!past.length} onClick={undo}>
+                <Undo2 size={13} />
+              </button>
+              <button type="button" className="btn btn-xs btn-icon btn-ghost" title="重做" disabled={!future.length} onClick={redo}>
+                <Redo2 size={13} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs btn-icon btn-ghost"
+                title="自动整理布局（减少交叉并自适应居中）"
+                onClick={() => {
+                  autoLayout();
+                  requestAnimationFrame(() => {
+                    void reactFlow.fitView({ padding: 0.16, duration: 280 });
+                  });
+                }}
+              >
+                <LayoutGrid size={13} />
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className={`btn btn-xs btn-icon ${showAllEdgeLabels ? "btn-tinted" : "btn-ghost"}`}
+            data-testid="canvas-toggle-labels-btn"
+            title={showAllEdgeLabels ? "连线标签：全部常显（点击切换为悬停时显示）" : "连线标签：仅悬停/选中显示（点击切换为全部常显）"}
+            onClick={() => setShowAllEdgeLabels((v) => !v)}
+          >
+            <Tag size={13} />
           </button>
           <button
             type="button"
@@ -317,68 +451,97 @@ const CanvasInner: React.FC = () => {
 
           <span className="canvas-dock-sep" />
 
-          <div className="seg-control" title="新建连线类型">
+          <div className="seg-control" title="全画布连线风格" data-testid="canvas-edge-style-switch">
             <button
               type="button"
-              className={`seg-btn ${edgeDrawKind === "control" || edgeDrawKind === "data" ? "active" : ""}`}
-              style={{ padding: "0 7px", fontSize: 11 }}
-              onClick={() => setEdgeDrawKind("control")}
+              className={`seg-btn ${edgeStyle === "ortho" ? "active" : ""}`}
+              data-testid="canvas-edge-style-ortho"
+              style={{ padding: "0 7px", fontSize: 11, whiteSpace: "nowrap" }}
+              onClick={() => handleEdgeStyleChange("ortho")}
             >
-              <GitCommitHorizontal size={11} />
-              <span>流转</span>
+              <Waypoints size={11} />
+              <span>折线</span>
             </button>
             <button
               type="button"
-              className={`seg-btn ${edgeDrawKind === "handoff" ? "active" : ""}`}
-              style={{ padding: "0 7px", fontSize: 11 }}
-              onClick={() => setEdgeDrawKind("handoff")}
+              className={`seg-btn ${edgeStyle === "bezier" ? "active" : ""}`}
+              data-testid="canvas-edge-style-bezier"
+              style={{ padding: "0 7px", fontSize: 11, whiteSpace: "nowrap" }}
+              onClick={() => handleEdgeStyleChange("bezier")}
             >
-              <span>移交</span>
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${edgeDrawKind === "spawn" ? "active" : ""}`}
-              style={{ padding: "0 7px", fontSize: 11 }}
-              onClick={() => setEdgeDrawKind("spawn")}
-            >
-              <span>蔓延</span>
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${edgeDrawKind === "rework" ? "active" : ""}`}
-              style={{ padding: "0 7px", fontSize: 11 }}
-              onClick={() => setEdgeDrawKind("rework")}
-            >
-              <RotateCcw size={11} />
-              <span>打回</span>
+              <Spline size={11} />
+              <span>曲线</span>
             </button>
           </div>
 
-          {hasAnyAiNode && providers.length > 0 && (
+          {mode === "build" && activeGraph.editable && (
             <>
               <span className="canvas-dock-sep" />
-              <SelectPopover
-                size="xs"
-                mono
-                style={{ width: 114 }}
-                title="一键切换全图所有 AI 节点的执行引擎"
-                placeholder="全图 AI 引擎"
-                value=""
-                options={providers.map((p) => {
-                  const pid = p.provider_id || p.id || "";
-                  return {
-                    value: pid,
-                    label: pid,
-                    statusDot: p.available ? "online" : "offline",
-                    badge: p.available ? "就绪" : "未装",
-                  };
-                })}
-                onChange={(val) => {
-                  if (!val) return;
-                  setAllNodesProvider(val);
-                  showToast(`已将全图 AI 节点切换为 ${val}（请点击保存）`, "ok");
-                }}
-              />
+
+              <div className="seg-control" title="新建连线类型">
+                <button
+                  type="button"
+                  className={`seg-btn ${edgeDrawKind === "control" || edgeDrawKind === "data" ? "active" : ""}`}
+                  style={{ padding: "0 7px", fontSize: 11 }}
+                  onClick={() => setEdgeDrawKind("control")}
+                >
+                  <GitCommitHorizontal size={11} />
+                  <span>流转</span>
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${edgeDrawKind === "handoff" ? "active" : ""}`}
+                  style={{ padding: "0 7px", fontSize: 11 }}
+                  onClick={() => setEdgeDrawKind("handoff")}
+                >
+                  <span>移交</span>
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${edgeDrawKind === "spawn" ? "active" : ""}`}
+                  style={{ padding: "0 7px", fontSize: 11 }}
+                  onClick={() => setEdgeDrawKind("spawn")}
+                >
+                  <span>蔓延</span>
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${edgeDrawKind === "rework" ? "active" : ""}`}
+                  style={{ padding: "0 7px", fontSize: 11 }}
+                  onClick={() => setEdgeDrawKind("rework")}
+                >
+                  <RotateCcw size={11} />
+                  <span>打回</span>
+                </button>
+              </div>
+
+              {hasAnyAiNode && providers.length > 0 && (
+                <>
+                  <span className="canvas-dock-sep" />
+                  <SelectPopover
+                    size="xs"
+                    mono
+                    style={{ width: 114 }}
+                    title="一键切换全图所有 AI 节点的执行引擎"
+                    placeholder="全图 AI 引擎"
+                    value=""
+                    options={providers.map((p) => {
+                      const pid = p.provider_id || p.id || "";
+                      return {
+                        value: pid,
+                        label: pid,
+                        statusDot: p.available ? "online" : "offline",
+                        badge: p.available ? "就绪" : "未装",
+                      };
+                    })}
+                    onChange={(val) => {
+                      if (!val) return;
+                      setAllNodesProvider(val);
+                      showToast(`已将全图 AI 节点切换为 ${val}（请点击保存）`, "ok");
+                    }}
+                  />
+                </>
+              )}
             </>
           )}
 
@@ -388,10 +551,15 @@ const CanvasInner: React.FC = () => {
         nodes={rfNodes}
         edges={rfEdges}
         nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
         onNodesChange={handleNodesChange}
         onConnect={handleConnect}
         onNodeClick={(_, n) => selectNode(n.id)}
         onEdgeClick={(_, e) => selectEdge(e.id)}
+        onNodeMouseEnter={(_, n) => setHoveredNodeId(n.id)}
+        onNodeMouseLeave={() => setHoveredNodeId(null)}
+        onEdgeMouseEnter={(_, e) => setHoveredEdgeId(e.id)}
+        onEdgeMouseLeave={() => setHoveredEdgeId(null)}
         onPaneClick={() => {
           selectNode(null);
           selectEdge(null);

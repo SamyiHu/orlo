@@ -44,27 +44,29 @@
 
 ## 核心功能
 
-### 1. 多引擎统一对话工作台
-- **热插拔本机 AI 引擎**：通过标准 ACP 协议直连本机 Antigravity、DeepSeek Harness、Trae、CodeBuddy、OpenCode 等引擎，并内置零门槛本地模拟引擎 `mock-acp`，无需 API Key 即可体验完整交互。
-- **多 Agent 协同编排**：支持单引擎直连、主从委派（规划 + 执行）、写审分离（编码 + 独立只读审阅）与多角色路由。
-- **为长对话与工程任务打磨**：左侧无边框时间轴 Minimap 快速定位历史轮次、极简 `/` 命令菜单、多图粘贴/拖拽输入、Git Worktree 隔离开发与右侧 Diff 审查。
+### 1. 多引擎统一对话工作台与自定义大规模多 Agent 编排
+- **热插拔本机 AI 引擎**：通过标准 ACP 协议直连本机 Antigravity、DeepSeek Harness、Trae、CodeBuddy、OpenCode 等引擎（内置登录态检查与一键登录），并自带零门槛本地模拟引擎 `mock-acp`，无需 API Key 即可体验完整交互。
+- **单会话多 Agent 编排（自定义角色 / 分组 / 128 队列 / Warm 进程池）**：支持单引擎直连、主从委派、写审分离与完全自定义多角色/分组路由（单轮最高支持 128–256 任务队列与 Warm ACP 会话池复用）；在单会话内直接输入 `@角色`、`@分组` 或 `/swarm [数量|分组] <任务>` 即可确定性派发并发协作。
+- **为长对话与工程任务打磨**：左侧无边框时间轴 Minimap、极简 `/` 命令菜单、多图粘贴/拖拽、Git Worktree 隔离开发与右侧虚拟化 Diff 审查、动态水池球模型额度与独立上下文/缓存明细浮窗。
 
-### 2. 可视化并行工作流（DAG & AI Swarm）
-- **确定性与 AI 混合编排**：将输入表单、确定性脚本/代码审计、AI 推理、条件路由与人工确认门自由组合成可视化有向无环图。
+### 2. 可视化并行工作流（DAG / Swarm）与多工程统筹（Program）
+- **确定性与 AI 混合编排**：将输入表单、确定性脚本/代码审计、AI 推理、条件路由与人工确认门自由组合成可视化有向无环图，支持一键切换「圆角正交折线 / 平滑贝塞尔 S 曲线」全局画布风格。
 - **真并行与动态扇出**：独立分支自动并发执行；支持 `Foreach` Swarm 节点按任务清单动态拆解并并发调度多个子 Agent。
-- **透明可追踪**：在画布上实时查看每个节点的执行状态、耗时、输出摘要与生成产物，支持从任意节点重跑。
+- **多工程专项统筹与联席评审（Program）**：支持将多个独立本地仓库纳入只读隔离的专项矩阵统筹，内置总办派发、三角色两轮联席评审与 P0/跨工程接口硬 L2 签字门禁。
 
-### 3. 硬 L2 人工确认门与隐私边界
+### 3. Harness² 递归自我进化、硬 L2 人工门禁与隐私边界
+- **Harness² 隔离探测与客观 Verifier**：运行结束后可手动或自动触发隔离四列对照探测（Base / Invariant / Domain / Composed），结合客观 `verifier_cmd` 校验打分，所有进化提案仍严格经过硬 L2 人工签批，绝不绕过隐私或人工门禁。
 - **关键节点强制把关**：任何 L2 人工确认门都会自动暂停流程并在弹窗中**内联预览最终产物**（Markdown、HTML、JSON、图片、视频），你可以直接修改关键字段、附批注打回上游重做，或确认无误后签字放行。
-- **本地隐私脱敏与只读保护**：返回给 AI 的上下文自动过滤敏感词、密钥与本机路径；外部代码仓库默认按只读方式审计，防止误改生产文件。
+- **本地隐私脱敏与一键快捷开关**：侧边栏底栏提供全局 `隐私门禁` 一键开关；返回给 AI 的上下文自动过滤敏感词、密钥与本机路径；外部代码仓库默认按只读方式审计，防止误改生产文件。
 
 ### 4. 后台哨兵自动化（Automation）
 - **四段式守护管线**：`触发源（定时 Cron / 文件监听 / Git / Webhook） → 零成本关键词预过滤 → 拉起工作流或只读 Agent → 审批交付与桌面通知`。
 - **先过滤再唤醒**：不命中规则零消耗，支持 Dry Run 演练验证，避免无效触发。
 
-### 5. 本地共享记忆库与插件生态
-- **跨会话、跨引擎共享大脑**：内置本地全文检索记忆库，沉淀项目规范、决策与踩坑经验，支持一键从会话中提炼记忆与历史版本追溯。
-- **三态原生插件宿主**：支持侧边 Dock、悬浮球与对话内嵌三种挂载形态，可无缝联动硬件与绘图工具生态，例如：
+### 5. 本地共享记忆库、开放主题与插件/MCP 生态
+- **跨会话、跨引擎共享大脑**：内置本地全文检索记忆库，沉淀项目规范、决策与踩坑经验，支持一键 Agent 提炼、后台定时静默提取与历史版本追溯。
+- **开放主题系统与自定义壁纸**：内置 4 套设计语言 × 明暗双色，支持保存用户自定义配色与本地壁纸主题，提供 `/theme` 指令与 `orlo_theme` MCP 工具让 AI 实时生成并切换主题。
+- **插件与 MCP 自由导入开关**：支持 MCP JSON 批量导入与逐项/会话级快捷开关，支持导入本地目录与第三方工具插件；三态原生插件宿主支持侧边 Dock、悬浮球与对话内嵌形态，例如：
   - [**serialkit**](https://github.com/SamyiHu/serialkit) — 实时串口调试、波形与时序采集插件
   - [**dsh-visio**](https://github.com/SamyiHu/dsh-visio) — 交互式 `.vsdx` / SVG 架构图预览与编辑插件
 
@@ -156,6 +158,7 @@ cargo run -p orlo-cli -- serve
 
 Orlo 的设计与实现受益于多个优秀的开源项目与开放标准：
 
+- **递归 Harness 演进思路**：Harness² 隔离四列探测与组件树哈希演进架构受 [google-research/harness2](https://github.com/google-research/harness2)（Apache-2.0，[arXiv:2610.14224](https://arxiv.org/abs/2610.14224)）启发，并结合本地优先场景与硬 L2 人工签批门禁以纯 Rust 独立实现。
 - **记忆与上下文演进思路**：受 [Mem0](https://github.com/mem0ai/mem0)（作用域隔离与混合召回）与 [Graphiti](https://github.com/getzep/graphiti)（双时态有效期与软失效审计链）启发，并结合本地优先场景以纯 Rust + SQLite FTS5 独立实现。
 - **开放协议生态**：基于 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) 与 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 连接本地引擎与工具生态。
 - **核心开源基石**：[Rust](https://www.rust-lang.org/)、[Tauri](https://tauri.app/)、[Axum](https://github.com/tokio-rs/axum)、[SQLite](https://www.sqlite.org/)、[React](https://react.dev/) 与 [React Flow](https://reactflow.dev/)。

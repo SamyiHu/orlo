@@ -320,6 +320,29 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["commands"]
             }
+        },
+        {
+            "name": "orlo_theme",
+            "description": "Inspect, create/update, apply, or reset Orlo Studio themes via the open Theme API (live-broadcasts theme_updated SSE to connected browsers).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "get_active", "save", "apply", "reset", "delete"]
+                    },
+                    "theme_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["dark", "light"] },
+                    "style": { "type": "string", "enum": ["apple", "google", "soft", "graphite"] },
+                    "custom_colors": { "type": "object" },
+                    "tokens": { "type": "object" },
+                    "wallpaper": { "type": "object" },
+                    "apply": { "type": "boolean" }
+                },
+                "required": ["action"]
+            }
         }
     ])
 }
@@ -421,10 +444,11 @@ async fn orchestrator_api_call(
         .build()
         .unwrap_or_default();
     let url = format!("{}{}", base, path);
-    let mut req = if method == "GET" {
-        client.get(&url)
-    } else {
-        client.post(&url).json(&payload.unwrap_or_else(|| json!({})))
+    let mut req = match method {
+        "GET" => client.get(&url),
+        "PUT" => client.put(&url).json(&payload.unwrap_or_else(|| json!({}))),
+        "DELETE" => client.delete(&url),
+        _ => client.post(&url).json(&payload.unwrap_or_else(|| json!({}))),
     };
     if !token.trim().is_empty() {
         req = req.bearer_auth(token.trim());
@@ -647,6 +671,61 @@ pub async fn call_mcp_tool_with_state(
         "orlo_run_checks" => exec_run_checks(batch_state, &gate, args)
             .await
             .map(Value::String),
+        "orlo_theme" => {
+            let action = a
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                .trim()
+                .to_ascii_lowercase();
+            let val = match action.as_str() {
+                "list" => orchestrator_api_call("GET", "/api/themes", None, 15.0).await,
+                "get_active" => orchestrator_api_call("GET", "/api/themes/active", None, 15.0).await,
+                "reset" => orchestrator_api_call("POST", "/api/themes/reset", Some(json!({})), 15.0).await,
+                "delete" => {
+                    let tid = a.get("theme_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if tid.is_empty() {
+                        json!({ "ok": false, "error": "theme_id is required for action=delete" })
+                    } else {
+                        orchestrator_api_call("DELETE", &format!("/api/themes/{}", tid), None, 15.0).await
+                    }
+                }
+                "apply" => {
+                    let mut body = Map::new();
+                    if let Some(tid) = a.get("theme_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                        body.insert("custom_theme_id".to_string(), json!(tid.trim()));
+                    }
+                    for k in ["mode", "style", "custom_colors", "tokens", "wallpaper"] {
+                        if let Some(v) = a.get(k) {
+                            body.insert(k.to_string(), v.clone());
+                        }
+                    }
+                    orchestrator_api_call("POST", "/api/themes/apply", Some(Value::Object(body)), 15.0).await
+                }
+                "save" => {
+                    let mut body = Map::new();
+                    if let Some(tid) = a.get("theme_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                        body.insert("id".to_string(), json!(tid.trim()));
+                    }
+                    if let Some(style) = a.get("style").and_then(|v| v.as_str()) {
+                        body.insert("base_style".to_string(), json!(style));
+                    }
+                    for k in ["name", "description", "mode", "custom_colors", "tokens", "wallpaper"] {
+                        if let Some(v) = a.get(k) {
+                            body.insert(k.to_string(), v.clone());
+                        }
+                    }
+                    body.insert(
+                        "apply".to_string(),
+                        json!(a.get("apply").and_then(|v| v.as_bool()).unwrap_or(true)),
+                    );
+                    body.insert("source".to_string(), json!("agent"));
+                    orchestrator_api_call("POST", "/api/themes", Some(Value::Object(body)), 15.0).await
+                }
+                other => json!({ "ok": false, "error": format!("Unsupported wf_theme action: {}", other) }),
+            };
+            Ok(gate.sanitize_json(&val))
+        }
         other => Err(format!("Unknown MCP tool: {}", other)),
     };
 
@@ -791,6 +870,7 @@ mod tests {
         assert!(names.contains(&"orlo_batch_read"));
         assert!(names.contains(&"orlo_batch_edit"));
         assert!(names.contains(&"orlo_run_checks"));
+        assert!(names.contains(&"orlo_theme"));
         assert!(
             !names.iter().any(|n| n.contains("approve")),
             "L2 human gate invariant violated: {:?}",

@@ -11,7 +11,7 @@ import type {
 } from "../types";
 
 export type StudioMode = "build" | "run";
-export type StudioTab = "studio" | "history" | "inbox" | "threads" | "bots" | "plugins" | "memory" | "proposals" | "locks" | "settings";
+export type StudioTab = "studio" | "programs" | "history" | "inbox" | "threads" | "bots" | "plugins" | "memory" | "proposals" | "locks" | "settings";
 export type RightDockTab = "copilot" | "inspector";
 
 interface GraphState {
@@ -147,7 +147,7 @@ function makeDefaultNode(kind: NodeKind, existingIds: Set<string>): GraphNode {
       outputs: [{ key: "result", label: "结果", type: "string" }],
       config: {
         inline_python:
-          "import json, os\ninp = json.loads(os.environ.get('ORLO_INPUTS_JSON', '{}'))\nprint(json.dumps({'summary': '脚本执行完成', 'outputs': {'result': 'ok'}}, ensure_ascii=False))\n",
+          "import json, os\ninp = json.loads(os.environ.get('WF_INPUTS_JSON', '{}'))\nprint(json.dumps({'summary': '脚本执行完成', 'outputs': {'result': 'ok'}}, ensure_ascii=False))\n",
         timeout_sec: 60,
       },
     };
@@ -479,7 +479,7 @@ export const useGraphStore = create<GraphState>((set, get) => {
             outputs: [{ key: "result", label: "处理结果", type: "string" }],
             config: {
               inline_python:
-                "import json, os\ninp = json.loads(os.environ['ORLO_INPUTS_JSON'])\nprint(json.dumps({'summary': f'已处理 {inp.get(\"target_name\")}', 'outputs': {'result': 'done'}}, ensure_ascii=False))\n",
+                "import json, os\ninp = json.loads(os.environ['WF_INPUTS_JSON'])\nprint(json.dumps({'summary': f'已处理 {inp.get(\"target_name\")}', 'outputs': {'result': 'done'}}, ensure_ascii=False))\n",
               timeout_sec: 60,
             },
           },
@@ -627,14 +627,32 @@ export const useGraphStore = create<GraphState>((set, get) => {
         arr.push(n);
         cols.set(s, arr);
       }
+
+      // Barycenter ordering within each column to minimize edge crossings
+      const rowPos = new Map<string, number>();
+      const sortedCols = Array.from(cols.entries()).sort((a, b) => a[0] - b[0]);
+      const COL_PITCH = 380;
+      const ROW_PITCH = 215;
       const positions: Record<string, { x: number; y: number }> = {};
-      for (const [col, arr] of Array.from(cols.entries()).sort((a, b) => a[0] - b[0])) {
-        const totalH = (arr.length - 1) * 195;
+
+      for (const [col, arr] of sortedCols) {
+        if (col > 0 && arr.length > 1) {
+          arr.sort((a, b) => {
+            const da = (deps[a.id] || []).map((id) => rowPos.get(id)).filter((v): v is number => v !== undefined);
+            const db = (deps[b.id] || []).map((id) => rowPos.get(id)).filter((v): v is number => v !== undefined);
+            const avgA = da.length ? da.reduce((s, v) => s + v, 0) / da.length : 0;
+            const avgB = db.length ? db.reduce((s, v) => s + v, 0) / db.length : 0;
+            return avgA - avgB;
+          });
+        }
+        const totalH = (arr.length - 1) * ROW_PITCH;
         arr.forEach((n, idx) => {
+          const y = Math.round(220 - totalH / 2 + idx * ROW_PITCH);
           positions[n.id] = {
-            x: 50 + col * 310,
-            y: Math.round(180 - totalH / 2 + idx * 195),
+            x: 60 + col * COL_PITCH,
+            y,
           };
+          rowPos.set(n.id, y);
         });
       }
       next.ui.positions = positions;

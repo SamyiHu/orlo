@@ -107,14 +107,24 @@ export const PerformanceWindow: React.FC = () => {
     return Math.round(mem.usedJSHeapSize / (1024 * 1024));
   }, [tick, fps]);
 
-  const domNodes = typeof document !== "undefined" ? document.getElementsByTagName("*").length : 0;
+  const [domNodes, setDomNodes] = useState(0);
+
+  useEffect(() => {
+    if (tab !== "system" || typeof document === "undefined") return;
+    const sample = () => setDomNodes(document.getElementsByTagName("*").length);
+    sample();
+    const timer = window.setInterval(sample, 2000);
+    return () => window.clearInterval(timer);
+  }, [tab]);
 
   const copySnapshot = async () => {
+    const currentDomNodes =
+      typeof document !== "undefined" ? document.getElementsByTagName("*").length : domNodes;
     const snapshot = {
       captured_at: new Date().toISOString(),
       fps,
       js_heap_mb: jsHeapMb,
-      dom_nodes: domNodes,
+      dom_nodes: currentDomNodes,
       slow_threshold_ms: slowThreshold,
       frontend_summary: summary,
       boot_milestones: bootMilestones,

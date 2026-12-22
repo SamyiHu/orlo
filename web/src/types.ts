@@ -295,17 +295,44 @@ export interface PluginInfo {
   kind?: string;
   status: string;
   enabled: boolean;
+  builtin?: boolean;
+  is_custom?: boolean;
   live_status?: string;
   latency_ms?: number | null;
   probe_detail?: string;
   detail?: string;
   api_url?: string;
   web_url?: string;
+  bridge_script?: string | null;
+  client_script?: string | null;
   has_bridge?: boolean;
   has_client_bundle?: boolean;
   ui?: PluginUiConfig | null;
   has_mcp?: boolean;
   description?: string;
+}
+
+export interface ExternalPluginUpsertPayload {
+  tool_id: string;
+  label?: string;
+  description?: string;
+  enabled?: boolean;
+  web_url?: string;
+  api_url?: string;
+  bridge_script?: string;
+  client_script?: string;
+  ui?: PluginUiConfig | null;
+}
+
+export interface ExternalPluginPatchPayload {
+  enabled?: boolean;
+  label?: string;
+  description?: string;
+  web_url?: string;
+  api_url?: string;
+  bridge_script?: string;
+  client_script?: string;
+  ui?: PluginUiConfig | null;
 }
 
 export interface AcpProviderInfo {
@@ -378,20 +405,78 @@ export interface AcpProviderTestResult {
 export interface LockRecord {
   resource: string;
   run_id: string;
+  owner_run_id?: string;
   step_id: string;
   acquired_at: string;
   expires_at?: string;
 }
 
+export interface ProbeMetrics {
+  status: string;
+  succeeded_steps: number;
+  failed_steps: number;
+  waiting_human_steps: number;
+  total_steps: number;
+  duration_ms: number;
+  rule_hits: number;
+  artifact_count: number;
+}
+
+export interface ProbeColumnSummary {
+  label: string;
+  dim: "base" | "invariant" | "domain" | "composed" | string;
+  tree_hash: string;
+  kept_base: boolean;
+  fell_back: boolean;
+  attempts: number;
+  score: number;
+  metrics: ProbeMetrics;
+  diff_summary: string[];
+  failure_reason?: string | null;
+}
+
+export interface HarnessProbeComparison {
+  base: ProbeColumnSummary;
+  invariant?: ProbeColumnSummary | null;
+  domain?: ProbeColumnSummary | null;
+  composed: ProbeColumnSummary;
+  changed_components: string[];
+  diff_preview: string;
+}
+
+export interface EvoLedger {
+  ledger_id: string;
+  source_run_id: string;
+  workflow_id: string;
+  mode: "parallel" | "sequential" | string;
+  k: number;
+  dry_run: boolean;
+  provider_id: string;
+  created_at: string;
+  finished_at: string;
+  total_duration_ms: number;
+  total_token_cost: number;
+  base_hash: string;
+  final_hash: string;
+  kept_base: boolean;
+  proposal_id?: string | null;
+  memory_id?: string | null;
+  comparison: HarnessProbeComparison;
+}
+
 export interface ProposalRecord {
   proposal_id: string;
-  workflow_id: string;
-  run_id: string;
+  workflow_id?: string;
+  run_id?: string | null;
+  kind?: string;
   title: string;
   rationale: string;
   status: string;
   target_file?: string;
   diff_preview?: string;
+  payload?: Record<string, any>;
+  reviewed_at?: string | null;
+  review_note?: string;
   created_at: string;
 }
 
@@ -407,6 +492,7 @@ export interface OverviewData {
   inbox_count?: number;
   bots_count?: number;
   projects_count?: number;
+  programs_count?: number;
 }
 
 export interface CopilotProposal {
@@ -556,6 +642,7 @@ export interface SessionUsageInfo {
   used?: number | null;
   size?: number | null;
   input_tokens?: number | null;
+  uncached_input_tokens?: number | null;
   output_tokens?: number | null;
   cached_tokens?: number | null;
   cache_read_tokens?: number | null;
@@ -632,7 +719,7 @@ export interface SupervisorSessionDetail extends SupervisorSessionSummary {
 
 export interface InboxItem {
   id: string;
-  kind: "waiting_human" | "pending_permission" | "pending_proposal" | "bot_failed";
+  kind: "waiting_human" | "pending_permission" | "pending_proposal" | "pending_board_decision" | "bot_failed";
   severity: "high" | "medium" | "low";
   title: string;
   summary: string;
@@ -642,11 +729,192 @@ export interface InboxItem {
   session_id?: string | null;
   request_id?: string | null;
   proposal_id?: string | null;
+  program_id?: string | null;
+  review_id?: string | null;
   bot_id?: string | null;
   bot_run_id?: string | null;
   target_ref_id?: string | null;
   options?: Array<{ optionId: string; name: string; kind?: string }>;
   created_at?: string;
+}
+
+export interface ProgramDiffStats {
+  added: number;
+  deleted: number;
+  files: number;
+}
+
+export interface ProgramGateChecks {
+  status: string;
+  passed: number;
+  total: number;
+  rule_hits: number;
+  detail: string;
+}
+
+export interface CrossUnitAlert {
+  alert_id: string;
+  severity: "P0" | "P1" | "P2" | "INFO" | string;
+  title: string;
+  detail: string;
+  unit_ids: string[];
+}
+
+export interface ProgramSummary {
+  program_id: string;
+  title: string;
+  goal: string;
+  status: string;
+  director_provider_id: string;
+  orchestrator_profile_id: string;
+  cross_interface_change: boolean;
+  summary: string;
+  alert_count: number;
+  total_units: number;
+  succeeded_units: number;
+  blocked_units: number;
+  failed_units: number;
+  pending_board_reviews: number;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string | null;
+}
+
+export interface ProgramRecord {
+  program_id: string;
+  title: string;
+  goal: string;
+  status: string;
+  director_provider_id: string;
+  orchestrator_profile_id: string;
+  shared_invariants: string[];
+  cross_interface_change: boolean;
+  budget_max_tokens: number;
+  budget_timeout_sec: number;
+  summary: string;
+  alerts: CrossUnitAlert[];
+  created_at: string;
+  updated_at: string;
+  finished_at?: string | null;
+}
+
+export interface ProgramUnit {
+  unit_id: string;
+  program_id: string;
+  project_id: string;
+  project_name: string;
+  workspace_path: string;
+  access_mode: string;
+  worktree_path?: string | null;
+  status: string;
+  gate_checks: ProgramGateChecks;
+  diff_stats: ProgramDiffStats;
+  pending_gates: number;
+  digest_summary: string;
+  findings: Array<{ severity?: string; item?: string; detail?: string }>;
+  last_run_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProgramSlice {
+  slice_id: string;
+  program_id: string;
+  unit_id: string;
+  slice_order: number;
+  title: string;
+  kind: string;
+  workflow_id?: string | null;
+  prompt: string;
+  role: string;
+  depends_on: string[];
+  status: string;
+  run_id?: string | null;
+  session_id?: string | null;
+  summary: string;
+  output: Record<string, any>;
+  duration_ms?: number | null;
+  created_at: string;
+  finished_at?: string | null;
+}
+
+export interface BoardPosition {
+  role: string;
+  provider_id: string;
+  stance: string;
+  severity: string;
+  option_title: string;
+  summary: string;
+  risk_level: string;
+  rollback_cost: string;
+  token_estimate: number;
+  duration_ms: number;
+}
+
+export interface BoardRoundEntry {
+  round: number;
+  positions: BoardPosition[];
+  fuse_triggered: boolean;
+  fuse_reason?: string | null;
+}
+
+export interface BoardOption {
+  option_id: string;
+  title: string;
+  summary: string;
+  supported_by: string[];
+  affected_units: number;
+  risk_level: string;
+  rollback_cost: string;
+}
+
+export interface BoardReview {
+  review_id: string;
+  program_id: string;
+  topic: string;
+  trigger_reason: string;
+  cross_project_interface: boolean;
+  status: "PENDING_HUMAN" | "AUTO_CONSENSUS" | "APPROVED" | "REJECTED" | string;
+  rounds_run: number;
+  token_cost: number;
+  duration_ms: number;
+  has_p0_conflict: boolean;
+  rounds: BoardRoundEntry[];
+  options: BoardOption[];
+  recommended_option_id?: string | null;
+  selected_option_id?: string | null;
+  decision_summary: string;
+  decided_by?: string | null;
+  review_note: string;
+  memory_id?: string | null;
+  created_at: string;
+  decided_at?: string | null;
+}
+
+export interface ProgramL0Row {
+  unit_id: string;
+  project_id: string;
+  project_name: string;
+  workspace_path: string;
+  access_mode: string;
+  status: string;
+  slice_progress: string;
+  succeeded_slices: number;
+  total_slices: number;
+  gate_checks: ProgramGateChecks;
+  diff_stats: ProgramDiffStats;
+  pending_gates: number;
+  digest_summary: string;
+  collapsed_green: boolean;
+  last_run_id?: string | null;
+}
+
+export interface ProgramDetail {
+  program: ProgramRecord;
+  units: ProgramUnit[];
+  slices: ProgramSlice[];
+  board_reviews: BoardReview[];
+  l0_matrix: ProgramL0Row[];
 }
 
 export interface ProjectInfo {
@@ -796,10 +1064,30 @@ export interface MemoryStats {
 }
 
 export interface OrchestratorRoleBinding {
+  label?: string;
   provider_id: string;
   model?: string;
   effort?: string;
   supervision_mode?: "triage" | "dev" | string;
+  permission_policy?: string;
+  max_concurrency?: number;
+  warm_pool?: boolean;
+  system_prompt?: string;
+}
+
+export interface OrchestratorGroupBinding {
+  id: string;
+  name: string;
+  role?: string;
+  provider_id: string;
+  model?: string;
+  effort?: string;
+  supervision_mode?: "triage" | "dev" | string;
+  permission_policy?: string;
+  max_instances?: number;
+  max_concurrency?: number;
+  warm_pool?: boolean;
+  system_prompt?: string;
 }
 
 export interface OrchestratorProfile {
@@ -809,6 +1097,10 @@ export interface OrchestratorProfile {
   description?: string;
   lead?: { provider_id: string; supervision_mode?: string } | null;
   roles: Record<string, OrchestratorRoleBinding>;
+  groups?: OrchestratorGroupBinding[];
+  max_tasks_per_turn?: number;
+  max_concurrency?: number;
+  warm_pool?: boolean;
   auto_review_on_diff?: boolean;
   system_instruction?: string;
 }
@@ -825,4 +1117,154 @@ export interface OrchestratorCatalog {
   active_profile: string;
   roles: Record<string, OrchestratorRoleBinding>;
   profiles: OrchestratorProfile[];
+  multi_agent_approval_enabled?: boolean;
+}
+
+// ---- R1: Unified CLI/ACP Auth Probe & Login Launcher ----
+export type AuthStatusKind =
+  | "authenticated"
+  | "unauthenticated"
+  | "unknown"
+  | "mock_ready"
+  | "binary_missing";
+
+export interface AuthProviderStatus {
+  target_id: string;
+  provider_id?: string | null;
+  label: string;
+  cli_tool: string;
+  binary_found: boolean;
+  binary_path?: string | null;
+  auth_status: AuthStatusKind | string;
+  auth_method: string;
+  account_hint: string;
+  detail: string;
+  login_command: string;
+  can_launch: boolean;
+  checked_at: number;
+}
+
+export interface AuthProvidersResponse {
+  providers: AuthProviderStatus[];
+  checked_at: number;
+  test_mode?: boolean;
+}
+
+export interface LoginLaunchResult {
+  ok: boolean;
+  launched: boolean;
+  mode: "mock" | "terminal" | "background" | string;
+  target_id: string;
+  command_preview: string;
+  message: string;
+  oauth_url?: string | null;
+  status?: AuthProviderStatus | null;
+}
+
+// ---- R2: MainChat Width Preset ----
+export type ChatWidthPreset = "narrow" | "standard" | "wide";
+
+// ---- R4: Active Agent & Silent Memory Extraction ----
+export interface MemoryExtractionConfig {
+  silent_enabled: boolean;
+  interval_sec: number;
+  idle_after_sec: number;
+  min_new_events: number;
+  mode: "agent" | "heuristic" | string;
+  provider_id: string;
+}
+
+export interface SilentExtractMetrics {
+  running: boolean;
+  last_run_at?: number | null;
+  last_trigger?: string | null;
+  sessions_scanned: number;
+  sessions_extracted: number;
+  memories_added: number;
+  memories_skipped: number;
+  total_runs: number;
+  last_error?: string | null;
+}
+
+export interface SilentExtractStatusResponse {
+  config: MemoryExtractionConfig;
+  status: SilentExtractMetrics;
+}
+
+export interface AgentExtractResponse {
+  ok: boolean;
+  extraction_mode: string;
+  provider_id: string;
+  session_id?: string | null;
+  added: number;
+  skipped: number;
+  extracted_count: number;
+  items: MemoryItem[];
+  memories: MemoryItem[];
+  fallback_used: boolean;
+}
+
+// ---- R5: Open Theme API ----
+export interface ThemePaletteConfig {
+  background: string;
+  foreground: string;
+  accent: string;
+}
+
+export interface ThemeCustomColorsConfig {
+  light: ThemePaletteConfig;
+  dark: ThemePaletteConfig;
+}
+
+export type ThemeWallpaperFit = "cover" | "contain" | "tile";
+export type ThemeWallpaperScope = "all" | "chat";
+
+export interface ThemeWallpaperConfig {
+  image_url: string;
+  opacity: number;
+  blur_px: number;
+  fit: ThemeWallpaperFit;
+  scope: ThemeWallpaperScope;
+  scrim: number;
+}
+
+export interface ThemeWallpaperAsset {
+  filename: string;
+  original_name?: string;
+  url: string;
+  size_bytes: number;
+  mime_type?: string;
+  updated_at?: number;
+}
+
+export interface ActiveThemeConfig {
+  mode: "dark" | "light";
+  style: "apple" | "google" | "soft" | "graphite";
+  custom_theme_id?: string | null;
+  custom_colors: ThemeCustomColorsConfig;
+  tokens: Record<string, string>;
+  wallpaper?: ThemeWallpaperConfig;
+}
+
+export interface CustomThemeDefinition {
+  id: string;
+  name: string;
+  description: string;
+  base_style: "apple" | "google" | "soft" | "graphite";
+  mode: "dark" | "light";
+  custom_colors: ThemeCustomColorsConfig;
+  tokens: Record<string, string>;
+  wallpaper?: ThemeWallpaperConfig;
+  created_at: number;
+  updated_at: number;
+  source: "user" | "agent" | "api" | string;
+}
+
+export interface ThemesListResponse {
+  built_in_styles: Array<{ id: string; label: string; description: string }>;
+  built_in_modes: Array<{ id: string; label: string }>;
+  allowed_tokens?: string[];
+  active: ActiveThemeConfig;
+  custom_themes: CustomThemeDefinition[];
+  wallpapers?: ThemeWallpaperAsset[];
 }

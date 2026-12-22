@@ -18,6 +18,7 @@ import { DailyWorkbench } from "./DailyWorkbench";
 
 const KIND_META: Record<string, { label: string; badge: string }> = {
   waiting_human: { label: "L2 人工确认门", badge: "badge-amber" },
+  pending_board_decision: { label: "联席评审呈批", badge: "badge-amber" },
   pending_permission: { label: "Agent 操作授权", badge: "badge-danger" },
   pending_proposal: { label: "知识进化提案", badge: "badge-violet" },
   bot_alert: { label: "Bot 异常告警", badge: "badge-rose" },
@@ -38,7 +39,9 @@ export const InboxView: React.FC = () => {
 
   const [items, setItems] = useState<InboxItem[]>([]);
   const [loading, setLoading] = useState(false);
-  const [kindFilter, setKindFilter] = useState<"all" | "waiting_human" | "pending_permission" | "pending_proposal">("all");
+  const [kindFilter, setKindFilter] = useState<
+    "all" | "waiting_human" | "pending_board_decision" | "pending_permission" | "pending_proposal"
+  >("all");
 
   const load = async () => {
     setLoading(true);
@@ -98,6 +101,25 @@ export const InboxView: React.FC = () => {
     }
   };
 
+  const handleBoardDecision = async (
+    programId: string,
+    reviewId: string,
+    approve: boolean,
+    optionId?: string
+  ) => {
+    try {
+      await api.decideProgramBoard(programId, reviewId, {
+        approve,
+        selected_option_id: optionId,
+        note: approve ? "在待办审批中人工签批采纳" : "在待办审批中人工驳回",
+      });
+      showToast(approve ? "联席评审呈批已签批采纳" : "联席评审呈批已驳回", "ok");
+      await load();
+    } catch (err: any) {
+      showToast(err?.message || "签批操作失败", "error");
+    }
+  };
+
   const jumpToRun = async (runId: string) => {
     const rec = await selectRun(runId);
     if (rec?.workflow_id) {
@@ -152,6 +174,7 @@ export const InboxView: React.FC = () => {
               {([
                 ["all", "全部"],
                 ["waiting_human", "人工门禁"],
+                ["pending_board_decision", "联席呈批"],
                 ["pending_permission", "操作授权"],
                 ["pending_proposal", "进化提案"],
               ] as const).map(([key, label]) => (
@@ -260,6 +283,41 @@ export const InboxView: React.FC = () => {
                       >
                         <X size={12} />
                         <span>驳回</span>
+                      </button>
+                    </>
+                  )}
+                  {item.kind === "pending_board_decision" && item.program_id && item.review_id && (
+                    <>
+                      {(item.options || []).slice(0, 2).map((opt) => (
+                        <button
+                          key={opt.optionId}
+                          type="button"
+                          className="btn btn-xs btn-primary"
+                          onClick={() =>
+                            void handleBoardDecision(item.program_id!, item.review_id!, true, opt.optionId)
+                          }
+                        >
+                          <Check size={12} />
+                          <span>采纳 · {opt.name.slice(0, 18)}</span>
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-danger-tinted"
+                        onClick={() =>
+                          void handleBoardDecision(item.program_id!, item.review_id!, false)
+                        }
+                      >
+                        <X size={12} />
+                        <span>驳回</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => setActiveTab("programs")}
+                      >
+                        <ArrowUpRight size={12} />
+                        <span>打开统筹总表</span>
                       </button>
                     </>
                   )}

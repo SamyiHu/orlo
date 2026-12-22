@@ -1,8 +1,11 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SelectPopover } from "./SelectPopover";
+import { MorphActionButton, type MorphButtonStatus } from "./MorphActionButton";
 import { ProjectPickerPopover } from "./ProjectPickerPopover";
 import { ContextUsageBar } from "./ContextUsagePopover";
 import { HarnessAvatar } from "./HarnessAvatar";
+import { LiveElapsedBadge } from "./LiveElapsedBadge";
+import { VirtualizedDiffNavList } from "./VirtualizedDiffNavList";
 import type { DiffFileDetail } from "./DiffReviewPane";
 import { MarkdownSplitPane, type SplitMarkdownDoc } from "./MarkdownSplitPane";
 import { TurnTraceGroup, groupMessagesForRender } from "./TurnTraceGroup";
@@ -28,7 +31,9 @@ import {
   FolderGit2,
   GitBranch,
   GitFork,
+  KeyRound,
   Loader2,
+  LogIn,
   PanelRightClose,
   PanelRightOpen,
   Play,
@@ -36,6 +41,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Server,
   Shield,
   Sparkles,
   Terminal,
@@ -45,11 +51,19 @@ import {
 } from "lucide-react";
 import { api, appendAuthToken } from "../api/client";
 import { notifyDesktop } from "../utils/desktopNotify";
+import {
+  applyActiveThemeFromBackend,
+  loadUiPrefs,
+  saveUiPrefs,
+  subscribeUiPrefs,
+  type ChatWidthPreset,
+} from "../utils/uiPrefs";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { NO_PROJECT_ID, useWorkbenchStore } from "../stores/workbenchStore";
 import type {
   ChatAttachment,
+  McpServerConfig,
   OrchestratorProfile,
   SupervisorMessage,
   SupervisorPermission,
@@ -194,8 +208,9 @@ export const DailyWorkbench: React.FC = () => {
   const [configOptions, setConfigOptions] = useState<ConfigOptionItem[]>([]);
   const [connecting, setConnecting] = useState(false);
   const [turning, setTurning] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const lastCancelAtRef = useRef<number>(0);
   const connectAbortRef = useRef<AbortController | null>(null);
-  const [elapsedSec, setElapsedSec] = useState(0);
   const [connectError, setConnectError] = useState("");
   const [lastUserPrompt, setLastUserPrompt] = useState("");
   const [openThoughts, setOpenThoughts] = useState<Record<number, boolean>>({});
@@ -335,6 +350,45 @@ export const DailyWorkbench: React.FC = () => {
   const [highlightedTurnKey, setHighlightedTurnKey] = useState<string | null>(null);
   const [orchProfiles, setOrchProfiles] = useState<OrchestratorProfile[]>([]);
   const [orchProfileId, setOrchProfileId] = useState<string>("single");
+  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>([]);
+  const [mcpPopoverOpen, setMcpPopoverOpen] = useState(false);
+  const mcpPopoverRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    void api
+      .listMcpServers()
+      .then((res) => setMcpServers(res.servers || []))
+      .catch(() => {});
+  }, [activeThreadId]);
+
+  useEffect(() => {
+    if (!mcpPopoverOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (mcpPopoverRef.current && !mcpPopoverRef.current.contains(e.target as Node)) {
+        setMcpPopoverOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMcpPopoverOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [mcpPopoverOpen]);
+
+  const handleQuickToggleMcp = async (srv: McpServerConfig) => {
+    if (srv.builtin) return;
+    try {
+      const res = await api.patchMcpServer(srv.name, { enabled: !srv.enabled });
+      setMcpServers(res.servers || []);
+      showToast(`MCP「${srv.label || srv.name}」已${!srv.enabled ? "启用" : "停用"}（新建/重连会话生效）`, "info");
+    } catch (err: any) {
+      showToast(err?.message || "切换 MCP 开关失败", "error");
+    }
+  };
 
   useEffect(() => {
     void api
@@ -488,22 +542,165 @@ export const DailyWorkbench: React.FC = () => {
     [userTurns, groupedBlocks.length, visibleBlockCount, flashTurn]
   );
 
+  const [extractStatus, setExtractStatus] = useState<MorphButtonStatus>("idle");
+  const extractTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (extractTimerRef.current !== null) window.clearTimeout(extractTimerRef.current);
+    },
+    []
+  );
+
   const handleExtractMemory = useCallback(async () => {
     if (!activeThreadId || extractingMemory) return;
     setExtractingMemory(true);
+    setExtractStatus("loading");
+    if (extractTimerRef.current !== null) window.clearTimeout(extractTimerRef.current);
     try {
-      const res = await api.extractSessionMemory(activeThreadId);
-      if (res.extracted_count > 0) {
-        showToast(`已从当前会话提炼 ${res.extracted_count} 条记忆并同步到本地记忆库`, "ok");
+      const res = await api.extractMemoriesWithAgent({
+        session_id: activeThreadId,
+        project_id: detail?.project_id || undefined,
+        allow_heuristic_fallback: true,
+      });
+      if (res.added > 0) {
+        showToast(
+          `Agent 已提炼 ${res.added} 条长期记忆${res.skipped > 0 ? `（去重 ${res.skipped} 条）` : ""}`,
+          "ok"
+        );
+      } else if (res.skipped > 0) {
+        showToast(`已检查当前会话，${res.skipped} 条记忆已在记忆库中（自动去重）`, "info");
       } else {
-        showToast("当前会话暂未检测到可提炼的长期记忆（需至少 2 轮或包含明确约定）", "info");
+        showToast("当前会话暂未检测到新的可提炼长期记忆", "info");
       }
+      setExtractStatus("done");
+      extractTimerRef.current = window.setTimeout(() => setExtractStatus("idle"), 1600);
     } catch (err: any) {
+      setExtractStatus("idle");
       showToast(err?.message || "提炼记忆失败", "error");
     } finally {
       setExtractingMemory(false);
     }
-  }, [activeThreadId, extractingMemory, showToast]);
+  }, [activeThreadId, detail?.project_id, extractingMemory, showToast]);
+
+  // R2: MainChat reading width preset synced with UiPrefs (sleek icon popover in header)
+  const [chatWidth, setChatWidth] = useState<ChatWidthPreset>(() => loadUiPrefs().chatWidth || "standard");
+  const [widthMenuOpen, setWidthMenuOpen] = useState(false);
+  const [widthHoverPill, setWidthHoverPill] = useState<{ y: number; h: number; visible: boolean }>({
+    y: 0,
+    h: 30,
+    visible: false,
+  });
+  const widthMenuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    return subscribeUiPrefs((next) => setChatWidth(next.chatWidth || "standard"));
+  }, []);
+  useEffect(() => {
+    if (!widthMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (widthMenuRef.current && !widthMenuRef.current.contains(e.target as Node)) {
+        setWidthMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setWidthMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [widthMenuOpen]);
+  const handleSelectChatWidth = (nextWidth: ChatWidthPreset) => {
+    setChatWidth(nextWidth);
+    saveUiPrefs({ chatWidth: nextWidth });
+    setWidthMenuOpen(false);
+  };
+  const renderWidthGlyph = (preset: ChatWidthPreset, size = 14) => {
+    const barX = preset === "narrow" ? 4.5 : preset === "standard" ? 3 : 1.5;
+    const barW = preset === "narrow" ? 5 : preset === "standard" ? 8 : 11;
+    return (
+      <svg width={size} height={size} viewBox="0 0 14 14" fill="none" aria-hidden="true">
+        <path d="M1.25 2.5V11.5M12.75 2.5V11.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" opacity={preset === "wide" ? 0.35 : 0.45} />
+        <rect x={barX} y="3.2" width={barW} height="1.5" rx="0.75" fill="currentColor" />
+        <rect x={barX} y="6.25" width={barW} height="1.5" rx="0.75" fill="currentColor" />
+        <rect x={barX} y="9.3" width={Math.max(3.5, barW * 0.72)} height="1.5" rx="0.75" fill="currentColor" opacity="0.75" />
+      </svg>
+    );
+  };
+
+  // R5: Auto-apply fenced ```wf_theme_spec``` JSON returned by Agent after /theme prompt
+  const pendingThemeApplyRef = useRef(false);
+  const appliedThemeMsgKeysRef = useRef<Set<string>>(new Set());
+
+  const parseThemeSpecBlock = (content: string): Record<string, any> | null => {
+    const m = content.match(/```wf_theme_spec\s*([\s\S]*?)\s*```/i);
+    if (!m) return null;
+    try {
+      const parsed = JSON.parse(m[1].trim());
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, any>;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  useEffect(() => {
+    if (turning || !pendingThemeApplyRef.current) return;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role !== "assistant" || !m.content) continue;
+      if (!m.content.includes("wf_theme_spec")) break;
+      const key = `${activeThreadId || "draft"}:${m.id ?? i}:${m.content.length}`;
+      if (appliedThemeMsgKeysRef.current.has(key)) {
+        pendingThemeApplyRef.current = false;
+        break;
+      }
+      const spec = parseThemeSpecBlock(m.content);
+      if (spec) {
+        appliedThemeMsgKeysRef.current.add(key);
+        pendingThemeApplyRef.current = false;
+        void api
+          .saveTheme({
+            id: typeof spec.id === "string" ? spec.id : undefined,
+            name: typeof spec.name === "string" && spec.name.trim() ? spec.name.trim() : "Agent 定制主题",
+            description: typeof spec.description === "string" ? spec.description : "",
+            base_style: spec.base_style || spec.style || "apple",
+            mode: spec.mode === "light" ? "light" : "dark",
+            custom_colors: spec.custom_colors,
+            tokens: spec.tokens,
+            apply: true,
+            source: "agent",
+          })
+          .then((saved) => {
+            if (saved?.active) {
+              applyActiveThemeFromBackend(saved.active);
+            }
+            showToast(`已自动保存并应用定制主题「${saved?.theme?.name || spec.name || "定制主题"}」`, "ok");
+          })
+          .catch((err: any) => {
+            showToast(err?.message || "自动应用主题失败", "error");
+          });
+      }
+      break;
+    }
+  }, [messages, turning, activeThreadId, showToast]);
+
+  const isAuthErrorText = (txt: string) =>
+    /unauthorized|not authenticated|unauthenticated|login|authmethods|401|token expired|请登录|未登录/i.test(
+      txt || ""
+    );
+
+  const handleQuickAuthLogin = async (pid: string) => {
+    try {
+      const res = await api.launchAuthLogin(pid);
+      showToast(res.message || `已拉起 ${pid} 登录命令：${res.command_preview}`, "ok");
+    } catch (err: any) {
+      showToast(err?.message || `无法拉起 ${pid} 登录，请前往「引擎与插件」检查`, "error");
+    }
+  };
 
   const activeProject = useMemo(() => {
     if (activeThreadId && detail) {
@@ -537,18 +734,6 @@ export const DailyWorkbench: React.FC = () => {
   }, [activeProject?.path, addProject, openFsPicker, setSelectedProjectId, setUseWorktreeForNew, showToast]);
 
   const effectiveWorktreePath = detail?.worktree_path || undefined;
-
-  useEffect(() => {
-    if (!turning && !connecting) {
-      setElapsedSec(0);
-      return;
-    }
-    const t0 = Date.now();
-    const timer = setInterval(() => {
-      setElapsedSec(Math.floor((Date.now() - t0) / 100) / 10);
-    }, 100);
-    return () => clearInterval(timer);
-  }, [turning, connecting]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -656,6 +841,33 @@ export const DailyWorkbench: React.FC = () => {
     [diffLayoutMode, showToast]
   );
 
+  const handleToggleDiffLayout = useCallback(() => {
+    setDiffLayoutMode((m) => (m === "split" ? "full" : "split"));
+  }, []);
+
+  const handleRefreshActiveDiff = useCallback(() => {
+    if (selectedDiffPath) void openDiffFile(selectedDiffPath);
+  }, [selectedDiffPath, openDiffFile]);
+
+  const handleCloseDiffPane = useCallback(() => {
+    setSelectedDiffPath(null);
+    setActiveDiffDetail(null);
+  }, []);
+
+  const handleSelectDiffNav = useCallback(
+    (relPath: string) => {
+      void openDiffFile(relPath);
+    },
+    [openDiffFile]
+  );
+
+  const handleRevertDiffNav = useCallback(
+    (relPath: string) => {
+      void handleRevertDiffFile(relPath);
+    },
+    [handleRevertDiffFile]
+  );
+
   useEffect(() => {
     void refreshProjectContext();
   }, [refreshProjectContext]);
@@ -682,6 +894,7 @@ export const DailyWorkbench: React.FC = () => {
       setPermissions([]);
       setConfigOptions([]);
       setTurning(false);
+      setStopping(false);
       return;
     }
 
@@ -697,12 +910,15 @@ export const DailyWorkbench: React.FC = () => {
           setPermissions(s.pending_permissions || msg.pending_permissions || []);
           setConfigOptions(s.config_options || []);
           setTurning(s.status === "RUNNING" || Boolean(msg.turning));
+          setStopping(false);
           setStreamBuf(typeof msg.live_message === "string" ? msg.live_message : "");
           setThoughtBuf(typeof msg.live_thought === "string" ? msg.live_thought : "");
           return;
         }
         if (msg.type === "delta" && msg.text) {
-          setTurning(true);
+          if (Date.now() - lastCancelAtRef.current > 3500) {
+            setTurning(true);
+          }
           if (msg.channel === "thought") {
             thoughtPendingRef.current += String(msg.text);
           } else {
@@ -750,6 +966,7 @@ export const DailyWorkbench: React.FC = () => {
           }
           if (msg.event.kind === "turn_end") {
             setTurning(false);
+            setStopping(false);
             void refreshProjectContext();
             if (typeof document !== "undefined" && document.hidden) {
               void notifyDesktop("Orlo · 回复已完成", "Agent 已完成当前任务，点击返回查看结果。");
@@ -788,9 +1005,31 @@ export const DailyWorkbench: React.FC = () => {
           setDetail((d) => (d ? { ...d, title: msg.title } : d));
           return;
         }
+        if (msg.type === "cancel_requested") {
+          setStopping(true);
+          return;
+        }
+        if (msg.type === "cancel_slow") {
+          setStopping(true);
+          showToast(
+            msg.message || "引擎仍在执行中，再点一次红色停止按钮可强制中断",
+            "info"
+          );
+          return;
+        }
         if (msg.type === "status") {
-          setTurning(msg.status === "RUNNING");
-          setDetail((d) => (d ? { ...d, status: msg.status } : d));
+          const nextRunning = msg.status === "RUNNING";
+          setTurning(nextRunning);
+          if (!nextRunning) setStopping(false);
+          setDetail((d) =>
+            d
+              ? {
+                  ...d,
+                  status: msg.status,
+                  ...(typeof msg.live === "boolean" ? { live: msg.live } : {}),
+                }
+              : d
+          );
           if (msg.status === "WAITING_PERMISSION") {
             void refreshThreads();
           }
@@ -809,6 +1048,7 @@ export const DailyWorkbench: React.FC = () => {
         }
         if (msg.type === "closed") {
           setTurning(false);
+          setStopping(false);
           setStreamBuf("");
           setThoughtBuf("");
           setDetail((d) => (d ? { ...d, live: false, status: "CLOSED" } : d));
@@ -828,14 +1068,42 @@ export const DailyWorkbench: React.FC = () => {
       connectAbortRef.current = null;
       setConnecting(false);
       setTurning(false);
+      setStopping(false);
       setConnectError("");
       showToast("已中止连接", "info");
+      return;
     }
-    if (activeThreadId) {
-      void api.cancelSession(activeThreadId).catch(() => {
-        // ignore if session has not started turning yet
+    if (!activeThreadId) {
+      setTurning(false);
+      setStopping(false);
+      return;
+    }
+    const force = stopping;
+    lastCancelAtRef.current = Date.now();
+    setStopping(true);
+    void api
+      .cancelSession(activeThreadId, force)
+      .then((res: any) => {
+        if (res?.settled || res?.status === "READY" || res?.status === "CLOSED") {
+          setTurning(false);
+          setStopping(false);
+          setStreamBuf("");
+          setThoughtBuf("");
+          if (res?.force_cancelled || res?.is_live === false) {
+            setDetail((d) => (d ? { ...d, status: res.status || "READY", live: false } : d));
+          } else if (res?.status) {
+            setDetail((d) => (d ? { ...d, status: res.status } : d));
+          }
+          showToast(res?.force_cancelled ? "已强制中断当前生成" : "已停止生成", "info");
+          void refreshThreads();
+        } else {
+          showToast("已发送中止指令，若无响应可再点一次强制中断", "info");
+        }
+      })
+      .catch(() => {
+        setTurning(false);
+        setStopping(false);
       });
-    }
   };
 
   const handleCreateAndSend = async (
@@ -931,12 +1199,98 @@ export const DailyWorkbench: React.FC = () => {
     }
   };
 
+  const runExplicitMultiAgentDispatch = async (
+    rawUserText: string,
+    tasks: Array<Record<string, any>>,
+    maxConcurrency?: number
+  ) => {
+    let sid = activeThreadId;
+    if (!sid) {
+      setConnecting(true);
+      try {
+        const created: any = await api.createThread({
+          provider_id: defaultPid,
+          title: deriveTitle(rawUserText),
+          project_id: activeProject?.id || undefined,
+          permission_policy: preferredPermissionPolicy,
+          supervision_mode: "dev",
+          orchestrator_profile_id: orchProfileId,
+        });
+        const sess = created.session || created;
+        if (!sess?.session_id) throw new Error("创建会话失败");
+        sid = sess.session_id;
+        setDetail({ ...sess, live: Boolean(sess.is_live ?? true) });
+        setConfigOptions(sess.config_options || []);
+        setMessages(created.events ? eventsToMessages(created.events) : []);
+        selectThread(sess.session_id);
+        void refreshThreads();
+      } catch (err: any) {
+        showToast(err?.message || "创建多 Agent 协作会话失败", "error");
+        setConnecting(false);
+        return;
+      } finally {
+        setConnecting(false);
+      }
+    }
+
+    if (!sid) return;
+    setTurning(true);
+    setConnectError("");
+    try {
+      const activeProf = orchProfiles.find((p) => p.id === orchProfileId);
+      const res = await api.orchestratorDispatch({
+        parent_session_id: sid,
+        raw_user_text: rawUserText,
+        tasks,
+        max_concurrency: maxConcurrency ?? activeProf?.max_concurrency ?? 4,
+      });
+      const fresh: any = await api.getSession(sid).catch(() => null);
+      if (fresh?.events) {
+        setMessages(eventsToMessages(fresh.events));
+      }
+      showToast(
+        `多 Agent 协作完成：${res.succeeded}/${res.count} 成功${res.warm_reused ? `（Warm 复用 ${res.warm_reused}）` : ""}`,
+        res.ok ? "ok" : "error"
+      );
+    } catch (err: any) {
+      const msg = err?.message || "多 Agent 派发失败";
+      setConnectError(msg);
+      showToast(msg, "error");
+    } finally {
+      setTurning(false);
+    }
+  };
+
   const handleSendInThread = async (
     composed: string,
     rawText: string,
     chips: ContextChip[],
     attachments: ChatAttachment[] = []
   ) => {
+    // Explicit single-session `@role <task>` or `@group <task>` deterministic dispatch
+    const mentionMatch = rawText.trim().match(/^@([a-zA-Z0-9_\-\u4e00-\u9fa5]+)\s+([\s\S]+)$/);
+    if (mentionMatch) {
+      const token = mentionMatch[1];
+      const taskBody = mentionMatch[2].trim();
+      const activeProf = orchProfiles.find((p) => p.id === orchProfileId);
+      const matchedGroup = activeProf?.groups?.find((g) => g.id === token || g.name === token);
+      const matchedRole = activeProf?.roles?.[token] ? token : null;
+      if (matchedGroup || matchedRole) {
+        const slices = taskBody
+          .split(/\s*[;；]\s*/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const taskList = (slices.length > 1 ? slices : [taskBody]).map((pText, idx) => ({
+          label: slices.length > 1 ? `${token}#${idx + 1}` : token,
+          role: matchedRole || matchedGroup?.role || undefined,
+          group_id: matchedGroup?.id || undefined,
+          prompt: pText,
+        }));
+        await runExplicitMultiAgentDispatch(rawText.trim(), taskList, matchedGroup?.max_concurrency);
+        return;
+      }
+    }
+
     if (!activeThreadId) {
       await handleCreateAndSend(composed, rawText, chips, undefined, attachments);
       return;
@@ -948,6 +1302,8 @@ export const DailyWorkbench: React.FC = () => {
       if (!ok) return;
     }
     try {
+      lastCancelAtRef.current = 0;
+      setStopping(false);
       setTurning(true);
       await api.sendPrompt(
         activeThreadId,
@@ -1233,6 +1589,154 @@ export const DailyWorkbench: React.FC = () => {
         }
         void handleExtractMemory();
         return true;
+      case "theme": {
+        const rawArg = (args || "").trim();
+        const lower = rawArg.toLowerCase();
+        if (!rawArg || lower === "list") {
+          void api
+            .listThemes()
+            .then((res) => {
+              const cur = res.active;
+              const customNames = (res.custom_themes || []).map((t) => `${t.id}(${t.name})`).join("、");
+              showToast(
+                `当前主题：${cur.mode} / ${cur.style}${cur.custom_theme_id ? ` · 自定义 ${cur.custom_theme_id}` : ""}${customNames ? ` | 已保存：${customNames}` : ""}（支持 /theme dark|light|apple|google|soft|graphite|reset|apply <id>|<定制描述>）`,
+                "info"
+              );
+            })
+            .catch((err: any) => showToast(err?.message || "读取主题列表失败", "error"));
+          return true;
+        }
+        if (lower === "dark" || lower === "light") {
+          void api
+            .applyTheme({ mode: lower })
+            .then((res) => {
+              if (res?.active) applyActiveThemeFromBackend(res.active);
+              showToast(`已切换为${lower === "dark" ? "深色" : "浅色"}主题`, "ok");
+            })
+            .catch((err: any) => showToast(err?.message || "切换主题失败", "error"));
+          return true;
+        }
+        if (lower === "apple" || lower === "google" || lower === "soft" || lower === "graphite") {
+          void api
+            .applyTheme({ style: lower })
+            .then((res) => {
+              if (res?.active) applyActiveThemeFromBackend(res.active);
+              showToast(`已切换视觉风格：${lower}`, "ok");
+            })
+            .catch((err: any) => showToast(err?.message || "切换视觉风格失败", "error"));
+          return true;
+        }
+        if (lower === "reset") {
+          void api
+            .resetTheme()
+            .then((res) => {
+              if (res?.active) applyActiveThemeFromBackend(res.active);
+              showToast("已重置为默认主题（Dark · Apple HIG）", "ok");
+            })
+            .catch((err: any) => showToast(err?.message || "重置主题失败", "error"));
+          return true;
+        }
+        if (lower.startsWith("apply ")) {
+          const tid = rawArg.slice(6).trim();
+          if (!tid) {
+            showToast("请指定要应用的主题 ID，例如 /theme apply forest-focus", "info");
+            return true;
+          }
+          void api
+            .applyTheme({ custom_theme_id: tid })
+            .then((res) => {
+              if (res?.active) applyActiveThemeFromBackend(res.active);
+              showToast(`已应用自定义主题：${tid}`, "ok");
+            })
+            .catch((err: any) => showToast(err?.message || `应用主题 ${tid} 失败`, "error"));
+          return true;
+        }
+        // Natural-language theme customization via active Agent (supports wf_theme MCP tool & wf_theme_spec auto-apply)
+        pendingThemeApplyRef.current = true;
+        const themePrompt = `请为当前工作台定制并应用「${rawArg}」主题（优先调用 wf_theme 工具直接保存应用，并在回复中附带 \`\`\`wf_theme_spec\`\`\` JSON 配色规范；THEME_REQUEST: ${rawArg}）。`;
+        void handleSendInThread(themePrompt, `/theme ${rawArg}`, chips);
+        return true;
+      }
+      case "swarm": {
+        const body = (args || "").trim();
+        if (!body) {
+          showToast("用法：/swarm 4 分析任务 或 /swarm 组名 任务1;任务2", "info");
+          return true;
+        }
+        const activeProf = orchProfiles.find((p) => p.id === orchProfileId);
+        const allGroups = activeProf?.groups || [];
+        const allRoles = Object.keys(activeProf?.roles || {});
+        const parts = body.split(/\s+/);
+        const first = parts[0];
+        const rest = parts.slice(1).join(" ").trim();
+
+        let tasks: Array<Record<string, any>> = [];
+        let concOverride: number | undefined = activeProf?.max_concurrency;
+
+        // Pattern A: /swarm <N> <task> (1..128 parallel slices)
+        if (/^\d+$/.test(first) && rest) {
+          const n = Math.max(1, Math.min(128, Number(first)));
+          const explicitSlices = rest.split(/\s*[;；]\s*/).map((s) => s.trim()).filter(Boolean);
+          for (let i = 0; i < n; i++) {
+            const grp = allGroups.length > 0 ? allGroups[i % allGroups.length] : undefined;
+            const role = !grp && allRoles.length > 0 ? allRoles[i % allRoles.length] : undefined;
+            const slicePrompt =
+              explicitSlices.length >= n
+                ? explicitSlices[i]
+                : `【并行分片 ${i + 1}/${n}】${rest}`;
+            tasks.push({
+              label: grp ? `${grp.name}#${i + 1}` : role ? `${role}#${i + 1}` : `worker_${i + 1}`,
+              group_id: grp?.id,
+              role,
+              prompt: slicePrompt,
+            });
+          }
+        } else {
+          // Pattern B: /swarm <group_or_role> <task1; task2; ...>
+          const matchedGroup = allGroups.find((g) => g.id === first || g.name === first);
+          const matchedRole = allRoles.includes(first) ? first : null;
+          if ((matchedGroup || matchedRole) && rest) {
+            const slices = rest.split(/\s*[;；]\s*/).map((s) => s.trim()).filter(Boolean);
+            concOverride = matchedGroup?.max_concurrency ?? concOverride;
+            tasks = (slices.length > 0 ? slices : [rest]).map((s, idx) => ({
+              label: `${first}#${idx + 1}`,
+              group_id: matchedGroup?.id,
+              role: matchedRole || matchedGroup?.role,
+              prompt: s,
+            }));
+          } else {
+            // Pattern C: /swarm <task1; task2; ...> OR broadcast across all configured roles/groups
+            const slices = body.split(/\s*[;；]\s*/).map((s) => s.trim()).filter(Boolean);
+            if (slices.length > 1) {
+              tasks = slices.map((s, idx) => {
+                const grp = allGroups.length > 0 ? allGroups[idx % allGroups.length] : undefined;
+                const role = !grp && allRoles.length > 0 ? allRoles[idx % allRoles.length] : undefined;
+                return { label: `slice_${idx + 1}`, group_id: grp?.id, role, prompt: s };
+              });
+            } else if (allGroups.length > 0) {
+              tasks = allGroups.map((g) => ({
+                label: g.name,
+                group_id: g.id,
+                prompt: `【分组：${g.name}】${body}`,
+              }));
+            } else if (allRoles.length > 0) {
+              tasks = allRoles.map((r) => ({
+                label: r,
+                role: r,
+                prompt: `【角色：${r}】${body}`,
+              }));
+            } else {
+              tasks = [
+                { label: "worker_1", role: "researcher", prompt: `【视角 1：现状与风险分析】${body}` },
+                { label: "worker_2", role: "reviewer", prompt: `【视角 2：可行方案与验证建议】${body}` },
+              ];
+            }
+          }
+        }
+
+        void runExplicitMultiAgentDispatch(`/swarm ${body}`, tasks, concOverride);
+        return true;
+      }
       case "reconnect":
         if (!activeThreadId) {
           showToast("请先选择一个已有会话再重连", "info");
@@ -1461,19 +1965,86 @@ export const DailyWorkbench: React.FC = () => {
             )}
 
             {activeThreadId && messages.length >= 2 && (
-              <button
-                type="button"
+              <MorphActionButton
+                status={extractStatus}
+                idleLabel="提炼记忆"
+                loadingLabel="提炼中…"
+                doneLabel="已提炼"
+                idleIcon={<Brain size={13} />}
                 className="btn btn-xs btn-ghost"
                 title="从当前会话提炼长期记忆与阶段摘要到记忆库"
                 disabled={extractingMemory}
                 onClick={() => void handleExtractMemory()}
-              >
-                <Brain size={13} className={extractingMemory ? "spin" : ""} />
-                <span>{extractingMemory ? "提炼中…" : "提炼记忆"}</span>
-              </button>
+              />
             )}
 
             <span className="ade-header-sep" aria-hidden="true" />
+
+            <div className="ade-width-menu-wrap" ref={widthMenuRef}>
+              <button
+                type="button"
+                className={`btn btn-xs btn-ghost ade-width-trigger ${widthMenuOpen ? "ade-header-toggle-active" : ""}`}
+                aria-haspopup="menu"
+                aria-expanded={widthMenuOpen}
+                aria-label="调节对话页面阅读宽度"
+                data-testid="chat-width-selector"
+                title={`阅读宽度：${chatWidth === "narrow" ? "窄屏精读 (680px)" : chatWidth === "wide" ? "宽屏展示" : "标准宽度"}（点击切换）`}
+                onClick={() => {
+                  setWidthHoverPill((prev) => ({ ...prev, visible: false }));
+                  setWidthMenuOpen((v) => !v);
+                }}
+              >
+                {renderWidthGlyph(chatWidth, 14)}
+              </button>
+              {widthMenuOpen && (
+                <div className="ade-width-popover" role="menu" aria-label="页面阅读宽度">
+                  <div className="ade-width-popover-head">阅读宽度</div>
+                  <div
+                    className="ade-width-popover-list"
+                    onMouseLeave={() => setWidthHoverPill((prev) => ({ ...prev, visible: false }))}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="ade-width-hover-pill"
+                      style={{
+                        opacity: widthHoverPill.visible ? 1 : 0,
+                        height: widthHoverPill.h,
+                        transform: `translate3d(0, ${widthHoverPill.y}px, 0)`,
+                      }}
+                    />
+                    {([
+                      { id: "narrow" as ChatWidthPreset, label: "窄屏精读", meta: "680px" },
+                      { id: "standard" as ChatWidthPreset, label: "标准宽度", meta: "自适应" },
+                      { id: "wide" as ChatWidthPreset, label: "宽屏展示", meta: "宽幅" },
+                    ]).map((opt) => {
+                      const active = chatWidth === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={active}
+                          data-testid={`chat-width-${opt.id}`}
+                          className={`ade-width-popover-item ${active ? "active" : ""}`}
+                          onMouseEnter={(e) => {
+                            const el = e.currentTarget;
+                            setWidthHoverPill({ y: el.offsetTop, h: el.offsetHeight, visible: true });
+                          }}
+                          onClick={() => handleSelectChatWidth(opt.id)}
+                        >
+                          <span className="ade-width-popover-ico">{renderWidthGlyph(opt.id, 14)}</span>
+                          <span className="ade-width-popover-label">{opt.label}</span>
+                          <span className="ade-width-popover-meta mono">{opt.meta}</span>
+                          <span className="ade-width-popover-check">
+                            {active ? <Check size={12} /> : null}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
 
             <button
               type="button"
@@ -1501,19 +2072,19 @@ export const DailyWorkbench: React.FC = () => {
             <div className="ade-hero-inner">
               <div className="ade-hero-badge">
                 <Sparkles size={12} />
-                <span>Personal AI ADE · 本地 ACP 直连</span>
+                <span>Orlo · 本地智能工作台</span>
               </div>
-              <h1 className="ade-hero-title">今天想一起解决什么工程问题？</h1>
+              <h1 className="ade-hero-title">今天想一起完成什么任务？</h1>
               <p className="ade-hero-sub">
                 {activeProject ? (
                   <>
-                    直接输入指令即可拉起本机 <span className="mono">{defaultPid}</span> 会话：可读写项目代码、
-                    {activeProject.is_git ? "隔离 Git Worktree、" : ""}
-                    调用串口/Visio 插件与确定性工作流。
+                    直接输入想法即可启动本机 <span className="mono">{defaultPid}</span> 会话：协作处理项目文件与文档、
+                    {activeProject.is_git ? "支持独立分支隔离、" : ""}
+                    调用扩展插件与多步骤自动化工作流。
                   </>
                 ) : (
                   <>
-                    直接输入指令即可拉起本机 <span className="mono">{defaultPid}</span> 自由对话：无需绑定本地仓库，支持调用串口/Visio 插件与确定性工作流，也可随时在下方选择新文件夹。
+                    直接输入想法即可启动本机 <span className="mono">{defaultPid}</span> 自由对话：无需绑定目录，支持调用本地插件、记忆库与可复用工作流，也可随时在下方关联工作目录。
                   </>
                 )}
               </p>
@@ -1565,10 +2136,54 @@ export const DailyWorkbench: React.FC = () => {
                   </div>
                 )}
 
-                <span className="ade-opt-chip subtle" title="写操作与敏感目录仍需人工授权">
-                  <Shield size={12} />
-                  <span>隐私门禁已开启</span>
-                </span>
+                {mcpServers.length > 0 && (
+                  <div ref={mcpPopoverRef} style={{ position: "relative" }}>
+                    <button
+                      type="button"
+                      className={`ade-opt-chip toggle ${mcpPopoverOpen ? "active" : ""}`}
+                      data-testid="daily-mcp-toggle-chip"
+                      title="按需开关挂载给 Agent 的 MCP 服务"
+                      onClick={() => setMcpPopoverOpen((v) => !v)}
+                    >
+                      <Server size={12} />
+                      <span>
+                        MCP {mcpServers.filter((s) => s.enabled).length}/{mcpServers.length}
+                      </span>
+                    </button>
+                    {mcpPopoverOpen && (
+                      <div className="ade-mcp-popover" data-testid="daily-mcp-popover">
+                        <div className="ade-mcp-popover-head">
+                          <strong>MCP 工具挂载开关</strong>
+                          <span>新会话与重连时生效</span>
+                        </div>
+                        <div className="ade-mcp-popover-list">
+                          {mcpServers.map((srv) => (
+                            <div key={srv.name} className="ade-mcp-popover-row">
+                              <div style={{ minWidth: 0 }}>
+                                <div className="ade-mcp-popover-name" title={srv.label || srv.name}>
+                                  {srv.label || srv.name}
+                                </div>
+                                <div className="ade-mcp-popover-cmd mono">{srv.name}</div>
+                              </div>
+                              {srv.builtin ? (
+                                <span className="ade-dir-tag accent">核心必选</span>
+                              ) : (
+                                <label className="ade-switch" title={srv.enabled ? "已启用" : "已停用"}>
+                                  <input
+                                    type="checkbox"
+                                    data-testid={`daily-mcp-switch-${srv.name}`}
+                                    checked={srv.enabled}
+                                    onChange={() => void handleQuickToggleMcp(srv)}
+                                  />
+                                </label>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {connectError && (
@@ -1581,6 +2196,16 @@ export const DailyWorkbench: React.FC = () => {
                     {connectError}
                   </div>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {isAuthErrorText(connectError) && (
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-primary"
+                        onClick={() => void handleQuickAuthLogin(defaultPid)}
+                      >
+                        <LogIn size={11} />
+                        <span>检查登录 / 一键登录</span>
+                      </button>
+                    )}
                     {fallbackProviders.slice(0, 2).map((alt) => (
                       <button
                         key={alt}
@@ -1662,9 +2287,11 @@ export const DailyWorkbench: React.FC = () => {
                   <div className="agent-thinking-bar" style={{ marginTop: 10 }}>
                     <Loader2 size={13} className="spin" style={{ color: "var(--accent)", flexShrink: 0 }} />
                     <span>正在连接本机 {defaultPid} 并初始化工作区会话…</span>
-                    <span className="mono" style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-subtle)" }}>
-                      {elapsedSec.toFixed(1)}s
-                    </span>
+                    <LiveElapsedBadge
+                      active={connecting}
+                      className="mono"
+                      style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-subtle)" }}
+                    />
                     <button
                       type="button"
                       className="btn btn-xs btn-ghost"
@@ -1900,7 +2527,6 @@ export const DailyWorkbench: React.FC = () => {
                                 endTs={block.endTs}
                                 isLive={isActiveTail}
                                 liveThought={isActiveTail ? thoughtBuf : ""}
-                                elapsedSec={isActiveTail ? elapsedSec : undefined}
                                 providerLabel={currentProviderId}
                               />
                               {matchedToolPlugins.length > 0 && (
@@ -1960,6 +2586,16 @@ export const DailyWorkbench: React.FC = () => {
                                 {m.content}
                               </div>
                               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                {isAuthErrorText(m.content) && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs btn-primary"
+                                    onClick={() => void handleQuickAuthLogin(currentProviderId)}
+                                  >
+                                    <KeyRound size={11} />
+                                    <span>检查登录 / 去登录</span>
+                                  </button>
+                                )}
                                 {lastUserPrompt && (
                                   <button
                                     type="button"
@@ -2061,7 +2697,6 @@ export const DailyWorkbench: React.FC = () => {
                               items={[]}
                               isLive
                               liveThought={thoughtBuf}
-                              elapsedSec={elapsedSec}
                               providerLabel={currentProviderId}
                             />
                           )}
@@ -2072,9 +2707,11 @@ export const DailyWorkbench: React.FC = () => {
                                   <HarnessAvatar providerId={currentProviderId} size={14} />
                                 </span>
                                 <span className="mono">{currentProviderId}</span>
-                                <span className="mono" style={{ fontSize: 11, color: "var(--text-subtle)", marginLeft: 4 }}>
-                                  {elapsedSec.toFixed(1)}s
-                                </span>
+                                <LiveElapsedBadge
+                                  active={connecting || turning}
+                                  className="mono"
+                                  style={{ fontSize: 11, color: "var(--text-subtle)", marginLeft: 4 }}
+                                />
                               </div>
                               <div className="ade-msg-ai-body">
                                 <AgentMarkdown content={streamBuf} />
@@ -2257,6 +2894,7 @@ export const DailyWorkbench: React.FC = () => {
                       .catch((err: any) => showToast(err?.message || "切换配置失败", "error"));
                   }}
                   turning={turning || connecting}
+                  stopping={stopping}
                   disabled={connecting}
                   draftText={composerDraft}
                   onDraftTextChange={setComposerDraft}
@@ -2317,14 +2955,11 @@ export const DailyWorkbench: React.FC = () => {
             loading={loadingFileDiff}
             layoutMode={diffLayoutMode}
             style={splitPaneStyle}
-            onToggleLayout={() => setDiffLayoutMode((m) => (m === "split" ? "full" : "split"))}
-            onRefresh={() => selectedDiffPath && void openDiffFile(selectedDiffPath)}
-            onRevert={(p) => void handleRevertDiffFile(p)}
+            onToggleLayout={handleToggleDiffLayout}
+            onRefresh={handleRefreshActiveDiff}
+            onRevert={handleRevertDiffNav}
             onQuoteToChat={handleQuoteDiffToChat}
-            onClose={() => {
-              setSelectedDiffPath(null);
-              setActiveDiffDetail(null);
-            }}
+            onClose={handleCloseDiffPane}
           />
         </Suspense>
       )}
@@ -2471,58 +3106,12 @@ export const DailyWorkbench: React.FC = () => {
                     当前工作区干净，暂无未提交变更。
                   </div>
                 ) : (
-                  <div className="ade-diff-nav-list">
-                    {diffFiles.map((f) => {
-                      const isSel = selectedDiffPath === f.path;
-                      const parts = f.path.split("/");
-                      const fname = parts.pop() || f.path;
-                      const dir = parts.join("/");
-                      const stCls =
-                        f.status === "A"
-                          ? "diff-st-a"
-                          : f.status === "D"
-                          ? "diff-st-d"
-                          : f.status === "?"
-                          ? "diff-st-u"
-                          : "diff-st-m";
-                      return (
-                        <div
-                          key={f.path}
-                          className={`ade-diff-nav-item ${isSel ? "active" : ""}`}
-                          onClick={() => void openDiffFile(f.path)}
-                        >
-                          <span className={`diff-st-pill mono ${stCls}`}>{f.status}</span>
-                          <div className="ade-diff-nav-meta">
-                            <div className="ade-diff-nav-name mono" title={f.path}>
-                              {fname}
-                            </div>
-                            {dir && <div className="ade-diff-nav-dir mono">{dir}</div>}
-                          </div>
-                          <div className="ade-diff-nav-stats mono">
-                            {f.is_binary ? (
-                              <span className="badge" style={{ fontSize: 9.5, height: 16 }}>BIN</span>
-                            ) : (
-                              <>
-                                {f.additions > 0 && <span className="diff-add">+{f.additions}</span>}
-                                {f.deletions > 0 && <span className="diff-del">-{f.deletions}</span>}
-                              </>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            className="ade-diff-revert-btn"
-                            title={`回滚 ${f.path}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleRevertDiffFile(f.path);
-                            }}
-                          >
-                            <RotateCcw size={11} />
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <VirtualizedDiffNavList
+                    files={diffFiles}
+                    selectedPath={selectedDiffPath}
+                    onSelect={handleSelectDiffNav}
+                    onRevert={handleRevertDiffNav}
+                  />
                 )}
 
                 {/* Worktree Manager */}

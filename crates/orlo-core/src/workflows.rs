@@ -126,7 +126,48 @@ pub fn get_orchestrator_catalog(data_dir: &Path) -> Value {
         }
     }
 
+    let raw_providers = crate::acp::list_providers_json(data_dir)
+        .get("providers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let providers_out: Vec<Value> = raw_providers
+        .into_iter()
+        .map(|p| {
+            let pid = p
+                .get("provider_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            json!({
+                "provider_id": pid,
+                "label": p.get("label").and_then(|v| v.as_str()).unwrap_or(pid),
+                "available": p.get("available").and_then(|v| v.as_bool()).unwrap_or(true),
+                "is_default": p.get("is_default").and_then(|v| v.as_bool()).unwrap_or(false),
+                "modes": ["triage", "dev"],
+            })
+        })
+        .collect();
+
+    let default_profile = parsed
+        .get("default_profile")
+        .and_then(|v| v.as_str())
+        .unwrap_or("single")
+        .to_string();
+    let active_roles = parsed
+        .get("profiles")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(default_profile.as_str()))
+        })
+        .and_then(|p| p.get("roles"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
     if let Some(obj) = parsed.as_object_mut() {
+        obj.insert("providers".to_string(), Value::Array(providers_out));
+        obj.insert("active_profile".to_string(), json!(default_profile));
+        obj.insert("roles".to_string(), active_roles);
         obj.insert("_engine".to_string(), json!("rust-native"));
     }
     parsed
@@ -259,6 +300,7 @@ pub fn get_native_overview(data_dir: &Path) -> Value {
 
     let workflows = crate::ir::list_workflows_metadata(data_dir);
     let tools_map = load_tools_merged(data_dir);
+    let builtin_tool_ids = crate::mcp::load_builtin_tool_ids(data_dir);
     let mut plugins: Vec<Value> = Vec::with_capacity(tools_map.len());
     for (tid, cfg) in &tools_map {
         let enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -274,7 +316,7 @@ pub fn get_native_overview(data_dir: &Path) -> Value {
         } else if enabled {
             "已配置，待探活"
         } else {
-            "未启用实时端口，走本地模拟"
+            "已停用"
         };
         plugins.push(json!({
             "tool_id": tid,
@@ -282,12 +324,16 @@ pub fn get_native_overview(data_dir: &Path) -> Value {
             "label": cfg.get("label").cloned().unwrap_or_else(|| json!(tid)),
             "description": cfg.get("description").cloned().unwrap_or_else(|| json!("")),
             "enabled": enabled,
+            "builtin": tid == "orlo-runtime",
+            "is_custom": !builtin_tool_ids.contains(tid),
             "status": status,
             "latency_ms": if tid == "orlo-runtime" { json!(0) } else { Value::Null },
             "probe_detail": detail,
             "detail": detail,
             "web_url": cfg.get("web_url").cloned().unwrap_or(Value::Null),
             "api_url": cfg.get("api_url").cloned().unwrap_or(Value::Null),
+            "bridge_script": cfg.get("bridge_script").cloned().unwrap_or(Value::Null),
+            "client_script": cfg.get("client_script").cloned().unwrap_or(Value::Null),
             "has_bridge": cfg.get("bridge_script").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false),
             "has_client_bundle": crate::mcp::resolve_plugin_client_script(data_dir, tid).is_some(),
             "ui": cfg.get("ui").cloned().unwrap_or(Value::Null),
@@ -300,7 +346,9 @@ pub fn get_native_overview(data_dir: &Path) -> Value {
     let locks = list_locks(data_dir).unwrap_or_else(|_| json!([]));
     let pending_proposals = store::count_pending_proposals(data_dir);
     let waiting_runs = store::count_waiting_human_runs(data_dir);
-    let inbox_count = waiting_runs + pending_proposals;
+    let pending_boards = store::count_pending_board_reviews(data_dir);
+    let programs_count = store::count_programs(data_dir);
+    let inbox_count = waiting_runs + pending_proposals + pending_boards;
     let bots_count = count_bots(data_dir);
     let projects_val = store::list_projects(data_dir);
     let projects_count = projects_val
@@ -322,6 +370,7 @@ pub fn get_native_overview(data_dir: &Path) -> Value {
         "inbox_count": inbox_count,
         "bots_count": bots_count,
         "projects_count": projects_count,
+        "programs_count": programs_count,
         "_engine": "rust-native",
     })
 }
@@ -559,5 +608,20 @@ mod tests {
         assert_eq!(after["entries"].as_array().unwrap().len(), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_orchestrator_catalog_includes_providers_and_roles() {
+        let root = crate::paths::resolve_initial_data_dir();
+        let cat = get_orchestrator_catalog(&root);
+        let provs = cat["providers"]
+            .as_array()
+            .expect("native orchestrator catalog must include providers array");
+        assert!(!provs.is_empty(), "providers must not be empty");
+        assert!(provs
+            .iter()
+            .all(|p| p.get("provider_id").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)));
+        assert!(cat.get("active_profile").and_then(|v| v.as_str()).is_some());
+        assert!(cat.get("roles").map(|v| v.is_object()).unwrap_or(false));
     }
 }

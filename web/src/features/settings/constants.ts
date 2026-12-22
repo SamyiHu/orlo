@@ -1,6 +1,6 @@
 import type { SelectOption } from "../../components/SelectPopover";
 
-export type SettingsSubTab = "general" | "security" | "env" | "logs";
+export type SettingsSubTab = "general" | "theme" | "security" | "env" | "logs";
 
 export const PERMISSION_OPTIONS: SelectOption[] = [
   { value: "auto_safe_all", label: "编辑与只读放行", subtitle: "自动放行读取与安全编辑，危险命令需审批" },

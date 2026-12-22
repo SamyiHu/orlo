@@ -22,9 +22,23 @@ export const THREAD_SLASH_COMMANDS: SlashCommandDef[] = [
     argHint: "[工作流]",
   },
   {
+    cmd: "swarm",
+    label: "多 Agent 并发扇出",
+    desc: "直接按分组/角色并发派发多个子任务（如 /swarm 4 分析任务 或 /swarm 组名 任务1;任务2）",
+    argHint: "[组名|数量] <任务>",
+    kind: "action",
+  },
+  {
     cmd: "memory",
     label: "提炼记忆",
-    desc: "从当前会话提炼长期记忆与阶段摘要到记忆库",
+    desc: "调用 Agent 从当前会话提炼长期记忆并入库",
+    kind: "action",
+  },
+  {
+    cmd: "theme",
+    label: "主题定制与切换",
+    desc: "切换明暗/预设风格、重置主题，或输入描述让 Agent 定制配色",
+    argHint: "[dark|light|reset|<描述>]",
     kind: "action",
   },
   {
@@ -74,35 +88,28 @@ export const THREAD_SLASH_COMMANDS: SlashCommandDef[] = [
     kind: "template",
     template: "帮我检查当前仓库的测试状态，如有报错请定位根因并给出修复方案。",
   },
-  {
-    cmd: "ft",
-    label: "FT 不良分析",
-    desc: "基于私有手册分析 MCU FT / 串口测试异常",
-    kind: "template",
-    template: "请结合本地 FT 排障手册分析当前异常现象，列出最可能的根因和验证步骤。",
-  },
 ];
 
 export const HERO_STARTERS = [
   {
-    title: "浏览当前仓库并总结架构",
-    desc: "直接让本地 ACP Agent 读取代码与目录",
-    prompt: "帮我梳理当前项目的核心目录结构、关键模块和启动方式，简明扼要列出。",
+    title: "梳理当前项目与核心脉络",
+    desc: "快速读取目录结构、文档与关键内容，生成清晰概览",
+    prompt: "帮我梳理当前项目的核心目录结构、关键模块与使用方式，简明扼要列出。",
   },
   {
-    title: "查知识库与可用工作流",
-    desc: "通过 orlo-runtime MCP 联动确定性流水线",
-    prompt: "调用 orlo_list 和 orlo_query_knowledge 列出当前所有工作流和已接入的工程知识手册。",
+    title: "检索记忆与可用工作流",
+    desc: "联动长期记忆、本地知识与可复用多步骤流水线",
+    prompt: "调用 wf_list 和 wf_query_knowledge 列出当前可用工作流和已接入的知识资料。",
   },
   {
-    title: "排查异常并提出修复",
-    desc: "适合 FT 日志、串口通信或脚本报错定位",
-    prompt: "帮我检查当前工作区最近的变更与运行状态，看看有没有需要修复的问题。",
+    title: "定位问题并给出修复方案",
+    desc: "分析运行日志、报错线索或文档逻辑，提出可执行改进",
+    prompt: "帮我检查当前工作区最近的变更与运行状态，看看有没有需要修复或优化的地方。",
   },
   {
-    title: "在独立 Worktree 里改代码",
-    desc: "勾选 Worktree 隔离分支，随时审阅 Diff",
-    prompt: "我想在当前仓库新增一个功能模块，先帮我读一下现有代码规范并给出设计方案。",
+    title: "在独立分支中安全修改",
+    desc: "勾选 Worktree 隔离副本，改动随时审阅 Diff 与回退",
+    prompt: "我想在当前项目中推进一个新改动，先帮我了解现有约定并给出分步方案。",
   },
 ];
 

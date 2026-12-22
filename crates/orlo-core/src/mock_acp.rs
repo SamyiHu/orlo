@@ -257,13 +257,34 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
 
     let mut reply_parts: Vec<String> = Vec::new();
 
+    let lower_full = full_text.to_lowercase();
+    let is_structured_internal = lower_full.contains("wf_memory_extract_v1")
+        || lower_full.contains("wf_memory_items")
+        || lower_full.contains("wf_theme_generate_v1")
+        || lower_full.contains("wf_theme_spec");
+
     // 2. Permission scenarios (storm > sensitive > safe_read > other_read > exec > edit/permission)
-    let triggers_storm = lower_user.contains("perm_storm");
-    let triggers_sensitive = !triggers_storm && (lower_user.contains("runs/runtime.db") || lower_user.contains("敏感"));
-    let triggers_safe_read = !triggers_storm && !triggers_sensitive && lower_user.contains("safe_read");
-    let triggers_other_read = !triggers_storm && !triggers_sensitive && !triggers_safe_read && lower_user.contains("other_read");
-    let triggers_exec = !triggers_storm && !triggers_sensitive && !triggers_safe_read && !triggers_other_read && lower_user.contains("exec_cmd");
-    let triggers_edit = !triggers_storm
+    let triggers_storm = !is_structured_internal && lower_user.contains("perm_storm");
+    let triggers_sensitive = !is_structured_internal
+        && !triggers_storm
+        && (lower_user.contains("runs/runtime.db") || lower_user.contains("敏感"));
+    let triggers_safe_read = !is_structured_internal
+        && !triggers_storm
+        && !triggers_sensitive
+        && lower_user.contains("safe_read");
+    let triggers_other_read = !is_structured_internal
+        && !triggers_storm
+        && !triggers_sensitive
+        && !triggers_safe_read
+        && lower_user.contains("other_read");
+    let triggers_exec = !is_structured_internal
+        && !triggers_storm
+        && !triggers_sensitive
+        && !triggers_safe_read
+        && !triggers_other_read
+        && lower_user.contains("exec_cmd");
+    let triggers_edit = !is_structured_internal
+        && !triggers_storm
         && !triggers_sensitive
         && !triggers_safe_read
         && !triggers_other_read
@@ -437,7 +458,6 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
     }
 
     // 4. Studio Copilot GraphIR patch scenario & Batch 8 Graph execution scenarios
-    let lower_full = full_text.to_lowercase();
     let run_id = regex::Regex::new(r"run_\d+_\d+_[a-z0-9]+")
         .ok()
         .and_then(|re| re.find(&full_text).map(|m| m.as_str().to_string()))
@@ -796,6 +816,364 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
             "{}\n\n```wf_graph_patch\n{}\n```",
             reply_text,
             serde_json::to_string_pretty(&patch_obj).unwrap_or_default()
+        ));
+    } else if lower_full.contains("wf_unit_digest") {
+        let proj_name = regex::Regex::new(r"PROJECT_ID\s*=\s*([^\r\n]+)")
+            .ok()
+            .and_then(|re| re.captures(&full_text).map(|c| c[1].trim().to_string()))
+            .unwrap_or_else(|| "unit".to_string());
+        let has_drift = lower_full.contains("[force_drift]");
+        let digest = json!({
+            "summary": if has_drift {
+                format!("只读勘察完成（{}）：检测到 1 项跨工程接口字段差异待对齐。", proj_name)
+            } else {
+                format!("只读勘察完成（{}）：目录结构与基线约定一致，未发现阻断级冲突。", proj_name)
+            },
+            "findings": if has_drift {
+                json!([{
+                    "severity": "P1",
+                    "item": "共享接口字段不一致",
+                    "detail": format!("{} 与同批子项目存在约定字段差异，建议发起联席评审。", proj_name)
+                }])
+            } else {
+                json!([{
+                    "severity": "INFO",
+                    "item": "只读基线健康",
+                    "detail": format!("{} 已完成只读扫描与约定核验，零源码写入。", proj_name)
+                }])
+            },
+            "risk": if has_drift { "medium" } else { "low" }
+        });
+        reply_parts.clear();
+        reply_parts.push(format!(
+            "已完成子项目只读勘察简报。\n\n```wf_unit_digest\n{}\n```",
+            serde_json::to_string_pretty(&digest).unwrap_or_default()
+        ));
+    } else if lower_full.contains("wf_board_opinion") {
+        let role = regex::Regex::new(r"BOARD_ROLE\s*=\s*([a-zA-Z0-9_-]+)")
+            .ok()
+            .and_then(|re| re.captures(&full_text).map(|c| c[1].trim().to_ascii_lowercase()))
+            .unwrap_or_else(|| "planner".to_string());
+        let round_num: usize = regex::Regex::new(r"BOARD_ROUND\s*=\s*(\d+)")
+            .ok()
+            .and_then(|re| re.captures(&full_text).and_then(|c| c[1].parse::<usize>().ok()))
+            .unwrap_or(1);
+        let force_p0 = lower_full.contains("[force_p0_conflict]")
+            || lower_full.contains("p0_conflict")
+            || lower_full.contains("force_p0=true");
+
+        let opinion = if round_num <= 1 {
+            match role.as_str() {
+                "coder" => json!({
+                    "role": "coder",
+                    "stance": "PROPOSAL",
+                    "severity": "INFO",
+                    "option_title": "渐进兼容改动方案（最小回归面）",
+                    "summary": "保持现有公共接口向后兼容，按子项目隔离 Worktree 分批落地，先跑通确定性单测再集成。",
+                    "risk_level": "low",
+                    "rollback_cost": "低（单子项目 Worktree 独立回退）"
+                }),
+                "reviewer" => json!({
+                    "role": "reviewer",
+                    "stance": if force_p0 { "CONCERN" } else { "PROPOSAL" },
+                    "severity": if force_p0 { "P0" } else { "P2" },
+                    "option_title": if force_p0 { "先冻结共享契约并拆双阶段验证" } else { "带回归门禁的受控演进方案" },
+                    "summary": if force_p0 {
+                        "P0 阻断异议：检测到跨子项目共享协议存在破坏性变更风险，必须由人工签批确认兼容边界后方可解锁写入。"
+                    } else {
+                        "核验各子项目只读边界与回归清单，建议在 L0 门禁全绿后再推进下一阶段。"
+                    },
+                    "risk_level": if force_p0 { "high" } else { "low" },
+                    "rollback_cost": if force_p0 { "高（涉及多子项目同步回滚）" } else { "低" }
+                }),
+                _ => json!({
+                    "role": "planner",
+                    "stance": "PROPOSAL",
+                    "severity": "INFO",
+                    "option_title": "统一约定与分阶段统筹方案",
+                    "summary": "先统一跨子项目共享约定与只读基线，再按依赖 DAG 并发推进各子项目交付。",
+                    "risk_level": "low",
+                    "rollback_cost": "低（按子项目切片粒度回退）"
+                }),
+            }
+        } else if role == "reviewer" && force_p0 {
+            json!({
+                "role": "reviewer",
+                "stance": "CONCERN",
+                "severity": "P0",
+                "option_title": "备选保守方案：先保留双版本兼容层",
+                "summary": "Round 2 互评仍有未消解 P0 分歧：直接替换共享结构存在回滚风险，建议保留兼容层并呈报人工签批裁决。",
+                "risk_level": "high",
+                "rollback_cost": "中（兼容层可灰度切换）"
+            })
+        } else {
+            json!({
+                "role": role,
+                "stance": "AGREE",
+                "severity": "INFO",
+                "option_title": "认同综合统筹方案",
+                "summary": "Round 2 互评确认各角色关注点已收敛，同意按最小回归面方案推进并保留隔离验证门禁。",
+                "risk_level": "low",
+                "rollback_cost": "低"
+            })
+        };
+        reply_parts.clear();
+        reply_parts.push(format!(
+            "已提交联席评审意见（Round {} · {}）。\n\n```wf_board_opinion\n{}\n```",
+            round_num,
+            role,
+            serde_json::to_string_pretty(&opinion).unwrap_or_default()
+        ));
+    } else if lower_full.contains("wf_memory_extract_v1") || lower_full.contains("wf_memory_items") {
+        // Extract source lines after SOURCE_TEXT: or CONVERSATION_EXCERPT: (fallback to user_text)
+        let source_block = full_text
+            .split_once("SOURCE_TEXT:\n")
+            .or_else(|| full_text.split_once("CONVERSATION_EXCERPT:\n"))
+            .map(|(_, rest)| rest)
+            .unwrap_or(user_text);
+        let redact_sk = regex::Regex::new(r"sk-[A-Za-z0-9_\-]{6,}").ok();
+        let redact_kv = regex::Regex::new(r"(?i)(?:api[_-]?key|token|secret)\s*[:=]\s*['\x22]?[A-Za-z0-9_\-]{6,}['\x22]?").ok();
+        let sanitize_line = |s: &str| -> String {
+            let mut out = s.trim().to_string();
+            if let Some(re) = &redact_sk {
+                out = re.replace_all(&out, "[REDACTED_TOKEN]").into_owned();
+            }
+            if let Some(re) = &redact_kv {
+                out = re.replace_all(&out, "[REDACTED_SECRET]").into_owned();
+            }
+            out
+        };
+        let meaningful_lines: Vec<String> = source_block
+            .lines()
+            .map(sanitize_line)
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.starts_with("```")
+                    && !l.contains("WF_MEMORY_EXTRACT_V1")
+                    && !l.contains("wf_memory_items")
+                    && l.chars().count() >= 4
+            })
+            .take(6)
+            .collect();
+
+        let primary_text = meaningful_lines
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "已记录本次会话的核心上下文与工程结论。".to_string());
+        let combined_lower = meaningful_lines.join(" ").to_lowercase();
+        let kind = if combined_lower.contains("偏好")
+            || combined_lower.contains("喜欢")
+            || combined_lower.contains("prefer")
+            || combined_lower.contains("规范")
+            || combined_lower.contains("总是")
+            || combined_lower.contains("always")
+        {
+            "preference"
+        } else if combined_lower.contains("决定")
+            || combined_lower.contains("采用")
+            || combined_lower.contains("选用")
+            || combined_lower.contains("decide")
+            || combined_lower.contains("方案")
+        {
+            "decision"
+        } else if combined_lower.contains("教训")
+            || combined_lower.contains("坑")
+            || combined_lower.contains("lesson")
+            || combined_lower.contains("避免")
+        {
+            "lesson"
+        } else {
+            "fact"
+        };
+        let scope = if kind == "preference" {
+            "global"
+        } else {
+            "project"
+        };
+
+        let clean_title_source = regex::Regex::new(r"\[REDACTED[^\]]*\]")
+            .map(|re| re.replace_all(&primary_text, "").into_owned())
+            .unwrap_or_else(|_| primary_text.clone());
+        let title_snippet: String = clean_title_source
+            .split(['，', ',', '。', '\n'])
+            .next()
+            .unwrap_or(&clean_title_source)
+            .trim()
+            .chars()
+            .take(32)
+            .collect();
+        let title_final = if title_snippet.is_empty() {
+            "会话关键记忆".to_string()
+        } else {
+            title_snippet
+        };
+
+        let mut items = vec![json!({
+            "title": format!("Agent 提取: {}", title_final),
+            "content": primary_text.chars().take(280).collect::<String>(),
+            "scope": scope,
+            "kind": kind,
+            "tags": ["agent-extracted", kind],
+            "importance": 0.85,
+            "confidence": 0.9
+        })];
+
+        if meaningful_lines.len() >= 2 {
+            let second = &meaningful_lines[1];
+            if second != &primary_text {
+                items.push(json!({
+                    "title": format!("补充要点: {}", second.chars().take(32).collect::<String>()),
+                    "content": second.chars().take(280).collect::<String>(),
+                    "scope": "project",
+                    "kind": "fact",
+                    "tags": ["agent-extracted", "context"],
+                    "importance": 0.72,
+                    "confidence": 0.85
+                }));
+            }
+        }
+
+        reply_parts.clear();
+        reply_parts.push(format!(
+            "已完成结构化记忆分析并提取 {} 条高价值记忆：\n\n```wf_memory_items\n{}\n```",
+            items.len(),
+            serde_json::to_string_pretty(&items).unwrap_or_default()
+        ));
+    } else if lower_full.contains("wf_theme_generate_v1") || lower_full.contains("wf_theme_spec") {
+        let theme_req = full_text
+            .split_once("THEME_REQUEST:")
+            .map(|(_, rest)| rest.lines().next().unwrap_or("").trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| user_text.trim());
+        let req_lower = theme_req.to_lowercase();
+
+        let spec = if req_lower.contains("森林")
+            || req_lower.contains("forest")
+            || req_lower.contains("绿")
+            || req_lower.contains("green")
+            || req_lower.contains("护眼")
+        {
+            json!({
+                "id": "forest-focus",
+                "name": "护眼森林绿",
+                "description": "低眩光深翠护眼主题，适合长时间编码与对话阅读",
+                "base_style": "soft",
+                "mode": "dark",
+                "custom_colors": {
+                    "light": { "background": "#f3f7f4", "foreground": "#16241b", "accent": "#2d7a4f" },
+                    "dark": { "background": "#0f1914", "foreground": "#e3efe8", "accent": "#4cc38a" }
+                },
+                "tokens": {
+                    "--bg": "#0f1914",
+                    "--bg-elev": "#132019",
+                    "--panel": "#15231c",
+                    "--text": "#e3efe8",
+                    "--accent": "#4cc38a",
+                    "--accent-soft": "rgba(76, 195, 138, 0.16)"
+                }
+            })
+        } else if req_lower.contains("赛博")
+            || req_lower.contains("cyber")
+            || req_lower.contains("neon")
+            || req_lower.contains("霓虹")
+            || req_lower.contains("紫")
+        {
+            json!({
+                "id": "cyber-neon",
+                "name": "赛博霓虹",
+                "description": "高对比紫霓虹暗夜主题",
+                "base_style": "graphite",
+                "mode": "dark",
+                "custom_colors": {
+                    "light": { "background": "#f7f4ff", "foreground": "#1e1633", "accent": "#7c3aed" },
+                    "dark": { "background": "#0c0a18", "foreground": "#ece8ff", "accent": "#c084fc" }
+                },
+                "tokens": {
+                    "--bg": "#0c0a18",
+                    "--bg-elev": "#131026",
+                    "--panel": "#17132e",
+                    "--text": "#ece8ff",
+                    "--accent": "#c084fc",
+                    "--accent-soft": "rgba(192, 132, 252, 0.18)"
+                }
+            })
+        } else if req_lower.contains("暖")
+            || req_lower.contains("warm")
+            || req_lower.contains("琥珀")
+            || req_lower.contains("amber")
+            || req_lower.contains("日落")
+            || req_lower.contains("咖啡")
+        {
+            json!({
+                "id": "warm-amber",
+                "name": "暖阳琥珀",
+                "description": "温暖琥珀低蓝光主题",
+                "base_style": "soft",
+                "mode": "dark",
+                "custom_colors": {
+                    "light": { "background": "#fbf7f2", "foreground": "#2a1f16", "accent": "#d97706" },
+                    "dark": { "background": "#1a1410", "foreground": "#f5eadf", "accent": "#f59e0b" }
+                },
+                "tokens": {
+                    "--bg": "#1a1410",
+                    "--bg-elev": "#221a14",
+                    "--panel": "#261d17",
+                    "--text": "#f5eadf",
+                    "--accent": "#f59e0b",
+                    "--accent-soft": "rgba(245, 158, 11, 0.16)"
+                }
+            })
+        } else if req_lower.contains("亮")
+            || req_lower.contains("light")
+            || req_lower.contains("日光")
+            || req_lower.contains("白")
+        {
+            json!({
+                "id": "crisp-daylight",
+                "name": "清新日光",
+                "description": "明亮通透的浅色高效阅读主题",
+                "base_style": "apple",
+                "mode": "light",
+                "custom_colors": {
+                    "light": { "background": "#f7f9fc", "foreground": "#172030", "accent": "#2563eb" },
+                    "dark": { "background": "#0f172a", "foreground": "#e2e8f0", "accent": "#60a5fa" }
+                },
+                "tokens": {
+                    "--bg": "#f7f9fc",
+                    "--bg-elev": "#ffffff",
+                    "--panel": "#ffffff",
+                    "--text": "#172030",
+                    "--accent": "#2563eb",
+                    "--accent-soft": "rgba(37, 99, 235, 0.12)"
+                }
+            })
+        } else {
+            json!({
+                "id": "ocean-calm",
+                "name": "深海静谧",
+                "description": format!("根据「{}」定制的静谧深海蓝主题", theme_req.chars().take(40).collect::<String>()),
+                "base_style": "apple",
+                "mode": "dark",
+                "custom_colors": {
+                    "light": { "background": "#f2f8fc", "foreground": "#12263a", "accent": "#0284c7" },
+                    "dark": { "background": "#0b1320", "foreground": "#e2eef8", "accent": "#38bdf8" }
+                },
+                "tokens": {
+                    "--bg": "#0b1320",
+                    "--bg-elev": "#101b2d",
+                    "--panel": "#132036",
+                    "--text": "#e2eef8",
+                    "--accent": "#38bdf8",
+                    "--accent-soft": "rgba(56, 189, 248, 0.16)"
+                }
+            })
+        };
+
+        reply_parts.clear();
+        reply_parts.push(format!(
+            "已为你生成定制主题「{}」，并附带标准主题规范（Studio 将自动保存并应用）：\n\n```wf_theme_spec\n{}\n```",
+            spec["name"].as_str().unwrap_or("定制主题"),
+            serde_json::to_string_pretty(&spec).unwrap_or_default()
         ));
     }
 

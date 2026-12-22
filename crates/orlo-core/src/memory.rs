@@ -8,7 +8,7 @@ use crate::privacy::PrivacyGate;
 use crate::store::{now_iso_utc, open_readonly_db};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::fs;
@@ -205,13 +205,18 @@ pub fn tokenize_for_fts(text: &str) -> String {
 pub fn extract_entities(text: &str, max_entities: usize) -> Vec<String> {
     let stopwords = [
         "http", "https", "true", "false", "null", "none", "this", "that", "with", "from",
+        "redacted", "redacted_token", "redacted_secret", "redacted_private", "redacted_ip",
+        "user_home", "agent",
     ];
+    let stripped = Regex::new(r"\[REDACTED[^\]]*\]|<USER_HOME>")
+        .map(|re| re.replace_all(text, " ").into_owned())
+        .unwrap_or_else(|_| text.to_string());
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
-    for m in ident_re().find_iter(text) {
+    for m in ident_re().find_iter(&stripped) {
         let tok = m.as_str();
         let low = tok.to_ascii_lowercase();
-        if stopwords.contains(&low.as_str()) {
+        if stopwords.contains(&low.as_str()) || low.starts_with("redacted") {
             continue;
         }
         if seen.insert(low) {
@@ -338,7 +343,14 @@ fn init_and_migrate_memory_db(data_dir: &Path) -> Result<Connection, String> {
          CREATE INDEX IF NOT EXISTS idx_memories_scope_proj
              ON memories(scope, project_id, valid_until);
          CREATE INDEX IF NOT EXISTS idx_memories_kind
-             ON memories(kind, valid_until);",
+             ON memories(kind, valid_until);
+         CREATE TABLE IF NOT EXISTS memory_extract_cursors (
+             session_id TEXT PRIMARY KEY,
+             last_extracted_seq INTEGER NOT NULL DEFAULT 0,
+             last_extracted_at REAL NOT NULL DEFAULT 0,
+             last_status TEXT NOT NULL DEFAULT 'ok',
+             extracted_count INTEGER NOT NULL DEFAULT 0
+         );",
     )
     .map_err(|e| format!("init memories schema failed: {}", e))?;
 
@@ -1512,6 +1524,675 @@ pub fn extract_from_session(data_dir: &Path, session_id: &str) -> Result<Value, 
     }))
 }
 
+// ---- R4: Active Agent-Driven Memory Extraction & Scheduled Silent Background Extraction ----
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AgentExtractRequest {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default = "default_true")]
+    pub allow_heuristic_fallback: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SilentExtractMetrics {
+    pub running: bool,
+    pub last_run_at: Option<f64>,
+    pub last_trigger: Option<String>,
+    pub sessions_scanned: usize,
+    pub sessions_extracted: usize,
+    pub memories_added: usize,
+    pub memories_skipped: usize,
+    pub total_runs: u64,
+    pub last_error: Option<String>,
+}
+
+fn silent_inflight_guard() -> &'static Mutex<HashSet<String>> {
+    static GUARD: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    GUARD.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn silent_status_file(data_dir: &Path) -> PathBuf {
+    data_dir.join(".state").join("silent_extract_status.json")
+}
+
+pub fn load_silent_extract_status(data_dir: &Path) -> SilentExtractMetrics {
+    let fp = silent_status_file(data_dir);
+    let mut metrics = fs::read_to_string(&fp)
+        .ok()
+        .and_then(|s| serde_json::from_str::<SilentExtractMetrics>(&s).ok())
+        .unwrap_or_default();
+    let key = norm_slash(data_dir);
+    metrics.running = silent_inflight_guard()
+        .lock()
+        .map(|g| g.contains(&key))
+        .unwrap_or(false);
+    metrics
+}
+
+fn save_silent_extract_status(data_dir: &Path, metrics: &SilentExtractMetrics) {
+    let fp = silent_status_file(data_dir);
+    if let Some(parent) = fp.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(metrics) {
+        let _ = fs::write(&fp, format!("{}\n", text));
+    }
+}
+
+pub fn get_extract_cursor(data_dir: &Path, session_id: &str) -> i64 {
+    let _g = db_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(conn) = init_and_migrate_memory_db(data_dir) else {
+        return 0;
+    };
+    conn.query_row(
+        "SELECT last_extracted_seq FROM memory_extract_cursors WHERE session_id = ?1",
+        [session_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+pub fn upsert_extract_cursor(
+    data_dir: &Path,
+    session_id: &str,
+    last_seq: i64,
+    status: &str,
+    added_delta: usize,
+) {
+    let _g = db_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(conn) = init_and_migrate_memory_db(data_dir) else {
+        return;
+    };
+    let now = unix_now_f64();
+    let _ = conn.execute(
+        "INSERT INTO memory_extract_cursors(session_id, last_extracted_seq, last_extracted_at, last_status, extracted_count)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(session_id) DO UPDATE SET
+           last_extracted_seq = MAX(memory_extract_cursors.last_extracted_seq, excluded.last_extracted_seq),
+           last_extracted_at = excluded.last_extracted_at,
+           last_status = excluded.last_status,
+           extracted_count = memory_extract_cursors.extracted_count + excluded.extracted_count",
+        rusqlite::params![session_id, last_seq, now, status, added_delta as i64],
+    );
+}
+
+fn sanitize_memory_source(data_dir: &Path, raw: &str) -> String {
+    crate::auth::redact_auth_text(data_dir, raw)
+}
+
+pub fn parse_agent_memory_items(reply: &str) -> Vec<Value> {
+    if let Ok(re) = Regex::new(r"(?s)```wf_memory_items\s*(\[.*?\])\s*```") {
+        if let Some(cap) = re.captures(reply) {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(cap[1].trim()) {
+                return arr;
+            }
+        }
+    }
+    if let Ok(re) = Regex::new(r"(?s)```(?:json)?\s*(\[.*?\])\s*```") {
+        if let Some(cap) = re.captures(reply) {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(cap[1].trim()) {
+                return arr;
+            }
+        }
+    }
+    let trimmed = reply.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+            return arr;
+        }
+    }
+    Vec::new()
+}
+
+fn resolve_extract_provider_id(data_dir: &Path, explicit: Option<&str>) -> String {
+    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return p.to_string();
+    }
+    let app_cfg = crate::settings::load_app_settings(data_dir);
+    if let Some(p) = app_cfg
+        .get("memory_extraction")
+        .and_then(|m| m.get("provider_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return p.to_string();
+    }
+    if crate::auth::is_test_mode(data_dir) {
+        return "mock-acp".to_string();
+    }
+    if let Some(p) = app_cfg
+        .get("general")
+        .and_then(|g| g.get("default_provider_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return p.to_string();
+    }
+    "mock-acp".to_string()
+}
+
+/// Active Agent-driven memory extraction (`WF_MEMORY_EXTRACT_V1` + `PrivacyGate` + FTS5 + dedupe).
+pub async fn extract_with_agent(
+    data_dir: &Path,
+    supervisor: &crate::supervisor::SupervisorManager,
+    req: AgentExtractRequest,
+) -> Result<Value, String> {
+    let mut resolved_project_id = req
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let mut max_seq: i64 = 0;
+    let mut source_lines: Vec<String> = Vec::new();
+    let session_id_clean = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if let Some(ref sid) = session_id_clean {
+        let rt_path = data_dir.join("runs").join("runtime.db");
+        let rt_conn = open_readonly_db(&rt_path)?;
+        let session_opt: Option<(Option<String>, String)> = rt_conn
+            .query_row(
+                "SELECT project_id, title FROM supervisor_sessions WHERE session_id = ?1",
+                [sid.as_str()],
+                |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())),
+            )
+            .optional()
+            .map_err(|e| format!("query supervisor_sessions failed: {}", e))?;
+        let Some((sess_proj, _title)) = session_opt else {
+            return Err(format!("Session not found: {}", sid));
+        };
+        if resolved_project_id.is_none() {
+            resolved_project_id = sess_proj;
+        }
+        let cursor_seq = if req.silent {
+            get_extract_cursor(data_dir, sid)
+        } else {
+            0
+        };
+        let mut stmt = rt_conn
+            .prepare(
+                "SELECT seq, kind, payload_json FROM supervisor_events
+                 WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT 300",
+            )
+            .map_err(|e| format!("query session events failed: {}", e))?;
+        if let Ok(rows) = stmt.query_map(rusqlite::params![sid.as_str(), cursor_seq], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        }) {
+            for (seq, kind, payload_raw) in rows.flatten() {
+                if seq > max_seq {
+                    max_seq = seq;
+                }
+                if kind != "user_message" && kind != "assistant_message" && kind != "agent_message" {
+                    continue;
+                }
+                let payload: Value = payload_raw
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                let text = payload
+                    .get("text")
+                    .or_else(|| payload.get("content"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if text.is_empty() {
+                    continue;
+                }
+                let role_tag = if kind == "user_message" { "USER" } else { "ASSISTANT" };
+                let safe_snippet = sanitize_memory_source(data_dir, &truncate_chars(text, 500));
+                source_lines.push(format!("{}: {}", role_tag, safe_snippet));
+            }
+        };
+    }
+
+    if let Some(raw_text) = req.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        for line in raw_text.lines().take(80) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                source_lines.push(sanitize_memory_source(data_dir, &truncate_chars(trimmed, 500)));
+            }
+        }
+    }
+
+    if source_lines.is_empty() {
+        return Err("No conversation messages or text available for memory extraction".to_string());
+    }
+
+    // Keep source compact for one-shot Agent prompt
+    let excerpt = truncate_chars(&source_lines.join("\n"), 4200);
+    let default_scope = req
+        .scope
+        .as_deref()
+        .filter(|s| MEMORY_SCOPES.contains(s))
+        .unwrap_or_else(|| {
+            if resolved_project_id.is_some() {
+                "project"
+            } else {
+                "global"
+            }
+        });
+
+    let prompt = format!(
+        "WF_MEMORY_EXTRACT_V1\n\
+你是一个严谨的工程记忆提炼助手。请阅读下面的脱敏对话/文本片段，提取值得跨会话长期保留的用户偏好、技术事实、架构决策、踩坑教训或行为指令。\n\
+严格要求：\n\
+1. 仅输出一个 ```wf_memory_items JSON 数组代码块，不要编造原文不存在的信息，不要包含密钥或个人隐私。\n\
+2. 每个元素包含字段：title, content, scope (global|project|agent|episode), kind (preference|fact|decision|lesson|directive|episode), tags (字符串数组), importance (1-5 或 0.0-1.0), confidence (0.0-1.0)。\n\
+3. 若无高价值长期记忆可提取，输出 []。\n\n\
+SOURCE_TEXT:\n{}",
+        excerpt
+    );
+
+    let provider_id = resolve_extract_provider_id(data_dir, req.provider_id.as_deref());
+    let agent_reply = supervisor
+        .run_one_shot_acp_prompt(Some(&provider_id), &prompt, data_dir, 45)
+        .await;
+
+    let mut items_out: Vec<Value> = Vec::new();
+    let mut added: usize = 0;
+    let mut skipped: usize = 0;
+    let mut fallback_used = false;
+    let mut extraction_mode = if provider_id == "mock-acp" {
+        "agent_mock".to_string()
+    } else {
+        "agent".to_string()
+    };
+
+    match agent_reply {
+        Ok(reply_text) => {
+            let parsed = parse_agent_memory_items(&reply_text);
+            for raw_item in parsed.into_iter().take(12) {
+                let raw_content = raw_item
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if raw_content.chars().count() < 4 {
+                    continue;
+                }
+                let clean_content = sanitize_memory_source(data_dir, raw_content);
+                let raw_title = raw_item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let clean_title = sanitize_memory_source(data_dir, raw_title);
+                let item_scope = raw_item
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| MEMORY_SCOPES.contains(s))
+                    .unwrap_or(default_scope);
+                let item_kind = raw_item
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| MEMORY_KINDS.contains(s))
+                    .unwrap_or("fact");
+                let mut tags: Vec<String> = raw_item
+                    .get("tags")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !tags.iter().any(|t| t == "agent-extracted") {
+                    tags.push("agent-extracted".to_string());
+                }
+                if req.silent && !tags.iter().any(|t| t == "silent-extract") {
+                    tags.push("silent-extract".to_string());
+                }
+                let importance = raw_item
+                    .get("importance")
+                    .and_then(|v| v.as_f64())
+                    .map(|f| {
+                        if f <= 1.0 && f > 0.0 {
+                            (f * 5.0).round() as i64
+                        } else {
+                            f.round() as i64
+                        }
+                    })
+                    .unwrap_or(4)
+                    .clamp(1, 5);
+                let confidence = raw_item
+                    .get("confidence")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.88)
+                    .clamp(0.1, 1.0);
+
+                if let Ok(saved) = add_memory(
+                    data_dir,
+                    MemoryCreateInput {
+                        title: clean_title,
+                        content: clean_content,
+                        scope: Some(item_scope.to_string()),
+                        project_id: resolved_project_id.clone(),
+                        kind: Some(item_kind.to_string()),
+                        tags: Some(tags),
+                        confidence: Some(confidence),
+                        importance: Some(importance),
+                        source_session_id: session_id_clean.clone(),
+                        auto_dedupe: true,
+                        ..Default::default()
+                    },
+                ) {
+                    if saved.get("deduped").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        skipped += 1;
+                    } else {
+                        added += 1;
+                    }
+                    items_out.push(saved);
+                }
+            }
+        }
+        Err(err) => {
+            if req.allow_heuristic_fallback {
+                if let Some(ref sid) = session_id_clean {
+                    if let Ok(heur) = extract_from_session(data_dir, sid) {
+                        fallback_used = true;
+                        extraction_mode = "heuristic_fallback".to_string();
+                        if let Some(arr) = heur.get("memories").and_then(|v| v.as_array()) {
+                            for m in arr {
+                                if m.get("deduped").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                    skipped += 1;
+                                } else {
+                                    added += 1;
+                                }
+                                items_out.push(m.clone());
+                            }
+                        }
+                    } else {
+                        return Err(format!("Agent extraction failed: {}", err.message));
+                    }
+                } else {
+                    return Err(format!("Agent extraction failed: {}", err.message));
+                }
+            } else {
+                return Err(format!("Agent extraction failed: {}", err.message));
+            }
+        }
+    }
+
+    if let Some(ref sid) = session_id_clean {
+        if max_seq > 0 {
+            upsert_extract_cursor(data_dir, sid, max_seq, "ok", added);
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "extraction_mode": extraction_mode,
+        "provider_id": provider_id,
+        "session_id": session_id_clean,
+        "added": added,
+        "skipped": skipped,
+        "extracted_count": added,
+        "items": items_out,
+        "memories": items_out,
+        "fallback_used": fallback_used,
+        "_engine": "rust-native",
+    }))
+}
+
+/// Runs one non-intrusive silent background extraction tick over idle thread sessions.
+/// Skips `RUNNING` / `READY` / `WAITING_PERMISSION` sessions and tracks per-session cursors.
+pub async fn run_silent_extraction_tick(
+    data_dir: &Path,
+    supervisor: &crate::supervisor::SupervisorManager,
+    trigger: &str,
+    force: bool,
+    target_session_id: Option<&str>,
+) -> Value {
+    let config = crate::settings::load_memory_extraction_config(data_dir);
+    let silent_enabled = config
+        .get("silent_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let idle_after_sec = config
+        .get("idle_after_sec")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(180)
+        .max(0) as f64;
+    let min_new_events = config
+        .get("min_new_events")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(2)
+        .max(1);
+    let mode = config
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("agent")
+        .to_string();
+    let cfg_provider = config
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if !force && !silent_enabled {
+        let status = load_silent_extract_status(data_dir);
+        return json!({
+            "ok": true,
+            "skipped_reason": "disabled",
+            "added_count": 0,
+            "sessions_scanned": 0,
+            "sessions_extracted": 0,
+            "config": config,
+            "status": status,
+        });
+    }
+
+    let dir_key = norm_slash(data_dir);
+    {
+        let mut guard = silent_inflight_guard()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.contains(&dir_key) {
+            let status = load_silent_extract_status(data_dir);
+            return json!({
+                "ok": true,
+                "skipped_reason": "in_flight",
+                "added_count": 0,
+                "sessions_scanned": 0,
+                "sessions_extracted": 0,
+                "config": config,
+                "status": status,
+            });
+        }
+        guard.insert(dir_key.clone());
+    }
+
+    struct InFlightDrop(String);
+    impl Drop for InFlightDrop {
+        fn drop(&mut self) {
+            if let Ok(mut g) = silent_inflight_guard().lock() {
+                g.remove(&self.0);
+            }
+        }
+    }
+    let _drop_guard = InFlightDrop(dir_key);
+
+    let now = unix_now_f64();
+    let rt_path = data_dir.join("runs").join("runtime.db");
+    let mut metrics = load_silent_extract_status(data_dir);
+    metrics.running = true;
+
+    let candidates: Vec<(String, Option<String>, i64)> = if rt_path.is_file() {
+        match open_readonly_db(&rt_path) {
+            Ok(rt_conn) => {
+                let mut rows_out = Vec::new();
+                if let Ok(mut stmt) = rt_conn.prepare(
+                    "SELECT session_id, project_id, status, updated_at
+                     FROM supervisor_sessions
+                     WHERE COALESCE(scope_kind, 'thread') = 'thread'
+                     ORDER BY updated_at DESC
+                     LIMIT 60",
+                ) {
+                    if let Ok(iter) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        ))
+                    }) {
+                        for (sid, proj_id, status, updated_at) in iter.flatten() {
+                            if let Some(target) = target_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+                                if sid != target {
+                                    continue;
+                                }
+                            }
+                            let upper = status.to_ascii_uppercase();
+                            // Never contend with active turns or pending approvals
+                            if matches!(upper.as_str(), "RUNNING" | "READY" | "WAITING_PERMISSION") {
+                                continue;
+                            }
+                            if !force && upper == "IDLE" {
+                                if let Some(upd_ts) = parse_iso_unix(&updated_at) {
+                                    if now - upd_ts < idle_after_sec {
+                                        continue;
+                                    }
+                                }
+                            }
+                            let cursor = get_extract_cursor(data_dir, &sid);
+                            let (new_cnt, max_seq): (i64, i64) = rt_conn
+                                .query_row(
+                                    "SELECT COUNT(*), COALESCE(MAX(seq), 0)
+                                     FROM supervisor_events
+                                     WHERE session_id = ?1
+                                       AND seq > ?2
+                                       AND kind IN ('user_message', 'assistant_message', 'agent_message')",
+                                    rusqlite::params![sid.as_str(), cursor],
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                )
+                                .unwrap_or((0, 0));
+                            if new_cnt >= min_new_events && max_seq > cursor {
+                                rows_out.push((sid, proj_id, max_seq));
+                            }
+                        }
+                    }
+                }
+                rows_out
+            }
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let sessions_scanned = candidates.len();
+    let mut sessions_extracted = 0usize;
+    let mut memories_added = 0usize;
+    let mut memories_skipped = 0usize;
+    let mut last_error: Option<String> = None;
+
+    for (sid, proj_id, max_seq) in candidates.into_iter().take(3) {
+        if mode == "heuristic" {
+            match extract_from_session(data_dir, &sid) {
+                Ok(res) => {
+                    let added = res
+                        .get("memories")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter(|m| !m.get("deduped").and_then(|v| v.as_bool()).unwrap_or(false))
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    let total = res
+                        .get("memories")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    upsert_extract_cursor(data_dir, &sid, max_seq, "ok", added);
+                    sessions_extracted += 1;
+                    memories_added += added;
+                    memories_skipped += total.saturating_sub(added);
+                }
+                Err(e) => {
+                    last_error = Some(e);
+                }
+            }
+        } else {
+            match extract_with_agent(
+                data_dir,
+                supervisor,
+                AgentExtractRequest {
+                    session_id: Some(sid.clone()),
+                    text: None,
+                    project_id: proj_id,
+                    provider_id: cfg_provider.clone(),
+                    scope: None,
+                    silent: true,
+                    allow_heuristic_fallback: true,
+                },
+            )
+            .await
+            {
+                Ok(res) => {
+                    let added = res.get("added").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let skipped = res.get("skipped").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    upsert_extract_cursor(data_dir, &sid, max_seq, "ok", added);
+                    sessions_extracted += 1;
+                    memories_added += added;
+                    memories_skipped += skipped;
+                }
+                Err(e) => {
+                    last_error = Some(e);
+                }
+            }
+        }
+    }
+
+    metrics.running = false;
+    metrics.last_run_at = Some(now);
+    metrics.last_trigger = Some(trigger.to_string());
+    metrics.sessions_scanned = sessions_scanned;
+    metrics.sessions_extracted = sessions_extracted;
+    metrics.memories_added = memories_added;
+    metrics.memories_skipped = memories_skipped;
+    metrics.total_runs = metrics.total_runs.saturating_add(1);
+    metrics.last_error = last_error;
+    save_silent_extract_status(data_dir, &metrics);
+
+    json!({
+        "ok": true,
+        "added_count": memories_added,
+        "skipped_count": memories_skipped,
+        "sessions_scanned": sessions_scanned,
+        "sessions_extracted": sessions_extracted,
+        "last_run_at": now,
+        "config": config,
+        "status": metrics,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1691,6 +2372,119 @@ mod tests {
         assert!(mems.iter().any(|m| m["kind"] == "decision"));
         assert!(mems.iter().any(|m| m["kind"] == "episode"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_extract_and_silent_tick_redact_dedupe_and_track_cursor() {
+        let dir = std::env::temp_dir().join(format!("ade_mem_r4_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("runs")).unwrap();
+        fs::create_dir_all(dir.join("registry")).unwrap();
+        fs::write(dir.join(".orlo-test-mode"), "1\n").unwrap();
+
+        let (tx, _) = tokio::sync::broadcast::channel(32);
+        let sup = crate::supervisor::SupervisorManager::new(dir.clone(), tx);
+
+        // 1. Active Agent extract from text with fake sk-... secret -> redacted + deduped on repeat
+        let r1 = extract_with_agent(
+            &dir,
+            &sup,
+            AgentExtractRequest {
+                text: Some("记住我的偏好：代码风格采用 Rust 零拷贝，不要泄露 sk-secret1234567890abcdef".to_string()),
+                provider_id: Some("mock-acp".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["extraction_mode"], "agent_mock");
+        assert!(r1["added"].as_u64().unwrap() >= 1);
+        let first_content = r1["items"][0]["content"].as_str().unwrap();
+        assert!(!first_content.contains("sk-secret1234567890abcdef"), "got: {}", first_content);
+
+        // Repeat call deduplicates cleanly
+        let r2 = extract_with_agent(
+            &dir,
+            &sup,
+            AgentExtractRequest {
+                text: Some("记住我的偏好：代码风格采用 Rust 零拷贝，不要泄露 sk-secret1234567890abcdef".to_string()),
+                provider_id: Some("mock-acp".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2["added"].as_u64().unwrap(), 0);
+        assert!(r2["skipped"].as_u64().unwrap() >= 1);
+
+        // 2. Silent tick: create 1 RUNNING session (must be skipped) and 1 IDLE session (must be extracted once)
+        let mut s_run = crate::store::SupervisorSessionRow {
+            session_id: "sess_running_r4".to_string(),
+            run_id: None,
+            step_id: None,
+            scope_kind: "thread".to_string(),
+            title: "Running Session".to_string(),
+            project_id: Some("proj_demo".to_string()),
+            cwd: None,
+            worktree_path: None,
+            provider_id: "mock-acp".to_string(),
+            acp_session_id: None,
+            status: "RUNNING".to_string(),
+            permission_policy: "auto_safe_all".to_string(),
+            supervision_mode: "dev".to_string(),
+            agent_info: json!({}),
+            config_options: json!([]),
+            usage: json!({}),
+            error: None,
+            created_at: now_iso_utc(),
+            updated_at: now_iso_utc(),
+            closed_at: None,
+        };
+        crate::store::save_supervisor_session(&dir, &mut s_run).unwrap();
+        crate::store::append_supervisor_event(&dir, "sess_running_r4", None, None, "user_message", &json!({ "text": "正在运行中的讨论偏好设置" })).unwrap();
+        crate::store::append_supervisor_event(&dir, "sess_running_r4", None, None, "assistant_message", &json!({ "text": "收到运行中的任务指令" })).unwrap();
+
+        let mut s_idle = crate::store::SupervisorSessionRow {
+            session_id: "sess_idle_r4".to_string(),
+            run_id: None,
+            step_id: None,
+            scope_kind: "thread".to_string(),
+            title: "Idle Session".to_string(),
+            project_id: Some("proj_demo".to_string()),
+            cwd: None,
+            worktree_path: None,
+            provider_id: "mock-acp".to_string(),
+            acp_session_id: None,
+            status: "IDLE".to_string(),
+            permission_policy: "auto_safe_all".to_string(),
+            supervision_mode: "dev".to_string(),
+            agent_info: json!({}),
+            config_options: json!([]),
+            usage: json!({}),
+            error: None,
+            created_at: now_iso_utc(),
+            updated_at: now_iso_utc(),
+            closed_at: None,
+        };
+        crate::store::save_supervisor_session(&dir, &mut s_idle).unwrap();
+        crate::store::append_supervisor_event(&dir, "sess_idle_r4", None, None, "user_message", &json!({ "text": "决定采用纯 Rust SQLite WAL 方案处理所有本地状态" })).unwrap();
+        crate::store::append_supervisor_event(&dir, "sess_idle_r4", None, None, "assistant_message", &json!({ "text": "已确认决定采用纯 Rust SQLite WAL 架构并记录到设计文档中" })).unwrap();
+
+        let tick1 = run_silent_extraction_tick(&dir, &sup, "manual", true, None).await;
+        assert_eq!(tick1["ok"], true);
+        assert_eq!(tick1["sessions_scanned"], 1);
+        assert_eq!(tick1["sessions_extracted"], 1);
+        assert!(tick1["added_count"].as_u64().unwrap() >= 1);
+        assert!(get_extract_cursor(&dir, "sess_idle_r4") > 0);
+        assert_eq!(get_extract_cursor(&dir, "sess_running_r4"), 0);
+
+        // Second tick immediately after -> cursor prevents re-extracting already-processed events
+        let tick2 = run_silent_extraction_tick(&dir, &sup, "manual", true, None).await;
+        assert_eq!(tick2["sessions_scanned"], 0);
+        assert_eq!(tick2["added_count"], 0);
+
+        sup.shutdown_all_blocking();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -10,12 +10,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-const CACHE_TTL: Duration = Duration::from_secs(90);
+const CACHE_TTL: Duration = Duration::from_secs(300);
+const DISK_CACHE_MAX_AGE_SECS: f64 = 86_400.0;
 
 /// Pure-Rust ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`) -> Unix timestamp (seconds).
 fn parse_iso_utc_unix(ts: &str) -> Option<i64> {
@@ -415,12 +417,28 @@ pub fn normalize_groups_payload(
     Vec::new()
 }
 
-pub struct UsageQuotaRegistry {
+struct UsageQuotaInner {
     config_path: PathBuf,
     push_path: PathBuf,
+    disk_cache_path: PathBuf,
     http_client: reqwest::Client,
     cache: Mutex<HashMap<String, (Instant, Vec<Value>)>>,
+    disk_seeded: Mutex<bool>,
+    provider_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    bg_refreshing: AtomicBool,
     auto_discover: bool,
+}
+
+struct BgRefreshGuard(Arc<UsageQuotaInner>);
+
+impl Drop for BgRefreshGuard {
+    fn drop(&mut self) {
+        self.0.bg_refreshing.store(false, Ordering::SeqCst);
+    }
+}
+
+pub struct UsageQuotaRegistry {
+    inner: Arc<UsageQuotaInner>,
 }
 
 impl UsageQuotaRegistry {
@@ -437,16 +455,22 @@ impl UsageQuotaRegistry {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            config_path: data_dir.join("registry").join("usage_providers.local.json"),
-            push_path: data_dir.join(".state").join("usage_quotas_push.json"),
-            http_client,
-            cache: Mutex::new(HashMap::new()),
-            auto_discover,
+            inner: Arc::new(UsageQuotaInner {
+                config_path: data_dir.join("registry").join("usage_providers.local.json"),
+                push_path: data_dir.join(".state").join("usage_quotas_push.json"),
+                disk_cache_path: data_dir.join(".state").join("usage_quotas_cache.json"),
+                http_client,
+                cache: Mutex::new(HashMap::new()),
+                disk_seeded: Mutex::new(false),
+                provider_locks: Mutex::new(HashMap::new()),
+                bg_refreshing: AtomicBool::new(false),
+                auto_discover,
+            }),
         }
     }
 
     fn list_user_providers(&self) -> Vec<Value> {
-        let Ok(text) = fs::read_to_string(&self.config_path) else {
+        let Ok(text) = fs::read_to_string(&self.inner.config_path) else {
             return Vec::new();
         };
         let Ok(raw) = serde_json::from_str::<Value>(&text) else {
@@ -473,7 +497,7 @@ impl UsageQuotaRegistry {
     }
 
     fn list_builtin_providers(&self) -> Vec<Value> {
-        if !self.auto_discover {
+        if !self.inner.auto_discover {
             return Vec::new();
         }
         let mut builtins = Vec::new();
@@ -547,12 +571,12 @@ impl UsageQuotaRegistry {
     }
 
     fn save_providers(&self, providers: &[Value]) -> Result<(), String> {
-        if let Some(parent) = self.config_path.parent() {
+        if let Some(parent) = self.inner.config_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let body = json!({ "providers": providers });
         let text = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
-        fs::write(&self.config_path, text).map_err(|e| e.to_string())
+        fs::write(&self.inner.config_path, text).map_err(|e| e.to_string())
     }
 
     pub async fn upsert_provider(&self, payload: &Value) -> Result<Value, String> {
@@ -607,7 +631,7 @@ impl UsageQuotaRegistry {
             items.push(record.clone());
         }
         self.save_providers(&items)?;
-        self.cache.lock().await.remove(pid);
+        self.inner.cache.lock().await.remove(pid);
         Ok(record)
     }
 
@@ -626,32 +650,122 @@ impl UsageQuotaRegistry {
                 "builtin_disabled": true,
             }));
             let _ = self.save_providers(&items);
-            self.cache.lock().await.remove(provider_id);
+            self.inner.cache.lock().await.remove(provider_id);
             return true;
         }
         if items.len() == before {
             return false;
         }
         let _ = self.save_providers(&items);
-        self.cache.lock().await.remove(provider_id);
+        self.inner.cache.lock().await.remove(provider_id);
         true
     }
 
-    fn load_pushed(&self) -> Map<String, Value> {
-        fs::read_to_string(&self.push_path)
+    fn load_pushed_inner(push_path: &PathBuf) -> Map<String, Value> {
+        fs::read_to_string(push_path)
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default()
     }
 
+    fn load_pushed(&self) -> Map<String, Value> {
+        Self::load_pushed_inner(&self.inner.push_path)
+    }
+
     fn save_pushed(&self, map: &Map<String, Value>) {
-        if let Some(parent) = self.push_path.parent() {
+        if let Some(parent) = self.inner.push_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(text) = serde_json::to_string_pretty(&Value::Object(map.clone())) {
-            let _ = fs::write(&self.push_path, text);
+            let _ = fs::write(&self.inner.push_path, text);
         }
+    }
+
+    async fn seed_from_disk_if_needed(inner: &Arc<UsageQuotaInner>) {
+        let mut seeded = inner.disk_seeded.lock().await;
+        if *seeded {
+            return;
+        }
+        *seeded = true;
+        drop(seeded);
+
+        let Ok(text) = fs::read_to_string(&inner.disk_cache_path) else {
+            return;
+        };
+        let Ok(raw) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        let Some(entries) = raw.get("providers").and_then(|v| v.as_object()) else {
+            return;
+        };
+        let now_unix = unix_now();
+        let now_inst = Instant::now();
+        let mut cache_guard = inner.cache.lock().await;
+        for (pid, entry) in entries {
+            if cache_guard.contains_key(pid) {
+                continue;
+            }
+            let saved_at = entry.get("saved_at").and_then(as_f64).unwrap_or(0.0);
+            let age_secs = (now_unix - saved_at).max(0.0);
+            if age_secs > DISK_CACHE_MAX_AGE_SECS {
+                continue;
+            }
+            if let Some(groups) = entry.get("groups").and_then(|v| v.as_array()) {
+                // Reconstruct approximate Instant; if process uptime < age, mark as stale so SWR refreshes
+                let age_dur = Duration::from_secs_f64(age_secs.min(CACHE_TTL.as_secs_f64() + 10.0));
+                let ts = now_inst
+                    .checked_sub(age_dur)
+                    .unwrap_or_else(|| now_inst.checked_sub(CACHE_TTL).unwrap_or(now_inst));
+                cache_guard.insert(pid.clone(), (ts, groups.clone()));
+            }
+        }
+    }
+
+    async fn save_disk_cache(inner: &Arc<UsageQuotaInner>) {
+        let now_unix = unix_now();
+        let snapshot: Map<String, Value> = {
+            let guard = inner.cache.lock().await;
+            let mut m = Map::new();
+            for (pid, (ts, groups)) in guard.iter() {
+                let saved_at = (now_unix - ts.elapsed().as_secs_f64()).max(0.0);
+                m.insert(
+                    pid.clone(),
+                    json!({
+                        "saved_at": saved_at,
+                        "groups": groups,
+                    }),
+                );
+            }
+            m
+        };
+        let path = inner.disk_cache_path.clone();
+        let body = json!({
+            "version": 1,
+            "updated_at": now_unix,
+            "providers": snapshot,
+        });
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(text) = serde_json::to_string_pretty(&body) {
+                let tmp = path.with_extension("json.tmp");
+                if fs::write(&tmp, &text).is_ok() {
+                    let _ = fs::rename(&tmp, &path).or_else(|_| fs::write(&path, &text));
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn provider_lock(inner: &Arc<UsageQuotaInner>, pid: &str) -> Arc<Mutex<()>> {
+        let mut guard = inner.provider_locks.lock().await;
+        Arc::clone(
+            guard
+                .entry(pid.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     pub async fn push_quota_snapshot(&self, payload: &Value) -> Vec<Value> {
@@ -680,11 +794,20 @@ impl UsageQuotaRegistry {
             }),
         );
         self.save_pushed(&store);
-        self.cache.lock().await.remove(pid);
+        self.inner.cache.lock().await.remove(pid);
         groups
     }
 
     pub async fn fetch_provider(&self, prov: &Value, force: bool) -> Vec<Value> {
+        Self::seed_from_disk_if_needed(&self.inner).await;
+        Self::fetch_provider_inner(&self.inner, prov, force).await
+    }
+
+    async fn fetch_provider_inner(
+        inner: &Arc<UsageQuotaInner>,
+        prov: &Value,
+        force: bool,
+    ) -> Vec<Value> {
         let pid = prov.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let label = prov.get("label").and_then(|v| v.as_str()).unwrap_or(pid);
         let kind = prov
@@ -693,17 +816,8 @@ impl UsageQuotaRegistry {
             .unwrap_or("manual_push");
         let now_unix = unix_now();
 
-        if !force {
-            let guard = self.cache.lock().await;
-            if let Some((ts, cached)) = guard.get(pid) {
-                if ts.elapsed() < CACHE_TTL {
-                    return cached.clone();
-                }
-            }
-        }
-
         if kind == "manual_push" {
-            let pushed = self.load_pushed();
+            let pushed = Self::load_pushed_inner(&inner.push_path);
             if let Some(groups) = pushed
                 .get(pid)
                 .and_then(|e| e.get("groups"))
@@ -720,6 +834,28 @@ impl UsageQuotaRegistry {
                 "error": Value::Null,
                 "buckets": [],
             })];
+        }
+
+        if !force {
+            let guard = inner.cache.lock().await;
+            if let Some((ts, cached)) = guard.get(pid) {
+                if ts.elapsed() < CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+
+        // Single-flight lock per provider to avoid duplicate 6s subprocesses
+        let lock = Self::provider_lock(inner, pid).await;
+        let _sf_guard = lock.lock().await;
+
+        if !force {
+            let guard = inner.cache.lock().await;
+            if let Some((ts, cached)) = guard.get(pid) {
+                if ts.elapsed() < CACHE_TTL {
+                    return cached.clone();
+                }
+            }
         }
 
         let timeout = Duration::from_secs(
@@ -743,12 +879,12 @@ impl UsageQuotaRegistry {
                     .to_ascii_uppercase();
                 let method = reqwest::Method::from_bytes(method_str.as_bytes())
                     .unwrap_or(reqwest::Method::GET);
-                let mut req = self
+                let mut req = inner
                     .http_client
                     .request(method, &url)
                     .timeout(timeout)
                     .header("Accept", "application/json")
-                    .header("User-Agent", "Orlo/2.0");
+                    .header("User-Agent", "WorkflowADE/2.0");
                 if let Some(hdrs) = prov.get("headers").and_then(|v| v.as_object()) {
                     for (k, v) in hdrs {
                         if let Some(vs) = v.as_str() {
@@ -853,14 +989,17 @@ impl UsageQuotaRegistry {
                 })]
             }
         };
-        self.cache
+        inner
+            .cache
             .lock()
             .await
             .insert(pid.to_string(), (Instant::now(), groups.clone()));
+        Self::save_disk_cache(inner).await;
         groups
     }
 
     pub async fn collect_all_quotas(&self, refresh: bool) -> Value {
+        Self::seed_from_disk_if_needed(&self.inner).await;
         let providers = self.list_providers();
         let mut seen_pids: HashSet<String> = HashSet::new();
         let mut enabled_provs: Vec<Value> = Vec::new();
@@ -874,13 +1013,82 @@ impl UsageQuotaRegistry {
             enabled_provs.push(prov.clone());
         }
 
-        let fetched = join_all(
-            enabled_provs
-                .iter()
-                .map(|prov| self.fetch_provider(prov, refresh)),
-        )
-        .await;
-        let mut all_groups: Vec<Value> = fetched.into_iter().flatten().collect();
+        let mut all_groups: Vec<Value> = Vec::new();
+        let mut any_stale = false;
+        let mut refreshing = false;
+
+        if refresh {
+            let fetched = join_all(
+                enabled_provs
+                    .iter()
+                    .map(|prov| Self::fetch_provider_inner(&self.inner, prov, true)),
+            )
+            .await;
+            all_groups.extend(fetched.into_iter().flatten());
+        } else {
+            // Stale-While-Revalidate (SWR): never block HTTP status bar reads on slow subprocess/network.
+            let pushed = self.load_pushed();
+            let cache_guard = self.inner.cache.lock().await;
+            let mut stale_provs: Vec<Value> = Vec::new();
+            let now_unix = unix_now();
+            for prov in &enabled_provs {
+                let pid = prov.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let label = prov.get("label").and_then(|v| v.as_str()).unwrap_or(pid);
+                let kind = prov
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("manual_push");
+                if kind == "manual_push" {
+                    if let Some(groups) = pushed
+                        .get(pid)
+                        .and_then(|e| e.get("groups"))
+                        .and_then(|v| v.as_array())
+                    {
+                        all_groups.extend(groups.clone());
+                    } else {
+                        all_groups.push(json!({
+                            "provider_id": pid,
+                            "group_id": pid,
+                            "label": label,
+                            "source": "manual_push",
+                            "updated_at": now_unix,
+                            "error": Value::Null,
+                            "buckets": [],
+                        }));
+                    }
+                    continue;
+                }
+                if let Some((ts, cached)) = cache_guard.get(pid) {
+                    all_groups.extend(cached.clone());
+                    if ts.elapsed() >= CACHE_TTL {
+                        any_stale = true;
+                        stale_provs.push(prov.clone());
+                    }
+                } else {
+                    any_stale = true;
+                    stale_provs.push(prov.clone());
+                }
+            }
+            drop(cache_guard);
+
+            if !stale_provs.is_empty() {
+                if !self.inner.bg_refreshing.swap(true, Ordering::SeqCst) {
+                    let inner_bg = Arc::clone(&self.inner);
+                    tokio::spawn(async move {
+                        let _guard = BgRefreshGuard(Arc::clone(&inner_bg));
+                        let _ = join_all(
+                            stale_provs
+                                .iter()
+                                .map(|prov| Self::fetch_provider_inner(&inner_bg, prov, true)),
+                        )
+                        .await;
+                    });
+                }
+                refreshing = true;
+            } else {
+                refreshing = self.inner.bg_refreshing.load(Ordering::SeqCst);
+            }
+        }
 
         let pushed = self.load_pushed();
         for (pid, entry) in pushed {
@@ -896,6 +1104,8 @@ impl UsageQuotaRegistry {
             "groups": all_groups,
             "providers_count": providers.len(),
             "updated_at": unix_now(),
+            "stale": any_stale,
+            "refreshing": refreshing,
         })
     }
 }
@@ -1045,5 +1255,85 @@ mod tests {
             format_reset_in_from_iso("2026-12-23T15:00:00Z", now_unix).as_deref(),
             Some("2天 6小时")
         );
+    }
+
+    #[tokio::test]
+    async fn collect_all_quotas_swr_returns_immediately_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("ade_usage_swr_{}", uuid::Uuid::new_v4()));
+        let reg = UsageQuotaRegistry::new_with_auto_discover(dir.clone(), false);
+
+        // Register a slow command provider (~1.2s)
+        let (cmd_str, args) = if cfg!(target_os = "windows") {
+            (
+                "powershell".to_string(),
+                json!([
+                    "-NoProfile",
+                    "-Command",
+                    "Start-Sleep -Milliseconds 900; Write-Output '{\"buckets\":[{\"id\":\"s1\",\"left_percent\":88}]}'"
+                ]),
+            )
+        } else {
+            (
+                "sh".to_string(),
+                json!([
+                    "-c",
+                    "sleep 0.9; echo '{\"buckets\":[{\"id\":\"s1\",\"left_percent\":88}]}'"
+                ]),
+            )
+        };
+        reg.upsert_provider(&json!({
+            "id": "slow-swr",
+            "label": "Slow SWR",
+            "kind": "command",
+            "command": cmd_str,
+            "args": args,
+            "timeout_sec": 10
+        }))
+        .await
+        .unwrap();
+
+        let t0 = Instant::now();
+        let first = reg.collect_all_quotas(false).await;
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 250,
+            "SWR collect_all_quotas(false) should return immediately, took {}ms",
+            elapsed_ms
+        );
+        assert_eq!(first["refreshing"], json!(true));
+
+        // Wait for background task to finish and populate cache
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut found = false;
+        while Instant::now() < deadline {
+            let next = reg.collect_all_quotas(false).await;
+            if next["groups"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter().any(|g| {
+                        g["provider_id"] == "slow-swr" && g["buckets"][0]["left_percent"] == 88.0
+                    })
+                })
+                .unwrap_or(false)
+            {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        assert!(found, "background SWR refresh should populate cache");
+
+        // Fresh registry instance should seed from disk cache immediately
+        let reg2 = UsageQuotaRegistry::new_with_auto_discover(dir.clone(), false);
+        let t1 = Instant::now();
+        let seeded = reg2.collect_all_quotas(false).await;
+        assert!(t1.elapsed().as_millis() < 250);
+        assert!(seeded["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["provider_id"] == "slow-swr" && g["buckets"][0]["left_percent"] == 88.0));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

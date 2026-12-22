@@ -1,4 +1,4 @@
-import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { DiffView, DiffModeEnum } from "@git-diff-view/react";
 import { generateDiffFile } from "@git-diff-view/file";
 import "@git-diff-view/react/styles/diff-view.css";
@@ -16,7 +16,13 @@ import {
   Rows2,
   WrapText,
   X,
+  Zap,
 } from "lucide-react";
+
+const MAX_RICH_DIFF_LINES = 1200;
+const MAX_RICH_DIFF_CHARS = 80_000;
+const INITIAL_CHUNK_LINES = 350;
+const CHUNK_STEP_LINES = 500;
 
 export interface DiffFileDetail {
   project_id: string;
@@ -55,7 +61,83 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   "?": { label: "?", cls: "diff-st-u" },
 };
 
-export const DiffReviewPane: React.FC<DiffReviewPaneProps> = ({
+const ChunkedPatchViewer: React.FC<{
+  patch: string;
+  newContent: string;
+  status: string;
+  wrap: boolean;
+}> = React.memo(({ patch, newContent, status, wrap }) => {
+  const lines = useMemo(() => {
+    if (patch && patch.length > 0) {
+      return patch.split(/\r?\n/);
+    }
+    if (status === "?" && newContent) {
+      return newContent.split(/\r?\n/).map((ln) => `+${ln}`);
+    }
+    return [];
+  }, [patch, newContent, status]);
+
+  const [visibleCount, setVisibleCount] = useState(INITIAL_CHUNK_LINES);
+  useEffect(() => {
+    setVisibleCount(INITIAL_CHUNK_LINES);
+  }, [patch, newContent, status]);
+
+  const slice = useMemo(() => lines.slice(0, visibleCount), [lines, visibleCount]);
+  const remaining = Math.max(0, lines.length - slice.length);
+
+  return (
+    <div className={`ade-diff-chunked mono ${wrap ? "is-wrap" : ""}`}>
+      {slice.map((line, idx) => {
+        const isHunk = line.startsWith("@@");
+        const isMeta =
+          line.startsWith("diff --git") ||
+          line.startsWith("+++") ||
+          line.startsWith("---") ||
+          line.startsWith("new file mode");
+        const isAdd = !isMeta && line.startsWith("+");
+        const isDel = !isMeta && line.startsWith("-");
+        const cls = isHunk
+          ? "ade-diff-line diff-hunk diff-line-hunk"
+          : isMeta
+          ? "ade-diff-line diff-head"
+          : isAdd
+          ? "ade-diff-line diff-add"
+          : isDel
+          ? "ade-diff-line diff-del"
+          : "ade-diff-line diff-ctx";
+        return (
+          <div key={idx} className={cls}>
+            <span className="ade-diff-chunk-ln">{idx + 1}</span>
+            <span className="ade-diff-chunk-txt">{line || " "}</span>
+          </div>
+        );
+      })}
+      {remaining > 0 && (
+        <div className="ade-diff-chunk-more">
+          <button
+            type="button"
+            className="btn btn-xs btn-secondary"
+            onClick={() => setVisibleCount((c) => c + CHUNK_STEP_LINES)}
+          >
+            加载更多 (+{Math.min(CHUNK_STEP_LINES, remaining)} 行 · 剩余 {remaining} 行)
+          </button>
+          {remaining <= 2500 && (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => setVisibleCount(lines.length)}
+            >
+              全部展开 ({lines.length} 行)
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+ChunkedPatchViewer.displayName = "ChunkedPatchViewer";
+
+export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
   fileDetail,
   loading,
   layoutMode,
@@ -83,16 +165,41 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = ({
   const [viewMode, setViewMode] = useState<DiffModeEnum>(DiffModeEnum.Unified);
   const [wrap, setWrap] = useState(false);
   const [hunkIdx, setHunkIdx] = useState(0);
+  const [forceRichView, setForceRichView] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    setForceRichView(false);
+  }, [fileDetail?.path]);
+
   const deferredDetail = useDeferredValue(fileDetail);
-  const isLargeFile =
-    ((deferredDetail?.old_content?.length || 0) + (deferredDetail?.new_content?.length || 0)) > 45000;
+  const totalChars =
+    (deferredDetail?.old_content?.length || 0) + (deferredDetail?.new_content?.length || 0);
+  const estimatedLines = useMemo(() => {
+    if (!deferredDetail) return 0;
+    const statLines = (deferredDetail.additions || 0) + (deferredDetail.deletions || 0);
+    if (statLines > 0) return statLines;
+    let count = 0;
+    const s1 = deferredDetail.new_content || "";
+    const s2 = deferredDetail.old_content || "";
+    for (let i = 0; i < s1.length; i++) if (s1.charCodeAt(i) === 10) count++;
+    for (let i = 0; i < s2.length; i++) if (s2.charCodeAt(i) === 10) count++;
+    return count;
+  }, [deferredDetail]);
+
+  const useFastChunkedView =
+    !forceRichView &&
+    Boolean(deferredDetail && !deferredDetail.is_binary && !deferredDetail.is_truncated) &&
+    (estimatedLines > MAX_RICH_DIFF_LINES || totalChars > MAX_RICH_DIFF_CHARS);
+
+  const isMediumOrLargeFile = estimatedLines > 400 || totalChars > 30_000;
 
   const diffFile = useMemo(() => {
-    if (!deferredDetail || deferredDetail.is_binary || deferredDetail.is_truncated) return null;
+    if (!deferredDetail || deferredDetail.is_binary || deferredDetail.is_truncated || useFastChunkedView) {
+      return null;
+    }
     try {
-      const lang = isLargeFile ? "plaintext" : deferredDetail.language || "plaintext";
+      const lang = isMediumOrLargeFile ? "plaintext" : deferredDetail.language || "plaintext";
       const file = generateDiffFile(
         deferredDetail.path,
         deferredDetail.old_content || "",
@@ -112,7 +219,9 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = ({
     } catch {
       return null;
     }
-  }, [deferredDetail, theme, viewMode, isLargeFile]);
+  }, [deferredDetail, theme, viewMode, isMediumOrLargeFile, useFastChunkedView]);
+
+  const handleEnableRich = useCallback(() => setForceRichView(true), []);
 
   useEffect(() => {
     setHunkIdx(0);
@@ -281,13 +390,36 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = ({
               {fileDetail.path} · {(fileDetail.file_size / 1024).toFixed(1)} KB
             </div>
           </div>
+        ) : useFastChunkedView && deferredDetail ? (
+          <div className="ade-diff-fast-wrap">
+            <div className="ade-diff-fast-banner">
+              <Zap size={13} style={{ color: "var(--emerald)", flexShrink: 0 }} />
+              <span>
+                大文件高性能预览（{estimatedLines.toLocaleString()} 行 · {(totalChars / 1024).toFixed(0)} KB）· 已分块渲染以保持 60 FPS
+              </span>
+              <button
+                type="button"
+                className="btn btn-xs btn-secondary"
+                style={{ marginLeft: "auto" }}
+                onClick={handleEnableRich}
+              >
+                切换完整语法视图
+              </button>
+            </div>
+            <ChunkedPatchViewer
+              patch={deferredDetail.patch}
+              newContent={deferredDetail.new_content}
+              status={deferredDetail.status}
+              wrap={wrap}
+            />
+          </div>
         ) : diffFile ? (
           <div className={`ade-git-diff-host theme-${theme}`}>
             <DiffView
               diffFile={diffFile}
               diffViewMode={viewMode}
               diffViewTheme={theme === "light" ? "light" : "dark"}
-              diffViewHighlight={!isLargeFile}
+              diffViewHighlight={!isMediumOrLargeFile}
               diffViewWrap={wrap}
               diffViewFontSize={12}
             />
@@ -298,4 +430,5 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = ({
       </div>
     </section>
   );
-};
+});
+DiffReviewPane.displayName = "DiffReviewPane";

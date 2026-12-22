@@ -15,6 +15,7 @@ import {
   Terminal,
   Wrench,
 } from "lucide-react";
+import { LiveElapsedBadge } from "./LiveElapsedBadge";
 import type { SupervisorMessage } from "../types";
 
 export interface TraceGroupBlock {
@@ -151,7 +152,7 @@ function describeToolCall(msg: SupervisorMessage): DescribedTool {
     return line.length > maxLen ? `${line.slice(0, maxLen - 1)}…` : line;
   };
 
-  if (lower.includes("orlo_batch_search")) {
+  if (lower.includes("wf_batch_search")) {
     const queries = Array.isArray(obj?.queries) ? obj.queries : [];
     const cnt = queries.length;
     const firstPat = cnt > 0 ? firstLine(queries[0]?.pattern, 44) : "";
@@ -159,7 +160,7 @@ function describeToolCall(msg: SupervisorMessage): DescribedTool {
     return { category: "search", verb: "批量检索", detail };
   }
 
-  if (lower.includes("orlo_batch_read")) {
+  if (lower.includes("wf_batch_read")) {
     const list = Array.isArray(obj?.files)
       ? obj.files
       : Array.isArray(obj?.paths)
@@ -177,7 +178,7 @@ function describeToolCall(msg: SupervisorMessage): DescribedTool {
     return { category: "read", verb: obj?.outline ? "批量大纲" : "批量读取", detail };
   }
 
-  if (lower.includes("orlo_batch_edit")) {
+  if (lower.includes("wf_batch_edit")) {
     const edits = Array.isArray(obj?.edits) ? obj.edits : [];
     const cnt = edits.length;
     const firstPath =
@@ -186,7 +187,7 @@ function describeToolCall(msg: SupervisorMessage): DescribedTool {
     return { category: "edit", verb: "批量编辑", detail };
   }
 
-  if (lower.includes("orlo_run_checks")) {
+  if (lower.includes("wf_run_checks")) {
     const commands = Array.isArray(obj?.commands) ? obj.commands : [];
     const cnt = commands.length;
     const firstName =
@@ -588,7 +589,13 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = ({
       >
         {isLive && <Loader2 size={13} className="spin" style={{ color: "var(--accent)", flexShrink: 0 }} />}
         <span className="trace-group-title">{headerTitle}</span>
-        {isLive && durationText && <span className="trace-group-elapsed mono">{durationText}</span>}
+        {isLive ? (
+          typeof elapsedSec === "number" ? (
+            <span className="trace-group-elapsed mono">{durationText}</span>
+          ) : (
+            <LiveElapsedBadge active={isLive} className="trace-group-elapsed mono" />
+          )
+        ) : null}
         <span className="trace-group-caret">
           {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
         </span>

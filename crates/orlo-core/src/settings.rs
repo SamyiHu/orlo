@@ -130,7 +130,22 @@ fn default_app_settings() -> Value {
         "general": {
             "default_provider_id": "",
             "default_permission_policy": "auto_safe_all",
-            "default_use_worktree": false
+            "default_use_worktree": false,
+            "multi_agent_approval_enabled": true
+        },
+        "memory_extraction": {
+            "silent_enabled": true,
+            "interval_sec": 300,
+            "idle_after_sec": 180,
+            "min_new_events": 2,
+            "mode": "agent",
+            "provider_id": ""
+        },
+        "harness_evolution": {
+            "auto_enabled": false,
+            "trigger": "on_failure",
+            "provider_id": "",
+            "verifier_cmd": ""
         }
     })
 }
@@ -199,7 +214,125 @@ fn normalize_app_settings(mut val: Value) -> Value {
     if !obj.get("general").map(|v| v.is_object()).unwrap_or(false) {
         obj.insert("general".to_string(), default_app_settings()["general"].clone());
     }
+    if let Some(gen_obj) = obj.get_mut("general").and_then(|v| v.as_object_mut()) {
+        let ma_enabled = gen_obj
+            .get("multi_agent_approval_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        gen_obj.insert("multi_agent_approval_enabled".to_string(), json!(ma_enabled));
+    }
+
+    let mem_val = obj
+        .entry("memory_extraction".to_string())
+        .or_insert_with(|| default_app_settings()["memory_extraction"].clone());
+    if !mem_val.is_object() {
+        *mem_val = default_app_settings()["memory_extraction"].clone();
+    }
+    if let Some(mem_obj) = mem_val.as_object_mut() {
+        let silent_enabled = mem_obj
+            .get("silent_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let interval_sec = mem_obj
+            .get("interval_sec")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(300)
+            .clamp(10, 86_400);
+        let idle_after_sec = mem_obj
+            .get("idle_after_sec")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(180)
+            .clamp(0, 86_400);
+        let min_new_events = mem_obj
+            .get("min_new_events")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(2)
+            .clamp(1, 100);
+        let mode_raw = mem_obj
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("agent")
+            .trim()
+            .to_ascii_lowercase();
+        let mode = if mode_raw == "heuristic" {
+            "heuristic"
+        } else {
+            "agent"
+        };
+        let provider_id = mem_obj
+            .get("provider_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        mem_obj.insert("silent_enabled".to_string(), json!(silent_enabled));
+        mem_obj.insert("interval_sec".to_string(), json!(interval_sec));
+        mem_obj.insert("idle_after_sec".to_string(), json!(idle_after_sec));
+        mem_obj.insert("min_new_events".to_string(), json!(min_new_events));
+        mem_obj.insert("mode".to_string(), json!(mode));
+        mem_obj.insert("provider_id".to_string(), json!(provider_id));
+    }
+
+    let evo_val = obj
+        .entry("harness_evolution".to_string())
+        .or_insert_with(|| default_app_settings()["harness_evolution"].clone());
+    if !evo_val.is_object() {
+        *evo_val = default_app_settings()["harness_evolution"].clone();
+    }
+    if let Some(evo_obj) = evo_val.as_object_mut() {
+        let auto_enabled = evo_obj
+            .get("auto_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let trigger_raw = evo_obj
+            .get("trigger")
+            .and_then(|v| v.as_str())
+            .unwrap_or("on_failure");
+        let trigger = if trigger_raw == "always" {
+            "always"
+        } else {
+            "on_failure"
+        };
+        let provider_id = evo_obj
+            .get("provider_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let verifier_cmd = evo_obj
+            .get("verifier_cmd")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        evo_obj.insert("auto_enabled".to_string(), json!(auto_enabled));
+        evo_obj.insert("trigger".to_string(), json!(trigger));
+        evo_obj.insert("provider_id".to_string(), json!(provider_id));
+        evo_obj.insert("verifier_cmd".to_string(), json!(verifier_cmd));
+    }
     val
+}
+
+pub fn load_harness_evolution_config(data_dir: &Path) -> Value {
+    load_app_settings(data_dir)
+        .get("harness_evolution")
+        .cloned()
+        .unwrap_or_else(|| default_app_settings()["harness_evolution"].clone())
+}
+
+pub fn is_multi_agent_approval_enabled(data_dir: &Path) -> bool {
+    load_app_settings(data_dir)
+        .get("general")
+        .and_then(|g| g.get("multi_agent_approval_enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+pub fn load_memory_extraction_config(data_dir: &Path) -> Value {
+    load_app_settings(data_dir)
+        .get("memory_extraction")
+        .cloned()
+        .unwrap_or_else(|| default_app_settings()["memory_extraction"].clone())
 }
 
 pub fn load_app_settings(data_dir: &Path) -> Value {
@@ -863,6 +996,8 @@ pub fn get_settings(
         "runtime": runtime_obj,
         "logging": app_cfg["logging"],
         "general": app_cfg["general"],
+        "memory_extraction": app_cfg["memory_extraction"],
+        "harness_evolution": app_cfg["harness_evolution"],
         "privacy": privacy_cfg,
         "notifications": { "channels": notif_channels },
         "env_overrides": env_overrides,
@@ -883,6 +1018,12 @@ pub fn update_settings(
     }
     if let Some(g) = payload.get("general").filter(|v| v.is_object()) {
         patch_app.insert("general".to_string(), g.clone());
+    }
+    if let Some(m) = payload.get("memory_extraction").filter(|v| v.is_object()) {
+        patch_app.insert("memory_extraction".to_string(), m.clone());
+    }
+    if let Some(he) = payload.get("harness_evolution").filter(|v| v.is_object()) {
+        patch_app.insert("harness_evolution".to_string(), he.clone());
     }
     if !patch_app.is_empty() {
         let keys: Vec<String> = patch_app.keys().cloned().collect();
@@ -1274,6 +1415,44 @@ mod tests {
         );
         assert_eq!(saved["logging"]["level"], "DEBUG");
         assert_eq!(saved["logging"]["max_mb"], 50);
+        assert_eq!(saved["general"]["multi_agent_approval_enabled"], true);
+        assert_eq!(saved["memory_extraction"]["silent_enabled"], true);
+        assert_eq!(saved["memory_extraction"]["interval_sec"], 300);
+
+        let updated_ma = save_app_settings(
+            &dir,
+            &json!({
+                "general": { "multi_agent_approval_enabled": false },
+                "memory_extraction": { "interval_sec": 3, "min_new_events": 5 }
+            }),
+        );
+        assert_eq!(updated_ma["general"]["multi_agent_approval_enabled"], false);
+        assert_eq!(is_multi_agent_approval_enabled(&dir), false);
+        assert_eq!(updated_ma["memory_extraction"]["interval_sec"], 10);
+        assert_eq!(updated_ma["memory_extraction"]["min_new_events"], 5);
+
+        let notifier = NotifierManager::new(dir.clone());
+        let cache = Mutex::new(None);
+        let updated_evo = update_settings(
+            &dir,
+            &json!({
+                "harness_evolution": {
+                    "auto_enabled": true,
+                    "trigger": "always",
+                    "verifier_cmd": "echo VERIFIER_OK"
+                }
+            }),
+            &[],
+            &notifier,
+            &cache,
+        );
+        assert_eq!(updated_evo["harness_evolution"]["auto_enabled"], true);
+        assert_eq!(updated_evo["harness_evolution"]["trigger"], "always");
+        assert_eq!(updated_evo["harness_evolution"]["verifier_cmd"], "echo VERIFIER_OK");
+        let reloaded_settings = get_settings(&dir, &[], &notifier, &cache, false);
+        assert_eq!(reloaded_settings["harness_evolution"]["auto_enabled"], true);
+        assert_eq!(reloaded_settings["harness_evolution"]["trigger"], "always");
+        assert_eq!(reloaded_settings["harness_evolution"]["verifier_cmd"], "echo VERIFIER_OK");
 
         append_log_entry(&dir, "INFO", "workflow.server", "boot complete");
         append_log_entry(&dir, "ERROR", "workflow.acp", "boom error");

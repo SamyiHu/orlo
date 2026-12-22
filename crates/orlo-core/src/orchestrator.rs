@@ -12,10 +12,13 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 pub const DEFAULT_MAX_DEPTH: usize = 2;
-pub const DEFAULT_MAX_DELEGATIONS_PER_TURN: usize = 6;
+pub const DEFAULT_MAX_DELEGATIONS_PER_TURN: usize = 128;
+pub const MAX_ALLOWED_DELEGATIONS_PER_TURN: usize = 256;
+pub const MAX_ALLOWED_CONCURRENCY: usize = 32;
+pub const MAX_WARM_POOL_TOTAL: usize = 32;
 
 #[derive(Debug, Clone)]
 pub struct OrchestratorError {
@@ -37,6 +40,14 @@ impl OrchestratorError {
         Self {
             status_code: 404,
             code: "not_found",
+            message: msg.into(),
+        }
+    }
+
+    pub fn rejected(msg: impl Into<String>) -> Self {
+        Self {
+            status_code: 403,
+            code: "rejected",
             message: msg.into(),
         }
     }
@@ -103,6 +114,8 @@ pub struct DelegateRequest {
     #[serde(default)]
     pub role: Option<String>,
     #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
     pub provider_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
@@ -118,6 +131,8 @@ pub struct DelegateRequest {
     pub project_id: Option<String>,
     #[serde(default = "default_true")]
     pub inherit_memory: bool,
+    #[serde(default)]
+    pub warm_pool: Option<bool>,
     #[serde(default = "default_timeout_sec")]
     pub timeout_sec: f64,
 }
@@ -142,6 +157,7 @@ pub struct OrchestratorManager {
     data_dir: PathBuf,
     supervisor: Arc<SupervisorManager>,
     state: StdMutex<OrchState>,
+    warm_pool: AsyncMutex<HashMap<String, Vec<String>>>,
 }
 
 impl OrchestratorManager {
@@ -151,9 +167,56 @@ impl OrchestratorManager {
             data_dir,
             supervisor,
             state: StdMutex::new(OrchState::default()),
+            warm_pool: AsyncMutex::new(HashMap::new()),
         });
         mgr.ensure_config_exists();
         mgr
+    }
+
+    async fn acquire_warm_worker(&self, pool_key: &str) -> Option<String> {
+        loop {
+            let candidate = {
+                let mut pool = self.warm_pool.lock().await;
+                pool.get_mut(pool_key).and_then(|v| v.pop())
+            };
+            let Some(sid) = candidate else {
+                return None;
+            };
+            if self.supervisor.is_session_live(&sid).await {
+                return Some(sid);
+            }
+        }
+    }
+
+    async fn release_warm_worker(&self, pool_key: &str, sid: String, max_slots: usize) {
+        if !self.supervisor.is_session_live(&sid).await {
+            return;
+        }
+        let mut should_close = false;
+        {
+            let mut pool = self.warm_pool.lock().await;
+            let total: usize = pool.values().map(|v| v.len()).sum();
+            let slot_cap = max_slots.clamp(1, MAX_ALLOWED_CONCURRENCY);
+            let bucket = pool.entry(pool_key.to_string()).or_default();
+            if bucket.len() < slot_cap && total < MAX_WARM_POOL_TOTAL {
+                bucket.push(sid.clone());
+            } else {
+                should_close = true;
+            }
+        }
+        if should_close {
+            let _ = self.supervisor.close_session(&sid).await;
+        }
+    }
+
+    pub async fn warm_pool_stats(&self) -> Value {
+        let pool = self.warm_pool.lock().await;
+        let idle_workers: usize = pool.values().map(|v| v.len()).sum();
+        json!({
+            "idle_workers": idle_workers,
+            "buckets": pool.len(),
+            "max_idle_workers": MAX_WARM_POOL_TOTAL,
+        })
     }
 
     fn default_config() -> Value {
@@ -284,6 +347,25 @@ impl OrchestratorManager {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
+        let max_tasks = payload
+            .get("max_tasks_per_turn")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, MAX_ALLOWED_DELEGATIONS_PER_TURN))
+            .unwrap_or(32);
+        let max_conc = payload
+            .get("max_concurrency")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, MAX_ALLOWED_CONCURRENCY))
+            .unwrap_or(4);
+        let warm_pool = payload
+            .get("warm_pool")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let groups = payload
+            .get("groups")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
         let normalized = json!({
             "id": pid,
             "name": payload.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(pid),
@@ -291,6 +373,10 @@ impl OrchestratorManager {
             "description": payload.get("description").and_then(|v| v.as_str()).unwrap_or("").trim(),
             "lead": payload.get("lead").filter(|v| v.is_object()).cloned().unwrap_or(Value::Null),
             "roles": payload.get("roles").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({})),
+            "groups": groups,
+            "max_tasks_per_turn": max_tasks,
+            "max_concurrency": max_conc,
+            "warm_pool": warm_pool,
             "auto_review_on_diff": payload.get("auto_review_on_diff").and_then(|v| v.as_bool()).unwrap_or(false),
             "system_instruction": payload.get("system_instruction").and_then(|v| v.as_str()).unwrap_or("").trim(),
         });
@@ -415,6 +501,7 @@ impl OrchestratorManager {
             "active_profile": active_profile_id,
             "roles": active_profile.get("roles").cloned().unwrap_or_else(|| json!({})),
             "profiles": cfg.get("profiles").cloned().unwrap_or_else(|| json!([])),
+            "multi_agent_approval_enabled": crate::settings::is_multi_agent_approval_enabled(&self.data_dir),
             "_engine": "rust-native",
         })
     }
@@ -493,13 +580,51 @@ impl OrchestratorManager {
                 }
             }
         }
-        lines.push(
-            "安全约束：子 ACP 权限严格遵循 narrow_only（不超过父会话权限，只读模式不可委派写模式），禁止自环递归。".to_string(),
-        );
+        if let Some(groups) = prof.get("groups").and_then(|v| v.as_array()) {
+            if !groups.is_empty() {
+                lines.push(
+                    "已配置协作分组（调用 `orlo_acp_delegate` 或 `orlo_acp_fanout` 时传入 `group_id` 即可按组限流并复用 Warm 进程）：".to_string(),
+                );
+                for g in groups {
+                    let Some(go) = g.as_object() else { continue };
+                    let gid = go.get("id").and_then(|v| v.as_str()).unwrap_or("group");
+                    let gname = go.get("name").and_then(|v| v.as_str()).unwrap_or(gid);
+                    let gpid = go.get("provider_id").and_then(|v| v.as_str()).unwrap_or("default");
+                    let gmax = go.get("max_instances").and_then(|v| v.as_u64()).unwrap_or(16);
+                    let gconc = go.get("max_concurrency").and_then(|v| v.as_u64()).unwrap_or(4);
+                    let gwarm = go.get("warm_pool").and_then(|v| v.as_bool()).unwrap_or(true);
+                    lines.push(format!(
+                        "  - 分组 `{}`（{}）→ `{}` · 上限 {} 任务 / 并发 {} / {}",
+                        gid,
+                        gname,
+                        gpid,
+                        gmax,
+                        gconc,
+                        if gwarm { "Warm复用" } else { "独立进程" }
+                    ));
+                }
+            }
+        }
+        let max_tasks = prof
+            .get("max_tasks_per_turn")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(32);
+        lines.push(format!(
+            "协作约定：当任务可并行拆解或涉及独立审阅/检索时，主动调用 `orlo_acp_delegate(parent_session_id='{}', role=..., group_id=...)` 或 `orlo_acp_fanout(parent_session_id='{}', tasks=[...])`（单轮最多支持 {} 个切片任务）；权限严格遵循 narrow_only，禁止自环递归。",
+            session_id, session_id, max_tasks
+        ));
         lines.join("\n")
     }
 
     pub async fn delegate(&self, req: DelegateRequest) -> Result<Value, OrchestratorError> {
+        self.delegate_inner(req, false).await
+    }
+
+    async fn delegate_inner(
+        &self,
+        req: DelegateRequest,
+        pre_approved_by_fanout: bool,
+    ) -> Result<Value, OrchestratorError> {
         let clean_prompt = req.prompt.trim();
         if clean_prompt.is_empty() {
             return Err(OrchestratorError::bad_request(
@@ -544,9 +669,42 @@ impl OrchestratorManager {
 
         let profile_id = self.get_session_profile_id(parent_sid);
         let prof = self.get_profile(Some(&profile_id));
-        let role_cfg = req
+
+        // Resolve optional group config (matched by explicit group_id OR role matching group id/name)
+        let group_cfg: Map<String, Value> = {
+            let wanted = req
+                .group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| req.role.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+            wanted
+                .and_then(|w| {
+                    prof.get("groups")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            arr.iter().find(|g| {
+                                g.get("id").and_then(|v| v.as_str()) == Some(w)
+                                    || g.get("name").and_then(|v| v.as_str()) == Some(w)
+                            })
+                        })
+                        .and_then(|v| v.as_object())
+                        .cloned()
+                })
+                .unwrap_or_default()
+        };
+        let resolved_group_id = group_cfg
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| req.group_id.clone().filter(|s| !s.trim().is_empty()));
+
+        let lookup_role = req
             .role
             .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| group_cfg.get("role").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()));
+        let role_cfg = lookup_role
             .and_then(|rn| prof.get("roles").and_then(|r| r.get(rn)))
             .and_then(|v| v.as_object())
             .cloned()
@@ -558,6 +716,14 @@ impl OrchestratorManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
+            .or_else(|| {
+                group_cfg
+                    .get("provider_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            })
             .or_else(|| {
                 role_cfg
                     .get("provider_id")
@@ -575,6 +741,13 @@ impl OrchestratorManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| {
+                group_cfg
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
                 role_cfg
                     .get("model")
                     .and_then(|v| v.as_str())
@@ -588,6 +761,13 @@ impl OrchestratorManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| {
+                group_cfg
+                    .get("effort")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
                 role_cfg
                     .get("effort")
                     .and_then(|v| v.as_str())
@@ -595,6 +775,30 @@ impl OrchestratorManager {
                     .filter(|s| !s.is_empty())
             })
             .map(String::from);
+        let use_warm_pool = req
+            .warm_pool
+            .or_else(|| group_cfg.get("warm_pool").and_then(|v| v.as_bool()))
+            .or_else(|| role_cfg.get("warm_pool").and_then(|v| v.as_bool()))
+            .or_else(|| prof.get("warm_pool").and_then(|v| v.as_bool()))
+            .unwrap_or(pre_approved_by_fanout);
+        let warm_slot_cap = group_cfg
+            .get("max_concurrency")
+            .and_then(|v| v.as_u64())
+            .or_else(|| role_cfg.get("max_concurrency").and_then(|v| v.as_u64()))
+            .or_else(|| prof.get("max_concurrency").and_then(|v| v.as_u64()))
+            .unwrap_or(4) as usize;
+        let role_sys_prompt = group_cfg
+            .get("system_prompt")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                role_cfg
+                    .get("system_prompt")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
 
         // Anti-cycle check (block A -> B -> A)
         if parent_chain.len() >= 2 && parent_chain[..parent_chain.len() - 1].contains(&target_pid) {
@@ -614,11 +818,15 @@ impl OrchestratorManager {
             parent_rec.as_ref().map(|r| r.supervision_mode.as_str()),
             req.supervision_mode
                 .as_deref()
+                .or_else(|| group_cfg.get("supervision_mode").and_then(|v| v.as_str()))
                 .or_else(|| role_cfg.get("supervision_mode").and_then(|v| v.as_str())),
         );
         let eff_policy = narrow_permission(
             parent_rec.as_ref().map(|r| r.permission_policy.as_str()),
-            req.permission_policy.as_deref(),
+            req.permission_policy
+                .as_deref()
+                .or_else(|| group_cfg.get("permission_policy").and_then(|v| v.as_str()))
+                .or_else(|| role_cfg.get("permission_policy").and_then(|v| v.as_str())),
         );
         let eff_cwd = req.cwd.clone().or_else(|| {
             parent_rec
@@ -639,6 +847,74 @@ impl OrchestratorManager {
         let prompt_preview: String = clean_prompt.chars().take(180).collect();
         let t0 = Instant::now();
 
+        // R3: Multi-Agent Pre-Dispatch Approval Switch (Beta, default ON).
+        // Never weakens L2 WAITING_HUMAN gates, PrivacyGate, or narrow-only permission rails.
+        let approval_enabled = crate::settings::is_multi_agent_approval_enabled(&self.data_dir);
+        let mut approval_mode = if approval_enabled {
+            "human_required"
+        } else {
+            "bypassed_beta_off"
+        };
+
+        if approval_enabled && !pre_approved_by_fanout {
+            if let Some(psid) = parent_sid {
+                let tool_title = format!("多 Agent 委派审批 · {} ({})", role_label, target_pid);
+                let perm_input = json!({
+                    "mode": "delegate",
+                    "delegation_id": dlg_id,
+                    "profile_id": profile_id,
+                    "role": role_label,
+                    "provider_id": target_pid,
+                    "supervision_mode": eff_mode,
+                    "permission_policy": eff_policy,
+                    "task_preview": prompt_preview,
+                });
+                match self
+                    .supervisor
+                    .request_external_permission(psid, &tool_title, "multi_agent_delegate", perm_input, 180)
+                    .await
+                {
+                    Ok(Some(false)) => {
+                        let dur_ms = t0.elapsed().as_millis() as u64;
+                        self.supervisor
+                            .emit_delegation_trace(
+                                psid,
+                                json!({
+                                    "delegation_id": dlg_id,
+                                    "status": "rejected",
+                                    "approval_mode": "human_required",
+                                    "role": role_label,
+                                    "provider_id": target_pid,
+                                    "model": target_model.clone().unwrap_or_default(),
+                                    "supervision_mode": eff_mode,
+                                    "prompt_preview": prompt_preview,
+                                    "result_text": "Multi-agent delegation rejected by human",
+                                    "duration_ms": dur_ms,
+                                }),
+                            )
+                            .await;
+                        return Err(OrchestratorError::rejected(
+                            "Multi-agent delegation rejected by human",
+                        ));
+                    }
+                    Ok(Some(true)) => {
+                        approval_mode = "human_approved";
+                    }
+                    Ok(None) => {
+                        approval_mode = "non_interactive_parent";
+                    }
+                    Err(e) => {
+                        return Err(OrchestratorError::rejected(format!(
+                            "Multi-agent approval failed: {}",
+                            e.message
+                        )));
+                    }
+                }
+            }
+        } else if pre_approved_by_fanout && approval_enabled {
+            approval_mode = "human_approved_fanout";
+        }
+
         if let Some(psid) = parent_sid {
             self.supervisor
                 .emit_delegation_trace(
@@ -646,6 +922,7 @@ impl OrchestratorManager {
                     json!({
                         "delegation_id": dlg_id,
                         "status": "running",
+                        "approval_mode": approval_mode,
                         "role": role_label,
                         "provider_id": target_pid,
                         "model": target_model.clone().unwrap_or_default(),
@@ -656,70 +933,125 @@ impl OrchestratorManager {
                 .await;
         }
 
-        let title_snippet: String = clean_prompt.chars().take(36).collect();
-        let created = match self
-            .supervisor
-            .create_thread_session(CreateThreadOpts {
-                provider_id: Some(target_pid.clone()),
-                title: Some(format!(
-                    "[委派:{}] {}",
-                    req.role.as_deref().unwrap_or(&target_pid),
-                    title_snippet
-                )),
-                project_id: eff_project_id,
-                cwd: eff_cwd,
-                worktree_path: None,
-                permission_policy: Some(eff_policy.clone()),
-                supervision_mode: Some(eff_mode.clone()),
-                scope_kind: Some("bot".to_string()),
-                initial_prompt: None,
-                inject_memory: Some(req.inherit_memory),
-                extra_preamble: Some(self.build_orchestrator_preamble(
-                    Some("single"),
-                    &dlg_id,
-                    next_depth,
-                )),
-                attachments: Vec::new(),
-            })
-            .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                let dur_ms = t0.elapsed().as_millis() as u64;
-                if let Some(psid) = parent_sid {
-                    self.supervisor
-                        .emit_delegation_trace(
-                            psid,
-                            json!({
-                                "delegation_id": dlg_id,
-                                "status": "failed",
-                                "role": role_label,
-                                "provider_id": target_pid,
-                                "model": target_model.clone().unwrap_or_default(),
-                                "supervision_mode": eff_mode,
-                                "prompt_preview": prompt_preview,
-                                "result_text": err.message,
-                                "duration_ms": dur_ms,
-                            }),
-                        )
-                        .await;
-                }
-                return Ok(json!({
-                    "ok": false,
-                    "delegation_id": dlg_id,
-                    "sub_session_id": "",
-                    "provider_id": target_pid,
-                    "status": "failed",
-                    "duration_ms": dur_ms,
-                    "error": err.message,
-                }));
+        let pool_key = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            parent_sid.unwrap_or("global"),
+            resolved_group_id.as_deref().unwrap_or(role_label),
+            target_pid,
+            target_model.as_deref().unwrap_or(""),
+            eff_mode,
+            eff_policy,
+            eff_cwd.as_deref().unwrap_or("")
+        );
+
+        let mut reused_warm = false;
+        let sub_sid = if use_warm_pool {
+            if let Some(warm_sid) = self.acquire_warm_worker(&pool_key).await {
+                reused_warm = true;
+                warm_sid
+            } else {
+                String::new()
             }
+        } else {
+            String::new()
         };
 
-        let sub_sid = created["session"]["session_id"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
+        let sub_sid = if !sub_sid.is_empty() {
+            sub_sid
+        } else {
+            let title_snippet: String = clean_prompt.chars().take(36).collect();
+            let sub_sid_alloc = format!("sub_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+            let created = match self
+                .supervisor
+                .create_thread_session(CreateThreadOpts {
+                    session_id: Some(sub_sid_alloc.clone()),
+                    provider_id: Some(target_pid.clone()),
+                    title: Some(format!(
+                        "[委派:{}] {}",
+                        resolved_group_id
+                            .as_deref()
+                            .or(req.role.as_deref())
+                            .unwrap_or(&target_pid),
+                        title_snippet
+                    )),
+                    project_id: eff_project_id,
+                    cwd: eff_cwd,
+                    worktree_path: None,
+                    permission_policy: Some(eff_policy.clone()),
+                    supervision_mode: Some(eff_mode.clone()),
+                    scope_kind: Some("bot".to_string()),
+                    initial_prompt: None,
+                    inject_memory: Some(req.inherit_memory),
+                    extra_preamble: Some(self.build_orchestrator_preamble(
+                        Some("single"),
+                        &sub_sid_alloc,
+                        next_depth,
+                    )),
+                    disabled_mcp_servers: None,
+                    attachments: Vec::new(),
+                })
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let dur_ms = t0.elapsed().as_millis() as u64;
+                    if let Some(psid) = parent_sid {
+                        self.supervisor
+                            .emit_delegation_trace(
+                                psid,
+                                json!({
+                                    "delegation_id": dlg_id,
+                                    "status": "failed",
+                                    "role": role_label,
+                                    "group_id": resolved_group_id,
+                                    "provider_id": target_pid,
+                                    "model": target_model.clone().unwrap_or_default(),
+                                    "supervision_mode": eff_mode,
+                                    "prompt_preview": prompt_preview,
+                                    "result_text": err.message,
+                                    "duration_ms": dur_ms,
+                                }),
+                            )
+                            .await;
+                    }
+                    return Ok(json!({
+                        "ok": false,
+                        "delegation_id": dlg_id,
+                        "sub_session_id": "",
+                        "group_id": resolved_group_id,
+                        "provider_id": target_pid,
+                        "status": "failed",
+                        "duration_ms": dur_ms,
+                        "error": err.message,
+                    }));
+                }
+            };
+
+            let sid_out = created["session"]["session_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if let Some(ref model_val) = target_model {
+                let _ = self
+                    .supervisor
+                    .set_config_option(&sid_out, "model", model_val)
+                    .await;
+            }
+            if let Some(ref eff_val) = target_effort {
+                for cid in ["reasoning_effort", "effort", "thinking_budget"] {
+                    if self
+                        .supervisor
+                        .set_config_option(&sid_out, cid, eff_val)
+                        .await
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
+            }
+            sid_out
+        };
+
         if let Ok(mut st) = self.state.lock() {
             let mut next_chain = parent_chain;
             next_chain.push(target_pid.clone());
@@ -727,33 +1059,20 @@ impl OrchestratorManager {
             st.session_chain.insert(sub_sid.clone(), next_chain);
         }
 
-        if let Some(ref model_val) = target_model {
-            let _ = self
-                .supervisor
-                .set_config_option(&sub_sid, "model", model_val)
-                .await;
-        }
-        if let Some(ref eff_val) = target_effort {
-            for cid in ["reasoning_effort", "effort", "thinking_budget"] {
-                if self
-                    .supervisor
-                    .set_config_option(&sub_sid, cid, eff_val)
-                    .await
-                    .is_ok()
-                {
-                    break;
-                }
-            }
-        }
-
         let prev_max_seq = store::list_supervisor_events(&self.data_dir, &sub_sid, 0, 500)
             .ok()
             .and_then(|ev| ev.last().map(|e| e.seq))
             .unwrap_or(0);
 
+        let effective_worker_prompt = if let Some(sp) = role_sys_prompt {
+            format!("[角色/分组指令]\n{}\n\n[任务]\n{}", sp, clean_prompt)
+        } else {
+            clean_prompt.to_string()
+        };
+
         if let Err(err) = self
             .supervisor
-            .send_prompt(&sub_sid, clean_prompt, None, false)
+            .send_prompt(&sub_sid, &effective_worker_prompt, None, false)
             .await
         {
             let dur_ms = t0.elapsed().as_millis() as u64;
@@ -761,6 +1080,8 @@ impl OrchestratorManager {
                 "ok": false,
                 "delegation_id": dlg_id,
                 "sub_session_id": sub_sid,
+                "group_id": resolved_group_id,
+                "reused_warm": reused_warm,
                 "provider_id": target_pid,
                 "status": "failed",
                 "duration_ms": dur_ms,
@@ -820,6 +1141,11 @@ impl OrchestratorManager {
         let dur_ms = t0.elapsed().as_millis() as u64;
         let reply_preview: String = reply_text.chars().take(2400).collect();
 
+        if use_warm_pool {
+            self.release_warm_worker(&pool_key, sub_sid.clone(), warm_slot_cap)
+                .await;
+        }
+
         if let Some(psid) = parent_sid {
             self.supervisor
                 .emit_delegation_trace(
@@ -828,6 +1154,8 @@ impl OrchestratorManager {
                         "delegation_id": dlg_id,
                         "status": "completed",
                         "role": role_label,
+                        "group_id": resolved_group_id,
+                        "reused_warm": reused_warm,
                         "provider_id": target_pid,
                         "model": target_model.clone().unwrap_or_default(),
                         "supervision_mode": eff_mode,
@@ -845,11 +1173,14 @@ impl OrchestratorManager {
             "delegation_id": dlg_id,
             "sub_session_id": sub_sid,
             "role": role_label,
+            "group_id": resolved_group_id,
+            "reused_warm": reused_warm,
             "provider_id": target_pid,
             "model": target_model.unwrap_or_default(),
             "effort": target_effort.unwrap_or_default(),
             "supervision_mode": eff_mode,
             "permission_policy": eff_policy,
+            "approval_mode": approval_mode,
             "duration_ms": dur_ms,
             "status": "completed",
             "reply_text": reply_text,
@@ -865,20 +1196,155 @@ impl OrchestratorManager {
         if tasks.is_empty() {
             return json!({ "ok": true, "count": 0, "succeeded": 0, "results": [] });
         }
-        let sem = Arc::new(Semaphore::new(max_concurrency.clamp(1, 5)));
-        let futs = tasks
+        let profile_id = self.get_session_profile_id(parent_session_id.as_deref());
+        let prof = self.get_profile(Some(&profile_id));
+        let prof_task_cap = prof
+            .get("max_tasks_per_turn")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, MAX_ALLOWED_DELEGATIONS_PER_TURN))
+            .unwrap_or(DEFAULT_MAX_DELEGATIONS_PER_TURN);
+        let effective_task_cap = prof_task_cap.max(DEFAULT_MAX_DELEGATIONS_PER_TURN);
+        let capped_tasks: Vec<Value> = tasks.into_iter().take(effective_task_cap).collect();
+
+        // R3: Single batched pre-dispatch approval for fanout on interactive parent session.
+        let approval_enabled = crate::settings::is_multi_agent_approval_enabled(&self.data_dir);
+        let mut approval_mode = if approval_enabled {
+            "human_required"
+        } else {
+            "bypassed_beta_off"
+        };
+        if approval_enabled {
+            if let Some(psid) = parent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let summary_tasks: Vec<Value> = capped_tasks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        json!({
+                            "index": i,
+                            "label": t.get("label").and_then(|v| v.as_str()).unwrap_or(""),
+                            "role": t.get("role").and_then(|v| v.as_str()).unwrap_or("specialist"),
+                            "provider_id": t.get("provider_id").and_then(|v| v.as_str()).unwrap_or("default"),
+                            "prompt_preview": t.get("prompt").and_then(|v| v.as_str()).unwrap_or("").chars().take(100).collect::<String>(),
+                        })
+                    })
+                    .collect();
+                let title = format!("多 Agent 并行扇出审批 · {} 个子任务", capped_tasks.len());
+                let perm_input = json!({
+                    "mode": "fanout",
+                    "count": capped_tasks.len(),
+                    "tasks": summary_tasks,
+                });
+                match self
+                    .supervisor
+                    .request_external_permission(psid, &title, "multi_agent_fanout", perm_input, 180)
+                    .await
+                {
+                    Ok(Some(false)) => {
+                        let fan_id = format!("fan_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                        self.supervisor
+                            .emit_delegation_trace(
+                                psid,
+                                json!({
+                                    "delegation_id": fan_id,
+                                    "status": "rejected",
+                                    "approval_mode": "human_required",
+                                    "role": "fanout",
+                                    "provider_id": "multi",
+                                    "prompt_preview": format!("并行扇出 {} 个子任务被人工拒绝", capped_tasks.len()),
+                                    "result_text": "Multi-agent fanout rejected by human",
+                                    "duration_ms": 0,
+                                }),
+                            )
+                            .await;
+                        return json!({
+                            "ok": false,
+                            "status": "rejected",
+                            "approval_mode": "human_required",
+                            "count": capped_tasks.len(),
+                            "succeeded": 0,
+                            "error": "Multi-agent fanout rejected by human",
+                            "results": [],
+                        });
+                    }
+                    Ok(Some(true)) => {
+                        approval_mode = "human_approved";
+                    }
+                    Ok(None) => {
+                        approval_mode = "non_interactive_parent";
+                    }
+                    Err(e) => {
+                        return json!({
+                            "ok": false,
+                            "status": "rejected",
+                            "approval_mode": "human_required",
+                            "count": capped_tasks.len(),
+                            "succeeded": 0,
+                            "error": format!("Multi-agent fanout approval failed: {}", e.message),
+                            "results": [],
+                        });
+                    }
+                }
+            }
+        }
+
+        let prof_conc = prof
+            .get("max_concurrency")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(4);
+        let eff_global_conc = if max_concurrency == 0 {
+            prof_conc
+        } else {
+            max_concurrency
+        }
+        .clamp(1, MAX_ALLOWED_CONCURRENCY);
+        let sem = Arc::new(Semaphore::new(eff_global_conc));
+
+        let mut group_sems: HashMap<String, Arc<Semaphore>> = HashMap::new();
+        if let Some(groups) = prof.get("groups").and_then(|v| v.as_array()) {
+            for g in groups {
+                if let Some(gid) = g.get("id").and_then(|v| v.as_str()) {
+                    let gc = g
+                        .get("max_concurrency")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| (n as usize).clamp(1, MAX_ALLOWED_CONCURRENCY))
+                        .unwrap_or(eff_global_conc);
+                    group_sems.insert(gid.to_string(), Arc::new(Semaphore::new(gc)));
+                }
+            }
+        }
+        let group_sems = Arc::new(group_sems);
+        let prof_warm = prof
+            .get("warm_pool")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let futs = capped_tasks
             .into_iter()
-            .take(DEFAULT_MAX_DELEGATIONS_PER_TURN)
             .enumerate()
             .map(|(idx, t)| {
                 let sem = Arc::clone(&sem);
+                let group_sems = Arc::clone(&group_sems);
                 let psid = parent_session_id.clone();
                 async move {
+                    let group_id = t.get("group_id").and_then(|v| v.as_str()).map(String::from);
+                    let g_sem = group_id
+                        .as_deref()
+                        .and_then(|gid| group_sems.get(gid).cloned());
+                    let _g_permit = match g_sem {
+                        Some(gs) => gs.acquire_owned().await.ok(),
+                        None => None,
+                    };
                     let _permit = sem.acquire_owned().await.ok();
                     let role = t.get("role").and_then(|v| v.as_str()).map(String::from);
                     let label = t
                         .get("label")
                         .and_then(|v| v.as_str())
+                        .or(group_id.as_deref())
                         .or(role.as_deref())
                         .map(String::from)
                         .unwrap_or_else(|| format!("task_{}", idx + 1));
@@ -890,6 +1356,7 @@ impl OrchestratorManager {
                             .to_string(),
                         parent_session_id: psid,
                         role,
+                        group_id,
                         provider_id: t.get("provider_id").and_then(|v| v.as_str()).map(String::from),
                         model: t.get("model").and_then(|v| v.as_str()).map(String::from),
                         effort: t.get("effort").and_then(|v| v.as_str()).map(String::from),
@@ -907,12 +1374,17 @@ impl OrchestratorManager {
                             .get("inherit_memory")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(true),
+                        warm_pool: Some(
+                            t.get("warm_pool")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(prof_warm),
+                        ),
                         timeout_sec: t
                             .get("timeout_sec")
                             .and_then(|v| v.as_f64())
                             .unwrap_or(180.0),
                     };
-                    let mut out_map: Map<String, Value> = match self.delegate(req).await {
+                    let mut out_map: Map<String, Value> = match self.delegate_inner(req, true).await {
                         Ok(v) => v.as_object().cloned().unwrap_or_default(),
                         Err(e) => {
                             let mut m = Map::new();
@@ -932,12 +1404,132 @@ impl OrchestratorManager {
             .iter()
             .filter(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false))
             .count();
+        let warm_reused = results
+            .iter()
+            .filter(|r| r.get("reused_warm").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count();
         json!({
             "ok": ok_count > 0,
+            "approval_mode": approval_mode,
+            "max_concurrency": eff_global_conc,
+            "warm_reused": warm_reused,
             "count": results.len(),
             "succeeded": ok_count,
             "results": results,
         })
+    }
+
+    pub async fn explicit_dispatch(
+        &self,
+        parent_session_id: &str,
+        raw_user_text: &str,
+        tasks: Vec<Value>,
+        max_concurrency: usize,
+    ) -> Result<Value, OrchestratorError> {
+        if tasks.is_empty() {
+            return Err(OrchestratorError::bad_request("Dispatch tasks cannot be empty"));
+        }
+        self.supervisor
+            .emit_user_and_assistant_messages(parent_session_id, raw_user_text, "")
+            .await;
+
+        let res = if tasks.len() == 1 {
+            let t = &tasks[0];
+            let req = DelegateRequest {
+                prompt: t
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                parent_session_id: Some(parent_session_id.to_string()),
+                role: t.get("role").and_then(|v| v.as_str()).map(String::from),
+                group_id: t.get("group_id").and_then(|v| v.as_str()).map(String::from),
+                provider_id: t.get("provider_id").and_then(|v| v.as_str()).map(String::from),
+                model: t.get("model").and_then(|v| v.as_str()).map(String::from),
+                effort: t.get("effort").and_then(|v| v.as_str()).map(String::from),
+                supervision_mode: t.get("supervision_mode").and_then(|v| v.as_str()).map(String::from),
+                permission_policy: t.get("permission_policy").and_then(|v| v.as_str()).map(String::from),
+                cwd: t.get("cwd").and_then(|v| v.as_str()).map(String::from),
+                project_id: t.get("project_id").and_then(|v| v.as_str()).map(String::from),
+                inherit_memory: true,
+                warm_pool: t.get("warm_pool").and_then(|v| v.as_bool()),
+                timeout_sec: t.get("timeout_sec").and_then(|v| v.as_f64()).unwrap_or(180.0),
+            };
+            let single = self.delegate(req).await?;
+            let ok = single.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            json!({
+                "ok": ok,
+                "count": 1,
+                "succeeded": if ok { 1 } else { 0 },
+                "warm_reused": if single.get("reused_warm").and_then(|v| v.as_bool()).unwrap_or(false) { 1 } else { 0 },
+                "results": [single],
+            })
+        } else {
+            self.fanout(tasks, Some(parent_session_id.to_string()), max_concurrency)
+                .await
+        };
+
+        let results = res
+            .get("results")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let succeeded = res.get("succeeded").and_then(|v| v.as_u64()).unwrap_or(0);
+        let warm_reused = res.get("warm_reused").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mut md = format!(
+            "### 多 Agent 协作结果（{}/{} 成功{}）\n\n",
+            succeeded,
+            results.len(),
+            if warm_reused > 0 {
+                format!(" · Warm 复用 {}", warm_reused)
+            } else {
+                String::new()
+            }
+        );
+        for (i, item) in results.iter().enumerate() {
+            let role = item
+                .get("group_id")
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("role").and_then(|v| v.as_str()))
+                .or_else(|| item.get("label").and_then(|v| v.as_str()))
+                .unwrap_or("worker");
+            let pid = item.get("provider_id").and_then(|v| v.as_str()).unwrap_or("-");
+            let dur = item.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+            let ok = item.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let warm_tag = if item.get("reused_warm").and_then(|v| v.as_bool()).unwrap_or(false) {
+                " · Warm"
+            } else {
+                ""
+            };
+            md.push_str(&format!(
+                "#### {}. `{}` (`{}` · {}ms{})\n",
+                i + 1,
+                role,
+                pid,
+                dur,
+                warm_tag
+            ));
+            if ok {
+                let txt = item
+                    .get("reply_text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("（无正文返回）");
+                md.push_str(txt);
+            } else {
+                let err = item
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("执行失败");
+                md.push_str(&format!("> 执行失败：{}", err));
+            }
+            md.push_str("\n\n");
+        }
+
+        self.supervisor
+            .emit_user_and_assistant_messages(parent_session_id, "", &md)
+            .await;
+
+        Ok(res)
     }
 }
 
@@ -1058,6 +1650,230 @@ mod tests {
 
         assert!(orch.delete_profile("review_team").unwrap());
         assert_eq!(orch.get_default_profile_id(), "single");
+
+        sup.shutdown_all_blocking();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_agent_approval_beta_switch_gates_and_toggles_cleanly() {
+        let dir = std::env::temp_dir().join(format!("ade_orch_r3_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("registry")).unwrap();
+        fs::create_dir_all(dir.join("runs")).unwrap();
+        fs::write(
+            dir.join("registry").join("harnesses.json"),
+            json!({
+                "acp_providers": {
+                    "mock-acp": {
+                        "enabled": true,
+                        "label": "Mock",
+                        "command": "orlo",
+                        "args": ["mock-acp"],
+                        "multiplex": true,
+                        "pass_mcp_servers": false,
+                        "startup_timeout_sec": 10
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(crate::settings::is_multi_agent_approval_enabled(&dir));
+
+        let (tx, _) = broadcast::channel(64);
+        let sup = SupervisorManager::new(dir.clone(), tx);
+        let orch = OrchestratorManager::new(dir.clone(), Arc::clone(&sup));
+
+        let parent = sup
+            .create_thread_session(CreateThreadOpts {
+                provider_id: Some("mock-acp".to_string()),
+                title: Some("Parent Thread".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let parent_sid = parent["session"]["session_id"].as_str().unwrap().to_string();
+
+        // 1. Default ON: delegate pauses parent on WAITING_PERMISSION; human rejects -> Err
+        let orch_c = Arc::clone(&orch);
+        let psid_c = parent_sid.clone();
+        let rej_task = tokio::spawn(async move {
+            orch_c
+                .delegate(DelegateRequest {
+                    prompt: "请分析接口定义".to_string(),
+                    parent_session_id: Some(psid_c),
+                    provider_id: Some("mock-acp".to_string()),
+                    ..Default::default()
+                })
+                .await
+        });
+
+        let mut req_id_opt: Option<String> = None;
+        for _ in 0..60 {
+            if let Ok(detail) = sup.get_session_detail(&parent_sid).await {
+                let sess = &detail["session"];
+                if sess["status"] == "WAITING_PERMISSION" {
+                    if let Some(arr) = sess["pending_permissions"].as_array() {
+                        if let Some(first) = arr.first() {
+                            assert_eq!(first["tool_kind"], "multi_agent_delegate");
+                            req_id_opt = first["request_id"].as_str().map(String::from);
+                            break;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let req_id = req_id_opt.expect("expected WAITING_PERMISSION for multi_agent_delegate");
+        sup.resolve_permission(&parent_sid, &req_id, Some("reject_once"), false)
+            .await
+            .unwrap();
+        let rej_res = rej_task.await.unwrap();
+        assert!(rej_res.is_err());
+        assert_eq!(rej_res.unwrap_err().status_code, 403);
+
+        // 2. Default ON: human allows once -> delegate succeeds
+        let orch_c2 = Arc::clone(&orch);
+        let psid_c2 = parent_sid.clone();
+        let allow_task = tokio::spawn(async move {
+            orch_c2
+                .delegate(DelegateRequest {
+                    prompt: "请审核协议文档".to_string(),
+                    parent_session_id: Some(psid_c2),
+                    provider_id: Some("mock-acp".to_string()),
+                    ..Default::default()
+                })
+                .await
+        });
+        let mut req_id2: Option<String> = None;
+        for _ in 0..60 {
+            if let Ok(detail) = sup.get_session_detail(&parent_sid).await {
+                let sess = &detail["session"];
+                if let Some(first) = sess["pending_permissions"].as_array().and_then(|a| a.first()) {
+                    req_id2 = first["request_id"].as_str().map(String::from);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        sup.resolve_permission(&parent_sid, &req_id2.expect("expected perm"), Some("allow_once"), false)
+            .await
+            .unwrap();
+        let allow_res = allow_task.await.unwrap().unwrap();
+        assert_eq!(allow_res["ok"], true);
+        assert_eq!(allow_res["approval_mode"], "human_approved");
+
+        // 3. Toggle OFF -> autonomous delegation without waiting for human permission
+        crate::settings::save_app_settings(
+            &dir,
+            &json!({ "general": { "multi_agent_approval_enabled": false } }),
+        );
+        let auto_res = orch
+            .delegate(DelegateRequest {
+                prompt: "自动委派测试".to_string(),
+                parent_session_id: Some(parent_sid.clone()),
+                provider_id: Some("mock-acp".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(auto_res["ok"], true);
+        assert_eq!(auto_res["approval_mode"], "bypassed_beta_off");
+
+        // 4. Toggle back ON -> gate restored immediately
+        crate::settings::save_app_settings(
+            &dir,
+            &json!({ "general": { "multi_agent_approval_enabled": true } }),
+        );
+        assert!(crate::settings::is_multi_agent_approval_enabled(&dir));
+
+        sup.shutdown_all_blocking();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_roles_groups_high_fanout_and_warm_pool_reuse_work() {
+        let dir = std::env::temp_dir().join(format!("ade_orch_warm_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("registry")).unwrap();
+        crate::settings::save_app_settings(
+            &dir,
+            &json!({ "general": { "multi_agent_approval_enabled": false } }),
+        );
+        let (tx, _) = broadcast::channel(128);
+        let sup = SupervisorManager::new(dir.clone(), tx);
+        let orch = OrchestratorManager::new(dir.clone(), Arc::clone(&sup));
+
+        // Upsert profile with custom role + grouped warm pool + 128-task queue cap
+        orch.upsert_profile(
+            "swarm_128",
+            &json!({
+                "name": "128 分组并发池",
+                "mode": "role_router",
+                "max_tasks_per_turn": 128,
+                "max_concurrency": 4,
+                "warm_pool": true,
+                "roles": {
+                    "auditor_x": {
+                        "label": "自定义审计员",
+                        "provider_id": "mock-acp",
+                        "supervision_mode": "triage",
+                        "warm_pool": true
+                    }
+                },
+                "groups": [
+                    {
+                        "id": "grp_scan",
+                        "name": "检索组",
+                        "role": "auditor_x",
+                        "provider_id": "mock-acp",
+                        "supervision_mode": "triage",
+                        "max_instances": 128,
+                        "max_concurrency": 2,
+                        "warm_pool": true
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        let parent = sup
+            .create_thread_session(CreateThreadOpts {
+                session_id: Some("thr_warm_parent".to_string()),
+                provider_id: Some("mock-acp".to_string()),
+                title: Some("Warm Pool Parent".to_string()),
+                permission_policy: Some("auto_safe_all".to_string()),
+                supervision_mode: Some("dev".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let parent_sid = parent["session"]["session_id"].as_str().unwrap().to_string();
+        assert_eq!(parent_sid, "thr_warm_parent");
+        orch.set_session_profile(&parent_sid, "swarm_128").unwrap();
+
+        // Dispatch 8 tasks (> old hard cap of 6) through group `grp_scan` with concurrency 2 -> warm workers MUST be reused!
+        let tasks: Vec<Value> = (1..=8)
+            .map(|i| {
+                json!({
+                    "label": format!("slice_{}", i),
+                    "group_id": "grp_scan",
+                    "prompt": format!("分析切片 {}", i),
+                })
+            })
+            .collect();
+        let res = orch
+            .explicit_dispatch(&parent_sid, "/swarm grp_scan 8 切片检查", tasks, 2)
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["count"], 8);
+        assert_eq!(res["succeeded"], 8);
+        assert!(
+            res["warm_reused"].as_u64().unwrap_or(0) >= 1,
+            "Expected warm pool reuse across 8 tasks with concurrency=2, got: {:?}",
+            res
+        );
 
         sup.shutdown_all_blocking();
         let _ = fs::remove_dir_all(&dir);

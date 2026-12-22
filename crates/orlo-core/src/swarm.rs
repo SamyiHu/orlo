@@ -70,13 +70,13 @@ fn default_max_depth() -> i64 {
     3
 }
 fn default_max_fanout() -> i64 {
-    5
+    16
 }
 fn default_max_concurrency() -> i64 {
-    4
+    8
 }
 fn default_run_max_instances() -> i64 {
-    32
+    128
 }
 fn default_true() -> bool {
     true
@@ -87,9 +87,9 @@ impl Default for BotControlEnvelope {
         Self {
             autonomy: default_autonomy(),
             max_depth: 3,
-            max_fanout: 5,
-            max_concurrency: 4,
-            run_max_instances: 32,
+            max_fanout: 16,
+            max_concurrency: 8,
+            run_max_instances: 128,
             allow_spawn: true,
             allow_recurse: true,
             quota: ResourceQuota::default(),

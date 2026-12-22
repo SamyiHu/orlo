@@ -438,6 +438,10 @@ h1, h2, h3, h4,
 .bot-card,
 .mem-card,
 .orch-card,
+.orch-editor-row,
+.orch-route-list,
+.orch-direct-bar,
+.h2-probe-card,
 .hist-kpi-card,
 .hist-panel-card,
 .hist-list-card,
@@ -483,6 +487,8 @@ h1, h2, h3, h4,
   border-radius: var(--radius-composer-btn);
 }
 
+.orch-foot-btn,
+.orch-default-btn,
 .ade-usage-ring-btn,
 .ade-usage-quota-pill,
 .ade-thread-act-btn,
@@ -538,7 +544,12 @@ h1, h2, h3, h4,
 .badge,
 .ctx-chip,
 .mem-chip,
-.ade-wt-tag {
+.ade-wt-tag,
+.orch-route-role,
+.orch-perm-chip,
+.orch-direct-badge,
+.orch-auto-tag,
+.h2-probe-chip {
   border-radius: var(--radius-chip);
 }
 
@@ -591,6 +602,8 @@ h1, h2, h3, h4,
 .input,
 .textarea,
 .select,
+.orch-editor-fields .sp-trigger,
+.orch-editor-grid .sp-trigger,
 .ade-search-pill,
 .ade-log-search,
 .ade-csv-search,
@@ -642,6 +655,49 @@ h1, h2, h3, h4,
   color: var(--tonal-active-text);
   border-color: var(--tonal-active-border);
   box-shadow: var(--tonal-active-shadow);
+}
+
+/* M2: Shared Sliding Pill Indicator (Segmented Controls & Pill Tabs) */
+.has-sliding-thumb {
+  position: relative;
+}
+
+.has-sliding-thumb > .ag-seg-opt,
+.has-sliding-thumb > .seg-btn,
+.has-sliding-thumb > .ade-pill-tab {
+  position: relative;
+  z-index: 1;
+}
+
+.has-sliding-thumb > .ag-seg-opt.active,
+.has-sliding-thumb > .seg-btn.active,
+.has-sliding-thumb > .ade-pill-tab.active {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--tonal-active-text);
+}
+
+.wf-sliding-thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  pointer-events: none;
+  box-sizing: border-box;
+  border-radius: var(--radius-seg-item, 999px);
+  background: var(--tonal-active-bg, var(--bg-panel));
+  border: 1px solid var(--tonal-active-border, var(--border));
+  box-shadow: var(--tonal-active-shadow, 0 1px 2px rgba(15, 23, 42, 0.06));
+  transition:
+    transform 240ms var(--ease-swift, cubic-bezier(0.32, 0.72, 0, 1)),
+    width 240ms var(--ease-swift, cubic-bezier(0.32, 0.72, 0, 1)),
+    height 240ms var(--ease-swift, cubic-bezier(0.32, 0.72, 0, 1)),
+    opacity 150ms ease;
+}
+
+.wf-sliding-thumb.is-instant {
+  transition: none;
 }
 
 /* Google Material 3 signature tonal fills & borderless softness */

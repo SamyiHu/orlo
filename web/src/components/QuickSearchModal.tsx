@@ -8,6 +8,7 @@ import {
   CornerDownLeft,
   History,
   Inbox,
+  Layers,
   MessageSquare,
   Moon,
   Play,
@@ -143,6 +144,18 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         icon: <Workflow size={14} />,
         onSelect: () => {
           setActiveTab("studio");
+          onClose();
+        },
+      },
+      {
+        id: "act:programs",
+        group: "actions",
+        title: "打开多工程统筹",
+        subtitle: "跨工程专项总表、子项目隔离派工与多智能体联席评审",
+        badge: (overview?.programs_count || 0) > 0 ? String(overview?.programs_count) : undefined,
+        icon: <Layers size={14} />,
+        onSelect: () => {
+          setActiveTab("programs");
           onClose();
         },
       },

@@ -1,26 +1,47 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import {
-  Blocks,
-  Bot,
-  HelpCircle,
-  Inbox,
-  MessageSquare,
-  ShieldCheck,
-  Workflow,
-  X,
-} from "lucide-react";
-import { useGraphStore } from "../stores/graphStore";
+import { ArrowUpRight, RotateCcw, X } from "lucide-react";
+import { useGraphStore, type StudioTab } from "../stores/graphStore";
+import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
+import { loadUiPrefs, saveUiPrefs, subscribeUiPrefs } from "../utils/uiPrefs";
+import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
+import { SECTION_ICONS } from "./SectionGuideFloat";
+import {
+  loadSeenSectionGuides,
+  openSectionGuide,
+  resetAllSectionGuides,
+  SECTION_GUIDE_MAP,
+  SECTION_GUIDES,
+  SECTION_GUIDES_CHANGED_EVENT,
+} from "../features/guide/sectionGuides";
 
 export const QuickGuideModal: React.FC = () => {
   const open = useWorkbenchStore((s) => s.guideOpen);
   const setOpen = useWorkbenchStore((s) => s.setGuideOpen);
   const startNewThreadDraft = useWorkbenchStore((s) => s.startNewThreadDraft);
+  const activeTab = useGraphStore((s) => s.activeTab);
   const setActiveTab = useGraphStore((s) => s.setActiveTab);
+  const showToast = useRunStore((s) => s.showToast);
+
+  const [view, setView] = useState<"current" | "all">("current");
+  const [guidesEnabled, setGuidesEnabled] = useState<boolean>(() => loadUiPrefs().sectionGuidesEnabled !== false);
+  const [seenTabs, setSeenTabs] = useState<Set<StudioTab>>(() => loadSeenSectionGuides());
+
+  useEffect(() => {
+    const unsub = subscribeUiPrefs((next) => setGuidesEnabled(next.sectionGuidesEnabled !== false));
+    const onChanged = () => setSeenTabs(loadSeenSectionGuides());
+    window.addEventListener(SECTION_GUIDES_CHANGED_EVENT, onChanged);
+    return () => {
+      unsub();
+      window.removeEventListener(SECTION_GUIDES_CHANGED_EVENT, onChanged);
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
+    setSeenTabs(loadSeenSectionGuides());
+    setView("current");
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
     };
@@ -30,105 +51,159 @@ export const QuickGuideModal: React.FC = () => {
 
   if (!open) return null;
 
-  const jump = (tab: "threads" | "studio" | "inbox" | "bots" | "plugins") => {
+  const currentSpec = SECTION_GUIDE_MAP[activeTab] || SECTION_GUIDES[0];
+  const CurrentIcon = SECTION_ICONS[currentSpec.id];
+
+  const jumpWithTour = (tab: StudioTab) => {
     setActiveTab(tab);
     if (tab === "threads") startNewThreadDraft();
     setOpen(false);
+    window.setTimeout(() => openSectionGuide(tab), 60);
   };
 
   return createPortal(
     <div className="modal-backdrop" onClick={() => setOpen(false)}>
-      <div className="modal-card ade-guide-modal" role="dialog" aria-modal="true" aria-label="Orlo 快速上手指南" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal-card ade-guide-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="使用指南"
+        data-testid="quick-guide-modal"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
-          <div className="modal-title">
-            <HelpCircle size={16} style={{ color: "var(--accent)" }} />
-            <span>Orlo 快速上手指南</span>
+          <div className="modal-title" style={{ gap: 8 }}>
+            <span>使用指南</span>
           </div>
-          <button type="button" className="btn btn-xs btn-ghost" aria-label="关闭" onClick={() => setOpen(false)}>
-            <X size={15} />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <SlidingIndicatorTrack activeKey={view} className="ade-pill-tabs">
+              <button
+                type="button"
+                className={`ade-pill-tab ${view === "current" ? "active" : ""}`}
+                onClick={() => setView("current")}
+              >
+                <span>当前页面</span>
+              </button>
+              <button
+                type="button"
+                className={`ade-pill-tab ${view === "all" ? "active" : ""}`}
+                data-testid="quick-guide-all-tab"
+                onClick={() => setView("all")}
+              >
+                <span>全部功能</span>
+              </button>
+            </SlidingIndicatorTrack>
+            <button type="button" className="btn btn-xs btn-ghost" aria-label="关闭" onClick={() => setOpen(false)}>
+              <X size={15} />
+            </button>
+          </div>
         </div>
 
         <div className="modal-body">
-          <p className="ade-guide-intro">
-            这里既是你的本地 <strong>AI 编程/工程对话工作台</strong>（类似 Codex / Antigravity / T3 Code），也是你的{" "}
-            <strong>确定性工作流与硬件插件编排台</strong>。所有数据与执行都在本机完成。
-          </p>
-
-          <div className="ade-guide-grid">
-            <div className="ade-guide-card">
-              <div className="ade-guide-card-head">
-                <MessageSquare size={15} style={{ color: "var(--accent)" }} />
-                <span>1. 日常会话（主界面）</span>
-              </div>
-              <p>
-                平时干活直接在这里发指令：选择项目目录、按需勾选 <code>独立 Worktree</code> 隔离分支，直连本机{" "}
-                <code>agy-acp</code> / <code>dsh-acp</code>。右侧抽屉随时看 Git Diff、跑快捷命令或触发工作流。
-              </p>
-              <button type="button" className="btn btn-xs btn-secondary" onClick={() => jump("threads")}>
-                进入日常会话
-              </button>
-            </div>
-
-            <div className="ade-guide-card">
-              <div className="ade-guide-card-head">
-                <Workflow size={15} style={{ color: "var(--violet)" }} />
-                <span>2. 工作流画布（固定流水线）</span>
-              </div>
-              <p>
-                把高频重复流程固化为可视化流程：确定性脚本零 LLM 运行，关键环节挂 AI 节点与人工确认门；AI 副驾可用自然语言协助改图。
-              </p>
-              <button type="button" className="btn btn-xs" onClick={() => jump("studio")}>
-                打开工作流画布
-              </button>
-            </div>
-
-            <div className="ade-guide-card">
-              <div className="ade-guide-card-head">
-                <Inbox size={15} style={{ color: "var(--amber)" }} />
-                <span>3. 待办审批（L2 安全门禁）</span>
-              </div>
-              <p>
-                高风险操作（如烧录、串口写入、L2 确认门、Agent 写敏感路径、知识库进化提案）都会停在这里等你点「批准 / 拒绝」，AI
-                无法绕过。
-              </p>
-              <button type="button" className="btn btn-xs" onClick={() => jump("inbox")}>
-                查看待办审批
-              </button>
-            </div>
-
-            <div className="ade-guide-card">
-              <div className="ade-guide-card-head">
-                <Bot size={15} style={{ color: "var(--emerald)" }} />
-                <span>4. 自动化与引擎插件</span>
-              </div>
-              <p>
-                <strong>自动化</strong> 支持定时任务与目录文件监听自动触发流程；
-                <strong>引擎与插件</strong> 可一键测试各 ACP 引擎连通性，并查看本地硬件与工具插件状态。
-              </p>
-              <div style={{ display: "flex", gap: 6 }}>
-                <button type="button" className="btn btn-xs" onClick={() => jump("bots")}>
-                  自动化
-                </button>
-                <button type="button" className="btn btn-xs" onClick={() => jump("plugins")}>
-                  <Blocks size={11} />
-                  <span>引擎与插件</span>
+          {view === "current" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div className="ade-guide-current-head">
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                    <span className="ade-tour-ico" aria-hidden="true">
+                      <CurrentIcon size={14} />
+                    </span>
+                    <strong style={{ fontSize: 14, color: "var(--text)" }}>{currentSpec.title}</strong>
+                  </div>
+                  <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    {currentSpec.summary}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-secondary"
+                  style={{ flexShrink: 0 }}
+                  data-testid="quick-guide-float-current-btn"
+                  onClick={() => jumpWithTour(currentSpec.id)}
+                >
+                  <span>浮窗查看</span>
+                  <ArrowUpRight size={12} />
                 </button>
               </div>
-            </div>
-          </div>
 
-          <div className="ade-guide-tip">
-            <ShieldCheck size={14} style={{ color: "var(--emerald)", flexShrink: 0 }} />
-            <span>
-              <strong>权限说明：</strong>日常会话默认权限策略可在「设置与日志」中调整（安全只读 / 编辑放行 / 全部询问）；写敏感路径与高风险操作仍会弹出交互式授权卡片。
-            </span>
-          </div>
+              <div className="ade-guide-ref-list">
+                {currentSpec.cues.map((cue, idx) => (
+                  <div key={idx} className="ade-guide-ref-row">
+                    <kbd className="ade-tour-kbd is-lg">{cue.key}</kbd>
+                    <div className="ade-guide-ref-body">
+                      <strong className="ade-guide-ref-label">{cue.label}</strong>
+                      <span className="ade-guide-ref-detail">{cue.detail}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="ade-guide-map-grid">
+              {SECTION_GUIDES.map((g) => {
+                const isSeen = seenTabs.has(g.id);
+                const isCur = g.id === activeTab;
+                const Icon = SECTION_ICONS[g.id];
+                return (
+                  <button
+                    key={g.id}
+                    type="button"
+                    className={`ade-guide-map-card ${isCur ? "is-current" : ""}`}
+                    onClick={() => jumpWithTour(g.id)}
+                  >
+                    <div className="ade-guide-map-head">
+                      <span className="ade-guide-map-title-wrap">
+                        <span className="ade-tour-ico" aria-hidden="true">
+                          <Icon size={13} />
+                        </span>
+                        <strong className="ade-guide-map-title" title={g.title}>
+                          {g.title}
+                        </strong>
+                      </span>
+                      <span className={`ade-guide-map-state ${isCur ? "is-cur" : isSeen ? "is-seen" : ""}`}>
+                        {isCur ? "当前" : isSeen ? "已看" : "未看"}
+                      </span>
+                    </div>
+                    <span className="ade-guide-map-desc">{g.summary}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
-        <div className="modal-footer">
-          <button type="button" className="btn btn-primary" onClick={() => setOpen(false)}>
-            知道了，开始使用
+        <div className="modal-footer" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--text-secondary)", cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={guidesEnabled}
+                onChange={(e) => {
+                  saveUiPrefs({ sectionGuidesEnabled: e.target.checked });
+                  showToast(
+                    e.target.checked ? "已开启首次进入页面提示" : "已关闭首次进入页面提示",
+                    "info"
+                  );
+                }}
+              />
+              <span>首次进入页面时提示一次</span>
+            </label>
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => {
+                resetAllSectionGuides();
+                saveUiPrefs({ sectionGuidesEnabled: true });
+                setSeenTabs(new Set());
+                showToast("已重置全部页面提示状态", "ok");
+              }}
+            >
+              <RotateCcw size={11} />
+              <span>重置</span>
+            </button>
+          </div>
+          <button type="button" className="btn btn-sm btn-secondary" onClick={() => setOpen(false)}>
+            关闭
           </button>
         </div>
       </div>

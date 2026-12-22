@@ -132,7 +132,7 @@ export const useRunStore = create<RunState>((set, get) => ({
         return ov;
       } catch (err) {
         lastErr = err;
-        console.warn(`[Orlo] refreshOverview attempt ${attempt + 1} failed:`, err);
+        console.warn(`[WorkflowADE] refreshOverview attempt ${attempt + 1} failed:`, err);
         if (attempt < 2) {
           await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
         }
@@ -321,6 +321,18 @@ export const useRunStore = create<RunState>((set, get) => ({
         }
         if (type === "overview_updated") {
           void get().refreshOverview();
+          return;
+        }
+        if (type === "theme_updated") {
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("wf:theme_updated", { detail: payload }));
+          }
+          return;
+        }
+        if (type === "memory_silent_extracted") {
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("wf:memory_silent_extracted", { detail: payload }));
+          }
           return;
         }
         if (type === "supervisor_updated") {

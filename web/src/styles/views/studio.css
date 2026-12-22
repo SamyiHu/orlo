@@ -338,6 +338,86 @@
   border-color: var(--amber) !important;
 }
 
+/* Smart Workflow Edge Pills & Hover Focus Dimming */
+.react-flow__node.wf-node-dimmed {
+  opacity: 0.44;
+  transition: opacity 180ms ease;
+}
+
+.react-flow__node {
+  transition: opacity 180ms ease;
+}
+
+.wf-edge-pill {
+  padding: 2px 8px;
+  max-width: 156px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid var(--border-elevated, var(--border));
+  background: color-mix(in srgb, var(--bg-panel) 94%, transparent);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
+  pointer-events: all;
+  cursor: pointer;
+  z-index: 6;
+  transition: opacity 180ms ease, border-color 160ms ease, color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+}
+
+.wf-edge-pill.is-data {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  color: var(--accent);
+}
+
+.wf-edge-pill.is-rework {
+  border-color: color-mix(in srgb, var(--amber) 48%, var(--border));
+  color: var(--amber);
+}
+
+:root[data-theme="light"] .wf-edge-pill {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #1e293b;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme="light"] .wf-edge-pill.is-data {
+  background: #eff6ff;
+  border-color: rgba(37, 99, 235, 0.34);
+  color: #1d4ed8;
+}
+
+:root[data-theme="light"] .wf-edge-pill.is-rework {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.38);
+  color: #b45309;
+}
+
+.wf-edge-pill.is-highlighted {
+  opacity: 1;
+  border-color: var(--accent);
+  color: var(--text);
+  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-sm);
+  z-index: 30;
+}
+
+.wf-edge-pill.is-rework.is-highlighted {
+  border-color: var(--amber);
+  color: var(--amber);
+  box-shadow: 0 0 0 2px var(--amber-soft), var(--shadow-sm);
+}
+
+.wf-edge-pill.is-dimmed {
+  opacity: 0.22;
+  pointer-events: none;
+}
+
 .react-flow__controls {
   background: var(--bg-panel) !important;
   border: 1px solid var(--border) !important;
@@ -936,7 +1016,7 @@
 @keyframes wfToastIn {
   from {
     opacity: 0;
-    transform: translateY(10px) scale(0.97);
+    transform: translateY(-8px) scale(0.97);
   }
   to {
     opacity: 1;
@@ -970,25 +1050,28 @@
   left: 50%;
   transform: translateX(-50%);
   z-index: var(--z-toast, 140);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
+  width: min(396px, calc(100vw - 40px));
   pointer-events: none;
-  max-width: min(420px, calc(100vw - 40px));
+  transition: height 320ms var(--ease-swift, cubic-bezier(0.32, 0.72, 0, 1));
+}
+
+.wf-toast-stack.has-multiple {
+  pointer-events: auto;
 }
 
 .wf-toast {
-  position: relative;
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
   overflow: hidden;
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 240px;
-  max-width: 100%;
+  width: 100%;
   padding: 10px 14px 11px 12px;
   border-radius: var(--radius-card, 12px);
-  background: color-mix(in srgb, var(--bg-panel) 94%, transparent);
+  background: color-mix(in srgb, var(--bg-panel) 95%, transparent);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border);
@@ -998,11 +1081,24 @@
   font-weight: 500;
   line-height: 1.45;
   pointer-events: auto;
-  animation: wfToastIn 210ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  transform-origin: top center;
+  transition:
+    transform 320ms var(--ease-swift, cubic-bezier(0.32, 0.72, 0, 1)),
+    opacity 220ms var(--ease-swift, ease),
+    box-shadow 220ms ease;
+  animation: wfToastIn 240ms var(--ease-swift, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
+}
+
+.wf-toast.is-stacked {
+  box-shadow: var(--shadow-md);
 }
 
 .wf-toast.is-exiting {
-  animation: wfToastOut 165ms ease forwards;
+  pointer-events: none;
+}
+
+.wf-toast-progress.is-paused {
+  animation-play-state: paused;
 }
 
 .wf-toast-badge {

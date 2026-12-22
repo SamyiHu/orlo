@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { Copy } from "lucide-react";
+import { MorphActionButton } from "./MorphActionButton";
 
 function renderInline(text: string): React.ReactNode[] {
   const tokens = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
@@ -69,18 +70,18 @@ const FencedCode: React.FC<{ lang: string; code: string }> = React.memo(({ lang,
               {expanded ? "折叠代码" : `展开全部 (${lines.length} 行)`}
             </button>
           )}
-          <button
-            type="button"
+          <MorphActionButton
+            status={copied ? "done" : "idle"}
+            idleLabel="复制"
+            doneLabel="已复制"
+            idleIcon={<Copy size={11} />}
             className="btn btn-xs btn-ghost"
             onClick={() => {
               void navigator.clipboard?.writeText(code);
               setCopied(true);
-              setTimeout(() => setCopied(false), 1200);
+              setTimeout(() => setCopied(false), 1400);
             }}
-          >
-            {copied ? <Check size={11} /> : <Copy size={11} />}
-            <span>{copied ? "已复制" : "复制"}</span>
-          </button>
+          />
         </div>
       </div>
       <pre className="mono">{displayed}</pre>
@@ -191,7 +192,7 @@ const AgentMarkdownInner: React.FC<{ content: string }> = ({ content }) => {
             return;
           }
 
-          const h = trimmed.match(/^(#{1,3})\s+(.+)$/);
+          const h = trimmed.match(/^(#{1,6})\s+(.+)$/);
           if (h) {
             flushList(key);
             const lvl = h[1].length;

@@ -361,6 +361,28 @@ pub fn count_pending_proposals(data_dir: &Path) -> i64 {
     .unwrap_or(0)
 }
 
+pub fn count_programs(data_dir: &Path) -> i64 {
+    let db_path = data_dir.join("runs").join("runtime.db");
+    let Ok(conn) = open_readonly_db(&db_path) else {
+        return 0;
+    };
+    conn.query_row("SELECT COUNT(*) FROM programs", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+}
+
+pub fn count_pending_board_reviews(data_dir: &Path) -> i64 {
+    let db_path = data_dir.join("runs").join("runtime.db");
+    let Ok(conn) = open_readonly_db(&db_path) else {
+        return 0;
+    };
+    conn.query_row(
+        "SELECT COUNT(*) FROM program_board_reviews WHERE status = 'PENDING_HUMAN'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+}
+
 pub fn list_memories(
     data_dir: &Path,
     scope: Option<String>,
@@ -743,9 +765,97 @@ CREATE TABLE IF NOT EXISTS bot_state (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS programs (
+    program_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    goal TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'PLANNING',
+    director_provider_id TEXT NOT NULL DEFAULT 'mock-acp',
+    orchestrator_profile_id TEXT NOT NULL DEFAULT 'single',
+    shared_invariants_json TEXT NOT NULL DEFAULT '[]',
+    cross_interface_change INTEGER NOT NULL DEFAULT 0,
+    budget_max_tokens INTEGER NOT NULL DEFAULT 60000,
+    budget_timeout_sec INTEGER NOT NULL DEFAULT 120,
+    summary TEXT NOT NULL DEFAULT '',
+    alerts_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS program_units (
+    unit_id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    project_name TEXT NOT NULL DEFAULT '',
+    workspace_path TEXT NOT NULL,
+    access_mode TEXT NOT NULL DEFAULT 'readonly',
+    worktree_path TEXT,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    gate_checks_json TEXT NOT NULL DEFAULT '{}',
+    diff_stats_json TEXT NOT NULL DEFAULT '{\"added\":0,\"deleted\":0,\"files\":0}',
+    pending_gates INTEGER NOT NULL DEFAULT 0,
+    digest_summary TEXT NOT NULL DEFAULT '',
+    findings_json TEXT NOT NULL DEFAULT '[]',
+    last_run_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (program_id) REFERENCES programs(program_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS program_slices (
+    slice_id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL,
+    unit_id TEXT NOT NULL,
+    slice_order INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'readonly_audit',
+    workflow_id TEXT,
+    prompt TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'researcher',
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'QUEUED',
+    run_id TEXT,
+    session_id TEXT,
+    summary TEXT NOT NULL DEFAULT '',
+    output_json TEXT NOT NULL DEFAULT '{}',
+    duration_ms INTEGER,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    FOREIGN KEY (program_id) REFERENCES programs(program_id) ON DELETE CASCADE,
+    FOREIGN KEY (unit_id) REFERENCES program_units(unit_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS program_board_reviews (
+    review_id TEXT PRIMARY KEY,
+    program_id TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    trigger_reason TEXT NOT NULL DEFAULT 'manual',
+    cross_project_interface INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'PENDING_HUMAN',
+    rounds_run INTEGER NOT NULL DEFAULT 0,
+    token_cost INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    has_p0_conflict INTEGER NOT NULL DEFAULT 0,
+    rounds_json TEXT NOT NULL DEFAULT '[]',
+    options_json TEXT NOT NULL DEFAULT '[]',
+    recommended_option_id TEXT,
+    selected_option_id TEXT,
+    decision_summary TEXT NOT NULL DEFAULT '',
+    decided_by TEXT,
+    review_note TEXT NOT NULL DEFAULT '',
+    memory_id TEXT,
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    FOREIGN KEY (program_id) REFERENCES programs(program_id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_sup_sessions_run ON supervisor_sessions(run_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sup_events_session ON supervisor_events(session_id, seq ASC);
 CREATE INDEX IF NOT EXISTS idx_bot_runs_bot ON bot_runs(bot_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_prog_units_prog ON program_units(program_id);
+CREATE INDEX IF NOT EXISTS idx_prog_slices_unit ON program_slices(program_id, unit_id, slice_order ASC);
+CREATE INDEX IF NOT EXISTS idx_prog_board_prog ON program_board_reviews(program_id, created_at DESC);
 ";
 
 fn table_columns(conn: &Connection, table: &str) -> Vec<(String, i64)> {
@@ -1615,6 +1725,58 @@ pub fn list_locks(data_dir: &Path) -> Result<Vec<LockRecord>, String> {
         })
         .map_err(|e| format!("query list_locks failed: {}", e))?;
     Ok(rows.flatten().collect())
+}
+
+pub fn renew_lock(
+    data_dir: &Path,
+    resource: &str,
+    ttl_seconds: i64,
+) -> Result<Option<LockRecord>, String> {
+    let db_path = data_dir.join("runs").join("runtime.db");
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let conn = ensure_runtime_tables(data_dir)?;
+    let expires_iso = utc_now_plus_secs_iso(ttl_seconds.clamp(30, 86400 * 7));
+    let affected = conn
+        .execute(
+            "UPDATE resource_locks SET expires_at = ?1 WHERE resource = ?2",
+            rusqlite::params![expires_iso, resource],
+        )
+        .map_err(|e| format!("renew lock failed: {}", e))?;
+    if affected == 0 {
+        return Ok(None);
+    }
+    let rec = conn
+        .query_row(
+            "SELECT resource, owner_run_id, step_id, acquired_at, expires_at \
+             FROM resource_locks WHERE resource = ?1",
+            [resource],
+            |r| {
+                Ok(LockRecord {
+                    resource: r.get(0)?,
+                    owner_run_id: r.get(1)?,
+                    step_id: r.get(2)?,
+                    acquired_at: r.get(3)?,
+                    expires_at: r.get(4)?,
+                })
+            },
+        )
+        .ok();
+    Ok(rec)
+}
+
+pub fn prune_expired_locks(data_dir: &Path) -> Result<usize, String> {
+    let db_path = data_dir.join("runs").join("runtime.db");
+    if !db_path.is_file() {
+        return Ok(0);
+    }
+    let conn = ensure_runtime_tables(data_dir)?;
+    let now_iso = utc_now_iso();
+    let affected = conn
+        .execute("DELETE FROM resource_locks WHERE expires_at <= ?1", [&now_iso])
+        .map_err(|e| format!("prune locks failed: {}", e))?;
+    Ok(affected)
 }
 
 // ---- Evolution Proposals ----
@@ -2531,6 +2693,47 @@ mod tests {
         let ro = open_readonly_db(&db_path).unwrap();
         assert!(ro.execute("DELETE FROM memories WHERE id = 'm1'", []).is_err());
         drop(ro);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resource_lock_acquire_renew_prune_and_release_works() {
+        let dir = std::env::temp_dir().join(format!("ade_locks_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("runs")).unwrap();
+
+        let (ok, rec) = acquire_lock(&dir, "env:staging", "manual", "维护窗口", 600).unwrap();
+        assert!(ok);
+        assert_eq!(rec.resource, "env:staging");
+
+        // Contested lock by another owner fails without releasing
+        let (ok2, holder) = acquire_lock(&dir, "env:staging", "run_other", "step1", 600).unwrap();
+        assert!(!ok2);
+        assert_eq!(holder.owner_run_id, "manual");
+
+        // Renew extends lease
+        let renewed = renew_lock(&dir, "env:staging", 3600).unwrap().unwrap();
+        assert_ne!(renewed.expires_at, rec.expires_at);
+
+        // Manually insert an expired lock and verify prune cleans only expired rows
+        {
+            let conn = ensure_runtime_tables(&dir).unwrap();
+            conn.execute(
+                "INSERT INTO resource_locks (resource, owner_run_id, step_id, acquired_at, expires_at) \
+                 VALUES ('repo:expired', 'manual', 'old', '2020-01-01T00:00:00Z', '2020-01-01T00:10:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        let pruned = prune_expired_locks(&dir).unwrap();
+        assert_eq!(pruned, 1);
+        let active = list_locks(&dir).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].resource, "env:staging");
+
+        // Release
+        assert!(release_lock(&dir, "env:staging", None).unwrap());
+        assert!(list_locks(&dir).unwrap().is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

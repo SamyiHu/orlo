@@ -389,6 +389,71 @@ body,
 .badge-teal { background: var(--teal-soft); color: var(--teal); border-color: transparent; }
 .badge-cyan { background: var(--cyan-soft); color: var(--cyan); border-color: transparent; }
 
+/* ---- Global Circular Stamp Checkbox (excludes .ade-switch & custom role checkboxes) ---- */
+:where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox) {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  flex-shrink: 0;
+  border-radius: 999px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-input, var(--surface-rail));
+  cursor: pointer;
+  vertical-align: middle;
+  transition:
+    background-color 180ms var(--ease-swift, ease),
+    border-color 180ms var(--ease-swift, ease),
+    transform 260ms var(--ease-spring, ease),
+    box-shadow 160ms ease;
+}
+
+:where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox)::after {
+  content: "";
+  width: 8.5px;
+  height: 5px;
+  border-left: 2px solid #ffffff;
+  border-bottom: 2px solid #ffffff;
+  transform: translateY(-1px) rotate(-45deg) scale(0.35);
+  opacity: 0;
+  transition:
+    transform 280ms var(--ease-spring, ease),
+    opacity 140ms ease;
+}
+
+:where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 68%, var(--border-strong));
+}
+
+:where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):active:not(:disabled) {
+  transform: scale(0.88);
+}
+
+:where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+:where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):checked {
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 1px 5px rgba(var(--accent-rgb), 0.34);
+}
+
+:where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):checked::after {
+  opacity: 1;
+  transform: translateY(-1px) rotate(-45deg) scale(1);
+}
+
+:where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 /* ---- UI Density & Lightweight Performance Mode ---- */
 html[data-density="compact"] {
   font-size: 13px;
@@ -405,6 +470,16 @@ html[data-perf-mode="lite"] *::after {
   transition-duration: 0.01ms !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 /* ---- Performance Debug HUD ---- */

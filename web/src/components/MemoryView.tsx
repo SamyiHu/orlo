@@ -2,9 +2,11 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Archive,
+  Bot,
   Brain,
   Clock,
   FolderGit2,
+  Loader2,
   Pencil,
   Plus,
   RefreshCw,
@@ -14,11 +16,22 @@ import {
   Tag,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { api } from "../api/client";
+import { SelectPopover, type SelectOption } from "./SelectPopover";
+import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
+import { MorphActionButton, type MorphButtonStatus } from "./MorphActionButton";
 import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
-import type { MemoryItem, MemoryKind, MemoryScope, MemoryStats } from "../types";
+import type {
+  AgentExtractResponse,
+  MemoryItem,
+  MemoryKind,
+  MemoryScope,
+  MemoryStats,
+  SilentExtractStatusResponse,
+} from "../types";
 
 const SCOPE_LABELS: Record<MemoryScope, string> = {
   global: "全局",
@@ -52,11 +65,28 @@ function fmtDate(iso?: string | null): string {
 
 export const MemoryView: React.FC = () => {
   const showToast = useRunStore((s) => s.showToast);
+  const acpProviders = useRunStore((s) => s.overview?.acp_providers || []);
   const projects = useWorkbenchStore((s) => s.projects);
+  const threads = useWorkbenchStore((s) => s.threads);
 
   const [items, setItems] = useState<MemoryItem[]>([]);
   const [stats, setStats] = useState<MemoryStats | null>(null);
   const [loading, setLoading] = useState(false);
+
+  // R4: Silent extraction status & config bar
+  const [silentState, setSilentState] = useState<SilentExtractStatusResponse | null>(null);
+  const [silentUpdating, setSilentUpdating] = useState(false);
+  const [silentTicking, setSilentTicking] = useState(false);
+
+  // R4: Active Agent extraction modal
+  const [agentModalOpen, setAgentModalOpen] = useState(false);
+  const [agentSourceMode, setAgentSourceMode] = useState<"session" | "text">("text");
+  const [agentSessionId, setAgentSessionId] = useState("");
+  const [agentRawText, setAgentRawText] = useState("");
+  const [agentProviderId, setAgentProviderId] = useState("");
+  const [agentScope, setAgentScope] = useState<"" | MemoryScope>("");
+  const [agentRunning, setAgentRunning] = useState(false);
+  const [agentResult, setAgentResult] = useState<AgentExtractResponse | null>(null);
 
   const [scopeFilter, setScopeFilter] = useState<"all" | MemoryScope>("all");
   const [kindFilter, setKindFilter] = useState<"all" | MemoryKind>("all");
@@ -123,14 +153,214 @@ export const MemoryView: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [loadMemories, query]);
 
+  const loadSilentStatus = useCallback(async () => {
+    try {
+      const res = await api.getSilentExtractStatus();
+      setSilentState(res);
+    } catch {
+      // ignore if backend not ready
+    }
+  }, []);
+
   useEffect(() => {
-    if (!modalOpen) return;
+    void loadSilentStatus();
+    const onSilentExtracted = () => {
+      void loadSilentStatus();
+      void loadMemories();
+    };
+    window.addEventListener("wf:memory_silent_extracted", onSilentExtracted);
+    return () => window.removeEventListener("wf:memory_silent_extracted", onSilentExtracted);
+  }, [loadSilentStatus, loadMemories]);
+
+  const handleToggleSilent = async (enabled: boolean) => {
+    setSilentUpdating(true);
+    try {
+      const res = await api.updateSilentExtractConfig({ silent_enabled: enabled });
+      setSilentState({ config: res.config, status: res.status });
+      showToast(enabled ? "已开启后台定时静默提取" : "已暂停后台定时静默提取", "info");
+    } catch (err: any) {
+      showToast(err?.message || "更新静默提取配置失败", "error");
+    } finally {
+      setSilentUpdating(false);
+    }
+  };
+
+  const handleIntervalChange = async (intervalSec: number) => {
+    setSilentUpdating(true);
+    try {
+      const res = await api.updateSilentExtractConfig({ interval_sec: intervalSec });
+      setSilentState({ config: res.config, status: res.status });
+      showToast(`静默提取周期已调整为 ${Math.round(intervalSec / 60)} 分钟`, "ok");
+    } catch (err: any) {
+      showToast(err?.message || "更新周期失败", "error");
+    } finally {
+      setSilentUpdating(false);
+    }
+  };
+
+  const handleSilentTick = async () => {
+    setSilentTicking(true);
+    try {
+      const res = await api.triggerSilentExtractTick({ force: true });
+      setSilentState({ config: res.config, status: res.status });
+      if (res.added_count > 0) {
+        showToast(`静默扫描完成：扫描 ${res.sessions_scanned} 个空闲会话，新增 ${res.added_count} 条记忆`, "ok");
+        await loadMemories();
+      } else {
+        showToast(
+          `静默扫描完成：扫描 ${res.sessions_scanned} 个空闲会话，暂无新增记忆`,
+          "info"
+        );
+      }
+    } catch (err: any) {
+      showToast(err?.message || "静默扫描失败", "error");
+    } finally {
+      setSilentTicking(false);
+    }
+  };
+
+  const [agentExtractStatus, setAgentExtractStatus] = useState<MorphButtonStatus>("idle");
+
+  const openAgentExtractModal = () => {
+    setAgentResult(null);
+    setAgentExtractStatus("idle");
+    if (threads.length > 0 && !agentSessionId) {
+      setAgentSessionId(threads[0].session_id);
+      setAgentSourceMode("session");
+    }
+    setAgentModalOpen(true);
+  };
+
+  const handleRunAgentExtract = async () => {
+    if (agentSourceMode === "session" && !agentSessionId) {
+      showToast("请选择一个要提取记忆的对话会话", "error");
+      return;
+    }
+    if (agentSourceMode === "text" && !agentRawText.trim()) {
+      showToast("请输入需要 Agent 分析提取的对话或笔记内容", "error");
+      return;
+    }
+    setAgentRunning(true);
+    setAgentExtractStatus("loading");
+    setAgentResult(null);
+    try {
+      const res = await api.extractMemoriesWithAgent({
+        session_id: agentSourceMode === "session" ? agentSessionId : undefined,
+        text: agentSourceMode === "text" ? agentRawText.trim() : undefined,
+        provider_id: agentProviderId || undefined,
+        scope: agentScope || undefined,
+        allow_heuristic_fallback: true,
+      });
+      setAgentResult(res);
+      setAgentExtractStatus("done");
+      window.setTimeout(() => setAgentExtractStatus("idle"), 1600);
+      showToast(
+        `Agent 提取完成（${res.extraction_mode}）：新增 ${res.added} 条${res.skipped > 0 ? `，去重 ${res.skipped} 条` : ""}`,
+        res.added > 0 ? "ok" : "info"
+      );
+      await loadMemories();
+    } catch (err: any) {
+      setAgentExtractStatus("idle");
+      showToast(err?.message || "Agent 智能提取失败", "error");
+    } finally {
+      setAgentRunning(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!modalOpen && !agentModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setModalOpen(false);
+      if (e.key === "Escape") {
+        if (document.querySelector(".sp-popover")) return;
+        setModalOpen(false);
+        setAgentModalOpen(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [modalOpen]);
+  }, [modalOpen, agentModalOpen]);
+
+  const silentIntervalOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: "60", label: "每 1 分钟", subtitle: "高频扫描空闲会话" },
+      { value: "300", label: "每 5 分钟", subtitle: "推荐默认周期" },
+      { value: "900", label: "每 15 分钟", subtitle: "低频节能" },
+      { value: "1800", label: "每 30 分钟", subtitle: "长周期静默整理" },
+    ],
+    []
+  );
+
+  const scopeOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: "global", label: "全局（跨项目）" },
+      { value: "project", label: "项目专属" },
+      { value: "agent", label: "Agent 专用" },
+      { value: "episode", label: "会话摘要" },
+    ],
+    []
+  );
+
+  const kindOptions = useMemo<SelectOption[]>(
+    () => (Object.keys(KIND_LABELS) as MemoryKind[]).map((k) => ({ value: k, label: KIND_LABELS[k] })),
+    []
+  );
+
+  const importanceOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: "5", label: "5 · 核心约束" },
+      { value: "4", label: "4 · 高优先级" },
+      { value: "3", label: "3 · 常规" },
+      { value: "2", label: "2 · 参考" },
+      { value: "1", label: "1 · 低" },
+    ],
+    []
+  );
+
+  const projectOptions = useMemo<SelectOption[]>(
+    () => projects.map((p) => ({ value: p.id, label: p.name, subtitle: p.id })),
+    [projects]
+  );
+
+  const threadOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: "", label: "请选择对话会话..." },
+      ...threads.map((t) => ({
+        value: t.session_id,
+        label: t.title || t.session_id,
+        subtitle: t.provider_id,
+      })),
+    ],
+    [threads]
+  );
+
+  const agentProviderOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: "", label: "自动（跟随默认/测试模式）" },
+      ...acpProviders
+        .map((p) => {
+          const pid = p.provider_id || p.id || "";
+          if (!pid) return null;
+          return {
+            value: pid,
+            label: p.label || pid,
+            subtitle: pid,
+            statusDot: p.available ? ("online" as const) : ("offline" as const),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x)),
+    ],
+    [acpProviders]
+  );
+
+  const agentScopeOptions = useMemo<SelectOption[]>(
+    () => [
+      { value: "", label: "由 Agent 自动判定" },
+      { value: "global", label: "全局（跨项目）" },
+      { value: "project", label: "项目专属" },
+      { value: "agent", label: "Agent 专用" },
+    ],
+    []
+  );
 
   const openCreate = () => {
     setEditing(null);
@@ -240,7 +470,7 @@ export const MemoryView: React.FC = () => {
             </p>
           </div>
           <div className="ade-clean-actions">
-            <div className="ade-pill-tabs">
+            <SlidingIndicatorTrack activeKey={scopeFilter} className="ade-pill-tabs">
               {(["all", "global", "project", "episode"] as const).map((sc) => (
                 <button
                   key={sc}
@@ -251,7 +481,7 @@ export const MemoryView: React.FC = () => {
                   {sc === "all" ? "全部" : SCOPE_LABELS[sc]}
                 </button>
               ))}
-            </div>
+            </SlidingIndicatorTrack>
             <button
               type="button"
               className="btn btn-sm btn-secondary"
@@ -260,6 +490,15 @@ export const MemoryView: React.FC = () => {
             >
               <RefreshCw size={13} className={loading ? "spin" : ""} />
               <span>刷新</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-secondary"
+              data-testid="memory-agent-extract-btn"
+              onClick={openAgentExtractModal}
+            >
+              <Bot size={13} />
+              <span>Agent 智能提取</span>
             </button>
             <button type="button" className="btn btn-sm btn-primary" onClick={openCreate}>
               <Plus size={13} />
@@ -296,6 +535,53 @@ export const MemoryView: React.FC = () => {
           </div>
         </div>
 
+        {/* R4: Scheduled Silent Background Extraction Status & Config Bar */}
+        <div className="ade-silent-bar" data-testid="memory-silent-bar">
+          <div className="ade-silent-bar-left">
+            <span className={`dot ${silentState?.config?.silent_enabled ? "online" : ""}`} />
+            <strong style={{ fontSize: 12.5 }}>定时静默提取</strong>
+            <label className="ade-switch" style={{ marginLeft: 4 }}>
+              <input
+                type="checkbox"
+                checked={silentState?.config?.silent_enabled ?? true}
+                disabled={silentUpdating}
+                data-testid="memory-silent-toggle"
+                onChange={(e) => void handleToggleSilent(e.target.checked)}
+              />
+              <span>{silentState?.config?.silent_enabled ?? true ? "已开启" : "已暂停"}</span>
+            </label>
+            <SelectPopover
+              size="xs"
+              ariaLabel="静默提取间隔"
+              testId="memory-silent-interval"
+              minMenuWidth={150}
+              maxMenuWidth={220}
+              style={{ width: 112 }}
+              value={String(silentState?.config?.interval_sec ?? 300)}
+              options={silentIntervalOptions}
+              disabled={silentUpdating}
+              onChange={(val) => void handleIntervalChange(Number(val))}
+            />
+            <span className="wf-muted" style={{ fontSize: 11.5 }}>
+              {silentState?.status?.last_run_at
+                ? `上次扫描：新增 ${silentState.status.memories_added} 条 / 扫描 ${silentState.status.sessions_scanned} 会话（共 ${silentState.status.total_runs} 次）`
+                : "后台仅在会话空闲时静默运行，零弹窗打扰"}
+            </span>
+          </div>
+          <div className="ade-silent-bar-right">
+            <button
+              type="button"
+              className="btn btn-xs btn-secondary"
+              disabled={silentTicking}
+              data-testid="memory-silent-tick-btn"
+              onClick={() => void handleSilentTick()}
+            >
+              {silentTicking ? <Loader2 size={12} className="spin" /> : <Zap size={12} />}
+              <span>{silentTicking ? "扫描中…" : "立即静默扫描"}</span>
+            </button>
+          </div>
+        </div>
+
         {/* Hybrid Search + Kind Filter Bar */}
         <div className="mem-toolbar">
           <div
@@ -308,7 +594,7 @@ export const MemoryView: React.FC = () => {
             <Search size={14} className="mem-search-ico" />
             <input
               className="mem-search-input"
-              placeholder="混合检索记忆（支持中文关键词、项目代号、标签）..."
+              placeholder="混合检索记忆（支持中文关键词、实体型号如架构规范、偏好、标签）..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -360,7 +646,7 @@ export const MemoryView: React.FC = () => {
             <div className="bot-empty-title">{query.trim() ? "没有匹配的记忆条目" : "本地记忆库还是空的"}</div>
             <p className="bot-empty-desc">
               你可以手动添加全局偏好或项目规范，也可以在任意对话顶部点击「提炼记忆」，或在对话中让 Agent 调用{" "}
-              <code className="mono">orlo_memory_save</code> 自动沉淀。
+              <code className="mono">wf_memory_save</code> 自动沉淀。
             </p>
             {!query.trim() && (
               <button type="button" className="btn btn-sm btn-primary" onClick={openCreate}>
@@ -463,7 +749,7 @@ export const MemoryView: React.FC = () => {
                 <label className="field-label">标题</label>
                 <input
                   className="input"
-                  placeholder="例如：Rust 工作区构建约定 / 代码风格偏好"
+                  placeholder="例如：示例项目 固件编译链约定 / 代码风格偏好"
                   value={formTitle}
                   onChange={(e) => setFormTitle(e.target.value)}
                 />
@@ -472,61 +758,47 @@ export const MemoryView: React.FC = () => {
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
                 <div>
                   <label className="field-label">作用域</label>
-                  <select
-                    className="input"
+                  <SelectPopover
+                    size="md"
+                    ariaLabel="作用域"
                     value={formScope}
-                    onChange={(e) => setFormScope(e.target.value as MemoryScope)}
-                  >
-                    <option value="global">全局（跨项目）</option>
-                    <option value="project">项目专属</option>
-                    <option value="agent">Agent 专用</option>
-                    <option value="episode">会话摘要</option>
-                  </select>
+                    options={scopeOptions}
+                    onChange={(val) => setFormScope(val as MemoryScope)}
+                  />
                 </div>
                 <div>
                   <label className="field-label">类型</label>
-                  <select
-                    className="input"
+                  <SelectPopover
+                    size="md"
+                    ariaLabel="类型"
                     value={formKind}
-                    onChange={(e) => setFormKind(e.target.value as MemoryKind)}
-                  >
-                    {(Object.keys(KIND_LABELS) as MemoryKind[]).map((k) => (
-                      <option key={k} value={k}>
-                        {KIND_LABELS[k]}
-                      </option>
-                    ))}
-                  </select>
+                    options={kindOptions}
+                    onChange={(val) => setFormKind(val as MemoryKind)}
+                  />
                 </div>
                 <div>
                   <label className="field-label">重要度 (1-5)</label>
-                  <select
-                    className="input"
-                    value={formImportance}
-                    onChange={(e) => setFormImportance(Number(e.target.value))}
-                  >
-                    <option value={5}>5 · 核心约束</option>
-                    <option value={4}>4 · 高优先级</option>
-                    <option value={3}>3 · 常规</option>
-                    <option value={2}>2 · 参考</option>
-                    <option value={1}>1 · 低</option>
-                  </select>
+                  <SelectPopover
+                    size="md"
+                    ariaLabel="重要度"
+                    value={String(formImportance)}
+                    options={importanceOptions}
+                    onChange={(val) => setFormImportance(Number(val))}
+                  />
                 </div>
               </div>
 
               {formScope === "project" && (
                 <div>
                   <label className="field-label">绑定项目</label>
-                  <select
-                    className="input"
+                  <SelectPopover
+                    size="md"
+                    ariaLabel="绑定项目"
                     value={formProjectId}
-                    onChange={(e) => setFormProjectId(e.target.value)}
-                  >
-                    {projects.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} ({p.id})
-                      </option>
-                    ))}
-                  </select>
+                    options={projectOptions}
+                    placeholder="请选择绑定项目"
+                    onChange={(val) => setFormProjectId(val)}
+                  />
                 </div>
               )}
 
@@ -545,7 +817,7 @@ export const MemoryView: React.FC = () => {
                 <label className="field-label">标签（逗号分隔，可选）</label>
                 <input
                   className="input"
-                  placeholder="例如：build, release, style"
+                  placeholder="例如：示例项目, 编译链, Keil"
                   value={formTags}
                   onChange={(e) => setFormTags(e.target.value)}
                 />
@@ -558,6 +830,142 @@ export const MemoryView: React.FC = () => {
               <button type="button" className="btn btn-sm btn-primary" disabled={saving} onClick={() => void handleSave()}>
                 {saving ? "保存中..." : "保存记忆"}
               </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* R4: Active Agent Intelligent Memory Extraction Modal */}
+      {agentModalOpen && createPortal(
+        <div className="modal-backdrop" onClick={() => setAgentModalOpen(false)}>
+          <div
+            className="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Agent 智能记忆提取"
+            style={{ width: 560, maxWidth: "92vw" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                <Bot size={16} style={{ color: "var(--accent)" }} />
+                <span>Agent 智能记忆提取</span>
+              </div>
+              <button type="button" className="ade-icon-btn" aria-label="关闭" onClick={() => setAgentModalOpen(false)}>
+                <X size={15} />
+              </button>
+            </div>
+            <div className="modal-body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <SlidingIndicatorTrack activeKey={agentSourceMode} className="ade-pill-tabs" style={{ alignSelf: "flex-start" }}>
+                <button
+                  type="button"
+                  className={`ade-pill-tab ${agentSourceMode === "session" ? "active" : ""}`}
+                  onClick={() => setAgentSourceMode("session")}
+                >
+                  从对话会话提取
+                </button>
+                <button
+                  type="button"
+                  className={`ade-pill-tab ${agentSourceMode === "text" ? "active" : ""}`}
+                  onClick={() => setAgentSourceMode("text")}
+                >
+                  粘贴文本/笔记提取
+                </button>
+              </SlidingIndicatorTrack>
+
+              {agentSourceMode === "session" ? (
+                <div>
+                  <label className="field-label">选择最近对话会话</label>
+                  <SelectPopover
+                    size="md"
+                    ariaLabel="选择最近对话会话"
+                    value={agentSessionId}
+                    options={threadOptions}
+                    placeholder="请选择对话会话..."
+                    minMenuWidth={280}
+                    maxMenuWidth={480}
+                    onChange={(val) => setAgentSessionId(val)}
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label className="field-label">待提炼文本（自动经 PrivacyGate 脱敏后再交由 Agent 提炼）</label>
+                  <textarea
+                    className="input"
+                    rows={5}
+                    data-testid="agent-extract-textarea"
+                    placeholder="粘贴会议纪要、架构决策、排查结论或个人开发偏好..."
+                    value={agentRawText}
+                    onChange={(e) => setAgentRawText(e.target.value)}
+                  />
+                </div>
+              )}
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <div>
+                  <label className="field-label">执行引擎（可选）</label>
+                  <SelectPopover
+                    size="md"
+                    ariaLabel="执行引擎"
+                    value={agentProviderId}
+                    options={agentProviderOptions}
+                    minMenuWidth={280}
+                    maxMenuWidth={420}
+                    onChange={(val) => setAgentProviderId(val)}
+                  />
+                </div>
+                <div>
+                  <label className="field-label">默认作用域（可选）</label>
+                  <SelectPopover
+                    size="md"
+                    ariaLabel="默认作用域"
+                    value={agentScope}
+                    options={agentScopeOptions}
+                    minMenuWidth={180}
+                    maxMenuWidth={260}
+                    onChange={(val) => setAgentScope(val as "" | MemoryScope)}
+                  />
+                </div>
+              </div>
+
+              {agentResult && (
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    border: "1px solid var(--border)",
+                    background: "var(--surface-rail)",
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>
+                    提炼完成（{agentResult.extraction_mode} · 引擎 {agentResult.provider_id}）：新增{" "}
+                    {agentResult.added} 条，去重跳过 {agentResult.skipped} 条
+                  </div>
+                  {(agentResult.items || []).map((it) => (
+                    <div key={it.id} style={{ padding: "3px 0", color: "var(--text-secondary)" }}>
+                      · <strong>{it.title}</strong> — {it.content.slice(0, 80)}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setAgentModalOpen(false)}>
+                关闭
+              </button>
+              <MorphActionButton
+                status={agentExtractStatus}
+                idleLabel="开始 Agent 提取"
+                loadingLabel="Agent 提炼中…"
+                doneLabel="提取完成"
+                idleIcon={<Sparkles size={13} />}
+                className="btn btn-sm btn-primary"
+                disabled={agentRunning}
+                testId="agent-extract-submit-btn"
+                onClick={() => void handleRunAgentExtract()}
+              />
             </div>
           </div>
         </div>,

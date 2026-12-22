@@ -122,8 +122,8 @@ function isLocalTauriHosted(): boolean {
 
 function applyBackendEndpoint(ep: BackendEndpointInfo | null | undefined): boolean {
   if (!ep || !ep.base_url) return false;
-  (window as any).__ORLO_API_BASE__ = ep.base_url.replace(/\/+$/, "");
-  if (ep.token) (window as any).__ORLO_ACCESS_TOKEN__ = ep.token;
+  (window as any).__WF_API_BASE__ = ep.base_url.replace(/\/+$/, "");
+  if (ep.token) (window as any).__WF_ACCESS_TOKEN__ = ep.token;
   if (_resolveBackendReady) {
     _resolveBackendReady();
     _resolveBackendReady = null;
@@ -139,7 +139,7 @@ if (typeof window !== "undefined") {
 
 export function getApiBaseUrl(): string {
   if (typeof window === "undefined") return "";
-  const injected = (window as any).__ORLO_API_BASE__;
+  const injected = (window as any).__WF_API_BASE__;
   return typeof injected === "string" ? injected.replace(/\/+$/, "") : "";
 }
 
@@ -186,13 +186,13 @@ export async function waitForBackendReady(timeoutMs = 15000): Promise<void> {
 
 export function getAuthToken(): string {
   if (typeof window === "undefined") return "";
-  const injected = (window as any).__ORLO_ACCESS_TOKEN__;
+  const injected = (window as any).__WF_ACCESS_TOKEN__;
   if (typeof injected === "string" && injected.trim()) return injected.trim();
   try {
     const qs = new URLSearchParams(window.location.search);
     const fromQuery = qs.get("token");
     if (fromQuery && fromQuery.trim()) {
-      (window as any).__ORLO_ACCESS_TOKEN__ = fromQuery.trim();
+      (window as any).__WF_ACCESS_TOKEN__ = fromQuery.trim();
       return fromQuery.trim();
     }
   } catch {
@@ -368,6 +368,11 @@ export const api = {
 
   // Custom MCP Servers
   listMcpServers: () => apiFetch<{ servers: McpServerConfig[] }>("/api/mcp-servers"),
+  importMcpServers: (json: string) =>
+    apiFetch<{ ok: boolean; imported_names: string[]; servers: McpServerConfig[] }>("/api/mcp-servers/import", {
+      method: "POST",
+      body: JSON.stringify({ json }),
+    }),
   upsertMcpServer: (body: {
     name: string;
     label?: string;
@@ -553,12 +558,156 @@ export const api = {
       { method: "POST" }
     );
   },
+  // R4: Active Agent & Silent Memory Extraction
+  extractMemoriesWithAgent: (body: {
+    session_id?: string;
+    text?: string;
+    project_id?: string;
+    provider_id?: string;
+    scope?: string;
+    allow_heuristic_fallback?: boolean;
+  }) =>
+    apiFetch<import("../types").AgentExtractResponse>("/api/memories/extract-agent", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getSilentExtractStatus: () =>
+    apiFetch<import("../types").SilentExtractStatusResponse>("/api/memories/silent-extract/status"),
+  updateSilentExtractConfig: (patch: Partial<import("../types").MemoryExtractionConfig>) =>
+    apiFetch<{ ok: boolean } & import("../types").SilentExtractStatusResponse>(
+      "/api/memories/silent-extract/config",
+      { method: "PUT", body: JSON.stringify(patch) }
+    ),
+  triggerSilentExtractTick: (body?: { force?: boolean; session_id?: string }) =>
+    apiFetch<
+      {
+        ok: boolean;
+        added_count: number;
+        skipped_count?: number;
+        sessions_scanned: number;
+        sessions_extracted: number;
+        last_run_at?: number;
+        skipped_reason?: string;
+      } & import("../types").SilentExtractStatusResponse
+    >("/api/memories/silent-extract/tick", {
+      method: "POST",
+      body: JSON.stringify(body || { force: true }),
+    }),
+
+  // R1: Unified CLI/ACP Auth Probe & Login Launcher
+  listAuthProviders: (refresh = false) =>
+    apiFetch<import("../types").AuthProvidersResponse>(
+      `/api/auth/providers${refresh ? "?refresh=true" : ""}`
+    ),
+  checkAuthStatus: (targetId?: string) =>
+    apiFetch<
+      | { ok: boolean; provider: import("../types").AuthProviderStatus }
+      | import("../types").AuthProvidersResponse
+    >("/api/auth/check", {
+      method: "POST",
+      body: JSON.stringify(targetId ? { target_id: targetId } : {}),
+    }),
+  launchAuthLogin: (targetId: string, mode?: string) =>
+    apiFetch<import("../types").LoginLaunchResult>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ target_id: targetId, ...(mode ? { mode } : {}) }),
+    }),
+
+  // R5: Open Theme API
+  listThemes: () => apiFetch<import("../types").ThemesListResponse>("/api/themes"),
+  getActiveTheme: () =>
+    apiFetch<{ active: import("../types").ActiveThemeConfig }>("/api/themes/active"),
+  applyTheme: (patch: {
+    mode?: "dark" | "light";
+    style?: "apple" | "google" | "soft" | "graphite";
+    custom_theme_id?: string | null;
+    custom_colors?: import("../types").ThemeCustomColorsConfig;
+    tokens?: Record<string, string>;
+    wallpaper?: import("../types").ThemeWallpaperConfig | null;
+  }) =>
+    apiFetch<{ ok: boolean; active: import("../types").ActiveThemeConfig }>("/api/themes/apply", {
+      method: "POST",
+      body: JSON.stringify(patch),
+    }),
+  saveTheme: (payload: {
+    id?: string;
+    name: string;
+    description?: string;
+    base_style?: "apple" | "google" | "soft" | "graphite";
+    style?: "apple" | "google" | "soft" | "graphite";
+    mode?: "dark" | "light";
+    custom_colors?: import("../types").ThemeCustomColorsConfig;
+    tokens?: Record<string, string>;
+    wallpaper?: import("../types").ThemeWallpaperConfig | null;
+    apply?: boolean;
+    source?: "user" | "agent" | "api";
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      theme: import("../types").CustomThemeDefinition;
+      active: import("../types").ActiveThemeConfig;
+    }>("/api/themes", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteTheme: (themeId: string) =>
+    apiFetch<{ ok: boolean; deleted: string; active: import("../types").ActiveThemeConfig }>(
+      `/api/themes/${encodeURIComponent(themeId)}`,
+      { method: "DELETE" }
+    ),
+  resetTheme: () =>
+    apiFetch<{ ok: boolean; active: import("../types").ActiveThemeConfig }>("/api/themes/reset", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  generateTheme: (body: { prompt: string; provider_id?: string; apply?: boolean }) =>
+    apiFetch<{
+      ok: boolean;
+      provider_id: string;
+      theme: import("../types").CustomThemeDefinition;
+      active: import("../types").ActiveThemeConfig;
+      raw_reply: string;
+    }>("/api/themes/generate", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listThemeWallpapers: () =>
+    apiFetch<{ wallpapers: import("../types").ThemeWallpaperAsset[] }>("/api/themes/wallpapers"),
+  uploadThemeWallpaper: async (file: File): Promise<import("../types").ThemeWallpaperAsset & { ok: boolean }> => {
+    await waitForBackendReady();
+    if (isLocalTauriHosted() && !getApiBaseUrl()) {
+      throw new ApiError("本地 Rust 后端尚未就绪，请稍后重试", {
+        status: 503,
+        code: "backend_offline",
+      });
+    }
+    const token = getAuthToken();
+    const qs = new URLSearchParams({ filename: file.name || "wallpaper.png" });
+    const targetUrl = resolveApiUrl(`/api/themes/wallpapers?${qs.toString()}`);
+    const headers: Record<string, string> = {
+      "Content-Type": file.type || "application/octet-stream",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+    const res = await fetch(targetUrl, {
+      method: "POST",
+      headers,
+      body: file,
+    });
+    return parseApiResponse<import("../types").ThemeWallpaperAsset & { ok: boolean }>(res);
+  },
+  deleteThemeWallpaper: (filename: string) =>
+    apiFetch<{ ok: boolean; deleted: string }>(
+      `/api/themes/wallpapers/${encodeURIComponent(filename)}`,
+      { method: "DELETE" }
+    ),
 
   // Multi-ACP Orchestrator
   getOrchestratorCatalog: async (sessionId?: string) => {
     if (!sessionId) {
       const nativeRes = await invokeRustOrchestratorCatalog<OrchestratorCatalog>();
-      if (nativeRes) return nativeRes;
+      if (nativeRes && Array.isArray(nativeRes.providers) && nativeRes.providers.length > 0) {
+        return nativeRes;
+      }
     }
     return apiFetch<OrchestratorCatalog>(
       `/api/orchestrator/catalog${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""}`
@@ -584,6 +733,22 @@ export const api = {
       `/api/orchestrator/session/${encodeURIComponent(sessionId)}/profile`,
       { method: "POST", body: JSON.stringify({ profile_id: profileId }) }
     ),
+  orchestratorDispatch: (body: {
+    parent_session_id: string;
+    raw_user_text: string;
+    tasks: Array<Record<string, any>>;
+    max_concurrency?: number;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      count: number;
+      succeeded: number;
+      warm_reused?: number;
+      results: any[];
+    }>("/api/orchestrator/dispatch", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   // Skills & Local FS
   listSkills: () => apiFetch<{ skills: SkillInfo[] }>("/api/skills"),
@@ -772,8 +937,11 @@ export const api = {
         attachments: (attachments || []).map(({ previewUrl: _p, uploading: _u, ...rest }) => rest),
       }),
     }),
-  cancelSession: (sessionId: string) =>
-    apiFetch<any>(`/api/supervisor/sessions/${encodeURIComponent(sessionId)}/cancel`, { method: "POST" }),
+  cancelSession: (sessionId: string, force = false) =>
+    apiFetch<any>(`/api/supervisor/sessions/${encodeURIComponent(sessionId)}/cancel`, {
+      method: "POST",
+      ...(force ? { body: JSON.stringify({ force: true }) } : {}),
+    }),
   rewindSession: (sessionId: string, fromSeq: number) =>
     apiFetch<any>(`/api/supervisor/sessions/${encodeURIComponent(sessionId)}/rewind`, {
       method: "POST",
@@ -830,6 +998,31 @@ export const api = {
   // Secondary tabs
   listPlugins: (probe = true) =>
     apiFetch<{ plugins: PluginInfo[]; recent_calls: any[] }>(`/api/plugins?probe=${probe ? "true" : "false"}`),
+  upsertPlugin: (payload: import("../types").ExternalPluginUpsertPayload) =>
+    apiFetch<{ ok: boolean; tool_id: string; plugins: PluginInfo[] }>("/api/plugins", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  importPlugins: (payload: { json?: string; path?: string }) =>
+    apiFetch<{ ok: boolean; imported_ids: string[]; plugins: PluginInfo[] }>("/api/plugins/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  patchPlugin: (toolId: string, patch: import("../types").ExternalPluginPatchPayload) =>
+    apiFetch<{ ok: boolean; tool_id: string; plugins: PluginInfo[] }>(
+      `/api/plugins/${encodeURIComponent(toolId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      }
+    ),
+  deletePlugin: (toolId: string) =>
+    apiFetch<{ ok: boolean; tool_id: string; plugins: PluginInfo[] }>(
+      `/api/plugins/${encodeURIComponent(toolId)}`,
+      {
+        method: "DELETE",
+      }
+    ),
   startSerialkit: () => apiFetch<{ ok: boolean; web_url: string }>("/api/plugins/serialkit/start", { method: "POST" }),
   listProposals: async () => {
     const nativeRes = await invokeRustListProposals<ProposalRecord[]>();
@@ -840,6 +1033,138 @@ export const api = {
     apiFetch<ProposalRecord>(`/api/proposals/${encodeURIComponent(id)}/review`, {
       method: "POST",
       body: JSON.stringify({ accept, note }),
+    }),
+  getHarnessTree: (workflowId?: string) => {
+    const qs = workflowId ? `?workflow_id=${encodeURIComponent(workflowId)}` : "";
+    return apiFetch<any>(`/api/harness/tree${qs}`);
+  },
+  evolveRun: (
+    runId: string,
+    opts?: {
+      mode?: "parallel" | "sequential";
+      k?: number;
+      provider_id?: string | null;
+      dry_run?: boolean;
+      verifier_cmd?: string | null;
+    }
+  ) =>
+    apiFetch<{ ledger: import("../types").EvoLedger; proposal?: ProposalRecord | null; diff: any; model_calls: number }>(
+      `/api/runs/${encodeURIComponent(runId)}/evolve`,
+      {
+        method: "POST",
+        body: JSON.stringify(opts || {}),
+      }
+    ),
+  getRunHarnessLedger: (runId: string) =>
+    apiFetch<import("../types").EvoLedger | { exists: false; ledger: null }>(
+      `/api/runs/${encodeURIComponent(runId)}/harness-ledger`
+    ),
+
+  // Multi-Project Program Orchestration & Executive Board Review
+  listPrograms: () =>
+    apiFetch<{ programs: import("../types").ProgramSummary[] }>("/api/programs"),
+  createProgram: (body: {
+    title: string;
+    goal?: string;
+    project_ids: string[];
+    director_provider_id?: string | null;
+    orchestrator_profile_id?: string | null;
+    shared_invariants?: string[];
+    cross_interface_change?: boolean;
+    access_mode?: string;
+    workflow_id?: string | null;
+    budget_max_tokens?: number;
+    budget_timeout_sec?: number;
+  }) =>
+    apiFetch<import("../types").ProgramDetail>("/api/programs", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getProgram: (programId: string) =>
+    apiFetch<import("../types").ProgramDetail>(`/api/programs/${encodeURIComponent(programId)}`),
+  deleteProgram: (programId: string) =>
+    apiFetch<{ ok: boolean; deleted: boolean }>(`/api/programs/${encodeURIComponent(programId)}`, {
+      method: "DELETE",
+    }),
+  dispatchProgram: (
+    programId: string,
+    opts?: { provider_id?: string | null; unit_ids?: string[]; extra_instruction?: string }
+  ) =>
+    apiFetch<import("../types").ProgramDetail>(
+      `/api/programs/${encodeURIComponent(programId)}/dispatch`,
+      {
+        method: "POST",
+        body: JSON.stringify(opts || {}),
+      }
+    ),
+  conveneProgramBoard: (
+    programId: string,
+    body: {
+      topic: string;
+      context_note?: string;
+      trigger_reason?: string;
+      cross_project_interface?: boolean;
+      force_human_gate?: boolean;
+      provider_id?: string | null;
+      roles?: string[];
+    }
+  ) =>
+    apiFetch<import("../types").BoardReview>(
+      `/api/programs/${encodeURIComponent(programId)}/board`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+  decideProgramBoard: (
+    programId: string,
+    reviewId: string,
+    body: { selected_option_id?: string; approve: boolean; note?: string }
+  ) =>
+    apiFetch<import("../types").BoardReview>(
+      `/api/programs/${encodeURIComponent(programId)}/board/${encodeURIComponent(reviewId)}/decide`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+  evolveProgram: (
+    programId: string,
+    opts?: { mode?: "parallel" | "sequential"; k?: number; provider_id?: string | null; dry_run?: boolean }
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      program_id: string;
+      source_run_id?: string | null;
+      memory_id?: string | null;
+      tree_hash?: string | null;
+      ledger?: import("../types").EvoLedger | null;
+      proposal?: ProposalRecord | null;
+      summary: string;
+    }>(`/api/programs/${encodeURIComponent(programId)}/evolve`, {
+      method: "POST",
+      body: JSON.stringify(opts || {}),
+    }),
+  listLocks: () => apiFetch<import("../types").LockRecord[]>("/api/locks"),
+  acquireLock: (body: {
+    resource: string;
+    owner?: string;
+    reason?: string;
+    ttl_seconds?: number;
+    force?: boolean;
+  }) =>
+    apiFetch<{ acquired: boolean; lock?: import("../types").LockRecord; error?: string }>("/api/locks", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  renewLock: (resource: string, ttlSeconds = 1800) =>
+    apiFetch<{ renewed: boolean; lock?: import("../types").LockRecord }>("/api/locks/renew", {
+      method: "POST",
+      body: JSON.stringify({ resource, ttl_seconds: ttlSeconds }),
+    }),
+  pruneLocks: () =>
+    apiFetch<{ pruned: number }>("/api/locks/prune", {
+      method: "POST",
     }),
   releaseLock: (resource: string) =>
     apiFetch<{ released: boolean }>(`/api/locks/${encodeURIComponent(resource)}`, { method: "DELETE" }),
@@ -1010,6 +1335,7 @@ export const api = {
       supervision_mode?: string;
       initial_prompt?: string;
       orchestrator_profile_id?: string;
+      disabled_mcp_servers?: string[];
       attachments?: import("../types").ChatAttachment[];
     },
     opts?: { signal?: AbortSignal }
@@ -1173,7 +1499,9 @@ export interface AppSettingsPayload {
     default_provider_id: string;
     default_permission_policy: "auto_safe_all" | "auto_wf_read" | "ask_all";
     default_use_worktree: boolean;
+    multi_agent_approval_enabled?: boolean;
   };
+  memory_extraction?: import("../types").MemoryExtractionConfig;
   privacy: {
     enabled: boolean;
     max_string_chars: number;

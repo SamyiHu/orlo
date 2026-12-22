@@ -19,7 +19,8 @@ import { api, appendAuthToken } from "../api/client";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
-import type { SupervisorMessage, SupervisorPermission } from "../types";
+import type { EvoLedger, SupervisorMessage, SupervisorPermission } from "../types";
+import { HarnessProbeCard } from "./HarnessProbeCard";
 import {
   eventsToMessages,
   extractParamPatch,
@@ -30,6 +31,7 @@ import {
 } from "../utils/supervisorEvents";
 import { AgentComposer, type ConfigOptionItem, type SlashCommandDef } from "./AgentComposer";
 import { AgentMarkdown } from "./AgentMarkdown";
+import { LiveElapsedBadge } from "./LiveElapsedBadge";
 
 const TRACKER_SLASH_COMMANDS: SlashCommandDef[] = [
   { cmd: "status", label: "当前进展", desc: "总结各节点状态、卡点与已产出文件", template: "总结当前运行进度、卡点与已产出文件" },
@@ -46,6 +48,7 @@ export const RunTrackerPanel: React.FC = () => {
   const rerunFromStep = useRunStore((s) => s.rerunFromStep);
 
   const activeGraph = useGraphStore((s) => s.activeGraph);
+  const setActiveTab = useGraphStore((s) => s.setActiveTab);
   const openWindow = useWindowStore((s) => s.openWindow);
 
   const providers = overview?.acp_providers || [];
@@ -59,29 +62,20 @@ export const RunTrackerPanel: React.FC = () => {
   const [autoTrack, setAutoTrack] = useState(false);
   const [turning, setTurning] = useState(false);
   const [connecting, setConnecting] = useState(false);
-  const [elapsedSec, setElapsedSec] = useState(0);
   const [messages, setMessages] = useState<SupervisorMessage[]>([]);
   const [streamBuf, setStreamBuf] = useState("");
   const [thoughtBuf, setThoughtBuf] = useState("");
   const [permissions, setPermissions] = useState<SupervisorPermission[]>([]);
   const [openThoughts, setOpenThoughts] = useState<Record<number, boolean>>({});
   const [lastPrompt, setLastPrompt] = useState("");
+  const [evoLedger, setEvoLedger] = useState<EvoLedger | null>(null);
+  const [evolving, setEvolving] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!providerId && defaultPid) setProviderId(defaultPid);
   }, [defaultPid, providerId]);
-
-  useEffect(() => {
-    if (!turning && !connecting) {
-      setElapsedSec(0);
-      return;
-    }
-    const t0 = Date.now();
-    const timer = setInterval(() => setElapsedSec(Math.floor((Date.now() - t0) / 100) / 10), 100);
-    return () => clearInterval(timer);
-  }, [turning, connecting]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -101,6 +95,17 @@ export const RunTrackerPanel: React.FC = () => {
     if (!activeRun?.run_id) return;
 
     let cancelled = false;
+    setEvoLedger(null);
+    void api
+      .getRunHarnessLedger(activeRun.run_id)
+      .then((l) => {
+        if (!cancelled && l && "ledger_id" in l && l.ledger_id) {
+          setEvoLedger(l);
+        }
+      })
+      .catch(() => {
+        // ledger may not exist yet for this run
+      });
     void api.listRunSessions(activeRun.run_id).then((res) => {
       if (cancelled) return;
       const list = res.sessions || [];
@@ -359,6 +364,44 @@ export const RunTrackerPanel: React.FC = () => {
           <button
             type="button"
             className="btn btn-xs"
+            disabled={evolving || !activeRun}
+            title="使用当前默认 ACP 引擎运行 Harness² 隔离对比探测（k=1 并行），产出 L2 待审进化提案"
+            onClick={async () => {
+              if (!activeRun || evolving) return;
+              setEvolving(true);
+              try {
+                const ov = useRunStore.getState().overview;
+                const realDefault =
+                  ov?.default_provider_id ||
+                  ov?.acp_providers?.find((p) => p.available && !p.builtin_mock)?.provider_id ||
+                  null;
+                const res = await api.evolveRun(activeRun.run_id, {
+                  mode: "parallel",
+                  k: 1,
+                  provider_id: realDefault,
+                  dry_run: false,
+                });
+                setEvoLedger(res.ledger);
+                showToast(
+                  res.proposal
+                    ? `Harness² 对比完成（${res.ledger.provider_id}），已生成待审提案 ${res.proposal.proposal_id}`
+                    : `Harness² 对比完成（${res.ledger.provider_id} · 保持 Base Harness）`,
+                  "ok"
+                );
+              } catch (err: any) {
+                showToast(err?.message || "Harness² 演化探测失败", "error");
+              } finally {
+                setEvolving(false);
+              }
+            }}
+          >
+            {evolving ? <Loader2 size={11} className="spin" /> : <Sparkles size={11} />}
+            <span>{evolving ? "探测中" : "演化"}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-xs"
             disabled={connecting || turning}
             onClick={() => void handlePostMortem()}
           >
@@ -370,6 +413,18 @@ export const RunTrackerPanel: React.FC = () => {
 
       {/* Modern Full-Width Editorial Run Feed */}
       <div ref={scrollRef} className="agent-feed">
+        {evoLedger && (
+          <HarnessProbeCard
+            comparison={evoLedger.comparison}
+            mode={evoLedger.mode}
+            k={evoLedger.k}
+            dryRun={evoLedger.dry_run}
+            keptBase={evoLedger.kept_base}
+            proposalId={evoLedger.proposal_id}
+            compact
+            onOpenProposals={() => setActiveTab("proposals")}
+          />
+        )}
         {messages.length === 0 && !turning && !connecting && (
           <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 4 }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -548,9 +603,11 @@ export const RunTrackerPanel: React.FC = () => {
             <div className="agent-thinking-bar">
               <Loader2 size={13} className="spin" style={{ color: "var(--emerald)", flexShrink: 0 }} />
               <span>{connecting ? `正在接入 ${currentPid}...` : `${currentPid} 分析运行轨迹中...`}</span>
-              <span className="mono" style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-subtle)" }}>
-                {elapsedSec.toFixed(1)}s
-              </span>
+              <LiveElapsedBadge
+                active={connecting || turning}
+                className="mono"
+                style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-subtle)" }}
+              />
             </div>
             {thoughtBuf && <div className="agent-thought-body">{thoughtBuf.slice(-300)}</div>}
             {streamBuf && (

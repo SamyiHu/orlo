@@ -18,6 +18,7 @@ import {
   ImagePlus,
   Layers,
   Loader2,
+  Palette,
   Play,
   Plus,
   RefreshCw,
@@ -49,6 +50,7 @@ function SlashCmdIcon({ cmd, size = 15 }: { cmd: string; size?: number }) {
   if (key === "diff") return <FileDiff size={size} strokeWidth={1.7} />;
   if (key === "run") return <Play size={size} strokeWidth={1.7} />;
   if (key === "memory") return <Brain size={size} strokeWidth={1.7} />;
+  if (key === "theme") return <Palette size={size} strokeWidth={1.7} />;
   if (key === "reconnect") return <RefreshCw size={size} strokeWidth={1.7} />;
   if (key === "studio") return <Workflow size={size} strokeWidth={1.7} />;
   if (key === "clear") return <Eraser size={size} strokeWidth={1.7} />;
@@ -125,6 +127,7 @@ interface AgentComposerProps {
   onSlashCommand?: (cmd: string, args: string, chips: ContextChip[]) => boolean | void | Promise<boolean | void>;
   onSend: (composedPrompt: string, rawText: string, chips: ContextChip[], attachments?: ChatAttachment[]) => void;
   onStop?: () => void;
+  stopping?: boolean;
 }
 
 export const AgentComposer: React.FC<AgentComposerProps> = ({
@@ -149,6 +152,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   onSlashCommand,
   onSend,
   onStop,
+  stopping = false,
 }) => {
   const activeGraph = useGraphStore((s) => s.activeGraph);
   const selectedNodeId = useGraphStore((s) => s.selectedNodeId);
@@ -917,9 +921,9 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
             {turning ? (
               <button
                 type="button"
-                className="composer-send-btn stop"
+                className={`composer-send-btn stop${stopping ? " is-stopping" : ""}`}
                 disabled={false}
-                title="中止当前连接或生成"
+                title={stopping ? "正在中止… 再次点击强制中断" : "中止当前连接或生成"}
                 onClick={onStop}
               >
                 <Square size={12} />

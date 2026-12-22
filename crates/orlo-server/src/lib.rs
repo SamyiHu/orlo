@@ -8,13 +8,19 @@
 use orlo_core::acp::{
     self, AcpProviderError, AcpProviderPatchInput, AcpProviderUpsertInput, NativeAcpManager,
 };
+use orlo_core::auth::{self, AuthError};
 use orlo_core::bots::{self, BotConfig, BotManager};
 use orlo_core::copilot::{CopilotError, StudioCopilotManager};
 use orlo_core::engine::{EngineError, RunEngine};
 use orlo_core::git::{self, AddProjectOpts, GitError};
 use orlo_core::ir::{self, CreateWorkflowInput, IrError};
-use orlo_core::mcp::{self, McpError, McpServerPatchInput, McpServerUpsertInput, PluginProbeManager};
-use orlo_core::memory::{self, MemoryCreateInput, MemorySearchInput, MemoryUpdateInput};
+use orlo_core::mcp::{
+    self, ExternalPluginImportInput, ExternalPluginPatchInput, ExternalPluginUpsertInput, McpError,
+    McpServerPatchInput, McpServerUpsertInput, PluginProbeManager,
+};
+use orlo_core::memory::{
+    self, AgentExtractRequest, MemoryCreateInput, MemorySearchInput, MemoryUpdateInput,
+};
 use orlo_core::orchestrator::{DelegateRequest, OrchestratorError, OrchestratorManager};
 use orlo_core::paths::get_web_dist_dir;
 use orlo_core::settings::{self, NotifierManager};
@@ -22,6 +28,7 @@ use orlo_core::skills;
 use orlo_core::store::DbVersionWatcher;
 use orlo_core::supervisor::{CreateThreadOpts, SupervisorError, SupervisorManager};
 use orlo_core::swarm::{SpawnParams, SwarmEngine};
+use orlo_core::themes;
 use orlo_core::tool_packs::{self, EffectiveToolSet, ResolveToolPacksInput, ToolPack, ToolPackError};
 use orlo_core::usage::UsageQuotaRegistry;
 use orlo_core::{services, store, workflows};
@@ -796,6 +803,114 @@ async fn api_list_plugins(
     Json(json!({ "plugins": plugins, "recent_calls": recent_calls })).into_response()
 }
 
+async fn api_upsert_plugin(
+    State(state): State<AppState>,
+    Json(body): Json<ExternalPluginUpsertInput>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || mcp::upsert_external_plugin(&dir, body)).await;
+    match res {
+        Ok(Ok(tool_id)) => {
+            state.plugin_probes.invalidate_cache().await;
+            let plugins = state
+                .plugin_probes
+                .probe_plugins(&state.data_dir, false, false)
+                .await;
+            let _ = state.events_tx.send(json!({
+                "type": "run_updated",
+                "source": "plugin_upserted",
+                "tool_id": tool_id,
+            }));
+            Json(json!({ "ok": true, "tool_id": tool_id, "plugins": plugins })).into_response()
+        }
+        Ok(Err(e)) => mcp_err_resp(e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+async fn api_import_plugins(
+    State(state): State<AppState>,
+    Json(body): Json<ExternalPluginImportInput>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || mcp::import_external_plugins(&dir, body)).await;
+    match res {
+        Ok(Ok(imported_ids)) => {
+            state.plugin_probes.invalidate_cache().await;
+            let plugins = state
+                .plugin_probes
+                .probe_plugins(&state.data_dir, false, false)
+                .await;
+            let _ = state.events_tx.send(json!({
+                "type": "run_updated",
+                "source": "plugins_imported",
+                "imported_ids": imported_ids,
+            }));
+            Json(json!({
+                "ok": true,
+                "imported_ids": imported_ids,
+                "plugins": plugins,
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => mcp_err_resp(e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+async fn api_patch_plugin(
+    State(state): State<AppState>,
+    AxumPath(tool_id): AxumPath<String>,
+    Json(body): Json<ExternalPluginPatchInput>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    let tid = tool_id.clone();
+    let res = tokio::task::spawn_blocking(move || mcp::patch_external_plugin(&dir, &tid, body)).await;
+    match res {
+        Ok(Ok(updated_id)) => {
+            state.plugin_probes.invalidate_cache().await;
+            let plugins = state
+                .plugin_probes
+                .probe_plugins(&state.data_dir, false, false)
+                .await;
+            let _ = state.events_tx.send(json!({
+                "type": "run_updated",
+                "source": "plugin_patched",
+                "tool_id": updated_id,
+            }));
+            Json(json!({ "ok": true, "tool_id": updated_id, "plugins": plugins })).into_response()
+        }
+        Ok(Err(e)) => mcp_err_resp(e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+async fn api_delete_plugin(
+    State(state): State<AppState>,
+    AxumPath(tool_id): AxumPath<String>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    let tid = tool_id.clone();
+    let res = tokio::task::spawn_blocking(move || mcp::delete_external_plugin(&dir, &tid)).await;
+    match res {
+        Ok(Ok(())) => {
+            state.plugin_probes.invalidate_cache().await;
+            let plugins = state
+                .plugin_probes
+                .probe_plugins(&state.data_dir, false, false)
+                .await;
+            let _ = state.events_tx.send(json!({
+                "type": "run_updated",
+                "source": "plugin_deleted",
+                "tool_id": tool_id,
+            }));
+            Json(json!({ "ok": true, "tool_id": tool_id, "plugins": plugins })).into_response()
+        }
+        Ok(Err(e)) => mcp_err_resp(e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
 async fn api_start_serialkit(State(state): State<AppState>) -> Response {
     match state.plugin_probes.start_serialkit_hub(&state.data_dir).await {
         Ok(val) => {
@@ -1018,6 +1133,28 @@ async fn api_list_mcp_servers(State(state): State<AppState>) -> Response {
     let dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || mcp::load_mcp_servers(&dir)).await {
         Ok(servers) => Json(json!({ "servers": servers })).into_response(),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct McpImportBody {
+    json: String,
+}
+
+async fn api_import_mcp_servers(
+    State(state): State<AppState>,
+    Json(body): Json<McpImportBody>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || mcp::import_mcp_servers(&dir, &body.json)).await {
+        Ok(Ok((imported_names, servers))) => Json(json!({
+            "ok": true,
+            "imported_names": imported_names,
+            "servers": servers,
+        }))
+        .into_response(),
+        Ok(Err(e)) => mcp_err_resp(e),
         Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
     }
 }
@@ -1362,6 +1499,8 @@ struct CreateThreadBody {
     initial_prompt: Option<String>,
     orchestrator_profile_id: Option<String>,
     #[serde(default)]
+    disabled_mcp_servers: Option<Vec<String>>,
+    #[serde(default)]
     attachments: Vec<orlo_core::supervisor::PromptAttachment>,
 }
 
@@ -1423,16 +1562,17 @@ async fn api_create_thread(State(state): State<AppState>, req: Request) -> Respo
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
+    let real_sid = format!("thr_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
     let extra_preamble = orch_profile_id.as_deref().map(|pid| {
-        let sid_hint = format!("thr_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
         state
             .orchestrator
-            .build_orchestrator_preamble(Some(pid), &sid_hint, 0)
+            .build_orchestrator_preamble(Some(pid), &real_sid, 0)
     });
 
     match state
         .supervisor
         .create_thread_session(CreateThreadOpts {
+            session_id: Some(real_sid.clone()),
             provider_id: parsed.provider_id,
             title: parsed.title,
             project_id: parsed.project_id,
@@ -1444,18 +1584,14 @@ async fn api_create_thread(State(state): State<AppState>, req: Request) -> Respo
             initial_prompt: parsed.initial_prompt,
             inject_memory: None,
             extra_preamble,
+            disabled_mcp_servers: parsed.disabled_mcp_servers,
             attachments: parsed.attachments,
         })
         .await
     {
         Ok(val) => {
-            if let (Some(pid), Some(real_sid)) = (
-                orch_profile_id.as_deref(),
-                val.get("session")
-                    .and_then(|s| s.get("session_id"))
-                    .and_then(|v| v.as_str()),
-            ) {
-                let _ = state.orchestrator.set_session_profile(real_sid, pid);
+            if let Some(pid) = orch_profile_id.as_deref() {
+                let _ = state.orchestrator.set_session_profile(&real_sid, pid);
             }
             Json(val).into_response()
         }
@@ -1787,6 +1923,20 @@ async fn api_cancel_supervisor_session(
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(String::from);
     let headers = req.headers().clone();
+    let body_bytes = axum::body::to_bytes(req.into_body(), 16 * 1024)
+        .await
+        .unwrap_or_default();
+    let force = if !body_bytes.is_empty() {
+        serde_json::from_slice::<Value>(&body_bytes)
+            .ok()
+            .and_then(|v| v.get("force").and_then(|x| x.as_bool()))
+            .unwrap_or(false)
+    } else {
+        query
+            .as_deref()
+            .map(|q| q.contains("force=true") || q.contains("force=1"))
+            .unwrap_or(false)
+    };
     if let Some(resp) = maybe_proxy_run_session(
         &state,
         &session_id,
@@ -1794,13 +1944,17 @@ async fn api_cancel_supervisor_session(
         &path,
         query.as_deref(),
         &headers,
-        None,
+        if body_bytes.is_empty() {
+            None
+        } else {
+            Some(body_bytes)
+        },
     )
     .await
     {
         return resp;
     }
-    match state.supervisor.cancel_turn(&session_id).await {
+    match state.supervisor.cancel_turn_with_options(&session_id, force).await {
         Ok(val) => Json(val).into_response(),
         Err(e) => supervisor_err_resp(e),
     }
@@ -2174,9 +2328,45 @@ async fn api_start_run(
             Err(e) => return engine_err_resp(e),
         };
         let eng = Arc::clone(&state.engine);
+        let dir_evo = state.data_dir.clone();
         let rid = run.run_id.clone();
         tokio::spawn(async move {
-            let _ = eng.execute_run(&rid).await;
+            let res = eng.execute_run(&rid).await;
+            if let Ok(done_run) = res {
+                let evo_cfg = settings::load_harness_evolution_config(&dir_evo);
+                let auto_on = evo_cfg.get("auto_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                if auto_on {
+                    let trig_mode = evo_cfg.get("trigger").and_then(|v| v.as_str()).unwrap_or("on_failure");
+                    let should_run = match trig_mode {
+                        "always" => matches!(done_run.status.as_str(), "SUCCEEDED" | "FAILED"),
+                        _ => done_run.status == "FAILED",
+                    };
+                    if should_run {
+                        let pid = evo_cfg
+                            .get("provider_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .or_else(|| eng.supervisor.resolve_default_provider_id(None).ok());
+                        let vcmd = evo_cfg
+                            .get("verifier_cmd")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from);
+                        let opts = orlo_core::harness_evo::EvolveOptions {
+                            mode: orlo_core::harness_evo::EvolveMode::Parallel,
+                            k: 1,
+                            provider_id: pid,
+                            dry_run: false,
+                            verifier_cmd: vcmd,
+                            ..Default::default()
+                        };
+                        let _ = orlo_core::harness_evo::evolve_run(&eng, &rid, opts).await;
+                    }
+                }
+            }
         });
         Json(serde_json::to_value(run).unwrap_or_else(|_| json!({}))).into_response()
     } else {
@@ -2611,6 +2801,135 @@ async fn api_list_locks(State(state): State<AppState>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct AcquireLockRequest {
+    resource: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    ttl_seconds: Option<i64>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn api_acquire_lock(
+    State(state): State<AppState>,
+    Json(body): Json<AcquireLockRequest>,
+) -> Response {
+    let resource = body.resource.trim().to_string();
+    if resource.is_empty() || resource.len() > 160 || resource.chars().any(|c| c.is_control()) {
+        return structured_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_resource",
+            "资源标识不能为空，长度需 <= 160 且不可包含控制字符",
+        );
+    }
+    let owner = body
+        .owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual")
+        .to_string();
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("手动预占 / 维护窗口")
+        .to_string();
+    let ttl = body.ttl_seconds.unwrap_or(1800).clamp(30, 86400 * 7);
+    let force = body.force;
+    let dir = state.data_dir.clone();
+
+    match tokio::task::spawn_blocking(move || {
+        if force {
+            let _ = store::release_lock(&dir, &resource, None);
+        }
+        store::acquire_lock(&dir, &resource, &owner, &reason, ttl)
+    })
+    .await
+    {
+        Ok(Ok((true, lock))) => Json(json!({
+            "acquired": true,
+            "lock": {
+                "resource": lock.resource,
+                "owner_run_id": lock.owner_run_id,
+                "run_id": lock.owner_run_id,
+                "step_id": lock.step_id,
+                "acquired_at": lock.acquired_at,
+                "expires_at": lock.expires_at,
+            }
+        }))
+        .into_response(),
+        Ok(Ok((false, holder))) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "acquired": false,
+                "error": format!("资源 {} 已被 {} 占用", holder.resource, holder.owner_run_id),
+                "holder": {
+                    "resource": holder.resource,
+                    "owner_run_id": holder.owner_run_id,
+                    "run_id": holder.owner_run_id,
+                    "step_id": holder.step_id,
+                    "acquired_at": holder.acquired_at,
+                    "expires_at": holder.expires_at,
+                }
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct RenewLockRequest {
+    resource: String,
+    #[serde(default)]
+    ttl_seconds: Option<i64>,
+}
+
+async fn api_renew_lock(
+    State(state): State<AppState>,
+    Json(body): Json<RenewLockRequest>,
+) -> Response {
+    let resource = body.resource.trim().to_string();
+    if resource.is_empty() {
+        return structured_error(StatusCode::BAD_REQUEST, "invalid_resource", "资源标识不能为空");
+    }
+    let ttl = body.ttl_seconds.unwrap_or(1800).clamp(30, 86400 * 7);
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || store::renew_lock(&dir, &resource, ttl)).await {
+        Ok(Ok(Some(lock))) => Json(json!({
+            "renewed": true,
+            "lock": {
+                "resource": lock.resource,
+                "owner_run_id": lock.owner_run_id,
+                "run_id": lock.owner_run_id,
+                "step_id": lock.step_id,
+                "acquired_at": lock.acquired_at,
+                "expires_at": lock.expires_at,
+            }
+        }))
+        .into_response(),
+        Ok(Ok(None)) => structured_error(StatusCode::NOT_FOUND, "lock_not_found", "未找到该资源锁或已释放"),
+        Ok(Err(e)) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+async fn api_prune_locks(State(state): State<AppState>) -> Response {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || store::prune_expired_locks(&dir)).await {
+        Ok(Ok(pruned)) => Json(json!({ "pruned": pruned })).into_response(),
+        Ok(Err(e)) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
 async fn api_release_lock(
     State(state): State<AppState>,
     AxumPath(resource): AxumPath<String>,
@@ -2647,6 +2966,132 @@ async fn api_list_proposals(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct HarnessTreeQuery {
+    workflow_id: Option<String>,
+}
+
+async fn api_get_harness_tree(
+    State(state): State<AppState>,
+    Query(q): Query<HarnessTreeQuery>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    let wf_id = q.workflow_id;
+    match tokio::task::spawn_blocking(move || {
+        orlo_core::harness_evo::HarnessTree::capture(&dir, wf_id.as_deref())
+    })
+    .await
+    {
+        Ok(tree) => Json(tree).into_response(),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct EvolveRunBody {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    k: Option<usize>,
+    #[serde(default)]
+    provider_id: Option<String>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    max_token_cost: Option<u64>,
+    #[serde(default)]
+    probe_timeout_sec: Option<u64>,
+    #[serde(default)]
+    verifier_cmd: Option<String>,
+}
+
+async fn api_evolve_run(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    body_opt: Option<Json<EvolveRunBody>>,
+) -> Response {
+    let body = body_opt.map(|Json(b)| b).unwrap_or_default();
+    let evo_cfg = settings::load_harness_evolution_config(&state.data_dir);
+    let resolved_pid = body
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            evo_cfg
+                .get("provider_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .or_else(|| state.supervisor.resolve_default_provider_id(None).ok());
+    let resolved_verifier = body
+        .verifier_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            evo_cfg
+                .get("verifier_cmd")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+    let opts = orlo_core::harness_evo::EvolveOptions {
+        mode: body
+            .mode
+            .as_deref()
+            .map(orlo_core::harness_evo::EvolveMode::from_str_lossy)
+            .unwrap_or(orlo_core::harness_evo::EvolveMode::Parallel),
+        k: body.k.unwrap_or(1),
+        provider_id: resolved_pid,
+        dry_run: body.dry_run.unwrap_or(false),
+        max_token_cost: body
+            .max_token_cost
+            .unwrap_or(orlo_core::harness_evo::DEFAULT_MAX_TOKEN_COST),
+        probe_timeout_sec: body
+            .probe_timeout_sec
+            .unwrap_or(orlo_core::harness_evo::DEFAULT_PROBE_TIMEOUT_SEC),
+        verifier_cmd: resolved_verifier,
+        ..Default::default()
+    };
+    match orlo_core::harness_evo::evolve_run(&state.engine, &run_id, opts).await {
+        Ok(res) => {
+            if let Some(ref prop) = res.proposal {
+                let _ = state.events_tx.send(json!({
+                    "type": "proposal_updated",
+                    "proposal_id": prop.proposal_id,
+                    "status": prop.status,
+                }));
+            }
+            Json(res).into_response()
+        }
+        Err(e) if e.starts_with("NOT_FOUND") => structured_error(StatusCode::NOT_FOUND, "not_found", e),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "evolve_failed", e),
+    }
+}
+
+async fn api_get_run_harness_ledger(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        orlo_core::harness_evo::load_run_harness_ledger(&dir, &run_id)
+    })
+    .await
+    {
+        Ok(Ok(Some(ledger))) => Json(ledger).into_response(),
+        Ok(Ok(None)) => Json(json!({ "exists": false, "ledger": Value::Null })).into_response(),
+        Ok(Err(e)) => structured_error(StatusCode::BAD_REQUEST, "bad_request", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
 #[derive(Deserialize)]
 struct ProposalReviewBody {
     accept: bool,
@@ -2678,17 +3123,244 @@ async fn api_review_proposal(
     }
 }
 
+async fn api_list_programs(State(state): State<AppState>) -> Response {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || orlo_core::program::list_programs(&dir, 100)).await {
+        Ok(Ok(items)) => Json(json!({ "programs": items, "_engine": "rust-native" })).into_response(),
+        Ok(Err(e)) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+async fn api_create_program(
+    State(state): State<AppState>,
+    Json(body): Json<orlo_core::program::ProgramCreateInput>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || orlo_core::program::create_program(&dir, body)).await {
+        Ok(Ok(detail)) => {
+            let _ = state.events_tx.send(json!({
+                "type": "program_updated",
+                "program_id": detail.program.program_id,
+                "status": detail.program.status,
+            }));
+            Json(detail).into_response()
+        }
+        Ok(Err(e)) if e.starts_with("UNTRUSTED_") => {
+            structured_error(StatusCode::FORBIDDEN, "untrusted_workspace", e)
+        }
+        Ok(Err(e)) => structured_error(StatusCode::BAD_REQUEST, "bad_request", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+async fn api_get_program(
+    State(state): State<AppState>,
+    AxumPath(program_id): AxumPath<String>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    let pid = program_id.clone();
+    match tokio::task::spawn_blocking(move || orlo_core::program::get_program_detail(&dir, &pid)).await {
+        Ok(Ok(Some(detail))) => Json(detail).into_response(),
+        Ok(Ok(None)) => structured_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Program not found: {}", program_id),
+        ),
+        Ok(Err(e)) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+async fn api_delete_program(
+    State(state): State<AppState>,
+    AxumPath(program_id): AxumPath<String>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    let pid = program_id.clone();
+    match tokio::task::spawn_blocking(move || orlo_core::program::delete_program(&dir, &pid)).await {
+        Ok(Ok(deleted)) => {
+            let _ = state.events_tx.send(json!({
+                "type": "program_updated",
+                "program_id": program_id,
+                "deleted": deleted,
+            }));
+            Json(json!({ "ok": true, "deleted": deleted })).into_response()
+        }
+        Ok(Err(e)) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+async fn api_dispatch_program(
+    State(state): State<AppState>,
+    AxumPath(program_id): AxumPath<String>,
+    body_opt: Option<Json<orlo_core::program::DispatchProgramOpts>>,
+) -> Response {
+    let opts = body_opt.map(|Json(b)| b).unwrap_or_default();
+    match orlo_core::program::dispatch_program(&state.engine, &state.orchestrator, &program_id, opts).await {
+        Ok(detail) => {
+            let _ = state.events_tx.send(json!({
+                "type": "program_updated",
+                "program_id": detail.program.program_id,
+                "status": detail.program.status,
+            }));
+            Json(detail).into_response()
+        }
+        Err(e) if e.starts_with("NOT_FOUND") => structured_error(StatusCode::NOT_FOUND, "not_found", e),
+        Err(e) if e.starts_with("WAITING_HUMAN") => structured_error(StatusCode::CONFLICT, "waiting_human", e),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "dispatch_failed", e),
+    }
+}
+
+async fn api_convene_program_board(
+    State(state): State<AppState>,
+    AxumPath(program_id): AxumPath<String>,
+    Json(body): Json<orlo_core::program::ConveneBoardInput>,
+) -> Response {
+    match orlo_core::program::convene_board_review(&state.data_dir, &state.orchestrator, &program_id, body).await {
+        Ok(rec) => {
+            let _ = state.events_tx.send(json!({
+                "type": "program_updated",
+                "program_id": program_id,
+                "review_id": rec.review_id,
+                "status": rec.status,
+            }));
+            Json(rec).into_response()
+        }
+        Err(e) if e.starts_with("NOT_FOUND") => structured_error(StatusCode::NOT_FOUND, "not_found", e),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "board_failed", e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct DecideProgramBoardBody {
+    #[serde(default)]
+    selected_option_id: Option<String>,
+    approve: bool,
+    #[serde(default)]
+    note: String,
+}
+
+async fn api_decide_program_board(
+    State(state): State<AppState>,
+    AxumPath((program_id, review_id)): AxumPath<(String, String)>,
+    Json(body): Json<DecideProgramBoardBody>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    let pid = program_id.clone();
+    let rid = review_id.clone();
+    match tokio::task::spawn_blocking(move || {
+        orlo_core::program::decide_board_review(
+            &dir,
+            &pid,
+            &rid,
+            body.selected_option_id.as_deref(),
+            body.approve,
+            &body.note,
+            "human",
+        )
+    })
+    .await
+    {
+        Ok(Ok(rec)) => {
+            let _ = state.events_tx.send(json!({
+                "type": "program_updated",
+                "program_id": program_id,
+                "review_id": rec.review_id,
+                "status": rec.status,
+            }));
+            Json(rec).into_response()
+        }
+        Ok(Err(e)) if e.starts_with("NOT_FOUND") => structured_error(StatusCode::NOT_FOUND, "not_found", e),
+        Ok(Err(e)) if e.starts_with("PERMISSION_DENIED") => {
+            structured_error(StatusCode::FORBIDDEN, "permission_denied", e)
+        }
+        Ok(Err(e)) => structured_error(StatusCode::BAD_REQUEST, "bad_request", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+async fn api_evolve_program(
+    State(state): State<AppState>,
+    AxumPath(program_id): AxumPath<String>,
+    body_opt: Option<Json<EvolveRunBody>>,
+) -> Response {
+    let body = body_opt.map(|Json(b)| b).unwrap_or_default();
+    let opts = orlo_core::harness_evo::EvolveOptions {
+        mode: body
+            .mode
+            .as_deref()
+            .map(orlo_core::harness_evo::EvolveMode::from_str_lossy)
+            .unwrap_or(orlo_core::harness_evo::EvolveMode::Parallel),
+        k: body.k.unwrap_or(1),
+        provider_id: body.provider_id,
+        dry_run: body.dry_run.unwrap_or(false),
+        max_token_cost: body
+            .max_token_cost
+            .unwrap_or(orlo_core::harness_evo::DEFAULT_MAX_TOKEN_COST),
+        probe_timeout_sec: body
+            .probe_timeout_sec
+            .unwrap_or(orlo_core::harness_evo::DEFAULT_PROBE_TIMEOUT_SEC),
+        ..Default::default()
+    };
+    match orlo_core::program::evolve_program(&state.engine, &program_id, opts).await {
+        Ok(val) => {
+            if let Some(pid) = val
+                .get("proposal")
+                .and_then(|p| p.get("proposal_id"))
+                .and_then(|s| s.as_str())
+            {
+                let _ = state.events_tx.send(json!({
+                    "type": "proposal_updated",
+                    "proposal_id": pid,
+                    "status": "PENDING",
+                }));
+            }
+            Json(val).into_response()
+        }
+        Err(e) if e.starts_with("NOT_FOUND") => structured_error(StatusCode::NOT_FOUND, "not_found", e),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "evolve_failed", e),
+    }
+}
+
 async fn build_inbox_items(state: &AppState) -> Vec<Value> {
     let mut items: Vec<Value> = Vec::new();
     let dir = state.data_dir.clone();
-    let (waiting_runs, proposals, failed_bots) = tokio::task::spawn_blocking(move || {
+    let (waiting_runs, proposals, failed_bots, pending_boards) = tokio::task::spawn_blocking(move || {
         let wr = store::list_runs(&dir, 50, Some("WAITING_HUMAN")).unwrap_or_default();
         let pr = store::list_proposals_typed(&dir, Some("PENDING")).unwrap_or_default();
         let fb = store::list_bot_runs(&dir, None, Some("FAILED"), 15).unwrap_or_default();
-        (wr, pr, fb)
+        let pb = orlo_core::program::list_pending_board_reviews(&dir);
+        (wr, pr, fb, pb)
     })
     .await
     .unwrap_or_default();
+
+    for brd in pending_boards {
+        let opts_json: Vec<Value> = brd
+            .options
+            .iter()
+            .map(|o| {
+                json!({
+                    "optionId": o.option_id,
+                    "name": o.title,
+                    "kind": o.risk_level,
+                })
+            })
+            .collect();
+        items.push(json!({
+            "id": format!("board:{}", brd.review_id),
+            "kind": "pending_board_decision",
+            "severity": "high",
+            "title": format!("联席评审呈批 · {}", brd.topic),
+            "summary": brd.decision_summary,
+            "program_id": brd.program_id,
+            "review_id": brd.review_id,
+            "options": opts_json,
+            "created_at": brd.created_at,
+        }));
+    }
 
     for r in waiting_runs {
         items.push(json!({
@@ -3780,12 +4452,23 @@ async fn api_orchestrator_set_session_profile(
         .orchestrator
         .set_session_profile(&session_id, &body.profile_id)
     {
-        Ok(prof) => Json(json!({
-            "ok": true,
-            "session_id": session_id,
-            "profile": prof,
-        }))
-        .into_response(),
+        Ok(prof) => {
+            let preamble = state.orchestrator.build_orchestrator_preamble(
+                Some(&body.profile_id),
+                &session_id,
+                0,
+            );
+            state
+                .supervisor
+                .queue_session_preamble(&session_id, preamble)
+                .await;
+            Json(json!({
+                "ok": true,
+                "session_id": session_id,
+                "profile": prof,
+            }))
+            .into_response()
+        }
         Err(e) => orch_err_resp(e),
     }
 }
@@ -3811,6 +4494,35 @@ struct OrchFanoutBody {
 
 fn default_fanout_conc() -> usize {
     3
+}
+
+#[derive(Deserialize)]
+struct OrchDispatchBody {
+    parent_session_id: String,
+    #[serde(default)]
+    raw_user_text: String,
+    tasks: Vec<Value>,
+    #[serde(default)]
+    max_concurrency: usize,
+}
+
+async fn api_orchestrator_dispatch(
+    State(state): State<AppState>,
+    Json(body): Json<OrchDispatchBody>,
+) -> Response {
+    match state
+        .orchestrator
+        .explicit_dispatch(
+            &body.parent_session_id,
+            &body.raw_user_text,
+            body.tasks,
+            body.max_concurrency,
+        )
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => orch_err_resp(e),
+    }
 }
 
 async fn api_orchestrator_fanout(
@@ -4090,6 +4802,391 @@ async fn api_clear_logs(State(state): State<AppState>) -> Response {
     }
 }
 
+// =========================================================================
+// R1 Auth, R4 Agent/Silent Memory Extraction, & R5 Open Theme API
+// =========================================================================
+
+fn auth_err_resp(err: AuthError) -> Response {
+    match err {
+        AuthError::NotFound(m) => structured_error(StatusCode::BAD_REQUEST, "unknown_auth_target", m),
+        AuthError::BinaryMissing(m) => {
+            structured_error(StatusCode::UNPROCESSABLE_ENTITY, "binary_missing", m)
+        }
+        AuthError::LaunchFailed(m) => {
+            structured_error(StatusCode::INTERNAL_SERVER_ERROR, "launch_failed", m)
+        }
+    }
+}
+
+async fn api_auth_providers(
+    State(state): State<AppState>,
+    Query(_q): Query<HashMap<String, String>>,
+) -> Response {
+    let val = auth::list_auth_providers(&state.data_dir).await;
+    Json(val).into_response()
+}
+
+async fn api_auth_check(
+    State(state): State<AppState>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let target_id = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("target_id").and_then(|s| s.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(tid) = target_id {
+        match auth::check_target_auth(&state.data_dir, tid).await {
+            Ok(p) => Json(json!({ "ok": true, "provider": p })).into_response(),
+            Err(e) => auth_err_resp(e),
+        }
+    } else {
+        let val = auth::list_auth_providers(&state.data_dir).await;
+        Json(val).into_response()
+    }
+}
+
+async fn api_auth_login(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let target_id = body
+        .get("target_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if target_id.is_empty() {
+        return structured_error(StatusCode::BAD_REQUEST, "bad_request", "target_id is required");
+    }
+    let mode = body.get("mode").and_then(|v| v.as_str());
+    match auth::launch_login(&state.data_dir, target_id, mode).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => auth_err_resp(e),
+    }
+}
+
+async fn api_extract_memory_agent(
+    State(state): State<AppState>,
+    Json(req): Json<AgentExtractRequest>,
+) -> Response {
+    match memory::extract_with_agent(&state.data_dir, &state.supervisor, req).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "memory_extract_failed", e),
+    }
+}
+
+async fn api_silent_extract_status(State(state): State<AppState>) -> Response {
+    let config = settings::load_memory_extraction_config(&state.data_dir);
+    let status = memory::load_silent_extract_status(&state.data_dir);
+    Json(json!({
+        "config": config,
+        "status": status,
+    }))
+    .into_response()
+}
+
+async fn api_silent_extract_update_config(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !body.is_object() {
+        return structured_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Request body must be a JSON object",
+        );
+    }
+    let saved = settings::save_app_settings(&state.data_dir, &json!({ "memory_extraction": body }));
+    let status = memory::load_silent_extract_status(&state.data_dir);
+    Json(json!({
+        "ok": true,
+        "config": saved["memory_extraction"],
+        "status": status,
+    }))
+    .into_response()
+}
+
+async fn api_silent_extract_tick(
+    State(state): State<AppState>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let force = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("force").and_then(|b| b.as_bool()))
+        .unwrap_or(true);
+    let session_id = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("session_id").and_then(|s| s.as_str()))
+        .map(String::from);
+
+    let res = memory::run_silent_extraction_tick(
+        &state.data_dir,
+        &state.supervisor,
+        "manual",
+        force,
+        session_id.as_deref(),
+    )
+    .await;
+
+    let added = res.get("added_count").and_then(|v| v.as_u64()).unwrap_or(0);
+    if added > 0 {
+        let _ = state.events_tx.send(json!({
+            "type": "memory_silent_extracted",
+            "payload": {
+                "added_count": added,
+                "sessions_scanned": res.get("sessions_scanned").cloned().unwrap_or(json!(0)),
+                "sessions_extracted": res.get("sessions_extracted").cloned().unwrap_or(json!(0)),
+                "last_run_at": res.get("last_run_at").cloned().unwrap_or(Value::Null),
+                "trigger": "manual",
+            }
+        }));
+    }
+    Json(res).into_response()
+}
+
+async fn api_list_themes(State(state): State<AppState>) -> Response {
+    Json(themes::list_themes_json(&state.data_dir)).into_response()
+}
+
+async fn api_get_active_theme(State(state): State<AppState>) -> Response {
+    let active = themes::get_active_theme(&state.data_dir);
+    Json(json!({ "active": active })).into_response()
+}
+
+async fn api_apply_theme(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    match themes::apply_theme(&state.data_dir, &body) {
+        Ok(active) => {
+            let _ = state.events_tx.send(json!({
+                "type": "theme_updated",
+                "payload": { "active": active }
+            }));
+            Json(json!({ "ok": true, "active": active })).into_response()
+        }
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "invalid_theme", e),
+    }
+}
+
+async fn api_save_theme(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let should_apply = body.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+    match themes::save_custom_theme(&state.data_dir, &body) {
+        Ok((theme, active)) => {
+            if should_apply || active.custom_theme_id.as_deref() == Some(theme.id.as_str()) {
+                let _ = state.events_tx.send(json!({
+                    "type": "theme_updated",
+                    "payload": { "active": active, "theme_id": theme.id }
+                }));
+            }
+            Json(json!({ "ok": true, "theme": theme, "active": active })).into_response()
+        }
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "invalid_theme", e),
+    }
+}
+
+async fn api_delete_theme(
+    State(state): State<AppState>,
+    AxumPath(theme_id): AxumPath<String>,
+) -> Response {
+    match themes::delete_custom_theme(&state.data_dir, &theme_id) {
+        Ok(active) => {
+            let _ = state.events_tx.send(json!({
+                "type": "theme_updated",
+                "payload": { "active": active, "deleted_theme_id": theme_id }
+            }));
+            Json(json!({ "ok": true, "deleted": theme_id, "active": active })).into_response()
+        }
+        Err(e) => {
+            let code = if e.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            structured_error(code, "theme_delete_failed", e)
+        }
+    }
+}
+
+async fn api_reset_theme(State(state): State<AppState>) -> Response {
+    match themes::reset_theme(&state.data_dir) {
+        Ok(active) => {
+            let _ = state.events_tx.send(json!({
+                "type": "theme_updated",
+                "payload": { "active": active, "reset": true }
+            }));
+            Json(json!({ "ok": true, "active": active })).into_response()
+        }
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "theme_reset_failed", e),
+    }
+}
+
+async fn api_generate_theme(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let prompt_text = body
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if prompt_text.is_empty() {
+        return structured_error(StatusCode::BAD_REQUEST, "bad_request", "prompt is required");
+    }
+    let apply = body.get("apply").and_then(|v| v.as_bool()).unwrap_or(true);
+    let explicit_pid = body
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let pid = explicit_pid.unwrap_or_else(|| {
+        if auth::is_test_mode(&state.data_dir) {
+            "mock-acp".to_string()
+        } else {
+            state
+                .supervisor
+                .resolve_default_provider_id(None)
+                .unwrap_or_else(|_| "mock-acp".to_string())
+        }
+    });
+
+    let gen_prompt = format!(
+        "WF_THEME_GENERATE_V1\n\
+你是一个专业 UI 视觉设计师。请根据下面的用户主题需求，生成高对比度、可读性良好的 Orlo 主题配置。\n\
+严格要求：仅输出一个 ```wf_theme_spec JSON 代码块，字段包含：\n\
+- id (小写英文短横线 slug), name, description, base_style (apple|google|soft|graphite), mode (dark|light)\n\
+- custom_colors: {{ light: {{ background, foreground, accent }}, dark: {{ background, foreground, accent }} }} (6位 #RRGGBB 十六进制)\n\
+- tokens: 仅限安全 CSS 变量 (--bg, --bg-elev, --panel, --text, --accent, --accent-soft 等)，禁止 url()/javascript:/分号。\n\n\
+THEME_REQUEST: {}",
+        prompt_text
+    );
+
+    let reply = match state
+        .supervisor
+        .run_one_shot_acp_prompt(Some(&pid), &gen_prompt, &state.data_dir, 45)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return structured_error(
+                StatusCode::BAD_GATEWAY,
+                "theme_generate_failed",
+                format!("Agent theme generation failed: {}", e.message),
+            );
+        }
+    };
+
+    let Some(mut spec) = themes::parse_theme_spec_from_text(&reply) else {
+        return structured_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_theme_spec",
+            "Agent did not return a valid ```wf_theme_spec JSON block",
+        );
+    };
+    if let Some(obj) = spec.as_object_mut() {
+        obj.insert("apply".to_string(), json!(apply));
+        obj.insert("source".to_string(), json!("agent"));
+    }
+
+    match themes::save_custom_theme(&state.data_dir, &spec) {
+        Ok((theme, active)) => {
+            if apply {
+                let _ = state.events_tx.send(json!({
+                    "type": "theme_updated",
+                    "payload": { "active": active, "theme_id": theme.id }
+                }));
+            }
+            Json(json!({
+                "ok": true,
+                "provider_id": pid,
+                "theme": theme,
+                "active": active,
+                "raw_reply": reply,
+            }))
+            .into_response()
+        }
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "invalid_theme", e),
+    }
+}
+
+async fn api_list_theme_wallpapers(State(state): State<AppState>) -> Response {
+    let items = themes::list_wallpapers(&state.data_dir);
+    Json(json!({ "wallpapers": items })).into_response()
+}
+
+async fn api_upload_theme_wallpaper(
+    State(state): State<AppState>,
+    Query(q): Query<UploadAttachmentQuery>,
+    bytes: Bytes,
+) -> Response {
+    if bytes.is_empty() {
+        return structured_error(StatusCode::BAD_REQUEST, "empty_upload", "上传背景图不能为空");
+    }
+    let fname = q
+        .filename
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("wallpaper.png")
+        .to_string();
+    let dir = state.data_dir.clone();
+    let data = bytes.to_vec();
+    match tokio::task::spawn_blocking(move || themes::save_wallpaper_bytes(&dir, &fname, &data)).await {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => structured_error(StatusCode::BAD_REQUEST, "invalid_wallpaper", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+async fn api_get_theme_wallpaper(
+    State(state): State<AppState>,
+    AxumPath(filename): AxumPath<String>,
+) -> Response {
+    let (path, mime) = match themes::resolve_wallpaper_path(&state.data_dir, &filename) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let status = if e.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return structured_error(status, "wallpaper_not_found", e);
+        }
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => return structured_error(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e.to_string()),
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=86400"),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+async fn api_delete_theme_wallpaper(
+    State(state): State<AppState>,
+    AxumPath(filename): AxumPath<String>,
+) -> Response {
+    match themes::delete_wallpaper(&state.data_dir, &filename) {
+        Ok(_) => Json(json!({ "ok": true, "deleted": filename })).into_response(),
+        Err(e) => {
+            let status = if e.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            structured_error(status, "wallpaper_delete_failed", e)
+        }
+    }
+}
+
 async fn api_events(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
@@ -4338,11 +5435,40 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/diagnostics/env", get(api_diagnostics_env))
         .route("/api/settings", get(api_get_settings).put(api_update_settings))
         .route("/api/settings/open-dir", post(api_open_local_dir))
+        // R1: Unified CLI/ACP Auth Probe & Login Launcher
+        .route("/api/auth/providers", get(api_auth_providers))
+        .route("/api/auth/check", post(api_auth_check))
+        .route("/api/auth/login", post(api_auth_login))
+        // R5: Open Theme API & Local Wallpapers
+        .route("/api/themes", get(api_list_themes).post(api_save_theme))
+        .route(
+            "/api/themes/active",
+            get(api_get_active_theme).put(api_apply_theme),
+        )
+        .route("/api/themes/apply", post(api_apply_theme))
+        .route("/api/themes/reset", post(api_reset_theme))
+        .route("/api/themes/generate", post(api_generate_theme))
+        .route(
+            "/api/themes/wallpapers",
+            get(api_list_theme_wallpapers)
+                .post(api_upload_theme_wallpaper)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/api/themes/wallpapers/{filename}",
+            get(api_get_theme_wallpaper).delete(api_delete_theme_wallpaper),
+        )
+        .route("/api/themes/{theme_id}", delete(api_delete_theme))
         .route("/api/notifications/history", get(api_notifications_history))
         .route("/api/notifications/test", post(api_notifications_test))
         .route("/api/internal/notify", post(api_internal_notify))
-        .route("/api/plugins", get(api_list_plugins))
+        .route("/api/plugins", get(api_list_plugins).post(api_upsert_plugin))
+        .route("/api/plugins/import", post(api_import_plugins))
         .route("/api/plugins/serialkit/start", post(api_start_serialkit))
+        .route(
+            "/api/plugins/{tool_id}",
+            patch(api_patch_plugin).delete(api_delete_plugin),
+        )
         .route("/api/plugins/{tool_id}/proxy", any(api_plugin_proxy_root))
         .route("/api/plugins/{tool_id}/proxy/{*subpath}", any(api_plugin_proxy))
         .route("/api/plugins/{tool_id}/bridge", post(api_plugin_bridge))
@@ -4358,6 +5484,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/mcp-servers",
             get(api_list_mcp_servers).post(api_upsert_mcp_server),
         )
+        .route("/api/mcp-servers/import", post(api_import_mcp_servers))
         .route(
             "/api/mcp-servers/{name}",
             patch(api_patch_mcp_server).delete(api_delete_mcp_server),
@@ -4493,13 +5620,33 @@ pub fn build_router(state: AppState) -> Router {
             "/api/runs/{run_id}/tracker/review",
             post(api_run_tracker_review),
         )
-        .route("/api/locks", get(api_list_locks))
+        .route("/api/locks", get(api_list_locks).post(api_acquire_lock))
+        .route("/api/locks/renew", post(api_renew_lock))
+        .route("/api/locks/prune", post(api_prune_locks))
         .route("/api/locks/{*resource}", delete(api_release_lock))
         .route("/api/proposals", get(api_list_proposals))
         .route(
             "/api/proposals/{proposal_id}/review",
             post(api_review_proposal),
         )
+        .route("/api/harness/tree", get(api_get_harness_tree))
+        .route("/api/runs/{run_id}/evolve", post(api_evolve_run))
+        .route(
+            "/api/runs/{run_id}/harness-ledger",
+            get(api_get_run_harness_ledger),
+        )
+        .route("/api/programs", get(api_list_programs).post(api_create_program))
+        .route(
+            "/api/programs/{program_id}",
+            get(api_get_program).delete(api_delete_program),
+        )
+        .route("/api/programs/{program_id}/dispatch", post(api_dispatch_program))
+        .route("/api/programs/{program_id}/board", post(api_convene_program_board))
+        .route(
+            "/api/programs/{program_id}/board/{review_id}/decide",
+            post(api_decide_program_board),
+        )
+        .route("/api/programs/{program_id}/evolve", post(api_evolve_program))
         .route("/api/inbox", get(api_get_inbox))
         // Batch 8: Bots, Webhooks & Bot Swarm
         .route("/api/bots", get(api_list_bots).post(api_create_bot))
@@ -4565,6 +5712,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/orchestrator/delegate", post(api_orchestrator_delegate))
         .route("/api/orchestrator/fanout", post(api_orchestrator_fanout))
+        .route("/api/orchestrator/dispatch", post(api_orchestrator_dispatch))
         // Batch 7: FTS5 Bi-temporal Memory Bank
         .route("/api/memories", get(api_list_memories).post(api_create_memory))
         .route("/api/memories/stats", get(api_memory_stats))
@@ -4584,6 +5732,20 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/memories/extract/{session_id}",
             post(api_extract_memory),
+        )
+        // R4: Active Agent & Scheduled Silent Memory Extraction
+        .route("/api/memories/extract-agent", post(api_extract_memory_agent))
+        .route(
+            "/api/memories/silent-extract/status",
+            get(api_silent_extract_status),
+        )
+        .route(
+            "/api/memories/silent-extract/config",
+            put(api_silent_extract_update_config),
+        )
+        .route(
+            "/api/memories/silent-extract/tick",
+            post(api_silent_extract_tick),
         )
         // Diagnostics, FS, Logs
         .route("/api/diagnostics/perf", get(api_diagnostics_perf))
@@ -4683,6 +5845,64 @@ pub async fn start_on_listener(
 
     // Background sentinel Bot scheduler loop (cron, file_watch, git_watch).
     tokio::spawn(Arc::clone(&bots_mgr).run_loop(shutdown_tx.subscribe(), 5));
+
+    // R4: Non-intrusive scheduled silent memory extraction background loop.
+    let mut silent_shutdown_rx = shutdown_tx.subscribe();
+    let silent_dir = config.data_dir.clone();
+    let silent_sup = Arc::clone(&state.supervisor);
+    let silent_tx = events_tx.clone();
+    tokio::spawn(async move {
+        let mut last_attempt = Instant::now();
+        let mut ticker = tokio::time::interval(Duration::from_secs(10));
+        // Consume immediate t=0 tick so startup stays completely idle
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = silent_shutdown_rx.changed() => {
+                    if *silent_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let cfg = settings::load_memory_extraction_config(&silent_dir);
+                    let enabled = cfg.get("silent_enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                    if !enabled {
+                        continue;
+                    }
+                    let interval_sec = cfg
+                        .get("interval_sec")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(300)
+                        .clamp(10, 86_400);
+                    if last_attempt.elapsed() < Duration::from_secs(interval_sec) {
+                        continue;
+                    }
+                    last_attempt = Instant::now();
+                    let res = memory::run_silent_extraction_tick(
+                        &silent_dir,
+                        &silent_sup,
+                        "scheduler",
+                        false,
+                        None,
+                    )
+                    .await;
+                    let added = res.get("added_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if added > 0 {
+                        let _ = silent_tx.send(json!({
+                            "type": "memory_silent_extracted",
+                            "payload": {
+                                "added_count": added,
+                                "sessions_scanned": res.get("sessions_scanned").cloned().unwrap_or(json!(0)),
+                                "sessions_extracted": res.get("sessions_extracted").cloned().unwrap_or(json!(0)),
+                                "last_run_at": res.get("last_run_at").cloned().unwrap_or(Value::Null),
+                                "trigger": "scheduler",
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+    });
 
     // Cross-process SQLite `PRAGMA data_version` watcher -> broadcasts `external_db_changed` on SSE.
     let mut watch_shutdown_rx = shutdown_tx.subscribe();
@@ -6148,6 +7368,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cat["active_profile"], "team");
+        assert_eq!(cat["multi_agent_approval_enabled"], true);
+
+        // R3 defaults multi_agent_approval_enabled=true; turn it off here to test autonomous delegate/fanout routes
+        assert_eq!(
+            client
+                .put(format!("{}/api/settings", base))
+                .header(auth.0, auth.1)
+                .json(&json!({ "general": { "multi_agent_approval_enabled": false } }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
 
         let dlg: Value = client
             .post(format!("{}/api/orchestrator/delegate", base))
@@ -7320,6 +8554,56 @@ console.log('CLI_REPLY:' + (args[0] || ''));
             .await
             .unwrap();
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        // 4. External plugin toggle (PATCH), import (POST /import), upsert (POST), and delete (DELETE)
+        let toggle_off = client
+            .patch(format!("{}/api/plugins/mock-local", base))
+            .header("Authorization", format!("Bearer {}", tok))
+            .json(&json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(toggle_off.status(), StatusCode::OK);
+        let toggle_body: Value = toggle_off.json().await.unwrap();
+        let mock_entry = toggle_body["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["tool_id"] == "mock-local")
+            .unwrap();
+        assert_eq!(mock_entry["enabled"], false);
+
+        let imp = client
+            .post(format!("{}/api/plugins/import", base))
+            .header("Authorization", format!("Bearer {}", tok))
+            .json(&json!({
+                "json": r#"{"tool_id":"imported-demo","label":"Imported Demo","web_url":"http://127.0.0.1:9444","enabled":true}"#
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(imp.status(), StatusCode::OK);
+        let imp_body: Value = imp.json().await.unwrap();
+        assert_eq!(imp_body["imported_ids"][0], "imported-demo");
+        assert!(imp_body["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["tool_id"] == "imported-demo" && p["is_custom"] == true));
+
+        let del = client
+            .delete(format!("{}/api/plugins/imported-demo", base))
+            .header("Authorization", format!("Bearer {}", tok))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        let del_body: Value = del.json().await.unwrap();
+        assert!(!del_body["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["tool_id"] == "imported-demo"));
 
         handle.signal_shutdown();
         let _ = fs::remove_dir_all(&dir);

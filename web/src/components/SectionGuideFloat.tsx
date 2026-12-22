@@ -1,0 +1,184 @@
+import React, { useEffect, useState } from "react";
+import {
+  Blocks,
+  Brain,
+  Clock,
+  GitPullRequest,
+  History,
+  Inbox,
+  Layers,
+  Lock,
+  MessageSquare,
+  Settings,
+  Workflow,
+  X,
+} from "lucide-react";
+import { useGraphStore, type StudioTab } from "../stores/graphStore";
+import { useRunStore } from "../stores/runStore";
+import { useWorkbenchStore } from "../stores/workbenchStore";
+import { loadUiPrefs, saveUiPrefs, subscribeUiPrefs } from "../utils/uiPrefs";
+import {
+  loadSeenSectionGuides,
+  markSectionGuideSeen,
+  OPEN_SECTION_GUIDE_EVENT,
+  SECTION_GUIDE_MAP,
+  SECTION_GUIDES_CHANGED_EVENT,
+} from "../features/guide/sectionGuides";
+
+export const SECTION_ICONS: Record<StudioTab, React.FC<{ size?: number }>> = {
+  threads: MessageSquare,
+  inbox: Inbox,
+  studio: Workflow,
+  programs: Layers,
+  history: History,
+  bots: Clock,
+  plugins: Blocks,
+  memory: Brain,
+  proposals: GitPullRequest,
+  locks: Lock,
+  settings: Settings,
+};
+
+/**
+ * Quiet, Codex/Antigravity-style contextual first-visit tip card.
+ * Shows once per section without visual clutter, and can be reopened anytime from the `?` reference sheet.
+ */
+export const SectionGuideFloat: React.FC = () => {
+  const activeTab = useGraphStore((s) => s.activeTab);
+  const setGuideOpen = useWorkbenchStore((s) => s.setGuideOpen);
+  const showToast = useRunStore((s) => s.showToast);
+
+  const [guidesEnabled, setGuidesEnabled] = useState<boolean>(() => loadUiPrefs().sectionGuidesEnabled !== false);
+  const [seenTabs, setSeenTabs] = useState<Set<StudioTab>>(() => loadSeenSectionGuides());
+  const [manualTab, setManualTab] = useState<StudioTab | null>(null);
+
+  useEffect(() => {
+    const unsubPrefs = subscribeUiPrefs((next) => {
+      setGuidesEnabled(next.sectionGuidesEnabled !== false);
+    });
+    const onChanged = () => setSeenTabs(loadSeenSectionGuides());
+    const onOpenReq = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ tab?: StudioTab }>).detail;
+      const target = detail?.tab || useGraphStore.getState().activeTab;
+      setManualTab(target);
+    };
+    window.addEventListener(SECTION_GUIDES_CHANGED_EVENT, onChanged);
+    window.addEventListener(OPEN_SECTION_GUIDE_EVENT, onOpenReq);
+    return () => {
+      unsubPrefs();
+      window.removeEventListener(SECTION_GUIDES_CHANGED_EVENT, onChanged);
+      window.removeEventListener(OPEN_SECTION_GUIDE_EVENT, onOpenReq);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (manualTab && manualTab !== activeTab) {
+      setManualTab(null);
+    }
+  }, [activeTab, manualTab]);
+
+  const isManual = manualTab === activeTab;
+  const isAutoVisible = guidesEnabled && !seenTabs.has(activeTab);
+  const visible = isManual || isAutoVisible;
+  const spec = SECTION_GUIDE_MAP[activeTab];
+
+  const handleDismiss = () => {
+    setManualTab(null);
+    if (!seenTabs.has(activeTab)) {
+      setSeenTabs(markSectionGuideSeen(activeTab));
+    }
+  };
+
+  const handleDisableAuto = () => {
+    setManualTab(null);
+    setSeenTabs(markSectionGuideSeen(activeTab));
+    saveUiPrefs({ sectionGuidesEnabled: false });
+    showToast("已关闭首次页面提示，随时可在左下角「?」打开指南", "info");
+  };
+
+  useEffect(() => {
+    if (!visible) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (document.querySelector(".modal-backdrop, .ade-prog-modal-backdrop, .sp-popover")) return;
+        handleDismiss();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
+  if (!visible || !spec) return null;
+
+  const SectionIcon = SECTION_ICONS[spec.id];
+
+  return (
+    <aside
+      className={`ade-tour-float${activeTab === "studio" ? " is-studio" : ""}${activeTab === "threads" ? " is-threads" : ""}`}
+      role="region"
+      aria-label={`${spec.title}提示`}
+      data-testid="section-guide-float"
+      data-guide-tab={spec.id}
+    >
+      <div className="ade-tour-head">
+        <div className="ade-tour-title-row">
+          <span className="ade-tour-ico" aria-hidden="true">
+            <SectionIcon size={13} />
+          </span>
+          <strong className="ade-tour-title" title={spec.title}>{spec.title}</strong>
+        </div>
+        <button
+          type="button"
+          className="ade-tour-close"
+          aria-label="关闭提示"
+          data-testid="section-guide-close-btn"
+          onClick={handleDismiss}
+        >
+          <X size={13} />
+        </button>
+      </div>
+
+      <p className="ade-tour-summary">{spec.summary}</p>
+
+      <div className="ade-tour-cues">
+        {spec.cues.map((cue, idx) => (
+          <span key={idx} className="ade-tour-cue" title={cue.detail}>
+            <kbd className="ade-tour-kbd">{cue.key}</kbd>
+            <span>{cue.label}</span>
+          </span>
+        ))}
+      </div>
+
+      <div className="ade-tour-foot">
+        <button
+          type="button"
+          className="ade-tour-link"
+          data-testid="section-guide-mute-btn"
+          onClick={handleDisableAuto}
+        >
+          不再提示
+        </button>
+        <div className="ade-tour-foot-actions">
+          <button
+            type="button"
+            className="ade-tour-link"
+            onClick={() => {
+              handleDismiss();
+              setGuideOpen(true);
+            }}
+          >
+            全部指南
+          </button>
+          <button
+            type="button"
+            className="ade-tour-ack"
+            data-testid="section-guide-ack-btn"
+            onClick={handleDismiss}
+          >
+            知道了
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+};
