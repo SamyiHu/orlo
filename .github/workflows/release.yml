@@ -32,7 +32,9 @@ jobs:
           npm run build
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace --exclude orlo-desktop
+        run: |
+          node -v
+          cargo test --workspace --exclude orlo-desktop -- --test-threads=2
 
       - name: Build standalone CLI (orlo.exe)
         run: cargo build --release -p orlo-cli
