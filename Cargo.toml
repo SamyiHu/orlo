@@ -8,14 +8,17 @@ members = [
 ]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/SamyiHu/orlo"
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
-strip = "symbols"
+codegen-units = 1
+panic = "abort"
+strip = true
 
 [profile.release.build-override]
 debug = 2
