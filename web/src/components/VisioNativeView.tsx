@@ -11,6 +11,7 @@ import { appendAuthToken } from "../api/client";
 import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import type { PluginInfo } from "../types";
+import { SelectPopover } from "./SelectPopover";
 
 interface VisioFileEntry {
   name: string;
@@ -236,27 +237,25 @@ export const VisioNativeView: React.FC<{
     <div className={`ade-visio-native ${compact ? "is-compact" : ""}`}>
       {/* Top toolbar: file selector + folder + create + refresh */}
       <div className="ade-visio-bar">
-        <select
+        <SelectPopover
+          size="xs"
           className="ade-serial-select"
-          value={selectedPath}
+          style={{ flex: 1, minWidth: 0 }}
+          minMenuWidth={200}
+          ariaLabel="选择 Visio 图纸"
+          placeholder="当前目录暂无 .vsdx 图纸"
           disabled={files.length === 0 || loading}
-          aria-label="选择 Visio 图纸"
-          onChange={(e) => {
-            const next = e.target.value;
+          value={selectedPath}
+          options={
+            files.length === 0
+              ? [{ value: "", label: "当前目录暂无 .vsdx 图纸", disabled: true }]
+              : files.map((f) => ({ value: f.path, label: f.name }))
+          }
+          onChange={(next) => {
             setSelectedPath(next);
             void openDrawing(next, 1);
           }}
-        >
-          {files.length === 0 ? (
-            <option value="">当前目录暂无 .vsdx 图纸</option>
-          ) : (
-            files.map((f) => (
-              <option key={f.path} value={f.path}>
-                {f.name}
-              </option>
-            ))
-          )}
-        </select>
+        />
         <button
           type="button"
           className="btn btn-xs btn-ghost"

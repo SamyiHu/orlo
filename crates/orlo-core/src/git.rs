@@ -46,6 +46,14 @@ impl GitError {
             message: msg.into(),
         }
     }
+
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status_code: 409,
+            code: "conflict",
+            message: msg.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -374,7 +382,7 @@ pub fn load_projects_registry(data_dir: &Path) -> Vec<Value> {
             "description": "Current workflow runtime repository",
             "quick_actions": [
                 { "id": "cargo_test", "label": "Run cargo test", "command": "cargo test --workspace" },
-                { "id": "sync", "label": "Sync harnesses", "command": "orlo sync" }
+                { "id": "sync", "label": "Sync harnesses", "command": "wf sync" }
             ]
         });
         if let Some(obj) = fallback.as_object() {
@@ -564,18 +572,31 @@ fn validate_project_id_segment(project_id: &str) -> Result<(), GitError> {
     Ok(())
 }
 
-fn resolve_repo_cwd(
+pub(crate) fn resolve_repo_cwd(
     data_dir: &Path,
     project_id: &str,
     worktree_path: Option<&str>,
 ) -> Result<PathBuf, GitError> {
+    validate_project_id_segment(project_id)?;
     let proj = get_project(data_dir, project_id)?;
+    let repo_root = canonical_for_compare(Path::new(
+        proj.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+    ));
     let cwd = match worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(wt) => canonical_for_compare(Path::new(wt)),
-        None => {
-            let p_str = proj.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            canonical_for_compare(Path::new(p_str))
+        Some(wt) => {
+            let c_wt = canonical_for_compare(Path::new(wt));
+            let wt_root = canonical_for_compare(
+                &data_dir.join("runs").join("worktrees").join(project_id),
+            );
+            let allowed = c_wt == repo_root || c_wt.starts_with(&wt_root);
+            if !allowed {
+                return Err(GitError::forbidden(
+                    "worktree_path must be the project root or a runtime-managed worktree under runs/worktrees/.",
+                ));
+            }
+            c_wt
         }
+        None => repo_root,
     };
     if !cwd.is_dir() {
         return Err(GitError::bad_request(format!(
@@ -772,6 +793,8 @@ pub async fn list_diff_files(
 ) -> Result<Value, GitError> {
     let cwd = resolve_repo_cwd(data_dir, project_id, worktree_path)?;
     let (_, st_out, _) = run_git(&cwd, &["status", "--porcelain=v1", "-uall"], 8).await;
+    let (_, branch_out, _) = run_git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"], 5).await;
+    let current_branch = branch_out.trim().to_string();
     let (ns_rc, mut ns_out, _) = run_git(&cwd, &["diff", "--numstat", "HEAD"], 8).await;
     if ns_rc != 0 {
         let (_, fallback_out, _) = run_git(&cwd, &["diff", "--numstat"], 8).await;
@@ -806,6 +829,7 @@ pub async fn list_diff_files(
         let mut files: Vec<Value> = Vec::new();
         let mut total_add: u64 = 0;
         let mut total_del: u64 = 0;
+        let mut staged_count: usize = 0;
         let mut untracked_probed: usize = 0;
         let mut untracked_counted: usize = 0;
         let mut total_read_bytes: u64 = 0;
@@ -815,6 +839,11 @@ pub async fn list_diff_files(
                 continue;
             }
             let xy = &raw_line[..2];
+            let mut xy_chars = xy.chars();
+            let x_ch = xy_chars.next().unwrap_or(' ');
+            let y_ch = xy_chars.next().unwrap_or(' ');
+            let is_staged = x_ch != ' ' && x_ch != '?';
+            let is_unstaged = y_ch != ' ';
             let mut raw_path = raw_line[3..].trim();
             if let Some((_, rhs)) = raw_path.split_once(" -> ") {
                 raw_path = rhs.trim();
@@ -883,11 +912,16 @@ pub async fn list_diff_files(
                 }
             }
 
+            if is_staged {
+                staged_count += 1;
+            }
             total_add = total_add.saturating_add(add_n);
             total_del = total_del.saturating_add(del_n);
             files.push(json!({
                 "path": rel,
                 "status": status,
+                "staged": is_staged,
+                "unstaged": is_unstaged,
                 "language": detect_language(&rel),
                 "additions": add_n,
                 "deletions": del_n,
@@ -900,6 +934,8 @@ pub async fn list_diff_files(
         json!({
             "project_id": project_id_owned,
             "cwd": norm_slash(&cwd_owned),
+            "branch": current_branch,
+            "staged_count": staged_count,
             "files": files,
             "total_additions": total_add,
             "total_deletions": total_del,
@@ -1112,6 +1148,657 @@ pub async fn revert_file(
     }))
 }
 
+pub async fn stage_files(
+    data_dir: &Path,
+    project_id: &str,
+    paths: &[String],
+    unstage: bool,
+    worktree_path: Option<&str>,
+) -> Result<Value, GitError> {
+    let cwd = resolve_repo_cwd(data_dir, project_id, worktree_path)?;
+    let mut clean_paths: Vec<String> = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (clean, _) = safe_rel_target(&cwd, trimmed)?;
+        clean_paths.push(clean);
+    }
+
+    if !unstage {
+        let mut args: Vec<&str> = Vec::new();
+        if clean_paths.is_empty() {
+            args.extend(["add", "-A"]);
+        } else {
+            args.extend(["add", "--"]);
+            for p in &clean_paths {
+                args.push(p.as_str());
+            }
+        }
+        let (rc, stdout, stderr) = run_git(&cwd, &args, 15).await;
+        if rc != 0 {
+            let msg = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            };
+            return Err(GitError::bad_request(format!("git add failed: {}", msg)));
+        }
+    } else if clean_paths.is_empty() {
+        let (rc, stdout, stderr) = run_git(&cwd, &["reset", "HEAD", "--"], 15).await;
+        if rc != 0 {
+            // Unborn HEAD fallback
+            let (rc2, o2, e2) = run_git(&cwd, &["rm", "--cached", "-r", "--", "."], 15).await;
+            if rc2 != 0 {
+                let msg = if !stderr.trim().is_empty() {
+                    stderr.trim()
+                } else if !e2.trim().is_empty() {
+                    e2.trim()
+                } else {
+                    stdout.trim().max(o2.trim())
+                };
+                return Err(GitError::bad_request(format!("git unstage failed: {}", msg)));
+            }
+        }
+    } else {
+        let mut args: Vec<&str> = vec!["reset", "HEAD", "--"];
+        for p in &clean_paths {
+            args.push(p.as_str());
+        }
+        let (rc, stdout, stderr) = run_git(&cwd, &args, 15).await;
+        if rc != 0 {
+            let mut rm_args: Vec<&str> = vec!["rm", "--cached", "--"];
+            for p in &clean_paths {
+                rm_args.push(p.as_str());
+            }
+            let (rc2, o2, e2) = run_git(&cwd, &rm_args, 15).await;
+            if rc2 != 0 {
+                let msg = if !stderr.trim().is_empty() {
+                    stderr.trim()
+                } else if !e2.trim().is_empty() {
+                    e2.trim()
+                } else {
+                    stdout.trim().max(o2.trim())
+                };
+                return Err(GitError::bad_request(format!("git unstage failed: {}", msg)));
+            }
+        }
+    }
+
+    let (_, staged_out, _) = run_git(&cwd, &["diff", "--cached", "--name-only"], 8).await;
+    let staged_files: Vec<String> = staged_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/"))
+        .collect();
+
+    Ok(json!({
+        "ok": true,
+        "action": if unstage { "unstaged" } else { "staged" },
+        "paths": clean_paths,
+        "staged_count": staged_files.len(),
+        "staged_files": staged_files,
+    }))
+}
+
+pub async fn commit_changes(
+    data_dir: &Path,
+    project_id: &str,
+    message: &str,
+    stage_all: bool,
+    worktree_path: Option<&str>,
+) -> Result<Value, GitError> {
+    let clean_msg = message.trim();
+    if clean_msg.is_empty() {
+        return Err(GitError::bad_request("Commit message cannot be empty."));
+    }
+    let cwd = resolve_repo_cwd(data_dir, project_id, worktree_path)?;
+
+    if stage_all {
+        let (rc, stdout, stderr) = run_git(&cwd, &["add", "-A"], 15).await;
+        if rc != 0 {
+            let msg = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            };
+            return Err(GitError::bad_request(format!("git add -A failed: {}", msg)));
+        }
+    }
+
+    let (_, staged_out, _) = run_git(&cwd, &["diff", "--cached", "--name-only"], 8).await;
+    let changed_files: Vec<String> = staged_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/"))
+        .collect();
+    if changed_files.is_empty() {
+        return Err(GitError::bad_request(
+            "没有已暂存的变更可提交。请先勾选需要提交的文件，或勾选全部暂存。",
+        ));
+    }
+
+    let (rc, stdout, stderr) = run_git(&cwd, &["commit", "-m", clean_msg], 25).await;
+    if rc != 0 {
+        let msg = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(GitError::bad_request(format!("git commit failed: {}", msg)));
+    }
+
+    let (_, hash_out, _) = run_git(&cwd, &["rev-parse", "--short", "HEAD"], 5).await;
+    let (_, full_hash_out, _) = run_git(&cwd, &["rev-parse", "HEAD"], 5).await;
+    let (_, branch_out, _) = run_git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"], 5).await;
+    let summary = stdout.lines().next().unwrap_or(clean_msg).trim().to_string();
+
+    Ok(json!({
+        "ok": true,
+        "commit_hash": hash_out.trim(),
+        "commit_full_hash": full_hash_out.trim(),
+        "branch": branch_out.trim(),
+        "message": clean_msg,
+        "summary": summary,
+        "changed_files": changed_files,
+    }))
+}
+
+pub async fn suggest_commit_message(
+    data_dir: &Path,
+    project_id: &str,
+    worktree_path: Option<&str>,
+) -> Result<Value, GitError> {
+    let cwd = resolve_repo_cwd(data_dir, project_id, worktree_path)?;
+    let (_, staged_out, _) = run_git(&cwd, &["diff", "--cached", "--name-only"], 8).await;
+    let mut files: Vec<String> = staged_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/"))
+        .collect();
+    let from_staged = !files.is_empty();
+    if files.is_empty() {
+        let (_, st_out, _) = run_git(&cwd, &["status", "--porcelain=v1"], 8).await;
+        for ln in st_out.lines() {
+            if ln.len() >= 4 {
+                let p = ln[3..].trim().trim_matches('"').replace('\\', "/");
+                if !p.is_empty() {
+                    files.push(p);
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        return Ok(json!({
+            "message": "",
+            "from_staged": false,
+            "files": [],
+        }));
+    }
+
+    let first_segments: std::collections::BTreeSet<String> = files
+        .iter()
+        .filter_map(|f| f.split('/').next().map(String::from))
+        .collect();
+    let scope = if first_segments.len() == 1 {
+        first_segments.into_iter().next().unwrap_or_default()
+    } else {
+        "workspace".to_string()
+    };
+    let all_docs = files
+        .iter()
+        .all(|f| f.ends_with(".md") || f.starts_with("docs/"));
+    let all_tests = files
+        .iter()
+        .all(|f| f.contains("test") || f.contains("spec"));
+    let kind = if all_docs {
+        "docs"
+    } else if all_tests {
+        "test"
+    } else {
+        "feat"
+    };
+
+    let sample = files
+        .iter()
+        .take(3)
+        .map(|f| f.rsplit('/').next().unwrap_or(f.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let suffix = if files.len() > 3 {
+        format!(" 等 {} 个文件", files.len())
+    } else {
+        String::new()
+    };
+    let msg = format!("{}({}): update {}{}", kind, scope, sample, suffix);
+
+    Ok(json!({
+        "message": msg,
+        "from_staged": from_staged,
+        "files": files,
+    }))
+}
+
+#[derive(Debug, Clone)]
+pub struct MergeWorktreeOpts {
+    pub worktree_path: String,
+    pub target_branch: Option<String>,
+    pub strategy: String,
+    pub commit_message: Option<String>,
+    pub dry_run: bool,
+    pub remove_worktree: bool,
+}
+
+async fn probe_merge_conflicts(
+    repo: &Path,
+    target_branch: &str,
+    source_branch: &str,
+) -> Vec<String> {
+    // Prefer Git 2.38+ in-memory `git merge-tree --write-tree` (zero working-tree side effects)
+    let (rc, stdout, stderr) = run_git(
+        repo,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            target_branch,
+            source_branch,
+        ],
+        15,
+    )
+    .await;
+    if rc == 0 {
+        return Vec::new();
+    }
+    let combined = format!("{}\n{}", stdout, stderr);
+    // Check if `--write-tree` was unsupported by an older Git binary
+    let unsupported = stderr.contains("unknown option")
+        || stderr.contains("usage: git merge-tree <base-tree>");
+    if !unsupported {
+        let mut conflicts: Vec<String> = Vec::new();
+        let mut lines = stdout.lines();
+        let _first_tree_oid = lines.next();
+        for ln in lines {
+            let trimmed = ln.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if !trimmed.starts_with("CONFLICT") && !trimmed.starts_with("Auto-merging") {
+                conflicts.push(trimmed.replace('\\', "/"));
+            }
+        }
+        if conflicts.is_empty() {
+            for ln in combined.lines() {
+                if let Some(idx) = ln.find("CONFLICT") {
+                    if let Some(in_idx) = ln[idx..].find(" in ") {
+                        let fname = ln[idx + in_idx + 4..].trim().replace('\\', "/");
+                        if !fname.is_empty() && !conflicts.contains(&fname) {
+                            conflicts.push(fname);
+                        }
+                    }
+                }
+            }
+        }
+        if conflicts.is_empty() {
+            conflicts.push("(conflict detected by git merge-tree)".to_string());
+        }
+        return conflicts;
+    }
+
+    // Fallback for older Git: 3-way `git merge-tree <base> <target> <source>`
+    let (mb_rc, mb_out, _) =
+        run_git(repo, &["merge-base", target_branch, source_branch], 8).await;
+    if mb_rc != 0 {
+        return vec!["(unable to compute merge-base)".to_string()];
+    }
+    let base = mb_out.trim();
+    let (_, mt_out, _) = run_git(
+        repo,
+        &["merge-tree", base, target_branch, source_branch],
+        15,
+    )
+    .await;
+    let mut conflicts = Vec::new();
+    let mut in_conflict_block = false;
+    for ln in mt_out.lines() {
+        if ln.starts_with("changed in both") {
+            in_conflict_block = true;
+            continue;
+        }
+        if in_conflict_block && (ln.trim_start().starts_with("base ") || ln.trim_start().starts_with("our ")) {
+            if let Some(fname) = ln.split_whitespace().last() {
+                let clean = fname.replace('\\', "/");
+                if !conflicts.contains(&clean) {
+                    conflicts.push(clean);
+                }
+            }
+            in_conflict_block = false;
+        }
+    }
+    if conflicts.is_empty() && mt_out.contains("<<<<<<<") {
+        conflicts.push("(merge conflict detected)".to_string());
+    }
+    conflicts
+}
+
+pub async fn merge_worktree(
+    data_dir: &Path,
+    project_id: &str,
+    opts: MergeWorktreeOpts,
+) -> Result<Value, GitError> {
+    validate_project_id_segment(project_id)?;
+    let strategy = match opts.strategy.trim().to_ascii_lowercase().as_str() {
+        "" | "merge" => "merge",
+        "squash" => "squash",
+        "ff-only" | "ff" => "ff-only",
+        other => {
+            return Err(GitError::bad_request(format!(
+                "Unsupported merge strategy '{}'. Use ff-only, squash, or merge.",
+                other
+            )));
+        }
+    };
+
+    let proj = get_project(data_dir, project_id)?;
+    let repo = canonical_for_compare(Path::new(
+        proj.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+    ));
+    if !repo.is_dir() {
+        return Err(GitError::bad_request("Project directory does not exist."));
+    }
+
+    let wt_root = canonical_for_compare(&data_dir.join("runs").join("worktrees").join(project_id));
+    let c_wt = canonical_for_compare(Path::new(opts.worktree_path.trim()));
+    if !c_wt.starts_with(&wt_root) || c_wt == wt_root || !c_wt.is_dir() {
+        return Err(GitError::forbidden(
+            "Only runtime-managed worktrees under runs/worktrees/ can be merged via API.",
+        ));
+    }
+
+    let (sb_rc, sb_out, _) = run_git(&c_wt, &["rev-parse", "--abbrev-ref", "HEAD"], 8).await;
+    if sb_rc != 0 {
+        return Err(GitError::bad_request("Failed to detect worktree branch."));
+    }
+    let source_branch = sb_out.trim().to_string();
+    if source_branch.is_empty() || source_branch == "HEAD" {
+        return Err(GitError::bad_request(
+            "Worktree is in detached HEAD state; create/checkout a branch first.",
+        ));
+    }
+
+    let (_, repo_branch_out, _) = run_git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"], 8).await;
+    let repo_current_branch = repo_branch_out.trim().to_string();
+    let target_branch = opts
+        .target_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            if !repo_current_branch.is_empty() && repo_current_branch != "HEAD" {
+                Some(repo_current_branch.clone())
+            } else {
+                proj.get("default_branch")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            }
+        })
+        .unwrap_or_else(|| "main".to_string());
+
+    if !safe_branch_re().is_match(&target_branch) {
+        return Err(GitError::bad_request(format!(
+            "Unsafe target branch name: {}",
+            target_branch
+        )));
+    }
+    if target_branch == source_branch {
+        return Err(GitError::bad_request(
+            "Target branch cannot be the same as worktree branch.",
+        ));
+    }
+
+    // Check dirty status on both worktree and target repo
+    let (_, wt_st_out, _) = run_git(&c_wt, &["status", "--porcelain=v1"], 8).await;
+    let wt_dirty_files: Vec<String> = wt_st_out
+        .lines()
+        .filter(|l| l.len() >= 4)
+        .map(|l| l[3..].trim().trim_matches('"').replace('\\', "/"))
+        .collect();
+
+    let (_, repo_st_out, _) = run_git(&repo, &["status", "--porcelain=v1"], 8).await;
+    let target_dirty_files: Vec<String> = repo_st_out
+        .lines()
+        .filter(|l| l.len() >= 4)
+        .map(|l| l[3..].trim().trim_matches('"').replace('\\', "/"))
+        .collect();
+
+    let range = format!("{}..{}", target_branch, source_branch);
+    let (_, ahead_out, _) = run_git(&repo, &["rev-list", "--count", &range], 8).await;
+    let ahead_commits = ahead_out.trim().parse::<u64>().unwrap_or(0);
+
+    let triple = format!("{}...{}", target_branch, source_branch);
+    let (_, files_out, _) = run_git(&repo, &["diff", "--name-only", &triple], 8).await;
+    let changed_files: Vec<String> = files_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/"))
+        .collect();
+
+    let (ff_rc, _, _) = run_git(
+        &repo,
+        &["merge-base", "--is-ancestor", &target_branch, &source_branch],
+        8,
+    )
+    .await;
+    let can_ff = ff_rc == 0;
+
+    let conflict_files = if ahead_commits > 0 {
+        probe_merge_conflicts(&repo, &target_branch, &source_branch).await
+    } else {
+        Vec::new()
+    };
+    let has_conflicts = !conflict_files.is_empty();
+
+    let mut blockers: Vec<String> = Vec::new();
+    if !wt_dirty_files.is_empty() {
+        blockers.push(format!(
+            "当前 Worktree 仍有 {} 个未提交改动，请先提交或回滚后再合入。",
+            wt_dirty_files.len()
+        ));
+    }
+    if !target_dirty_files.is_empty() {
+        blockers.push(format!(
+            "目标主分支 ({}) 工作区存在 {} 个未提交改动，已中止以防污染主分支。",
+            target_branch,
+            target_dirty_files.len()
+        ));
+    }
+    if ahead_commits == 0 {
+        blockers.push(format!(
+            "分支 {} 相对 {} 没有新的领先提交可合入。",
+            source_branch, target_branch
+        ));
+    }
+    if has_conflicts {
+        blockers.push(format!(
+            "冲突预检发现 {} 个冲突文件，已安全中止（主分支保持干净）。",
+            conflict_files.len()
+        ));
+    }
+    if strategy == "ff-only" && !can_ff && ahead_commits > 0 {
+        blockers.push(format!(
+            "目标分支 {} 已产生分叉，无法使用 ff-only 快进合入（请改选 squash 或 merge）。",
+            target_branch
+        ));
+    }
+
+    let can_merge = blockers.is_empty();
+    if opts.dry_run {
+        return Ok(json!({
+            "ok": true,
+            "dry_run": true,
+            "can_merge": can_merge,
+            "strategy": strategy,
+            "source_branch": source_branch,
+            "target_branch": target_branch,
+            "worktree_path": norm_slash(&c_wt),
+            "ahead_commits": ahead_commits,
+            "changed_files": changed_files,
+            "can_ff": can_ff,
+            "has_conflicts": has_conflicts,
+            "conflict_files": conflict_files,
+            "worktree_dirty_files": wt_dirty_files,
+            "target_dirty_files": target_dirty_files,
+            "blockers": blockers,
+        }));
+    }
+
+    if !can_merge {
+        let msg = blockers.join(" ");
+        if has_conflicts {
+            return Err(GitError::conflict(format!(
+                "{} 冲突文件: {}",
+                msg,
+                conflict_files.join(", ")
+            )));
+        }
+        return Err(GitError::bad_request(msg));
+    }
+
+    // Ensure main repo is on target_branch before merging
+    if repo_current_branch != target_branch {
+        let (co_rc, co_out, co_err) = run_git(&repo, &["checkout", &target_branch], 15).await;
+        if co_rc != 0 {
+            let msg = if !co_err.trim().is_empty() {
+                co_err.trim()
+            } else {
+                co_out.trim()
+            };
+            return Err(GitError::bad_request(format!(
+                "Failed to checkout target branch '{}': {}",
+                target_branch, msg
+            )));
+        }
+    }
+
+    let default_merge_msg = match strategy {
+        "squash" => format!("feat: squash merge {} into {}", source_branch, target_branch),
+        _ => format!("Merge branch '{}' into {}", source_branch, target_branch),
+    };
+    let final_msg = opts
+        .commit_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_merge_msg);
+
+    match strategy {
+        "ff-only" => {
+            let (rc, stdout, stderr) =
+                run_git(&repo, &["merge", "--ff-only", &source_branch], 25).await;
+            if rc != 0 {
+                let _ = run_git(&repo, &["merge", "--abort"], 8).await;
+                let msg = if !stderr.trim().is_empty() {
+                    stderr.trim()
+                } else {
+                    stdout.trim()
+                };
+                return Err(GitError::conflict(format!("ff-only merge failed: {}", msg)));
+            }
+        }
+        "squash" => {
+            let (rc, stdout, stderr) =
+                run_git(&repo, &["merge", "--squash", &source_branch], 25).await;
+            if rc != 0 {
+                let _ = run_git(&repo, &["reset", "--merge"], 8).await;
+                let msg = if !stderr.trim().is_empty() {
+                    stderr.trim()
+                } else {
+                    stdout.trim()
+                };
+                return Err(GitError::conflict(format!(
+                    "squash merge aborted cleanly: {}",
+                    msg
+                )));
+            }
+            let (c_rc, c_out, c_err) = run_git(&repo, &["commit", "-m", final_msg], 25).await;
+            if c_rc != 0 {
+                let _ = run_git(&repo, &["reset", "--merge"], 8).await;
+                let msg = if !c_err.trim().is_empty() {
+                    c_err.trim()
+                } else {
+                    c_out.trim()
+                };
+                return Err(GitError::bad_request(format!(
+                    "squash commit failed: {}",
+                    msg
+                )));
+            }
+        }
+        _ => {
+            let (rc, stdout, stderr) = run_git(
+                &repo,
+                &["merge", "--no-ff", "-m", final_msg, &source_branch],
+                25,
+            )
+            .await;
+            if rc != 0 {
+                let _ = run_git(&repo, &["merge", "--abort"], 8).await;
+                let msg = if !stderr.trim().is_empty() {
+                    stderr.trim()
+                } else {
+                    stdout.trim()
+                };
+                return Err(GitError::conflict(format!(
+                    "merge aborted cleanly: {}",
+                    msg
+                )));
+            }
+        }
+    }
+
+    let (_, new_hash_out, _) = run_git(&repo, &["rev-parse", "--short", "HEAD"], 5).await;
+    let mut removed_worktree = false;
+    let mut deleted_branch = false;
+    let mut cleanup_warning: Option<String> = None;
+
+    if opts.remove_worktree {
+        match remove_worktree(data_dir, project_id, &norm_slash(&c_wt), false).await {
+            Ok(_) => {
+                removed_worktree = true;
+                if source_branch.starts_with("wt/") {
+                    let (br_rc, _, _) =
+                        run_git(&repo, &["branch", "-D", &source_branch], 10).await;
+                    deleted_branch = br_rc == 0;
+                }
+            }
+            Err(e) => {
+                cleanup_warning = Some(format!("合入已成功，但清理 Worktree 失败: {}", e.message));
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "dry_run": false,
+        "can_merge": true,
+        "strategy": strategy,
+        "source_branch": source_branch,
+        "target_branch": target_branch,
+        "commit_hash": new_hash_out.trim(),
+        "ahead_commits": ahead_commits,
+        "changed_files": changed_files,
+        "removed_worktree": removed_worktree,
+        "deleted_branch": deleted_branch,
+        "cleanup_warning": cleanup_warning,
+    }))
+}
+
 pub async fn run_quick_action(
     data_dir: &Path,
     project_id: &str,
@@ -1226,6 +1913,389 @@ pub async fn run_quick_action(
         "duration_ms": t0.elapsed().as_millis() as u64,
         "stdout": truncate_tail_chars(&stdout, 8000),
         "stderr": truncate_tail_chars(&stderr, 4000),
+    }))
+}
+
+fn is_sensitive_preview_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let low = name.to_ascii_lowercase();
+    if low == ".env"
+        || (low.starts_with(".env.")
+            && !matches!(low.as_str(), ".env.example" | ".env.sample" | ".env.template"))
+    {
+        return true;
+    }
+    if low.ends_with(".pem")
+        || low.ends_with(".key")
+        || low.ends_with(".p12")
+        || low.ends_with(".pfx")
+    {
+        return true;
+    }
+    if low == "id_rsa"
+        || low.starts_with("id_rsa.")
+        || low == "id_ed25519"
+        || low.starts_with("id_ed25519.")
+    {
+        return true;
+    }
+    if matches!(
+        low.as_str(),
+        "local.overrides.json" | "themes.json" | "settings.json" | "auth_state.json"
+    ) {
+        return true;
+    }
+    if low.starts_with("runtime.db") || low.starts_with("memory.db") {
+        return true;
+    }
+    false
+}
+
+fn is_ordered_subseq(needle: &str, haystack: &str) -> bool {
+    let mut chars = needle.chars();
+    let Some(mut cur) = chars.next() else {
+        return true;
+    };
+    for h in haystack.chars() {
+        if h == cur {
+            match chars.next() {
+                Some(next) => cur = next,
+                None => return true,
+            }
+        }
+    }
+    false
+}
+
+fn walk_project_files_fallback(
+    root: &Path,
+    cur: &Path,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    if depth > 5 || out.len() >= 2500 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(cur) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= 2500 {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            if (name.starts_with('.') && name != ".agents")
+                || name.eq_ignore_ascii_case("runs")
+                || IGNORED_UNTRACKED_SEGMENTS
+                    .iter()
+                    .any(|seg| seg.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            walk_project_files_fallback(root, &path, depth + 1, out);
+        } else if meta.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel_str = norm_slash(rel);
+                if !rel_str.is_empty() {
+                    out.push(rel_str);
+                }
+            }
+        }
+    }
+}
+
+pub async fn list_project_files(
+    data_dir: &Path,
+    project_id: &str,
+    worktree_path: Option<&str>,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<Value, GitError> {
+    let cwd = resolve_repo_cwd(data_dir, project_id, worktree_path)?;
+    let cap = limit.clamp(1, 100);
+    let mut raw_paths: Vec<String> = Vec::new();
+
+    if cwd.join(".git").exists() {
+        let (rc, stdout, _) = run_git(
+            &cwd,
+            &["-c", "core.quotePath=false", "ls-files", "-co", "--exclude-standard"],
+            4,
+        )
+        .await;
+        if rc == 0 {
+            for line in stdout.lines() {
+                let rel = line.trim().replace('\\', "/");
+                if !rel.is_empty() {
+                    raw_paths.push(rel);
+                }
+            }
+        }
+    }
+
+    if raw_paths.is_empty() {
+        let cwd_clone = cwd.clone();
+        raw_paths = tokio::task::spawn_blocking(move || {
+            let mut acc = Vec::new();
+            walk_project_files_fallback(&cwd_clone, &cwd_clone, 0, &mut acc);
+            acc
+        })
+        .await
+        .unwrap_or_default();
+    }
+
+    let q = query.unwrap_or("").trim().to_ascii_lowercase();
+    let mut scored: Vec<(u8, usize, String)> = Vec::new();
+    for rel in raw_paths {
+        let p = Path::new(&rel);
+        if is_sensitive_preview_file(p) || is_binary_ext(&rel) {
+            continue;
+        }
+        let rel_low = rel.to_ascii_lowercase();
+        let basename_low = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&rel)
+            .to_ascii_lowercase();
+
+        if q.is_empty() {
+            if is_lockfile(&rel) {
+                continue;
+            }
+            let depth = rel.matches('/').count();
+            scored.push((100u8.saturating_sub(depth.min(20) as u8), rel.len(), rel));
+        } else {
+            let score = if basename_low == q {
+                100
+            } else if basename_low.starts_with(&q) {
+                90
+            } else if basename_low.contains(&q) {
+                75
+            } else if rel_low.contains(&q) {
+                60
+            } else if is_ordered_subseq(&q, &basename_low) {
+                40
+            } else if is_ordered_subseq(&q, &rel_low) {
+                30
+            } else {
+                0
+            };
+            if score > 0 {
+                scored.push((score, rel.len(), rel));
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.to_ascii_lowercase().cmp(&b.2.to_ascii_lowercase()))
+    });
+    scored.truncate(cap);
+
+    let files: Vec<Value> = scored
+        .into_iter()
+        .map(|(_, _, rel)| {
+            let p = Path::new(&rel);
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rel)
+                .to_string();
+            let dir = p
+                .parent()
+                .map(norm_slash)
+                .filter(|d| !d.is_empty() && d != ".")
+                .unwrap_or_default();
+            json!({
+                "path": rel,
+                "name": name,
+                "dir": dir,
+                "language": detect_language(&rel),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "project_id": project_id,
+        "cwd": norm_slash(&cwd),
+        "files": files,
+    }))
+}
+
+fn percent_decode_utf8_preview(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+pub fn preview_local_file(
+    data_dir: &Path,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Result<Value, GitError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(GitError::bad_request("文件路径不能为空"));
+    }
+    let without_hash = trimmed.split('#').next().unwrap_or(trimmed).trim();
+    let stripped = if let Some(rest) = without_hash
+        .strip_prefix("file:///")
+        .or_else(|| without_hash.strip_prefix("FILE:///"))
+    {
+        if cfg!(target_os = "windows") {
+            rest.to_string()
+        } else {
+            format!("/{}", rest)
+        }
+    } else if let Some(rest) = without_hash
+        .strip_prefix("file://")
+        .or_else(|| without_hash.strip_prefix("FILE://"))
+    {
+        rest.to_string()
+    } else {
+        without_hash.to_string()
+    };
+
+    let mut decoded = percent_decode_utf8_preview(&stripped);
+    if cfg!(target_os = "windows") {
+        if let Some(rest) = decoded.strip_prefix("\\\\?\\") {
+            if !rest.to_ascii_uppercase().starts_with("UNC\\") {
+                decoded = rest.to_string();
+            }
+        }
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            decoded = decoded[1..].to_string();
+        }
+        if decoded.starts_with("\\\\") || decoded.starts_with("//") {
+            return Err(GitError::forbidden("不支持预览远程网络路径"));
+        }
+    }
+
+    let raw_candidate = PathBuf::from(&decoded);
+    let candidate = if raw_candidate.is_relative() {
+        let direct = data_dir.join(&raw_candidate);
+        if direct.exists() {
+            direct
+        } else {
+            let under_runs = data_dir.join("runs").join(&raw_candidate);
+            if under_runs.exists() {
+                under_runs
+            } else {
+                direct
+            }
+        }
+    } else {
+        raw_candidate
+    };
+
+    let meta = fs::metadata(&candidate)
+        .map_err(|_| GitError::not_found(format!("文件不存在：{}", decoded)))?;
+    if meta.is_dir() {
+        return Err(GitError::bad_request("目标路径是目录，无法按代码文件预览"));
+    }
+    let canon_target = fs::canonicalize(&candidate).unwrap_or_else(|_| canonical_for_compare(&candidate));
+
+    // Strict workspace whitelist: registered projects, runs (excluding logs), workflows, knowledge, docs
+    let mut allowed_roots: Vec<PathBuf> = load_projects_registry(data_dir)
+        .into_iter()
+        .filter_map(|p| {
+            p.get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| canonical_for_compare(Path::new(s)))
+        })
+        .collect();
+    for sub in ["runs", "workflows", "knowledge", "docs"] {
+        allowed_roots.push(canonical_for_compare(&data_dir.join(sub)));
+    }
+    let logs_root = canonical_for_compare(&data_dir.join("runs").join("logs"));
+    let in_allowed = allowed_roots.iter().any(|root| canon_target.starts_with(root))
+        && !canon_target.starts_with(&logs_root);
+    if !in_allowed {
+        return Err(GitError::forbidden(
+            "安全限制：仅允许预览已登记工程目录、Worktree 或运行产物文件",
+        ));
+    }
+
+    if is_sensitive_preview_file(&canon_target) {
+        return Err(GitError::forbidden(
+            "隐私保护：敏感凭据或本地覆盖配置文件禁止内联读取",
+        ));
+    }
+
+    let name = canon_target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let size_bytes = meta.len();
+
+    if is_binary_file(&canon_target) {
+        return Ok(json!({
+            "ok": true,
+            "path": norm_slash(&canon_target),
+            "name": name,
+            "language": "plaintext",
+            "size_bytes": size_bytes,
+            "is_binary": true,
+            "is_truncated": false,
+            "total_lines": 0,
+            "content": "",
+        }));
+    }
+
+    let cap = max_bytes.clamp(4096, 262_144);
+    let fh = File::open(&canon_target)
+        .map_err(|e| GitError::bad_request(format!("无法读取文件：{}", e)))?;
+    let mut buf = Vec::with_capacity(size_bytes.min(cap as u64) as usize);
+    fh.take(cap as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| GitError::bad_request(format!("读取文件失败：{}", e)))?;
+    let raw_text = String::from_utf8_lossy(&buf).into_owned();
+    let redacted = crate::privacy::PrivacyGate::from_data_dir(data_dir)
+        .with_source("文件预览")
+        .redact_with_limit(&raw_text, 260_000);
+    let total_lines = if redacted.is_empty() {
+        0
+    } else {
+        redacted.lines().count()
+    };
+
+    Ok(json!({
+        "ok": true,
+        "path": norm_slash(&canon_target),
+        "name": name,
+        "language": detect_language(&name),
+        "size_bytes": size_bytes,
+        "is_binary": false,
+        "is_truncated": size_bytes > cap as u64,
+        "total_lines": total_lines,
+        "content": redacted,
     }))
 }
 
@@ -1421,6 +2491,275 @@ mod tests {
         let all = load_projects_registry(&data_dir);
         assert!(all.iter().any(|p| p["id"] == p1["id"]));
         assert!(all.iter().any(|p| p["id"] == p2["id"]));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn stage_unstage_commit_and_safe_worktree_merge_lifecycle() {
+        let (base, repo) = init_temp_git_repo().await;
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        add_project(
+            &data_dir,
+            AddProjectOpts {
+                path: repo.to_string_lossy().to_string(),
+                name: Some("Demo Repo".to_string()),
+                id: Some("demo".to_string()),
+                default_branch: Some("main".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Stage / Unstage / Commit in main repo
+        fs::write(repo.join("hello.rs"), "fn main() { println!(\"v2\"); }\n").unwrap();
+        fs::write(repo.join("extra.txt"), "extra line\n").unwrap();
+
+        let st1 = stage_files(&data_dir, "demo", &["hello.rs".to_string()], false, None)
+            .await
+            .unwrap();
+        assert_eq!(st1["staged_count"], 1);
+
+        let diff_list = list_diff_files(&data_dir, "demo", None).await.unwrap();
+        assert_eq!(diff_list["staged_count"], 1);
+        let files = diff_list["files"].as_array().unwrap();
+        assert!(files.iter().any(|f| f["path"] == "hello.rs" && f["staged"] == true));
+        assert!(files.iter().any(|f| f["path"] == "extra.txt" && f["staged"] == false));
+
+        // Unstage hello.rs -> commit without stage_all should reject
+        let ust = stage_files(&data_dir, "demo", &["hello.rs".to_string()], true, None)
+            .await
+            .unwrap();
+        assert_eq!(ust["staged_count"], 0);
+        assert_eq!(
+            commit_changes(&data_dir, "demo", "should fail", false, None)
+                .await
+                .unwrap_err()
+                .status_code,
+            400
+        );
+
+        // Path traversal guard on stage_files
+        assert_eq!(
+            stage_files(&data_dir, "demo", &["../escape.rs".to_string()], false, None)
+                .await
+                .unwrap_err()
+                .status_code,
+            403
+        );
+
+        // Stage all & commit
+        let cm = commit_changes(&data_dir, "demo", "feat: update hello and extra", true, None)
+            .await
+            .unwrap();
+        assert_eq!(cm["ok"], true);
+        assert!(!cm["commit_hash"].as_str().unwrap().is_empty());
+        assert_eq!(cm["changed_files"].as_array().unwrap().len(), 2);
+
+        // 2. Clean Worktree squash merge + auto cleanup
+        let wt1 = create_worktree(&data_dir, "demo", "feat-squash", None)
+            .await
+            .unwrap();
+        let wt1_path = wt1["path"].as_str().unwrap().to_string();
+        fs::write(Path::new(&wt1_path).join("feature_a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+
+        // Dry-run detects dirty worktree before commit
+        let probe_dirty = merge_worktree(
+            &data_dir,
+            "demo",
+            MergeWorktreeOpts {
+                worktree_path: wt1_path.clone(),
+                target_branch: Some("main".to_string()),
+                strategy: "squash".to_string(),
+                commit_message: None,
+                dry_run: true,
+                remove_worktree: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe_dirty["can_merge"], false);
+        assert_eq!(probe_dirty["worktree_dirty_files"].as_array().unwrap().len(), 1);
+
+        // Commit inside worktree
+        commit_changes(&data_dir, "demo", "feat: add feature_a", true, Some(&wt1_path))
+            .await
+            .unwrap();
+
+        let probe_ok = merge_worktree(
+            &data_dir,
+            "demo",
+            MergeWorktreeOpts {
+                worktree_path: wt1_path.clone(),
+                target_branch: Some("main".to_string()),
+                strategy: "squash".to_string(),
+                commit_message: None,
+                dry_run: true,
+                remove_worktree: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe_ok["can_merge"], true);
+        assert_eq!(probe_ok["ahead_commits"], 1);
+        assert_eq!(probe_ok["has_conflicts"], false);
+
+        let merged = merge_worktree(
+            &data_dir,
+            "demo",
+            MergeWorktreeOpts {
+                worktree_path: wt1_path.clone(),
+                target_branch: Some("main".to_string()),
+                strategy: "squash".to_string(),
+                commit_message: Some("feat: squash feature_a".to_string()),
+                dry_run: false,
+                remove_worktree: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged["ok"], true);
+        assert_eq!(merged["removed_worktree"], true);
+        assert_eq!(merged["deleted_branch"], true);
+        assert!(repo.join("feature_a.rs").is_file());
+        assert!(!Path::new(&wt1_path).exists());
+
+        // 3. Conflict probe safely aborts without leaving dirty merge state on main
+        let wt2 = create_worktree(&data_dir, "demo", "conflict-case", None)
+            .await
+            .unwrap();
+        let wt2_path = wt2["path"].as_str().unwrap().to_string();
+        fs::write(Path::new(&wt2_path).join("hello.rs"), "fn main() { println!(\"from wt2\"); }\n")
+            .unwrap();
+        commit_changes(&data_dir, "demo", "wt2 change", true, Some(&wt2_path))
+            .await
+            .unwrap();
+
+        fs::write(repo.join("hello.rs"), "fn main() { println!(\"from main\"); }\n").unwrap();
+        commit_changes(&data_dir, "demo", "main conflicting change", true, None)
+            .await
+            .unwrap();
+
+        let probe_conflict = merge_worktree(
+            &data_dir,
+            "demo",
+            MergeWorktreeOpts {
+                worktree_path: wt2_path.clone(),
+                target_branch: Some("main".to_string()),
+                strategy: "merge".to_string(),
+                commit_message: None,
+                dry_run: true,
+                remove_worktree: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe_conflict["can_merge"], false);
+        assert_eq!(probe_conflict["has_conflicts"], true);
+        assert!(!probe_conflict["conflict_files"].as_array().unwrap().is_empty());
+
+        let err = merge_worktree(
+            &data_dir,
+            "demo",
+            MergeWorktreeOpts {
+                worktree_path: wt2_path.clone(),
+                target_branch: Some("main".to_string()),
+                strategy: "merge".to_string(),
+                commit_message: None,
+                dry_run: false,
+                remove_worktree: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status_code, 409);
+
+        // Verify main repo remains 100% clean (no half-merged state)
+        let (_, st_clean, _) = run_git(&repo, &["status", "--porcelain=v1"], 8).await;
+        assert!(st_clean.trim().is_empty(), "main repo must remain clean after conflict abort: {}", st_clean);
+
+        let _ = remove_worktree(&data_dir, "demo", &wt2_path, true).await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn project_file_fuzzy_search_and_safe_preview_guards() {
+        let (base, repo) = init_temp_git_repo().await;
+        let data_dir = base.join("data");
+        fs::create_dir_all(data_dir.join("registry")).unwrap();
+        fs::write(data_dir.join("registry").join("local.overrides.json"), "{}\n").unwrap();
+
+        add_project(
+            &data_dir,
+            AddProjectOpts {
+                path: repo.to_string_lossy().to_string(),
+                name: Some("Demo".to_string()),
+                id: Some("demo".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        fs::create_dir_all(repo.join("src").join("components")).unwrap();
+        let comp = repo.join("src").join("components").join("AgentComposer.tsx");
+        fs::write(
+            &comp,
+            "line 1\nconst api_key = \"sk-1234567890abcdefghijklmnop\";\nline 3\n",
+        )
+        .unwrap();
+        fs::write(repo.join(".env"), "SECRET_TOKEN=supersecret\n").unwrap();
+        fs::write(repo.join(".env.example"), "SECRET_TOKEN=\n").unwrap();
+
+        // 1. Fuzzy search finds AgentComposer.tsx and hides .env
+        let listed = list_project_files(&data_dir, "demo", None, Some("agcomp"), 20)
+            .await
+            .unwrap();
+        let files = listed["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["name"], "AgentComposer.tsx");
+        assert_eq!(files[0]["dir"], "src/components");
+
+        let env_list = list_project_files(&data_dir, "demo", None, Some(".env"), 20)
+            .await
+            .unwrap();
+        let env_names: Vec<&str> = env_list["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert!(!env_names.contains(&".env"), ".env must be excluded from @file suggestions");
+        assert!(env_names.contains(&".env.example"));
+
+        // 2. Preview accepts file:/// URI with #L1-L3 anchor and redacts secrets while keeping line count
+        let uri = format!("file:///{}#L1-L3", norm_slash(&comp));
+        let prev = preview_local_file(&data_dir, &uri, 65536).unwrap();
+        assert_eq!(prev["ok"], true);
+        assert_eq!(prev["name"], "AgentComposer.tsx");
+        assert_eq!(prev["language"], "tsx");
+        assert_eq!(prev["total_lines"], 3);
+        let content = prev["content"].as_str().unwrap();
+        assert!(!content.contains("sk-1234567890abcdefghijklmnop"));
+        assert_eq!(content.lines().count(), 3);
+
+        // 3. Rejects .env, local.overrides.json, and outside-workspace files with 403
+        let env_err = preview_local_file(&data_dir, &norm_slash(&repo.join(".env")), 65536).unwrap_err();
+        assert_eq!(env_err.status_code, 403);
+
+        let ov_err = preview_local_file(
+            &data_dir,
+            &norm_slash(&data_dir.join("registry").join("local.overrides.json")),
+            65536,
+        )
+        .unwrap_err();
+        assert_eq!(ov_err.status_code, 403);
+
+        let outside = base.join("outside.txt");
+        fs::write(&outside, "secret outside").unwrap();
+        let out_err = preview_local_file(&data_dir, &norm_slash(&outside), 65536).unwrap_err();
+        assert_eq!(out_err.status_code, 403);
 
         let _ = fs::remove_dir_all(&base);
     }

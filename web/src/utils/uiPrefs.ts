@@ -8,6 +8,7 @@ export type UiFontPreset = "theme" | "inter" | "noto" | "harmony" | "serif" | "m
 export type SendShortcutMode = "enter" | "ctrl_enter";
 export type ChatWidthPreset = "narrow" | "standard" | "wide";
 export type CanvasEdgeStyle = "ortho" | "bezier";
+export type SidebarMode = "focus" | "full";
 
 export const UI_FONT_STACKS: Record<Exclude<UiFontPreset, "theme">, string> = {
   inter: '"Inter", "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif',
@@ -34,7 +35,10 @@ export interface CustomThemeColors {
   dark: ThemeColorPalette;
 }
 
+export const UI_PREFS_SCHEMA_VERSION = 1;
+
 export interface UiPrefs {
+  schemaVersion: number;
   defaultTab: DefaultLandingTab;
   uiStyle: UiStylePreset;
   uiFont: UiFontPreset;
@@ -47,6 +51,7 @@ export interface UiPrefs {
   showSidebarPerfHud: boolean;
   sectionGuidesEnabled: boolean;
   canvasEdgeStyle: CanvasEdgeStyle;
+  sidebarMode: SidebarMode;
   sendShortcut: SendShortcutMode;
   slowApiThresholdMs: number;
   notifyOnlyWhenHidden: boolean;
@@ -62,6 +67,7 @@ export const DEFAULT_CUSTOM_COLORS: CustomThemeColors = {
 };
 
 export const DEFAULT_UI_PREFS: UiPrefs = {
+  schemaVersion: UI_PREFS_SCHEMA_VERSION,
   defaultTab: "daily",
   uiStyle: "apple",
   uiFont: "theme",
@@ -74,6 +80,7 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   showSidebarPerfHud: false,
   sectionGuidesEnabled: true,
   canvasEdgeStyle: "ortho",
+  sidebarMode: "focus",
   sendShortcut: "enter",
   slowApiThresholdMs: 200,
   notifyOnlyWhenHidden: false,
@@ -90,30 +97,66 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
 
 const listeners = new Set<(prefs: UiPrefs) => void>();
 
+const VALID_TABS = new Set<DefaultLandingTab>(["daily", "inbox", "studio", "bots"]);
+const VALID_STYLES = new Set<UiStylePreset>(["apple", "google", "soft", "graphite"]);
+const VALID_FONTS = new Set<UiFontPreset>(["theme", "inter", "noto", "harmony", "serif", "mono"]);
+const VALID_DENSITIES = new Set<UiDensity>(["compact", "default", "comfortable"]);
+const VALID_CHAT_WIDTHS = new Set<ChatWidthPreset>(["narrow", "standard", "wide"]);
+const VALID_EDGE_STYLES = new Set<CanvasEdgeStyle>(["ortho", "bezier"]);
+const VALID_SIDEBAR_MODES = new Set<SidebarMode>(["focus", "full"]);
+const VALID_SEND_SHORTCUTS = new Set<SendShortcutMode>(["enter", "ctrl_enter"]);
+
+/**
+ * Forward- and backward-compatible migration hook for persisted user UI preferences.
+ * Future releases MUST migrate legacy keys here instead of dropping or resetting user designs.
+ */
+export function migrateUiPrefs(raw: unknown): UiPrefs {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_UI_PREFS };
+  }
+  const parsed = raw as Record<string, any>;
+  const merged: UiPrefs = {
+    ...DEFAULT_UI_PREFS,
+    ...parsed,
+    schemaVersion: UI_PREFS_SCHEMA_VERSION,
+    defaultTab: VALID_TABS.has(parsed.defaultTab) ? parsed.defaultTab : DEFAULT_UI_PREFS.defaultTab,
+    uiStyle: VALID_STYLES.has(parsed.uiStyle) ? parsed.uiStyle : DEFAULT_UI_PREFS.uiStyle,
+    uiFont: VALID_FONTS.has(parsed.uiFont) ? parsed.uiFont : DEFAULT_UI_PREFS.uiFont,
+    uiDensity: VALID_DENSITIES.has(parsed.uiDensity) ? parsed.uiDensity : DEFAULT_UI_PREFS.uiDensity,
+    chatWidth: VALID_CHAT_WIDTHS.has(parsed.chatWidth) ? parsed.chatWidth : DEFAULT_UI_PREFS.chatWidth,
+    canvasEdgeStyle: VALID_EDGE_STYLES.has(parsed.canvasEdgeStyle)
+      ? parsed.canvasEdgeStyle
+      : DEFAULT_UI_PREFS.canvasEdgeStyle,
+    sidebarMode: VALID_SIDEBAR_MODES.has(parsed.sidebarMode)
+      ? parsed.sidebarMode
+      : DEFAULT_UI_PREFS.sidebarMode,
+    sendShortcut: VALID_SEND_SHORTCUTS.has(parsed.sendShortcut)
+      ? parsed.sendShortcut
+      : DEFAULT_UI_PREFS.sendShortcut,
+    notifyEvents: {
+      ...DEFAULT_UI_PREFS.notifyEvents,
+      ...(parsed?.notifyEvents || {}),
+    },
+    customColors: {
+      light: {
+        ...DEFAULT_CUSTOM_COLORS.light,
+        ...(parsed?.customColors?.light || {}),
+      },
+      dark: {
+        ...DEFAULT_CUSTOM_COLORS.dark,
+        ...(parsed?.customColors?.dark || {}),
+      },
+    },
+  };
+  return merged;
+}
+
 export function loadUiPrefs(): UiPrefs {
   if (typeof window === "undefined") return { ...DEFAULT_UI_PREFS };
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULT_UI_PREFS };
-    const parsed = JSON.parse(raw);
-    return {
-      ...DEFAULT_UI_PREFS,
-      ...parsed,
-      notifyEvents: {
-        ...DEFAULT_UI_PREFS.notifyEvents,
-        ...(parsed?.notifyEvents || {}),
-      },
-      customColors: {
-        light: {
-          ...DEFAULT_CUSTOM_COLORS.light,
-          ...(parsed?.customColors?.light || {}),
-        },
-        dark: {
-          ...DEFAULT_CUSTOM_COLORS.dark,
-          ...(parsed?.customColors?.dark || {}),
-        },
-      },
-    };
+    return migrateUiPrefs(JSON.parse(raw));
   } catch {
     return { ...DEFAULT_UI_PREFS };
   }
@@ -395,6 +438,7 @@ export function applyUiPrefsToDom(prefs: UiPrefs): void {
   root.setAttribute("data-style", prefs.uiStyle || "apple");
   root.setAttribute("data-density", prefs.uiDensity || "default");
   root.setAttribute("data-chat-width", prefs.chatWidth || "standard");
+  root.setAttribute("data-sidebar-mode", prefs.sidebarMode || "focus");
   if (prefs.reduceMotion) {
     root.setAttribute("data-perf-mode", "lite");
   } else {

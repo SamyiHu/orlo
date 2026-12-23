@@ -10,6 +10,7 @@ import {
   FileSpreadsheet,
   FileText,
   Film,
+  FolderOpen,
   Image as ImageIcon,
   Maximize2,
   Minimize2,
@@ -19,7 +20,10 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { api } from "../api/client";
 import { AgentMarkdown } from "./AgentMarkdown";
+import { useRunStore } from "../stores/runStore";
+import { useWindowStore } from "../stores/windowStore";
 
 export type ArtifactKind = "svg" | "csv" | "json" | "markdown" | "html" | "image" | "video" | "code";
 
@@ -162,6 +166,7 @@ export const ArtifactPreviewPane: React.FC<{
   const [copied, setCopied] = useState(false);
   const [csvQuery, setCsvQuery] = useState("");
   const [checkerBg, setCheckerBg] = useState(true);
+  const showToast = useRunStore((s) => s.showToast);
 
   const kind = artifact.kind || detectArtifactKind(artifact.title, artifact.content, artifact.language);
   const zoomable = kind === "svg" || kind === "image" || kind === "html";
@@ -324,6 +329,23 @@ export const ArtifactPreviewPane: React.FC<{
             <Download size={12} />
           </button>
 
+          {artifact.filePath && (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              title={`在文件夹中显示 ${artifact.title}`}
+              aria-label={`在文件夹中显示 ${artifact.title}`}
+              onClick={() => {
+                void api
+                  .revealLocalPath(artifact.filePath!)
+                  .then(() => showToast(`已在文件夹中显示：${artifact.title}`, "ok"))
+                  .catch((err: any) => showToast(err?.message || "无法打开所在文件夹", "error"));
+              }}
+            >
+              <FolderOpen size={12} />
+            </button>
+          )}
+
           {artifact.externalUrl && (
             <a
               href={artifact.externalUrl}
@@ -357,11 +379,31 @@ export const ArtifactPreviewPane: React.FC<{
             />
           </div>
         ) : kind === "image" ? (
-          <div className="ade-artifact-stage checker">
+          <div className="ade-artifact-stage image-stage">
             <img
               src={artifact.content}
               alt={artifact.title}
-              style={{ transform: `scale(${zoom})`, transformOrigin: "top left", maxWidth: "100%" }}
+              title="点击全屏预览"
+              style={{
+                transform: `scale(${zoom})`,
+                transformOrigin: "center center",
+                maxWidth: "100%",
+                maxHeight: "100%",
+                borderRadius: 8,
+                cursor: "zoom-in",
+              }}
+              onClick={() =>
+                useWindowStore.getState().openImageLightbox([
+                  {
+                    id: artifact.id,
+                    src: artifact.content,
+                    title: artifact.title,
+                    filePath: artifact.filePath,
+                    mimeType: artifact.mimeType,
+                    externalUrl: artifact.externalUrl,
+                  },
+                ])
+              }
             />
           </div>
         ) : kind === "video" ? (

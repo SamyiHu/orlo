@@ -32,7 +32,10 @@ export const BotDryRunModal: React.FC<BotDryRunModalProps> = ({
 }) => {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

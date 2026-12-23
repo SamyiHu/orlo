@@ -5,6 +5,20 @@ import { usePluginUiStore } from "./pluginUiStore";
 
 export type FloatingWindowKind = "acp" | "gate" | "run_logs" | "plugin_console" | "artifact_preview" | "perf";
 
+export interface LightboxImageItem {
+  id?: string;
+  src: string;
+  title?: string;
+  externalUrl?: string;
+  filePath?: string;
+  mimeType?: string;
+}
+
+export interface ImageLightboxState {
+  items: LightboxImageItem[];
+  index: number;
+}
+
 export interface FloatingWindowItem {
   id: string;
   kind: FloatingWindowKind;
@@ -28,6 +42,10 @@ export interface FloatingWindowItem {
 interface WindowState {
   windows: FloatingWindowItem[];
   topZ: number;
+  lightbox: ImageLightboxState | null;
+  openImageLightbox: (items: LightboxImageItem[], index?: number) => void;
+  closeImageLightbox: () => void;
+  setLightboxIndex: (index: number) => void;
   openWindow: (spec: {
     id: string;
     kind: FloatingWindowKind;
@@ -54,6 +72,23 @@ interface WindowState {
 export const useWindowStore = create<WindowState>((set, get) => ({
   windows: [],
   topZ: 10,
+  lightbox: null,
+
+  openImageLightbox: (items, index = 0) => {
+    const valid = items.filter((it) => Boolean(it?.src));
+    if (valid.length === 0) return;
+    const clamped = Math.min(Math.max(index, 0), valid.length - 1);
+    set({ lightbox: { items: valid, index: clamped } });
+  },
+
+  closeImageLightbox: () => set({ lightbox: null }),
+
+  setLightboxIndex: (index) =>
+    set((s) => {
+      if (!s.lightbox || s.lightbox.items.length === 0) return s;
+      const clamped = Math.min(Math.max(index, 0), s.lightbox.items.length - 1);
+      return { lightbox: { ...s.lightbox, index: clamped } };
+    }),
 
   openWindow: (spec) => {
     const existing = get().windows.find((w) => w.id === spec.id);

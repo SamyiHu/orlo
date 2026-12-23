@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { SelectPopover } from "./SelectPopover";
 import {
   Background,
@@ -16,11 +16,13 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import {
+  AlertTriangle,
   GitCommitHorizontal,
   LayoutGrid,
   Map as MapIcon,
   Redo2,
   RotateCcw,
+  SlidersHorizontal,
   Spline,
   Tag,
   Undo2,
@@ -29,7 +31,8 @@ import {
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
-import type { NodeKind, StepRecord } from "../types";
+import type { GraphIR, GraphNode, NodeKind, StepRecord } from "../types";
+import { hasBlockingOverlay, isEditableOrTerminalTarget } from "../utils/keyboard";
 import { loadUiPrefs, saveUiPrefs, subscribeUiPrefs, type CanvasEdgeStyle } from "../utils/uiPrefs";
 import { StudioCopilotFloat } from "./StudioCopilotFloat";
 import { WorkflowNodeCard, type WorkflowFlowNodeData } from "./WorkflowNodeCard";
@@ -44,15 +47,35 @@ const edgeTypes = {
   smart: SmartWorkflowEdge,
 };
 
-const CanvasInner: React.FC = () => {
+interface StudioCanvasProps {
+  onAutoCollapsePalette?: () => void;
+}
+
+const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => {
   const reactFlow = useReactFlow();
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const prevDockWidthRef = useRef<number>(0);
+  const dockMorphTimerRef = useRef<number>(0);
+  const dragStartGraphRef = useRef<GraphIR | null>(null);
+  const copiedNodeRef = useRef<{ node: GraphNode; pos?: { x: number; y: number }; pasteCount: number } | null>(null);
   const [showMiniMap, setShowMiniMap] = useState(false);
   const [showAllEdgeLabels, setShowAllEdgeLabels] = useState(true);
   const [edgeStyle, setEdgeStyle] = useState<CanvasEdgeStyle>(() => loadUiPrefs().canvasEdgeStyle || "ortho");
+  const [dockDensity, setDockDensity] = useState<"full" | "compact" | "minimal">("full");
+  const [dockMoreOpen, setDockMoreOpen] = useState(false);
+  const [zoomLod, setZoomLod] = useState<"detail" | "overview">("detail");
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [nodeDims, setNodeDims] = useState<Record<string, { width: number; height: number }>>({});
+
+  const syncZoomLod = useCallback((zoom: number) => {
+    setZoomLod((prev) => {
+      if (prev === "detail") return zoom < 0.62 ? "overview" : "detail";
+      return zoom > 0.66 ? "detail" : "overview";
+    });
+  }, []);
 
   useEffect(() => {
     return subscribeUiPrefs((next) => {
@@ -78,26 +101,21 @@ const CanvasInner: React.FC = () => {
   const selectNode = useGraphStore((s) => s.selectNode);
   const selectEdge = useGraphStore((s) => s.selectEdge);
   const addNode = useGraphStore((s) => s.addNode);
+  const deleteNode = useGraphStore((s) => s.deleteNode);
+  const duplicateNode = useGraphStore((s) => s.duplicateNode);
+  const pasteNodeSnapshot = useGraphStore((s) => s.pasteNodeSnapshot);
   const setNodePositions = useGraphStore((s) => s.setNodePositions);
+  const recordDragHistory = useGraphStore((s) => s.recordDragHistory);
   const connectEdge = useGraphStore((s) => s.connectEdge);
   const deleteEdge = useGraphStore((s) => s.deleteEdge);
   const autoLayout = useGraphStore((s) => s.autoLayout);
   const undo = useGraphStore((s) => s.undo);
   const redo = useGraphStore((s) => s.redo);
+  const saveCurrentGraph = useGraphStore((s) => s.saveCurrentGraph);
   const setAllNodesProvider = useGraphStore((s) => s.setAllNodesProvider);
   const recentlyPatchedNodeIds = useGraphStore((s) => s.recentlyPatchedNodeIds);
+  const commandBarOpen = useGraphStore((s) => s.commandBarOpen);
   const setCommandBarOpen = useGraphStore((s) => s.setCommandBarOpen);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setCommandBarOpen(true);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [setCommandBarOpen]);
 
   const overview = useRunStore((s) => s.overview);
   const activeRun = useRunStore((s) => s.activeRun);
@@ -259,34 +277,293 @@ const CanvasInner: React.FC = () => {
     );
   }, [activeGraph, edgeStyle, nodeDims]);
 
+  const handleAutoLayoutFix = useCallback(() => {
+    autoLayout();
+    requestAnimationFrame(() => {
+      void reactFlow.fitView({ padding: 0.16, duration: 280 });
+    });
+    showToast("已自动整理节点布局并消除连线遮挡", "ok");
+  }, [autoLayout, reactFlow, showToast]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      const st = useGraphStore.getState();
+      const isStudioContext =
+        st.activeTab === "studio" ||
+        Boolean(wrapperRef.current?.contains(document.activeElement));
+      if (!isStudioContext) return;
+
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+
+      if (mod && !e.altKey) {
+        if (key === "i" && !e.shiftKey) {
+          e.preventDefault();
+          setCommandBarOpen(!st.commandBarOpen);
+          return;
+        }
+        if (key === "s" && !e.shiftKey) {
+          if (st.mode === "build" && st.activeGraph?.editable) {
+            e.preventDefault();
+            void saveCurrentGraph().then((res) => {
+              if (res.ok) {
+                useRunStore.getState().showToast("工作流已校验并保存", "ok");
+                void useRunStore.getState().refreshOverview();
+              } else {
+                useRunStore.getState().showToast(res.error || "保存失败", "error");
+              }
+            });
+          }
+          return;
+        }
+        if (key === "l" && e.shiftKey) {
+          if (st.mode === "build" && st.activeGraph) {
+            e.preventDefault();
+            handleAutoLayoutFix();
+          }
+          return;
+        }
+        if (key === "f" && e.shiftKey) {
+          if (st.activeGraph) {
+            e.preventDefault();
+            void reactFlow.fitView({ padding: 0.16, duration: 240 });
+            useRunStore.getState().showToast("已自适应居中画布视图", "info");
+          }
+          return;
+        }
+      }
+
+      if (isEditableOrTerminalTarget(e.target) || hasBlockingOverlay()) return;
+
+      if (e.key === "Escape") {
+        if (!st.commandBarOpen && !dockMoreOpen && (st.selectedNodeId || st.selectedEdgeId)) {
+          e.preventDefault();
+          selectNode(null);
+          selectEdge(null);
+        }
+        return;
+      }
+
+      const canEdit = st.mode === "build" && Boolean(st.activeGraph?.editable);
+      if (!canEdit || !st.activeGraph) return;
+
+      if (!mod && !e.altKey && (e.key === "Delete" || e.key === "Backspace")) {
+        if (st.selectedNodeId) {
+          const node = st.activeGraph.nodes.find((n) => n.id === st.selectedNodeId);
+          if (node) {
+            e.preventDefault();
+            deleteNode(node.id);
+            useRunStore.getState().showToast(`已删除节点「${node.name || node.id}」`, "info", {
+              actionLabel: "撤回",
+              onAction: () => {
+                useGraphStore.getState().undo();
+                useRunStore.getState().showToast("已撤回画布修改", "ok");
+              },
+            });
+          }
+          return;
+        }
+        if (st.selectedEdgeId) {
+          e.preventDefault();
+          deleteEdge(st.selectedEdgeId);
+          useRunStore.getState().showToast("已删除连线", "info", {
+            actionLabel: "撤回",
+            onAction: () => {
+              useGraphStore.getState().undo();
+              useRunStore.getState().showToast("已撤回画布修改", "ok");
+            },
+          });
+          return;
+        }
+        return;
+      }
+
+      if (!mod || e.altKey) return;
+
+      if (key === "z" && !e.shiftKey) {
+        if (st.past.length > 0) {
+          e.preventDefault();
+          undo();
+          useRunStore.getState().showToast("已撤回画布修改", "info");
+        }
+        return;
+      }
+
+      if ((key === "z" && e.shiftKey) || (key === "y" && !e.shiftKey)) {
+        if (st.future.length > 0) {
+          e.preventDefault();
+          redo();
+          useRunStore.getState().showToast("已重做画布修改", "info");
+        }
+        return;
+      }
+
+      if (key === "d" && !e.shiftKey && st.selectedNodeId) {
+        e.preventDefault();
+        const dup = duplicateNode(st.selectedNodeId);
+        if (dup) {
+          useRunStore.getState().showToast(`已克隆节点「${dup.name}」`, "ok", {
+            actionLabel: "撤回",
+            onAction: () => {
+              useGraphStore.getState().undo();
+              useRunStore.getState().showToast("已撤回节点克隆", "info");
+            },
+          });
+        }
+        return;
+      }
+
+      if ((key === "c" || key === "x") && !e.shiftKey && st.selectedNodeId) {
+        const selText = window.getSelection?.()?.toString()?.trim();
+        if (selText) return;
+        const node = st.activeGraph.nodes.find((n) => n.id === st.selectedNodeId);
+        if (!node) return;
+        e.preventDefault();
+        const pos = st.activeGraph.ui?.positions?.[node.id];
+        copiedNodeRef.current = {
+          node: JSON.parse(JSON.stringify(node)) as GraphNode,
+          pos: pos ? { ...pos } : undefined,
+          pasteCount: 0,
+        };
+        if (key === "c") {
+          useRunStore.getState().showToast(`已复制节点「${node.name || node.id}」`, "info");
+        } else {
+          deleteNode(node.id);
+          useRunStore.getState().showToast(`已剪切节点「${node.name || node.id}」`, "info", {
+            actionLabel: "撤回",
+            onAction: () => {
+              useGraphStore.getState().undo();
+              useRunStore.getState().showToast("已撤回节点剪切", "ok");
+            },
+          });
+        }
+        return;
+      }
+
+      if (key === "v" && !e.shiftKey && copiedNodeRef.current) {
+        e.preventDefault();
+        const clip = copiedNodeRef.current;
+        clip.pasteCount += 1;
+        const step = clip.pasteCount * 36;
+        const pasted = pasteNodeSnapshot(clip.node, clip.pos, { dx: step, dy: step });
+        if (pasted) {
+          useRunStore.getState().showToast(`已粘贴节点「${pasted.name}」`, "ok", {
+            actionLabel: "撤回",
+            onAction: () => {
+              useGraphStore.getState().undo();
+              useRunStore.getState().showToast("已撤回节点粘贴", "info");
+            },
+          });
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    deleteEdge,
+    deleteNode,
+    dockMoreOpen,
+    duplicateNode,
+    handleAutoLayoutFix,
+    pasteNodeSnapshot,
+    reactFlow,
+    redo,
+    saveCurrentGraph,
+    selectEdge,
+    selectNode,
+    setCommandBarOpen,
+    undo,
+  ]);
+
+  const collidingEdgeCount = useMemo(() => {
+    return Object.values(smartRoutePlans).filter(
+      (p) => p?.collidingNodeIds && p.collidingNodeIds.length > 0
+    ).length;
+  }, [smartRoutePlans]);
+
+  const nodeById = useMemo(() => {
+    const m = new Map<string, (typeof activeGraph extends null ? never : NonNullable<typeof activeGraph>["nodes"][number])>();
+    for (const n of activeGraph?.nodes || []) m.set(n.id, n);
+    return m;
+  }, [activeGraph]);
+
   const rfEdges: Edge<SmartWorkflowEdgeData>[] = useMemo(() => {
     if (!activeGraph) return [];
     const hasFocus = Boolean(focusNodeId || focusEdgeId);
+    const isRunActive = mode === "run" && runMatchesGraph && Boolean(activeRun);
     return activeGraph.edges.map((e) => {
       const isRework = e.kind === "rework";
       const isData = e.kind === "data";
+      const plan = smartRoutePlans[e.id];
+      const hasCollision = Boolean(plan?.collidingNodeIds && plan.collidingNodeIds.length > 0);
+      const srcNode = nodeById.get(e.source);
       const srcStep = stepMap.get(e.source);
       const dstStep = stepMap.get(e.target);
       const isFlowing =
-        mode === "run" &&
-        runMatchesGraph &&
+        isRunActive &&
         (dstStep?.status === "RUNNING" || (srcStep?.status === "SUCCEEDED" && dstStep?.status === "WAITING_HUMAN"));
+
+      // C4: Run-mode execution path classification (traversed main trunk vs skipped/unmatched branches)
+      let runEdgeState: "traversed" | "skipped" | "idle" = "idle";
+      if (isRunActive) {
+        const chosenBranch = srcStep?.output?.branch != null ? String(srcStep.output.branch) : "";
+        const isBranchNode = srcNode?.kind === "condition" || srcNode?.kind === "agent_router";
+        const isBranchMismatch =
+          !isRework &&
+          isBranchNode &&
+          srcStep?.status === "SUCCEEDED" &&
+          Boolean(chosenBranch) &&
+          (e.source_handle || "out") !== chosenBranch;
+        const isUnusedRework =
+          isRework &&
+          srcStep?.status === "SUCCEEDED" &&
+          (srcStep.rework_count || 0) === 0;
+
+        if (
+          srcStep?.status === "SKIPPED" ||
+          dstStep?.status === "SKIPPED" ||
+          isBranchMismatch ||
+          isUnusedRework
+        ) {
+          runEdgeState = "skipped";
+        } else if (
+          (!isRework &&
+            srcStep?.status === "SUCCEEDED" &&
+            dstStep &&
+            dstStep.status !== "PENDING") ||
+          (isRework && (srcStep?.rework_count || 0) > 0)
+        ) {
+          runEdgeState = "traversed";
+        }
+      }
+
       const isHighlighted =
         selectedEdgeId === e.id ||
         hoveredEdgeId === e.id ||
         (Boolean(focusNodeId) && (e.source === focusNodeId || e.target === focusNodeId));
-      const emphasis: "normal" | "highlighted" | "dimmed" = !hasFocus
-        ? "normal"
-        : isHighlighted
+      const emphasis: "normal" | "highlighted" | "dimmed" = hasFocus
+        ? isHighlighted
           ? "highlighted"
-          : "dimmed";
-      const stroke = isRework
-        ? "var(--amber)"
-        : isData
-          ? "var(--accent)"
-          : isHighlighted
-            ? "var(--accent)"
-            : "var(--text-subtle)";
+          : "dimmed"
+        : runEdgeState === "skipped"
+          ? "dimmed"
+          : "normal";
+      const stroke = hasCollision
+        ? "var(--danger)"
+        : runEdgeState === "traversed"
+          ? dstStep?.status === "SUCCEEDED"
+            ? "var(--emerald)"
+            : isRework
+              ? "var(--amber)"
+              : "var(--accent)"
+          : isRework
+            ? "var(--amber)"
+            : isData
+              ? "var(--accent)"
+              : isHighlighted
+                ? "var(--accent)"
+                : "var(--text-subtle)";
 
       return {
         id: e.id,
@@ -295,11 +572,17 @@ const CanvasInner: React.FC = () => {
         sourceHandle: isRework ? "rework" : e.source_handle || "out",
         targetHandle: e.target_handle || "in",
         type: "smart",
+        className:
+          runEdgeState === "skipped"
+            ? "wf-edge-skipped"
+            : runEdgeState === "traversed"
+              ? "wf-edge-traversed"
+              : undefined,
         animated: isFlowing,
         selected: selectedEdgeId === e.id,
-        zIndex: isHighlighted ? 20 : isRework ? 10 : 1,
+        zIndex: hasCollision ? 14 : isHighlighted ? 12 : runEdgeState === "traversed" ? 8 : isRework ? 4 : 1,
         data: {
-          plan: smartRoutePlans[e.id],
+          plan,
           edgeStyle,
           label: e.label || (isData && e.source_port ? e.source_port : undefined),
           isRework,
@@ -307,11 +590,27 @@ const CanvasInner: React.FC = () => {
           isFlowing,
           emphasis,
           showLabel: showAllEdgeLabels,
+          collidingNodeNames: hasCollision
+            ? (plan?.collidingNodeIds || []).map((nid) => nodeById.get(nid)?.name || nid)
+            : undefined,
+          onAutoLayoutFix: activeGraph.editable ? handleAutoLayoutFix : undefined,
         },
         style: {
           stroke,
-          strokeWidth: isHighlighted ? 2.2 : isRework ? 1.8 : isData ? 1.8 : 1.6,
-          strokeDasharray: isRework ? "5 4" : undefined,
+          strokeWidth: hasCollision
+            ? 2.4
+            : isHighlighted
+              ? 2.2
+              : runEdgeState === "traversed"
+                ? 2.2
+                : runEdgeState === "skipped"
+                  ? 1.35
+                  : isRework
+                    ? 1.8
+                    : isData
+                      ? 1.8
+                      : 1.6,
+          strokeDasharray: hasCollision ? "6 4" : isRework ? "5 4" : undefined,
         },
         markerEnd: {
           type: MarkerType.ArrowClosed,
@@ -323,11 +622,14 @@ const CanvasInner: React.FC = () => {
     });
   }, [
     activeGraph,
+    activeRun,
     edgeStyle,
     focusEdgeId,
     focusNodeId,
+    handleAutoLayoutFix,
     hoveredEdgeId,
     mode,
+    nodeById,
     runMatchesGraph,
     selectedEdgeId,
     showAllEdgeLabels,
@@ -376,9 +678,186 @@ const CanvasInner: React.FC = () => {
       if (!kind || !activeGraph?.editable) return;
       const pos = reactFlow.screenToFlowPosition({ x: ev.clientX, y: ev.clientY });
       addNode(kind, { x: Math.round(pos.x - 120), y: Math.round(pos.y - 40) });
+      onAutoCollapsePalette?.();
     },
-    [activeGraph, addNode, reactFlow]
+    [activeGraph, addNode, onAutoCollapsePalette, reactFlow]
   );
+
+  // Sync semantic zoom LOD after graph switches (fitView settles on next frames)
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      syncZoomLod(reactFlow.getZoom());
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [activeGraph?.id, reactFlow, syncZoomLod]);
+
+  // Measure live available bottom-dock width & height so dock switches smoothly
+  // between full (wide), compact (narrow), and minimal (dual panels) single-row modes.
+  useEffect(() => {
+    const wrapper = wrapperRef.current;
+    if (!wrapper || typeof ResizeObserver === "undefined") return;
+    const studioBody = wrapper.closest(".studio-body") as HTMLElement | null;
+    const target = studioBody || wrapper;
+    let rafId = 0;
+
+    const measureLayout = () => {
+      cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        const bodyW = target.getBoundingClientRect().width;
+        const leftRail = studioBody?.querySelector<HTMLElement>(".left-rail");
+        const inspector = studioBody?.querySelector<HTMLElement>(".inspector");
+        const copilotCard = studioBody?.querySelector<HTMLElement>(".copilot-float-card");
+        const leftReserve = leftRail ? leftRail.getBoundingClientRect().width + 26 : 16;
+        const inspectorReserve = inspector ? inspector.getBoundingClientRect().width + 30 : 16;
+        const isNarrowTier = studioBody?.getAttribute("data-studio-tier") === "narrow";
+        const copilotLifted = Boolean(copilotCard && (isNarrowTier || leftRail || inspector));
+        // Account for open Copilot float card when it sits on the bottom row so the dock auto-compacts cleanly
+        const fabReserve =
+          copilotCard && !copilotLifted
+            ? Math.ceil(copilotCard.getBoundingClientRect().width) + 28
+            : leftRail && inspector
+              ? 12
+              : isNarrowTier
+                ? 54
+                : leftRail || inspector
+                  ? 112
+                  : 160;
+        const budget = Math.max(160, Math.floor(bodyW - leftReserve - inspectorReserve - fabReserve));
+
+        setDockDensity((prev) => {
+          // Small hysteresis band prevents rapid oscillation near thresholds
+          if (prev === "full") {
+            if (budget < 310) return "minimal";
+            if (budget < 560) return "compact";
+            return "full";
+          }
+          if (prev === "compact") {
+            if (budget >= 580) return "full";
+            if (budget < 300) return "minimal";
+            return "compact";
+          }
+          // minimal
+          if (budget >= 580) return "full";
+          if (budget >= 325) return "compact";
+          return "minimal";
+        });
+
+        const dock = dockRef.current;
+        if (dock) {
+          const rect = dock.getBoundingClientRect();
+          const h = Math.ceil(rect.height);
+          if (h > 0) wrapper.style.setProperty("--canvas-dock-h", `${h}px`);
+          if (!dock.classList.contains("is-morphing") && rect.width > 0) {
+            prevDockWidthRef.current = Math.ceil(rect.width);
+          }
+        }
+      });
+    };
+
+    measureLayout();
+    const ro = new ResizeObserver(measureLayout);
+    ro.observe(target);
+    if (dockRef.current) ro.observe(dockRef.current);
+
+    let mo: MutationObserver | null = null;
+    if (studioBody && typeof MutationObserver !== "undefined") {
+      mo = new MutationObserver(measureLayout);
+      mo.observe(studioBody, { childList: true, attributes: true, attributeFilter: ["data-studio-tier"] });
+    }
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro.disconnect();
+      mo?.disconnect();
+    };
+  }, [activeGraph?.id, mode, showMiniMap, commandBarOpen]);
+
+  useEffect(() => {
+    if (dockDensity === "full" && dockMoreOpen) setDockMoreOpen(false);
+  }, [dockDensity, dockMoreOpen]);
+
+  // FLIP rightward non-linear spring width morph when dock expands/collapses between density tiers
+  useLayoutEffect(() => {
+    const dock = dockRef.current;
+    if (!dock) return;
+    const fromW = prevDockWidthRef.current;
+
+    // Clear any in-flight inline width to measure the new natural target width
+    window.clearTimeout(dockMorphTimerRef.current);
+    dock.classList.remove("is-morphing", "is-morph-expand-right", "is-morph-collapse-left");
+    dock.style.transition = "";
+    dock.style.width = "";
+    dock.style.overflow = "";
+
+    const toW = Math.ceil(dock.getBoundingClientRect().width);
+    if (toW <= 0) return;
+
+    const reducedMotion =
+      document.documentElement.getAttribute("data-reduce-motion") === "1" ||
+      (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+
+    if (!fromW || Math.abs(toW - fromW) < 8 || reducedMotion) {
+      prevDockWidthRef.current = toW;
+      return;
+    }
+
+    const expanding = toW > fromW;
+    dock.style.transition = "none";
+    dock.style.width = `${fromW}px`;
+    dock.style.overflow = "hidden";
+    dock.classList.add("is-morphing", expanding ? "is-morph-expand-right" : "is-morph-collapse-left");
+    // Force layout flush so the transition starts cleanly from `fromW`
+    void dock.offsetWidth;
+
+    dock.style.transition = expanding
+      ? "width 420ms var(--ease-snap, cubic-bezier(0.16, 1, 0.3, 1)), left 240ms var(--ease-out-quint)"
+      : "width 280ms var(--ease-out-quint, cubic-bezier(0.22, 1, 0.36, 1)), left 240ms var(--ease-out-quint)";
+    dock.style.width = `${toW}px`;
+
+    const finish = () => {
+      window.clearTimeout(dockMorphTimerRef.current);
+      dock.removeEventListener("transitionend", onEnd);
+      dock.classList.remove("is-morphing", "is-morph-expand-right", "is-morph-collapse-left");
+      dock.style.transition = "";
+      dock.style.width = "";
+      dock.style.overflow = "";
+      prevDockWidthRef.current = Math.ceil(dock.getBoundingClientRect().width) || toW;
+    };
+
+    const onEnd = (ev: TransitionEvent) => {
+      if (ev.target === dock && ev.propertyName === "width") finish();
+    };
+    dock.addEventListener("transitionend", onEnd);
+    dockMorphTimerRef.current = window.setTimeout(finish, expanding ? 460 : 320);
+
+    return () => {
+      window.clearTimeout(dockMorphTimerRef.current);
+      dock.removeEventListener("transitionend", onEnd);
+    };
+  }, [dockDensity]);
+
+  useEffect(() => {
+    if (!dockMoreOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".sp-popover")) return;
+      if (moreMenuRef.current && !moreMenuRef.current.contains(target)) {
+        setDockMoreOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (document.querySelector(".sp-popover")) return;
+        setDockMoreOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [dockMoreOpen]);
 
   const providers = overview?.acp_providers || [];
   const hasAnyAiNode = Boolean(
@@ -391,12 +870,39 @@ const CanvasInner: React.FC = () => {
         n.config?.ai_prereview?.enabled
     )
   );
+  const activeEdgeDrawValue =
+    edgeDrawKind === "data" ? "control" : edgeDrawKind;
+  const edgeKindOptions = useMemo(
+    () => [
+      { value: "control", label: "流转", description: "顺序控制/数据连线" },
+      { value: "handoff", label: "移交", description: "跨角色交接连线" },
+      { value: "spawn", label: "蔓延", description: "并行子任务派发连线" },
+      { value: "rework", label: "打回", description: "审核不通过打回重做" },
+    ],
+    []
+  );
+  const providerSelectOptions = useMemo(
+    () =>
+      providers.map((p) => {
+        const pid = p.provider_id || p.id || "";
+        return {
+          value: pid,
+          label: pid,
+          statusDot: (p.available ? "online" : "offline") as "online" | "offline",
+          badge: p.available ? "就绪" : "未装",
+        };
+      }),
+    [providers]
+  );
 
   return (
     <div
       ref={wrapperRef}
+      tabIndex={-1}
       className="canvas-wrap"
       data-edge-style={edgeStyle}
+      data-dock-density={dockDensity}
+      data-zoom-lod={zoomLod}
       onDragOver={(e) => {
         e.preventDefault();
         e.dataTransfer.dropEffect = "move";
@@ -405,146 +911,308 @@ const CanvasInner: React.FC = () => {
     >
       <div className="canvas-flow-host">
 
-      {/* Floating Bottom-Center Canvas Dock (Figma-style) */}
+      {/* Edge-through-node collision alert pill (only shown when an edge physically cuts across a node card) */}
+      {activeGraph && collidingEdgeCount > 0 && (
+        <div className="canvas-collision-banner" role="alert" data-testid="canvas-collision-banner">
+          <AlertTriangle size={13} />
+          <span>{collidingEdgeCount} 条连线穿过节点卡片</span>
+          {activeGraph.editable && (
+            <button
+              type="button"
+              className="btn btn-xs canvas-collision-fix-btn"
+              onClick={handleAutoLayoutFix}
+            >
+              一键整理
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Floating Bottom-Left Responsive Canvas Dock (Full on wide screens, Compact/Minimal when space is tight) */}
       {activeGraph && (
-        <div className="canvas-float-dock">
-          {mode === "build" && activeGraph.editable && (
+        <div
+          ref={dockRef}
+          className={`canvas-float-dock is-${dockDensity}`}
+          data-dock-density={dockDensity}
+        >
+          {dockDensity === "full" ? (
             <>
-              <button type="button" className="btn btn-xs btn-icon btn-ghost" title="撤销" disabled={!past.length} onClick={undo}>
-                <Undo2 size={13} />
-              </button>
-              <button type="button" className="btn btn-xs btn-icon btn-ghost" title="重做" disabled={!future.length} onClick={redo}>
-                <Redo2 size={13} />
+              {mode === "build" && activeGraph.editable && (
+                <>
+                  <button type="button" className="btn btn-xs btn-icon btn-ghost" title="撤销 (Ctrl+Z)" disabled={!past.length} onClick={undo}>
+                    <Undo2 size={13} />
+                  </button>
+                  <button type="button" className="btn btn-xs btn-icon btn-ghost" title="重做 (Ctrl+Y / Ctrl+Shift+Z)" disabled={!future.length} onClick={redo}>
+                    <Redo2 size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-xs btn-icon ${collidingEdgeCount > 0 ? "btn-danger-tinted" : "btn-ghost"}`}
+                    title="自动整理布局 (Ctrl+Shift+L)"
+                    onClick={handleAutoLayoutFix}
+                  >
+                    <LayoutGrid size={13} />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className={`btn btn-xs btn-icon ${showAllEdgeLabels ? "btn-tinted" : "btn-ghost"}`}
+                data-testid="canvas-toggle-labels-btn"
+                title={showAllEdgeLabels ? "连线标签：全部常显（点击切换为悬停时显示）" : "连线标签：仅悬停/选中显示（点击切换为全部常显）"}
+                onClick={() => setShowAllEdgeLabels((v) => !v)}
+              >
+                <Tag size={13} />
               </button>
               <button
                 type="button"
-                className="btn btn-xs btn-icon btn-ghost"
-                title="自动整理布局（减少交叉并自适应居中）"
-                onClick={() => {
-                  autoLayout();
-                  requestAnimationFrame(() => {
-                    void reactFlow.fitView({ padding: 0.16, duration: 280 });
-                  });
-                }}
+                className={`btn btn-xs btn-icon ${showMiniMap ? "btn-primary" : "btn-ghost"}`}
+                title={showMiniMap ? "隐藏小地图" : "显示小地图"}
+                onClick={() => setShowMiniMap((v) => !v)}
               >
-                <LayoutGrid size={13} />
+                <MapIcon size={13} />
               </button>
-            </>
-          )}
-          <button
-            type="button"
-            className={`btn btn-xs btn-icon ${showAllEdgeLabels ? "btn-tinted" : "btn-ghost"}`}
-            data-testid="canvas-toggle-labels-btn"
-            title={showAllEdgeLabels ? "连线标签：全部常显（点击切换为悬停时显示）" : "连线标签：仅悬停/选中显示（点击切换为全部常显）"}
-            onClick={() => setShowAllEdgeLabels((v) => !v)}
-          >
-            <Tag size={13} />
-          </button>
-          <button
-            type="button"
-            className={`btn btn-xs btn-icon ${showMiniMap ? "btn-primary" : "btn-ghost"}`}
-            title={showMiniMap ? "隐藏小地图" : "显示小地图"}
-            onClick={() => setShowMiniMap((v) => !v)}
-          >
-            <MapIcon size={13} />
-          </button>
 
-          <span className="canvas-dock-sep" />
-
-          <div className="seg-control" title="全画布连线风格" data-testid="canvas-edge-style-switch">
-            <button
-              type="button"
-              className={`seg-btn ${edgeStyle === "ortho" ? "active" : ""}`}
-              data-testid="canvas-edge-style-ortho"
-              style={{ padding: "0 7px", fontSize: 11, whiteSpace: "nowrap" }}
-              onClick={() => handleEdgeStyleChange("ortho")}
-            >
-              <Waypoints size={11} />
-              <span>折线</span>
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${edgeStyle === "bezier" ? "active" : ""}`}
-              data-testid="canvas-edge-style-bezier"
-              style={{ padding: "0 7px", fontSize: 11, whiteSpace: "nowrap" }}
-              onClick={() => handleEdgeStyleChange("bezier")}
-            >
-              <Spline size={11} />
-              <span>曲线</span>
-            </button>
-          </div>
-
-          {mode === "build" && activeGraph.editable && (
-            <>
               <span className="canvas-dock-sep" />
 
-              <div className="seg-control" title="新建连线类型">
+              <div className="seg-control" title="全画布连线风格" data-testid="canvas-edge-style-switch">
                 <button
                   type="button"
-                  className={`seg-btn ${edgeDrawKind === "control" || edgeDrawKind === "data" ? "active" : ""}`}
-                  style={{ padding: "0 7px", fontSize: 11 }}
-                  onClick={() => setEdgeDrawKind("control")}
+                  className={`seg-btn ${edgeStyle === "ortho" ? "active" : ""}`}
+                  data-testid="canvas-edge-style-ortho"
+                  onClick={() => handleEdgeStyleChange("ortho")}
                 >
-                  <GitCommitHorizontal size={11} />
-                  <span>流转</span>
+                  <Waypoints size={11} />
+                  <span>折线</span>
                 </button>
                 <button
                   type="button"
-                  className={`seg-btn ${edgeDrawKind === "handoff" ? "active" : ""}`}
-                  style={{ padding: "0 7px", fontSize: 11 }}
-                  onClick={() => setEdgeDrawKind("handoff")}
+                  className={`seg-btn ${edgeStyle === "bezier" ? "active" : ""}`}
+                  data-testid="canvas-edge-style-bezier"
+                  onClick={() => handleEdgeStyleChange("bezier")}
                 >
-                  <span>移交</span>
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${edgeDrawKind === "spawn" ? "active" : ""}`}
-                  style={{ padding: "0 7px", fontSize: 11 }}
-                  onClick={() => setEdgeDrawKind("spawn")}
-                >
-                  <span>蔓延</span>
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${edgeDrawKind === "rework" ? "active" : ""}`}
-                  style={{ padding: "0 7px", fontSize: 11 }}
-                  onClick={() => setEdgeDrawKind("rework")}
-                >
-                  <RotateCcw size={11} />
-                  <span>打回</span>
+                  <Spline size={11} />
+                  <span>曲线</span>
                 </button>
               </div>
 
-              {hasAnyAiNode && providers.length > 0 && (
+              {mode === "build" && activeGraph.editable && (
+                <>
+                  <span className="canvas-dock-sep" />
+
+                  <div className="seg-control" title="新建连线类型" data-testid="canvas-edge-kind-switch">
+                    <button
+                      type="button"
+                      className={`seg-btn ${activeEdgeDrawValue === "control" ? "active" : ""}`}
+                      onClick={() => setEdgeDrawKind("control")}
+                    >
+                      <GitCommitHorizontal size={11} />
+                      <span>流转</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${activeEdgeDrawValue === "handoff" ? "active" : ""}`}
+                      onClick={() => setEdgeDrawKind("handoff")}
+                    >
+                      <span>移交</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${activeEdgeDrawValue === "spawn" ? "active" : ""}`}
+                      onClick={() => setEdgeDrawKind("spawn")}
+                    >
+                      <span>蔓延</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${activeEdgeDrawValue === "rework" ? "active" : ""}`}
+                      onClick={() => setEdgeDrawKind("rework")}
+                    >
+                      <RotateCcw size={11} />
+                      <span>打回</span>
+                    </button>
+                  </div>
+
+                  {hasAnyAiNode && providers.length > 0 && (
+                    <>
+                      <span className="canvas-dock-sep" />
+                      <SelectPopover
+                        size="xs"
+                        mono
+                        style={{ width: 96 }}
+                        title="一键切换全图所有 AI 节点的执行引擎"
+                        placeholder="AI 引擎"
+                        value=""
+                        options={providerSelectOptions}
+                        onChange={(val) => {
+                          if (!val) return;
+                          setAllNodesProvider(val);
+                          showToast(`已将全图 AI 节点切换为 ${val}（请点击保存）`, "ok");
+                        }}
+                      />
+                    </>
+                  )}
+                </>
+              )}
+            </>
+          ) : (
+            /* Compact / Minimal single-row dock when available horizontal space is tight */
+            <>
+              {mode === "build" && activeGraph.editable && (
+                <>
+                  {dockDensity === "compact" && (
+                    <>
+                      <button type="button" className="btn btn-xs btn-icon btn-ghost" title="撤销 (Ctrl+Z)" disabled={!past.length} onClick={undo}>
+                        <Undo2 size={13} />
+                      </button>
+                      <button type="button" className="btn btn-xs btn-icon btn-ghost" title="重做 (Ctrl+Y / Ctrl+Shift+Z)" disabled={!future.length} onClick={redo}>
+                        <Redo2 size={13} />
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className={`btn btn-xs btn-icon ${collidingEdgeCount > 0 ? "btn-danger-tinted" : "btn-ghost"}`}
+                    title="自动整理布局 (Ctrl+Shift+L)"
+                    onClick={handleAutoLayoutFix}
+                  >
+                    <LayoutGrid size={13} />
+                  </button>
+                  <span className="canvas-dock-sep" />
+                </>
+              )}
+
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost canvas-dock-compact-btn"
+                data-testid="canvas-edge-style-switch"
+                title={`连线风格：当前为${edgeStyle === "ortho" ? "折线" : "曲线"}（点击一键切换）`}
+                onClick={() => handleEdgeStyleChange(edgeStyle === "ortho" ? "bezier" : "ortho")}
+              >
+                {edgeStyle === "ortho" ? <Waypoints size={12} /> : <Spline size={12} />}
+                {dockDensity === "compact" && <span>{edgeStyle === "ortho" ? "折线" : "曲线"}</span>}
+              </button>
+
+              {mode === "build" && activeGraph.editable && (
                 <>
                   <span className="canvas-dock-sep" />
                   <SelectPopover
                     size="xs"
-                    mono
-                    style={{ width: 114 }}
-                    title="一键切换全图所有 AI 节点的执行引擎"
-                    placeholder="全图 AI 引擎"
-                    value=""
-                    options={providers.map((p) => {
-                      const pid = p.provider_id || p.id || "";
-                      return {
-                        value: pid,
-                        label: pid,
-                        statusDot: p.available ? "online" : "offline",
-                        badge: p.available ? "就绪" : "未装",
-                      };
-                    })}
+                    style={{ width: dockDensity === "compact" ? 76 : 68 }}
+                    title="新建连线类型（流转 / 移交 / 蔓延 / 打回）"
+                    value={activeEdgeDrawValue}
+                    options={edgeKindOptions}
                     onChange={(val) => {
-                      if (!val) return;
-                      setAllNodesProvider(val);
-                      showToast(`已将全图 AI 节点切换为 ${val}（请点击保存）`, "ok");
+                      if (val === "control" || val === "handoff" || val === "spawn" || val === "rework") {
+                        setEdgeDrawKind(val);
+                      }
                     }}
                   />
                 </>
               )}
+
+              <span className="canvas-dock-sep" />
+
+              <div ref={moreMenuRef} className="canvas-dock-more-wrap">
+                <button
+                  type="button"
+                  className={`btn btn-xs btn-icon ${dockMoreOpen ? "btn-tinted" : "btn-ghost"}`}
+                  data-testid="canvas-dock-more-btn"
+                  title="更多画布视图与工具选项"
+                  aria-expanded={dockMoreOpen}
+                  onClick={() => setDockMoreOpen((v) => !v)}
+                >
+                  <SlidersHorizontal size={13} />
+                </button>
+
+                {dockMoreOpen && (
+                  <div className="canvas-dock-more-popover" role="dialog" aria-label="画布工具选项">
+                    {dockDensity === "minimal" && mode === "build" && activeGraph.editable && (
+                      <div className="canvas-dock-more-row">
+                        <span className="canvas-dock-more-label">编辑历史</span>
+                        <div className="canvas-dock-more-actions">
+                          <button type="button" className="btn btn-xs btn-ghost" disabled={!past.length} onClick={undo}>
+                            <Undo2 size={12} />
+                            <span>撤销</span>
+                          </button>
+                          <button type="button" className="btn btn-xs btn-ghost" disabled={!future.length} onClick={redo}>
+                            <Redo2 size={12} />
+                            <span>重做</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    <div className="canvas-dock-more-row">
+                      <span className="canvas-dock-more-label">连线风格</span>
+                      <div className="seg-control">
+                        <button
+                          type="button"
+                          className={`seg-btn ${edgeStyle === "ortho" ? "active" : ""}`}
+                          data-testid="canvas-edge-style-ortho"
+                          onClick={() => handleEdgeStyleChange("ortho")}
+                        >
+                          <Waypoints size={11} />
+                          <span>折线</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={`seg-btn ${edgeStyle === "bezier" ? "active" : ""}`}
+                          data-testid="canvas-edge-style-bezier"
+                          onClick={() => handleEdgeStyleChange("bezier")}
+                        >
+                          <Spline size={11} />
+                          <span>曲线</span>
+                        </button>
+                      </div>
+                    </div>
+                    <div className="canvas-dock-more-row">
+                      <span className="canvas-dock-more-label">连线标签常显</span>
+                      <button
+                        type="button"
+                        className={`btn btn-xs ${showAllEdgeLabels ? "btn-tinted" : "btn-ghost"}`}
+                        data-testid="canvas-toggle-labels-btn"
+                        onClick={() => setShowAllEdgeLabels((v) => !v)}
+                      >
+                        <Tag size={12} />
+                        <span>{showAllEdgeLabels ? "已开启" : "仅悬停"}</span>
+                      </button>
+                    </div>
+                    <div className="canvas-dock-more-row">
+                      <span className="canvas-dock-more-label">画布小地图</span>
+                      <button
+                        type="button"
+                        className={`btn btn-xs ${showMiniMap ? "btn-primary" : "btn-ghost"}`}
+                        onClick={() => setShowMiniMap((v) => !v)}
+                      >
+                        <MapIcon size={12} />
+                        <span>{showMiniMap ? "显示中" : "已隐藏"}</span>
+                      </button>
+                    </div>
+                    {mode === "build" && activeGraph.editable && hasAnyAiNode && providers.length > 0 && (
+                      <div className="canvas-dock-more-row is-col">
+                        <span className="canvas-dock-more-label">全图 AI 节点引擎</span>
+                        <SelectPopover
+                          size="xs"
+                          mono
+                          style={{ width: "100%" }}
+                          title="一键切换全图所有 AI 节点的执行引擎"
+                          placeholder="选择并批量替换引擎..."
+                          value=""
+                          options={providerSelectOptions}
+                          onChange={(val) => {
+                            if (!val) return;
+                            setAllNodesProvider(val);
+                            setDockMoreOpen(false);
+                            showToast(`已将全图 AI 节点切换为 ${val}（请点击保存）`, "ok");
+                          }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </>
           )}
-
         </div>
       )}
       <ReactFlow
@@ -552,7 +1220,19 @@ const CanvasInner: React.FC = () => {
         edges={rfEdges}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
+        deleteKeyCode={null}
         onNodesChange={handleNodesChange}
+        onNodeDragStart={() => {
+          if (mode === "build" && activeGraph?.editable) {
+            dragStartGraphRef.current = JSON.parse(JSON.stringify(activeGraph)) as GraphIR;
+          }
+        }}
+        onNodeDragStop={() => {
+          if (dragStartGraphRef.current) {
+            recordDragHistory(dragStartGraphRef.current);
+            dragStartGraphRef.current = null;
+          }
+        }}
         onConnect={handleConnect}
         onNodeClick={(_, n) => selectNode(n.id)}
         onEdgeClick={(_, e) => selectEdge(e.id)}
@@ -570,6 +1250,11 @@ const CanvasInner: React.FC = () => {
           }
         }}
         nodesConnectable={Boolean(activeGraph?.editable && mode === "build")}
+        snapToGrid={Boolean(activeGraph?.editable && mode === "build")}
+        snapGrid={[12, 12]}
+        onInit={(inst) => syncZoomLod(inst.getViewport().zoom)}
+        onMove={(_, viewport) => syncZoomLod(viewport.zoom)}
+        onMoveEnd={(_, viewport) => syncZoomLod(viewport.zoom)}
         fitView
         fitViewOptions={{ padding: 0.2 }}
         minZoom={0.25}
@@ -581,8 +1266,9 @@ const CanvasInner: React.FC = () => {
           <MiniMap
             pannable
             zoomable
-            bgColor="var(--bg-elevated)"
-            maskColor="rgba(59, 130, 246, 0.14)"
+            bgColor="var(--surface-popover, var(--bg-elevated))"
+            maskColor="rgba(76, 139, 245, 0.18)"
+            nodeStrokeColor="var(--border-strong)"
             nodeStrokeWidth={2}
             nodeColor={(n) => {
               const d = n.data as WorkflowFlowNodeData;
@@ -592,7 +1278,7 @@ const CanvasInner: React.FC = () => {
               if (d?.node?.kind === "agent_skill") return "#a78bfa";
               if (d?.node?.kind === "agent_router") return "#f472b6";
               if (d?.node?.kind === "foreach") return "#2dd4bf";
-              return "#64748b";
+              return "#94a3b8";
             }}
           />
         )}
@@ -603,8 +1289,8 @@ const CanvasInner: React.FC = () => {
   );
 };
 
-export const StudioCanvas: React.FC = () => (
+export const StudioCanvas: React.FC<StudioCanvasProps> = (props) => (
   <ReactFlowProvider>
-    <CanvasInner />
+    <CanvasInner {...props} />
   </ReactFlowProvider>
 );

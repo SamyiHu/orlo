@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useLayoutEffect, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { WindowTitlebar } from "./components/WindowTitlebar";
 import {
   AlertTriangle,
@@ -20,6 +20,7 @@ import { LeftRail } from "./components/LeftRail";
 import { RightDock } from "./components/RightDock";
 import { WorkflowSwitcher } from "./components/WorkflowSwitcher";
 import { FloatingWindowHost } from "./components/FloatingWindowHost";
+import { ImageLightbox } from "./components/ImageLightbox";
 import { PluginFloatingOrbs } from "./components/PluginFloatingOrbs";
 import { LaunchRunModal } from "./components/LaunchRunModal";
 import { FsPickerModal } from "./components/FsPickerModal";
@@ -30,6 +31,7 @@ import { QuickSearchModal } from "./components/QuickSearchModal";
 import { ToastHost } from "./components/ToastHost";
 import { api } from "./api/client";
 import { notifyDesktopAppReady, persistDesktopTheme } from "./utils/desktopNotify";
+import { hasBlockingOverlay, isEditableOrTerminalTarget } from "./utils/keyboard";
 import { perfMonitor } from "./utils/perfMonitor";
 import {
   applyActiveThemeFromBackend,
@@ -39,7 +41,7 @@ import {
   saveUiPrefs,
   withInstantThemeSwitch,
 } from "./utils/uiPrefs";
-import { useGraphStore } from "./stores/graphStore";
+import { extractPluginIdFromTab, isPluginWorkbenchTab, useGraphStore } from "./stores/graphStore";
 import { useRunStore } from "./stores/runStore";
 import { useWorkbenchStore } from "./stores/workbenchStore";
 import { useWindowStore } from "./stores/windowStore";
@@ -47,13 +49,14 @@ import { useWindowStore } from "./stores/windowStore";
 const StudioCanvas = lazy(() => import("./components/StudioCanvas").then((m) => ({ default: m.StudioCanvas })));
 const ProgramsView = lazy(() => import("./components/ProgramsView").then((m) => ({ default: m.ProgramsView })));
 const HistoryView = lazy(() => import("./components/HistoryView").then((m) => ({ default: m.HistoryView })));
-const LocksView = lazy(() => import("./components/SecondaryViews").then((m) => ({ default: m.LocksView })));
 const PluginsView = lazy(() => import("./components/SecondaryViews").then((m) => ({ default: m.PluginsView })));
-const ProposalsView = lazy(() => import("./components/SecondaryViews").then((m) => ({ default: m.ProposalsView })));
 const MemoryView = lazy(() => import("./components/MemoryView").then((m) => ({ default: m.MemoryView })));
 const SettingsView = lazy(() => import("./components/SettingsView").then((m) => ({ default: m.SettingsView })));
 const BotsView = lazy(() => import("./components/WorkbenchViews").then((m) => ({ default: m.BotsView })));
 const InboxView = lazy(() => import("./components/WorkbenchViews").then((m) => ({ default: m.InboxView })));
+const PluginWorkbenchView = lazy(() =>
+  import("./components/PluginWorkbenchView").then((m) => ({ default: m.PluginWorkbenchView }))
+);
 
 const ViewFallback: React.FC = () => (
   <div className="wf-page" style={{ alignItems: "center", justifyContent: "center", minHeight: 240 }}>
@@ -61,7 +64,7 @@ const ViewFallback: React.FC = () => (
   </div>
 );
 
-export const App: React.FC = () => {
+const DesktopApp: React.FC = () => {
   const [paletteOpen, setPaletteOpen] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
     return window.localStorage.getItem("wf_studio_left_rail_v2") === "1";
@@ -72,7 +75,14 @@ export const App: React.FC = () => {
     return window.localStorage.getItem("wf_studio_right_dock_v2") === "1";
   });
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+  const [studioTier, setStudioTier] = useState<"wide" | "medium" | "narrow">(() => {
+    if (typeof window === "undefined") return "wide";
+    if (window.innerWidth >= 1340) return "wide";
+    return window.innerWidth >= 1000 ? "medium" : "narrow";
+  });
+  const [studioBodyEl, setStudioBodyEl] = useState<HTMLElement | null>(null);
   const selectedNodeId = useGraphStore((s) => s.selectedNodeId);
+  const selectedEdgeId = useGraphStore((s) => s.selectedEdgeId);
 
   useEffect(() => {
     window.localStorage.setItem("wf_studio_left_rail_v2", paletteOpen ? "1" : "0");
@@ -82,9 +92,79 @@ export const App: React.FC = () => {
     window.localStorage.setItem("wf_studio_right_dock_v2", rightDockOpen ? "1" : "0");
   }, [rightDockOpen]);
 
+  const activeTab = useGraphStore((s) => s.activeTab);
+  const mode = useGraphStore((s) => s.mode);
+
+  // Measure live .studio-body width (via callback ref so it attaches cleanly after <Suspense> resolves)
   useEffect(() => {
-    if (selectedNodeId) setRightDockOpen(true);
-  }, [selectedNodeId]);
+    if (!studioBodyEl || typeof ResizeObserver === "undefined") return;
+    let rafId = 0;
+    const measure = () => {
+      cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        const w = studioBodyEl.getBoundingClientRect().width;
+        if (w <= 0) return;
+        const next: "wide" | "medium" | "narrow" =
+          w >= 1080 ? "wide" : w >= 760 ? "medium" : "narrow";
+        setStudioTier((prev) => (prev === next ? prev : next));
+      });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(studioBodyEl);
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, [studioBodyEl]);
+
+  // Open right inspector on explicit node/edge selection; enforce mutual exclusion on non-wide tiers
+  useEffect(() => {
+    if (selectedNodeId || selectedEdgeId) {
+      setRightDockOpen(true);
+      if (studioTier !== "wide") {
+        if (mode === "build") setPaletteOpen(false);
+        else setRunRailOpen(false);
+      }
+    }
+  }, [selectedNodeId, selectedEdgeId, studioTier, mode]);
+
+  // If viewport shrinks into medium/narrow while both side drawers are open, auto-collapse the left rail
+  useEffect(() => {
+    if (studioTier === "wide") return;
+    const leftOpen = mode === "build" ? paletteOpen : runRailOpen;
+    if (leftOpen && rightDockOpen) {
+      if (mode === "build") setPaletteOpen(false);
+      else setRunRailOpen(false);
+    }
+  }, [studioTier, mode, paletteOpen, runRailOpen, rightDockOpen]);
+
+  const handleToggleLeftRail = useCallback(() => {
+    if (mode === "build") {
+      setPaletteOpen((prev) => {
+        const next = !prev;
+        if (next && studioTier !== "wide") setRightDockOpen(false);
+        return next;
+      });
+    } else {
+      setRunRailOpen((prev) => {
+        const next = !prev;
+        if (next && studioTier !== "wide") setRightDockOpen(false);
+        return next;
+      });
+    }
+  }, [mode, studioTier]);
+
+  const handleToggleRightDock = useCallback(() => {
+    setRightDockOpen((prev) => {
+      const next = !prev;
+      if (next && studioTier !== "wide") {
+        if (mode === "build") setPaletteOpen(false);
+        else setRunRailOpen(false);
+      }
+      return next;
+    });
+  }, [mode, studioTier]);
 
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     if (typeof window !== "undefined") {
@@ -99,8 +179,6 @@ export const App: React.FC = () => {
     return "dark";
   });
 
-  const activeTab = useGraphStore((s) => s.activeTab);
-  const mode = useGraphStore((s) => s.mode);
   const setMode = useGraphStore((s) => s.setMode);
   const activeGraph = useGraphStore((s) => s.activeGraph);
   const isDirty = useGraphStore((s) => s.isDirty);
@@ -290,9 +368,67 @@ export const App: React.FC = () => {
         return;
       }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
-        if (useGraphStore.getState().activeTab !== "studio") {
+        e.preventDefault();
+        setQuickSearchOpen((v) => !v);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        const wb = useWorkbenchStore.getState();
+        wb.setSidebarCollapsed(!wb.sidebarCollapsed);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") {
+        if (document.querySelector(".modal-backdrop, .ade-prog-modal-backdrop, .ade-qsearch-backdrop")) return;
+        e.preventDefault();
+        useGraphStore.getState().setActiveTab("threads");
+        useWorkbenchStore.getState().startNewThreadDraft();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "`" || e.code === "Backquote")) {
+        e.preventDefault();
+        const curTab = useGraphStore.getState().activeTab;
+        if (curTab !== "threads") {
+          useGraphStore.getState().setActiveTab("threads");
+          window.setTimeout(() => {
+            window.dispatchEvent(new CustomEvent("wf:toggle-terminal", { detail: { forceOpen: true } }));
+          }, 40);
+        } else {
+          window.dispatchEvent(new CustomEvent("wf:toggle-terminal", { detail: { forceOpen: false } }));
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "/" || e.code === "Slash")) {
+        e.preventDefault();
+        const wb = useWorkbenchStore.getState();
+        if (wb.guideOpen && wb.guideTab === "shortcuts") {
+          wb.setGuideOpen(false);
+        } else {
+          wb.setGuideOpen(true, "shortcuts");
+        }
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === "?") {
+        if (!isEditableOrTerminalTarget(e.target) && !hasBlockingOverlay()) {
           e.preventDefault();
-          setQuickSearchOpen((v) => !v);
+          useWorkbenchStore.getState().setGuideOpen(true, "shortcuts");
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {
+        if (
+          useGraphStore.getState().activeTab !== "studio" &&
+          !isEditableOrTerminalTarget(e.target) &&
+          !hasBlockingOverlay()
+        ) {
+          const wb = useWorkbenchStore.getState();
+          if (wb.hasPendingThreadDelete()) {
+            e.preventDefault();
+            const restored = wb.undoLastThreadDelete();
+            if (restored) {
+              useRunStore.getState().showToast(`已撤回删除「${restored.title || "未命名会话"}」`, "ok");
+            }
+          }
         }
       }
     };
@@ -317,7 +453,7 @@ export const App: React.FC = () => {
       const wfs = ov?.workflows || [];
       if (wfs.length > 0) {
         const preferred =
-          wfs.find((w) => w.id === "quickstart_demo") ||
+          wfs.find((w) => w.id === "svd_agentic_pipeline") ||
           wfs.find((w) => w.source_format === "graph_json") ||
           wfs[0];
         void loadGraph(preferred.id);
@@ -376,7 +512,7 @@ export const App: React.FC = () => {
 
         <Suspense fallback={<ViewFallback />}>
           {activeTab === "studio" && (
-            <div className="ade-studio-stage">
+            <div className="ade-studio-stage" data-studio-tier={studioTier}>
               <div className="ade-studio-subbar">
                 <div className="ade-studio-subbar-left">
                   <button
@@ -384,7 +520,7 @@ export const App: React.FC = () => {
                     className="btn btn-xs btn-ghost"
                     style={(mode === "build" ? paletteOpen : runRailOpen) ? { background: "var(--bg-elevated)", color: "var(--text)" } : undefined}
                     title={(mode === "build" ? paletteOpen : runRailOpen) ? (mode === "build" ? "收起节点库" : "收起运行记录") : (mode === "build" ? "展开节点组件库" : "展开运行记录")}
-                    onClick={() => (mode === "build" ? setPaletteOpen((v) => !v) : setRunRailOpen((v) => !v))}
+                    onClick={handleToggleLeftRail}
                   >
                     {(mode === "build" ? paletteOpen : runRailOpen) ? <PanelLeftClose size={13} /> : (mode === "build" ? <Plus size={13} /> : <PanelLeftOpen size={13} />)}
                     <span>{mode === "build" ? "节点库" : "记录"}</span>
@@ -486,7 +622,7 @@ export const App: React.FC = () => {
                     className="btn btn-xs btn-ghost"
                     style={rightDockOpen ? { background: "var(--bg-elevated)", color: "var(--text)" } : undefined}
                     title={rightDockOpen ? "收起属性面板" : (mode === "run" ? "展开运行监工与检视" : "展开属性面板")}
-                    onClick={() => setRightDockOpen((v) => !v)}
+                    onClick={handleToggleRightDock}
                   >
                     {rightDockOpen ? <PanelRightClose size={13} /> : <SlidersHorizontal size={13} />}
                     <span>{mode === "run" ? "监工" : "属性"}</span>
@@ -494,11 +630,20 @@ export const App: React.FC = () => {
                 </div>
               </div>
 
-              <main className="studio-body">
+              <main
+                ref={setStudioBodyEl}
+                className="studio-body"
+                data-studio-tier={studioTier}
+              >
                 {(mode === "build" ? paletteOpen : runRailOpen) && (
-                  <LeftRail onCollapse={() => (mode === "build" ? setPaletteOpen(false) : setRunRailOpen(false))} />
+                  <LeftRail
+                    autoCollapseOnAdd={studioTier !== "wide"}
+                    onCollapse={() => (mode === "build" ? setPaletteOpen(false) : setRunRailOpen(false))}
+                  />
                 )}
-                <StudioCanvas />
+                <StudioCanvas
+                  onAutoCollapsePalette={studioTier !== "wide" ? () => setPaletteOpen(false) : undefined}
+                />
                 {rightDockOpen && <RightDock onCollapse={() => setRightDockOpen(false)} />}
               </main>
             </div>
@@ -510,18 +655,20 @@ export const App: React.FC = () => {
           {activeTab === "bots" && <BotsView />}
           {activeTab === "plugins" && <PluginsView />}
           {activeTab === "memory" && <MemoryView />}
-          {activeTab === "proposals" && <ProposalsView />}
-          {activeTab === "locks" && <LocksView />}
           {activeTab === "settings" && (
             <SettingsView
               theme={theme}
               onToggleTheme={handleToggleTheme}
             />
           )}
+          {isPluginWorkbenchTab(activeTab) && (
+            <PluginWorkbenchView pluginId={extractPluginIdFromTab(activeTab)!} />
+          )}
         </Suspense>
       </div>
 
       <FloatingWindowHost />
+      <ImageLightbox />
       <PluginFloatingOrbs />
       <LaunchRunModal />
       <SkillImportModal />
@@ -540,5 +687,7 @@ export const App: React.FC = () => {
     </div>
   );
 };
+
+export const App: React.FC = DesktopApp;
 
 export default App;

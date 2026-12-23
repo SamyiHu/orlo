@@ -1,0 +1,21 @@
+{
+  "tool_id": "project-mode",
+  "enabled": true,
+  "label": "项目模式 Project Mode",
+  "description": "单工程深度聚焦工作台：集中掌控项目代码树、Git 变更与 Worktree 分支、项目专属会话与关联工作流",
+  "web_url": null,
+  "client_script": "plugins/project-mode/client.js",
+  "ui": {
+    "surface": ["workbench", "floating"],
+    "renderer": "client_js",
+    "nav_label": "项目模式",
+    "nav_icon": "folder-kanban",
+    "nav_after": "programs",
+    "nav_order": 10,
+    "dock_enabled": false,
+    "bubble_enabled": false,
+    "default_width": 1080,
+    "default_height": 700
+  },
+  "mcp": null
+}

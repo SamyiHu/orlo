@@ -109,7 +109,7 @@ export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
 
   return (
     <div
-      className={`wf-node kind-${node.kind} ${selected ? "selected" : ""} ${recentlyPatched ? "recently-patched" : ""} ${step ? `status-${step.status}` : ""}`}
+      className={`wf-node kind-${node.kind} ${branchHandles.length > 0 ? "has-branch-handles" : ""} ${selected ? "selected" : ""} ${recentlyPatched ? "recently-patched" : ""} ${step ? `status-${step.status}` : ""}`}
     >
       {errorCount > 0 && (
         <div className="wf-node-err-badge" title={`${errorCount} 项静态校验错误`}>
@@ -286,14 +286,22 @@ export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
         branchHandles.map((h, idx) => {
           const pct = Math.round(((idx + 1) / (branchHandles.length + 1)) * 100);
           return (
-            <Handle
-              key={h.handle}
-              type="source"
-              position={Position.Right}
-              id={h.handle}
-              title={`分支: ${h.label}`}
-              style={{ top: `${pct}%` }}
-            />
+            <React.Fragment key={h.handle}>
+              <span
+                className="wf-branch-handle-tag mono"
+                style={{ top: `${pct}%` }}
+                title={`分支端口: ${h.label} (${h.handle})`}
+              >
+                {h.label}
+              </span>
+              <Handle
+                type="source"
+                position={Position.Right}
+                id={h.handle}
+                title={`分支: ${h.label}`}
+                style={{ top: `${pct}%` }}
+              />
+            </React.Fragment>
           );
         })
       ) : (

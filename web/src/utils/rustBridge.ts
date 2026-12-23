@@ -15,6 +15,7 @@ export interface RustMemoryTrimReport {
 export interface RustNativePerfStats {
   host_pid: number;
   host_rss_mb: number;
+  host_private_mb?: number;
   sidecar_pid: number | null;
   sidecar_rss_mb: number | null;
   storage: {

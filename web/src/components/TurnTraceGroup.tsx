@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  ChevronUp,
   FileCode2,
   FileEdit,
   GitFork,
@@ -16,6 +15,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { LiveElapsedBadge } from "./LiveElapsedBadge";
+import { SmoothCollapse } from "./SmoothCollapse";
 import type { SupervisorMessage } from "../types";
 
 export interface TraceGroupBlock {
@@ -152,7 +152,7 @@ function describeToolCall(msg: SupervisorMessage): DescribedTool {
     return line.length > maxLen ? `${line.slice(0, maxLen - 1)}…` : line;
   };
 
-  if (lower.includes("wf_batch_search")) {
+  if (lower.includes("orlo_batch_search")) {
     const queries = Array.isArray(obj?.queries) ? obj.queries : [];
     const cnt = queries.length;
     const firstPat = cnt > 0 ? firstLine(queries[0]?.pattern, 44) : "";
@@ -160,7 +160,7 @@ function describeToolCall(msg: SupervisorMessage): DescribedTool {
     return { category: "search", verb: "批量检索", detail };
   }
 
-  if (lower.includes("wf_batch_read")) {
+  if (lower.includes("orlo_batch_read")) {
     const list = Array.isArray(obj?.files)
       ? obj.files
       : Array.isArray(obj?.paths)
@@ -178,7 +178,7 @@ function describeToolCall(msg: SupervisorMessage): DescribedTool {
     return { category: "read", verb: obj?.outline ? "批量大纲" : "批量读取", detail };
   }
 
-  if (lower.includes("wf_batch_edit")) {
+  if (lower.includes("orlo_batch_edit")) {
     const edits = Array.isArray(obj?.edits) ? obj.edits : [];
     const cnt = edits.length;
     const firstPath =
@@ -187,7 +187,7 @@ function describeToolCall(msg: SupervisorMessage): DescribedTool {
     return { category: "edit", verb: "批量编辑", detail };
   }
 
-  if (lower.includes("wf_run_checks")) {
+  if (lower.includes("orlo_run_checks")) {
     const commands = Array.isArray(obj?.commands) ? obj.commands : [];
     const cnt = commands.length;
     const firstName =
@@ -356,7 +356,7 @@ const TraceToolRow: React.FC<{
   msg: SupervisorMessage;
   repeatCount?: number;
   turnFinished?: boolean;
-}> = ({ msg, repeatCount = 1, turnFinished = false }) => {
+}> = React.memo(({ msg, repeatCount = 1, turnFinished = false }) => {
   const [open, setOpen] = useState(false);
   const tc = msg.toolCall;
   const desc = useMemo(() => describeToolCall(msg), [msg]);
@@ -423,50 +423,52 @@ const TraceToolRow: React.FC<{
         {isFailed && <span className="trace-step-fail-tag">失败</span>}
         {isRunning && <span className="trace-step-run-tag">执行中</span>}
         {hasDetail && (
-          <span className="trace-step-chevron">
-            {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          <span className={`trace-step-chevron ${open ? "is-open" : ""}`}>
+            <ChevronRight size={12} />
           </span>
         )}
       </button>
 
-      {open && hasDetail && (
-        <div className="trace-step-detail-box">
-          {repeatCount > 1 && (
-            <div className="trace-step-repeat-note">
-              已折叠连续 {repeatCount} 次相同操作，以下展示最近一次详情
-            </div>
-          )}
-          {desc.fullCommand && (
-            <div className="trace-detail-sec">
-              <div className="trace-detail-label">
-                {desc.category === "cmd" ? "完整命令" : "完整路径 / 目标"}
+      {hasDetail && (
+        <SmoothCollapse open={open}>
+          <div className="trace-step-detail-box">
+            {repeatCount > 1 && (
+              <div className="trace-step-repeat-note">
+                已折叠连续 {repeatCount} 次相同操作，以下展示最近一次详情
               </div>
-              <pre className="mono">{desc.fullCommand}</pre>
-            </div>
-          )}
-          {tc?.raw_input !== undefined && tc?.raw_input !== null && tc?.raw_input !== "" && (
-            <div className="trace-detail-sec">
-              <div className="trace-detail-label">输入参数</div>
-              <pre className="mono">
-                {typeof tc.raw_input === "string"
-                  ? tc.raw_input
-                  : JSON.stringify(tc.raw_input, null, 2)}
-              </pre>
-            </div>
-          )}
-          {tc?.result_text && (
-            <div className="trace-detail-sec">
-              <div className="trace-detail-label">返回输出</div>
-              <pre className="mono">{tc.result_text}</pre>
-            </div>
-          )}
-        </div>
+            )}
+            {desc.fullCommand && (
+              <div className="trace-detail-sec">
+                <div className="trace-detail-label">
+                  {desc.category === "cmd" ? "完整命令" : "完整路径 / 目标"}
+                </div>
+                <pre className="mono">{desc.fullCommand}</pre>
+              </div>
+            )}
+            {tc?.raw_input !== undefined && tc?.raw_input !== null && tc?.raw_input !== "" && (
+              <div className="trace-detail-sec">
+                <div className="trace-detail-label">输入参数</div>
+                <pre className="mono">
+                  {typeof tc.raw_input === "string"
+                    ? tc.raw_input
+                    : JSON.stringify(tc.raw_input, null, 2)}
+                </pre>
+              </div>
+            )}
+            {tc?.result_text && (
+              <div className="trace-detail-sec">
+                <div className="trace-detail-label">返回输出</div>
+                <pre className="mono">{tc.result_text}</pre>
+              </div>
+            )}
+          </div>
+        </SmoothCollapse>
       )}
     </div>
   );
-};
+});
 
-const TraceThoughtRow: React.FC<{ content: string; defaultOpen?: boolean; live?: boolean }> = ({
+const TraceThoughtRow: React.FC<{ content: string; defaultOpen?: boolean; live?: boolean }> = React.memo(({
   content,
   defaultOpen = false,
   live = false,
@@ -474,23 +476,26 @@ const TraceThoughtRow: React.FC<{ content: string; defaultOpen?: boolean; live?:
   const [open, setOpen] = useState(defaultOpen);
   const isOpen = live ? true : open;
   return (
-    <div className="trace-thought-item">
+    <div className={`trace-thought-item ${isOpen ? "is-open" : ""}`}>
       <button
         type="button"
-        className="trace-thought-head"
+        className={`trace-thought-head ${isOpen ? "is-open" : ""}`}
+        aria-expanded={isOpen}
         onClick={() => !live && setOpen((v) => !v)}
       >
-        {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+        <span className={`trace-thought-chevron ${isOpen ? "is-open" : ""}`}>
+          <ChevronRight size={12} />
+        </span>
         <Brain size={12} />
         <span>{live ? "正在思考…" : "思考"}</span>
-        {!isOpen && <span className="trace-thought-chars">{content.length} 字</span>}
+        <span className="trace-thought-chars">{content.length} 字</span>
       </button>
-      {isOpen && (
+      <SmoothCollapse open={isOpen}>
         <div className={`trace-thought-text ${live ? "live-stream" : ""}`}>{content}</div>
-      )}
+      </SmoothCollapse>
     </div>
   );
-};
+});
 
 export interface TurnTraceGroupProps {
   items: SupervisorMessage[];
@@ -502,7 +507,7 @@ export interface TurnTraceGroupProps {
   providerLabel?: string;
 }
 
-export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = ({
+export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
   items,
   startTs,
   endTs,
@@ -572,7 +577,7 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = ({
 
   const headerTitle = isLive
     ? liveThought
-      ? `${providerLabel || "Agent"} 深度思考中…`
+      ? `${providerLabel || "Agent"} 思考中…`
       : toolCount > 0
       ? `正在执行工具…`
       : `${providerLabel || "Agent"} 正在处理…`
@@ -596,12 +601,12 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = ({
             <LiveElapsedBadge active={isLive} className="trace-group-elapsed mono" />
           )
         ) : null}
-        <span className="trace-group-caret">
-          {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+        <span className={`trace-group-caret ${expanded ? "is-open" : ""}`}>
+          <ChevronDown size={13} />
         </span>
       </button>
 
-      {expanded && (
+      <SmoothCollapse open={expanded}>
         <div className="trace-group-body">
           <div className="trace-section-label">
             <CheckCircle2 size={12} style={{ color: isLive ? "var(--accent)" : "var(--text-subtle)" }} />
@@ -634,7 +639,7 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = ({
             )}
           </div>
         </div>
-      )}
+      </SmoothCollapse>
     </div>
   );
-};
+});

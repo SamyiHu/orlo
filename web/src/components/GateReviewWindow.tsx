@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { AutoGrowTextarea } from "./AutoGrowTextarea";
 import {
   Check,
   Copy,
@@ -628,9 +629,10 @@ export const GateReviewWindow: React.FC<GateReviewWindowProps> = ({ windowId, ru
         {/* Human Decision Note / Rework Feedback */}
         <div className="field-group">
           <span className="field-label">审核说明 / 打回批注（打回时将直接注入上游 AI 会话）</span>
-          <textarea
+          <AutoGrowTextarea
             className="textarea"
-            rows={3}
+            minHeight={76}
+            maxHeight={240}
             placeholder="例如：补充 SPI0 与 CAN0 位域定义，或说明批准理由..."
             value={note}
             onChange={(e) => setNote(e.target.value)}

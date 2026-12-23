@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { AutoGrowTextarea } from "./AutoGrowTextarea";
 import { createPortal } from "react-dom";
 import { Braces, ChevronDown, Code2, Plus, Search, X } from "lucide-react";
 import type { GraphIR } from "../types";
@@ -407,11 +408,12 @@ export const RichPromptEditor: React.FC<RichPromptEditorProps> = ({
           </button>
         )}
       </div>
-      <textarea
+      <AutoGrowTextarea
         ref={textareaRef}
         className="textarea"
+        minHeight={Math.max(76, rows * 24)}
+        maxHeight={320}
         disabled={disabled}
-        rows={rows}
         placeholder={placeholder}
         value={value}
         onChange={(e) => onChange(e.target.value)}

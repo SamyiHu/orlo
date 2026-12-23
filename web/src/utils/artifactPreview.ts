@@ -1,7 +1,7 @@
 import { appendAuthToken } from "../api/client";
 import type { ArtifactPayload } from "../components/ArtifactPreviewPane";
 import { detectArtifactKind } from "../components/ArtifactPreviewPane";
-import type { FloatingWindowKind } from "../stores/windowStore";
+import { useWindowStore, type FloatingWindowKind } from "../stores/windowStore";
 import type { ArtifactRecord, GraphIR, RunRecord, StepRecord } from "../types";
 
 const IGNORED_SUMMARY_KEYS = new Set([
@@ -245,6 +245,34 @@ export async function openRunArtifactWindow(
 ): Promise<void> {
   try {
     const payload = await fetchArtifactPayload(runId, art, allArtifacts);
+    if (payload.kind === "image") {
+      const siblingImages = allArtifacts.filter((a) => isBinaryImage(a.name, a.kind));
+      const gallery =
+        siblingImages.length > 1
+          ? siblingImages.map((a) => {
+              const url = getArtifactDownloadUrl(runId, a.artifact_id);
+              return {
+                id: a.artifact_id,
+                src: a.artifact_id === art.artifact_id ? payload.content : url,
+                title: a.name,
+                filePath: a.path,
+                externalUrl: url,
+              };
+            })
+          : [
+              {
+                id: payload.id || art.artifact_id,
+                src: payload.content,
+                title: payload.title,
+                filePath: payload.filePath || art.path,
+                mimeType: payload.mimeType,
+                externalUrl: payload.externalUrl,
+              },
+            ];
+      const idx = Math.max(0, gallery.findIndex((g) => g.id === art.artifact_id));
+      useWindowStore.getState().openImageLightbox(gallery, idx);
+      return;
+    }
     openWindow({
       id: `artifact:${runId}:${art.artifact_id}`,
       kind: "artifact_preview",

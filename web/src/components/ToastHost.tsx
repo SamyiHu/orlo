@@ -92,6 +92,21 @@ const ToastCard: React.FC<ToastCardProps> = ({
         )}
       </span>
       <span className="wf-toast-text">{item.text}</span>
+      {item.actionLabel && item.onAction && (
+        <button
+          type="button"
+          className="wf-toast-action"
+          data-testid="toast-undo-action-btn"
+          onClick={() => {
+            if (exiting) return;
+            const fn = item.onAction;
+            triggerClose();
+            fn?.();
+          }}
+        >
+          {item.actionLabel}
+        </button>
+      )}
       <button
         type="button"
         className="wf-toast-close"

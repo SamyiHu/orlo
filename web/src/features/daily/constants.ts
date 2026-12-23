@@ -17,16 +17,22 @@ export const THREAD_SLASH_COMMANDS: SlashCommandDef[] = [
   {
     cmd: "run",
     label: "运行工作流",
-    desc: "唤起工作流运行弹窗（可接工作流 ID 或配合 @工作流）",
+    desc: "选择并唤起工作流运行弹窗（支持直接选择工作流）",
     kind: "action",
     argHint: "[工作流]",
+    expectsArgs: true,
   },
   {
     cmd: "swarm",
     label: "多 Agent 并发扇出",
-    desc: "直接按分组/角色并发派发多个子任务（如 /swarm 4 分析任务 或 /swarm 组名 任务1;任务2）",
+    desc: "按分组或数量并发派发多个子任务（选中后自动补全 /swarm ）",
     argHint: "[组名|数量] <任务>",
     kind: "action",
+    expectsArgs: true,
+    subOptions: [
+      { value: "4 ", label: "4 <任务>", desc: "4 路并行分片执行（补全后直接输入任务）", execute: false },
+      { value: "2 ", label: "2 <任务>", desc: "2 路并行分片执行（补全后直接输入任务）", execute: false },
+    ],
   },
   {
     cmd: "memory",
@@ -37,9 +43,19 @@ export const THREAD_SLASH_COMMANDS: SlashCommandDef[] = [
   {
     cmd: "theme",
     label: "主题定制与切换",
-    desc: "切换明暗/预设风格、重置主题，或输入描述让 Agent 定制配色",
-    argHint: "[dark|light|reset|<描述>]",
+    desc: "选中后可选预设一键切换，或直接输入自然语言描述让 Agent 定制配色",
+    argHint: "[预设 | 定制描述]",
     kind: "action",
+    expectsArgs: true,
+    subOptions: [
+      { value: "dark", desc: "立即切换为深色主题", execute: true },
+      { value: "light", desc: "立即切换为浅色主题", execute: true },
+      { value: "apple", desc: "切换视觉风格 · Apple HIG 极简", execute: true },
+      { value: "google", desc: "切换视觉风格 · Google Material 3", execute: true },
+      { value: "soft", desc: "切换视觉风格 · 柔和卡片", execute: true },
+      { value: "graphite", desc: "切换视觉风格 · 石墨工程", execute: true },
+      { value: "reset", desc: "重置为默认主题", execute: true },
+    ],
   },
   {
     cmd: "reconnect",
@@ -50,9 +66,10 @@ export const THREAD_SLASH_COMMANDS: SlashCommandDef[] = [
   {
     cmd: "plugin",
     label: "载入插件小窗",
-    desc: "在当前对话钉入实时插件小窗（如 /plugin serialkit 或留空打开底栏小窗）",
+    desc: "在当前对话钉入实时插件小窗（选中后可直接点选插件）",
     kind: "action",
     argHint: "[插件ID]",
+    expectsArgs: true,
   },
   {
     cmd: "studio",
@@ -88,27 +105,34 @@ export const THREAD_SLASH_COMMANDS: SlashCommandDef[] = [
     kind: "template",
     template: "帮我检查当前仓库的测试状态，如有报错请定位根因并给出修复方案。",
   },
+  {
+    cmd: "ft",
+    label: "FT 不良分析",
+    desc: "基于私有手册分析 MCU FT / 串口测试异常",
+    kind: "template",
+    template: "请结合本地 FT 排障手册分析当前异常现象，列出最可能的根因和验证步骤。",
+  },
 ];
 
 export const HERO_STARTERS = [
   {
-    title: "梳理当前项目与核心脉络",
-    desc: "快速读取目录结构、文档与关键内容，生成清晰概览",
+    title: "了解项目结构",
+    desc: "查看目录布局、核心模块和入口文件",
     prompt: "帮我梳理当前项目的核心目录结构、关键模块与使用方式，简明扼要列出。",
   },
   {
-    title: "检索记忆与可用工作流",
-    desc: "联动长期记忆、本地知识与可复用多步骤流水线",
+    title: "查看可用工作流",
+    desc: "列出当前工作流和已接入的知识文档",
     prompt: "调用 wf_list 和 wf_query_knowledge 列出当前可用工作流和已接入的知识资料。",
   },
   {
-    title: "定位问题并给出修复方案",
-    desc: "分析运行日志、报错线索或文档逻辑，提出可执行改进",
+    title: "排查最近变更与报错",
+    desc: "检查工作区改动和日志，定位异常原因",
     prompt: "帮我检查当前工作区最近的变更与运行状态，看看有没有需要修复或优化的地方。",
   },
   {
-    title: "在独立分支中安全修改",
-    desc: "勾选 Worktree 隔离副本，改动随时审阅 Diff 与回退",
+    title: "用独立分支开发",
+    desc: "在 Worktree 副本里改动，确认后再合并",
     prompt: "我想在当前项目中推进一个新改动，先帮我了解现有约定并给出分步方案。",
   },
 ];

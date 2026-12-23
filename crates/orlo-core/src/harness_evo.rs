@@ -2408,7 +2408,9 @@ pub async fn evolve_run(
                     Ok((ct, metrics, probe_run_id, dur_ms)) => {
                         let diff = HarnessTree::diff(&base_tree, &ct);
                         let score = score_probe_metrics(&metrics);
-                        let kept = diff.changed_components.is_empty() || score + 0.01 < base_score;
+                        // Allow 0.5pt wall-clock latency jitter tolerance (especially on shared CI runners)
+                        // while still rejecting any real functional regression (step/verifier failure drops >=25pts).
+                        let kept = diff.changed_components.is_empty() || score + 0.5 < base_score;
                         (
                             EvoLedgerEntry {
                                 stage_label: "compose".to_string(),

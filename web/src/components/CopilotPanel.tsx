@@ -29,11 +29,11 @@ const BUILD_SLASH_COMMANDS: SlashCommandDef[] = [
   { cmd: "audit", label: "精简审图", desc: "评审工作流结构并给出优化建议", template: "检查当前画布结构，找出冗余步骤并给出更高效的 AI-First 编排方案" },
 ];
 
-const STARTER_CARDS = [
-  { title: "添加 AI 并行扇出", prompt: "帮我加一个 AI 并行扇出节点处理多个子单元" },
-  { title: "添加 AI 动态规划路由", prompt: "加一个 AI 动态规划路由节点按输入智能分流" },
-  { title: "开启脚本失败自愈", prompt: "为脚本节点开启 AI 失败自动自愈闭环" },
-  { title: "审图与结构优化", prompt: "检查当前画布结构并给出精简优化方案" },
+const STARTER_CHIPS = [
+  { label: "并行扇出", prompt: "帮我加一个 AI 并行扇出节点处理多个子单元" },
+  { label: "规划路由", prompt: "加一个 AI 动态规划路由节点按输入智能分流" },
+  { label: "脚本自愈", prompt: "为脚本节点开启 AI 失败自动自愈闭环" },
+  { label: "精简审图", prompt: "检查当前画布结构并给出精简优化方案" },
 ];
 
 export const CopilotPanel: React.FC = () => {
@@ -41,7 +41,6 @@ export const CopilotPanel: React.FC = () => {
   const validation = useGraphStore((s) => s.validation);
   const applyCopilotGraph = useGraphStore((s) => s.applyCopilotGraph);
   const selectNode = useGraphStore((s) => s.selectNode);
-  const setCommandBarOpen = useGraphStore((s) => s.setCommandBarOpen);
   const undo = useGraphStore((s) => s.undo);
   const past = useGraphStore((s) => s.past);
 
@@ -346,45 +345,31 @@ export const CopilotPanel: React.FC = () => {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      {/* Slim Modern Status Bar */}
-      <div
-        style={{
-          padding: "6px 11px",
-          borderBottom: "1px solid var(--border)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 6,
-          background: "var(--bg-panel)",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 11.5 }}>
+      {/* Lightweight single-row status & action strip */}
+      <div className="studio-mini-bar">
+        <div className="studio-mini-bar-left">
           <span className={`dot ${turning ? "running" : isLive ? "online" : ""}`} />
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "var(--text-secondary)", cursor: "pointer" }}>
-            <input type="checkbox" checked={autoApply} onChange={(e) => patchThread(graphId, { autoApply: e.target.checked })} />
-            <span>自动应用改图</span>
-          </label>
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
           <button
             type="button"
-            className="btn btn-xs btn-ghost"
-            title="打开画布就地 AI 指令栏 (Ctrl+K)"
-            onClick={() => setCommandBarOpen(true)}
+            className={`studio-pill-toggle ${autoApply ? "is-on" : ""}`}
+            title="开启后，AI 生成且通过校验的改图补丁将直接应用到画布"
+            onClick={() => patchThread(graphId, { autoApply: !autoApply })}
           >
-            <Wand2 size={11} />
-            <span className="mono">Ctrl+K</span>
+            {autoApply && <Check size={10} />}
+            <span>自动应用</span>
           </button>
+        </div>
+
+        <div className="studio-mini-bar-right">
           {past.length > 0 && (
-            <button type="button" className="btn btn-xs btn-ghost" title="撤销上一次画布变更" onClick={undo}>
+            <button type="button" className="btn btn-xs btn-icon btn-ghost" title="撤销上一次画布变更" onClick={undo}>
               <Undo2 size={12} />
             </button>
           )}
           {messages.length > 0 && (
             <button
               type="button"
-              className="btn btn-xs btn-ghost"
+              className="btn btn-xs btn-icon btn-ghost"
               title="开启新对话"
               onClick={() => {
                 if (sessionId) void api.closeCopilot(sessionId).catch(() => {});
@@ -405,29 +390,28 @@ export const CopilotPanel: React.FC = () => {
         </div>
       </div>
 
-      {/* Modern Full-Width Editorial Agent Feed */}
-      <div ref={scrollRef} className="agent-feed">
+      {/* Compact Editorial Agent Feed */}
+      <div ref={scrollRef} className="agent-feed is-compact">
         {connectError && !connecting && (
-          <div className="agent-error-card">
-            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, color: "var(--danger)" }}>
-              <AlertCircle size={14} />
-              <span>ACP 引擎连接异常 ({currentPid})</span>
+          <div className="copilot-compact-error">
+            <div className="copilot-compact-error-head">
+              <AlertCircle size={12} style={{ color: "var(--danger)", flexShrink: 0 }} />
+              <span className="copilot-compact-error-msg" title={`${currentPid}: ${connectError}`}>
+                {currentPid} 连接异常 · {connectError}
+              </span>
             </div>
-            <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}>
-              {connectError}
-            </div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            <div className="copilot-compact-error-actions">
               <button
                 type="button"
-                className="btn btn-xs"
+                className="btn btn-xs btn-ghost"
                 onClick={() => {
                   setSession(null);
                   patchThreadRef.current(graphId, { sessionId: "" });
                   setReconnectNonce((n) => n + 1);
                 }}
               >
-                <RotateCcw size={11} />
-                <span>重新连接</span>
+                <RotateCcw size={10} />
+                <span>重连</span>
               </button>
               {fallbackProviders.slice(0, 2).map((alt) => (
                 <button
@@ -436,8 +420,8 @@ export const CopilotPanel: React.FC = () => {
                   className="btn btn-xs btn-tinted"
                   onClick={() => handleChangeProvider(alt)}
                 >
-                  <RefreshCw size={11} />
-                  <span>切换至 {alt}</span>
+                  <RefreshCw size={10} />
+                  <span>{alt}</span>
                 </button>
               ))}
             </div>
@@ -445,40 +429,22 @@ export const CopilotPanel: React.FC = () => {
         )}
 
         {messages.length === 0 && !turning && !connecting && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 6 }}>
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13.5 }}>
-                <Sparkles size={15} style={{ color: "var(--violet)" }} />
-                <span>对话即编排</span>
-              </div>
-              <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.55 }}>
-                选中画布节点自动注入上下文；输入 <code className="md-inline-code mono">@</code> 引用节点/Skill，输入{" "}
-                <code className="md-inline-code mono">/</code> 唤出快捷指令，或在画布按{" "}
-                <code className="md-inline-code mono">Ctrl+K</code> 就地改图。
-              </div>
+          <div className="studio-light-empty">
+            <div className="studio-light-hint">
+              选中节点自动带入上下文 · 输入 <code className="md-inline-code mono">@</code> 引用 /{" "}
+              <code className="md-inline-code mono">/</code> 快捷指令
             </div>
-
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-              {STARTER_CARDS.map((card) => (
+            <div className="studio-quick-chips">
+              {STARTER_CHIPS.map((chip) => (
                 <button
-                  key={card.title}
+                  key={chip.label}
                   type="button"
-                  className="btn"
-                  style={{
-                    height: "auto",
-                    padding: "9px 10px",
-                    flexDirection: "column",
-                    alignItems: "flex-start",
-                    gap: 3,
-                    whiteSpace: "normal",
-                    textAlign: "left",
-                  }}
-                  onClick={() => void handleSend(card.prompt, card.prompt)}
+                  className="studio-quick-chip"
+                  title={chip.prompt}
+                  onClick={() => void handleSend(chip.prompt, chip.prompt)}
                 >
-                  <span style={{ fontSize: 12, fontWeight: 600 }}>{card.title}</span>
-                  <span style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 400 }}>
-                    {card.prompt.slice(0, 22)}...
-                  </span>
+                  <Sparkles size={10} />
+                  <span>{chip.label}</span>
                 </button>
               ))}
             </div>

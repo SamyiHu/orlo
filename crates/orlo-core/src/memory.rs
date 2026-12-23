@@ -622,7 +622,7 @@ pub fn memory_stats(data_dir: &Path) -> Result<Value, String> {
 }
 
 pub fn add_memory(data_dir: &Path, input: MemoryCreateInput) -> Result<Value, String> {
-    let gate = PrivacyGate::from_data_dir(data_dir);
+    let gate = PrivacyGate::from_data_dir(data_dir).with_source("记忆库");
     let raw_scope = input.scope.as_deref().unwrap_or("global");
     let scope = if MEMORY_SCOPES.contains(&raw_scope) {
         raw_scope
@@ -801,7 +801,7 @@ pub fn update_memory(
     memory_id: &str,
     input: MemoryUpdateInput,
 ) -> Result<Value, String> {
-    let gate = PrivacyGate::from_data_dir(data_dir);
+    let gate = PrivacyGate::from_data_dir(data_dir).with_source("记忆库");
     let _guard = db_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let conn = init_and_migrate_memory_db(data_dir)?;
     let old_item = read_memory_by_id(&conn, memory_id)?;
@@ -1959,6 +1959,34 @@ SOURCE_TEXT:\n{}",
     }))
 }
 
+/// Returns true when local wall-clock time has reached or passed `daily_time` (`HH:MM`)
+/// today and no extraction run has already occurred during/after today's scheduled window.
+pub fn should_run_daily_extract(
+    now_unix: i64,
+    local_offset_secs: i64,
+    daily_time: &str,
+    last_run_at: Option<f64>,
+) -> bool {
+    let (target_h, target_m) = crate::settings::parse_daily_time_hm(daily_time);
+    let (ly, lmon, ldom, lhour, lmin, _, _) =
+        crate::settings::utc_ymdhms_weekday_from_unix_secs(now_unix + local_offset_secs);
+    if (lhour, lmin) < (target_h, target_m) {
+        return false;
+    }
+    if let Some(last_ts) = last_run_at {
+        if last_ts.is_finite() && last_ts > 0.0 {
+            let (ry, rmon, rdom, rhour, rmin, _, _) =
+                crate::settings::utc_ymdhms_weekday_from_unix_secs(
+                    (last_ts as i64) + local_offset_secs,
+                );
+            if (ry, rmon, rdom) == (ly, lmon, ldom) && (rhour, rmin) >= (target_h, target_m) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Runs one non-intrusive silent background extraction tick over idle thread sessions.
 /// Skips `RUNNING` / `READY` / `WAITING_PERMISSION` sessions and tracks per-session cursors.
 pub async fn run_silent_extraction_tick(
@@ -2380,7 +2408,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ade_mem_r4_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("runs")).unwrap();
         fs::create_dir_all(dir.join("registry")).unwrap();
-        fs::write(dir.join(".orlo-test-mode"), "1\n").unwrap();
+        fs::write(dir.join(".wf-test-mode"), "1\n").unwrap();
 
         let (tx, _) = tokio::sync::broadcast::channel(32);
         let sup = crate::supervisor::SupervisorManager::new(dir.clone(), tx);
@@ -2486,5 +2514,43 @@ mod tests {
 
         sup.shutdown_all_blocking();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daily_schedule_runs_once_after_target_local_time() {
+        // UTC+8 (28800s): 2026-12-23 00:00:00 UTC == 2026-12-23 08:00:00 local
+        let offset = 8 * 3600;
+        let base_local_midnight_utc: i64 = 1797955200; // 2026-12-23 00:00:00+08:00 in UTC
+        let at_2159 = base_local_midnight_utc + 21 * 3600 + 59 * 60;
+        let at_2200 = base_local_midnight_utc + 22 * 3600;
+        let at_2215 = base_local_midnight_utc + 22 * 3600 + 15 * 60;
+        let at_1000 = base_local_midnight_utc + 10 * 3600;
+        let next_day_2200 = at_2200 + 86_400;
+
+        // Before 22:00 local -> must not run
+        assert!(!should_run_daily_extract(at_2159, offset, "22:00", None));
+        // At 22:00 local with no prior run -> runs
+        assert!(should_run_daily_extract(at_2200, offset, "22:00", None));
+        // If only a manual scan happened earlier at 10:00 -> still runs at 22:00
+        assert!(should_run_daily_extract(
+            at_2200,
+            offset,
+            "22:00",
+            Some(at_1000 as f64)
+        ));
+        // After 22:00 run completed -> does not re-run at 22:15
+        assert!(!should_run_daily_extract(
+            at_2215,
+            offset,
+            "22:00",
+            Some(at_2200 as f64)
+        ));
+        // Next day at 22:00 -> runs again
+        assert!(should_run_daily_extract(
+            next_day_2200,
+            offset,
+            "22:00",
+            Some(at_2200 as f64)
+        ));
     }
 }

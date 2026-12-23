@@ -190,6 +190,9 @@ fn window_minimize(app: AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.minimize();
     }
+    std::thread::spawn(move || {
+        let _ = services::trim_all_processes(None);
+    });
 }
 
 #[tauri::command]
@@ -554,6 +557,16 @@ fn is_frameless_window(app: AppHandle) -> bool {
 fn app_ready(app: AppHandle) {
     inject_backend_endpoint(&app);
     reveal_main_and_close_splash(&app);
+    // Once startup warm-up & first-frame asset loading settle, trim cold OS startup pages
+    // so steady-state resident working set stays lean.
+    static POST_BOOT_TRIMMED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !POST_BOOT_TRIMMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let _ = services::trim_all_processes(None);
+        });
+    }
 }
 
 pub fn run() {

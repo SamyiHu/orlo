@@ -23,7 +23,7 @@ function shortPluginLabel(p: PluginInfo): string {
 
 export function openPluginFloatingWindow(p: PluginInfo) {
   const id = p.tool_id || p.id || "";
-  if (!id) return;
+  if (!id || id === "orlo-runtime" || p.builtin) return;
   const saved = usePluginUiStore.getState().windowRects[id];
   const defaultW = saved?.w ?? p.ui?.default_width ?? 920;
   const defaultH = saved?.h ?? p.ui?.default_height ?? 620;

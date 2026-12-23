@@ -1,9 +1,52 @@
 import { create } from "zustand";
-import { api } from "../api/client";
+import { api, appendAuthToken } from "../api/client";
 import type { ProjectInfo, SupervisorSessionSummary } from "../types";
 
-export type DrawerTab = "diff" | "actions" | "workflows";
+export type DrawerTab = "diff" | "actions";
+export type GuideModalTab = "current" | "all" | "shortcuts";
 export const NO_PROJECT_ID = "__none__";
+
+interface PendingThreadDelete {
+  thread: SupervisorSessionSummary;
+  index: number;
+  wasActive: boolean;
+  wasPinned: boolean;
+  wasArchived: boolean;
+  timerId: number;
+}
+
+let pendingThreadDelete: PendingThreadDelete | null = null;
+let unloadFlushBound = false;
+
+function commitPendingThreadDelete(useKeepalive = false) {
+  const pending = pendingThreadDelete;
+  if (!pending) return;
+  pendingThreadDelete = null;
+  if (typeof window !== "undefined") {
+    window.clearTimeout(pending.timerId);
+  }
+  const sid = pending.thread.session_id;
+  if (useKeepalive) {
+    try {
+      const url = appendAuthToken(`/api/threads/${encodeURIComponent(sid)}`);
+      void fetch(url, { method: "DELETE", keepalive: true });
+    } catch {
+      // ignore unload network errors
+    }
+    return;
+  }
+  void api.deleteThread(sid).catch(() => {
+    void useWorkbenchStore.getState().refreshThreads();
+  });
+}
+
+function ensureUnloadFlushListener() {
+  if (unloadFlushBound || typeof window === "undefined") return;
+  unloadFlushBound = true;
+  window.addEventListener("beforeunload", () => {
+    commitPendingThreadDelete(true);
+  });
+}
 
 const THREAD_META_KEY = "wf_thread_meta_v1";
 
@@ -43,6 +86,7 @@ interface WorkbenchState {
   drawerOpen: boolean;
   drawerTab: DrawerTab;
   guideOpen: boolean;
+  guideTab: GuideModalTab;
   addProjectOpen: boolean;
   preferredProviderId: string;
   preferredPermissionPolicy:
@@ -55,14 +99,15 @@ interface WorkbenchState {
 
   refreshAll: () => Promise<void>;
   refreshThreads: () => Promise<void>;
-  patchThreadStatus: (sessionId: string, status: string) => void;
+  patchThreadStatus: (sessionId: string, status: string, title?: string) => void;
+  patchThreadTitle: (sessionId: string, title: string) => void;
   setSelectedProjectId: (id: string) => void;
   selectThread: (sessionId: string | null) => void;
   startNewThreadDraft: (projectId?: string) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   setDrawerOpen: (open: boolean) => void;
   setDrawerTab: (tab: DrawerTab) => void;
-  setGuideOpen: (open: boolean) => void;
+  setGuideOpen: (open: boolean, tab?: GuideModalTab) => void;
   setAddProjectOpen: (open: boolean) => void;
   setPreferredProviderId: (pid: string) => void;
   setPreferredPermissionPolicy: (
@@ -70,7 +115,11 @@ interface WorkbenchState {
   ) => void;
   setUseWorktreeForNew: (use: boolean) => void;
   renameThread: (sessionId: string, title: string) => Promise<boolean>;
+  generateThreadTitle: (sessionId: string) => Promise<string | null>;
   deleteThread: (sessionId: string) => Promise<boolean>;
+  softDeleteThread: (sessionId: string, delayMs?: number) => SupervisorSessionSummary | null;
+  undoLastThreadDelete: () => SupervisorSessionSummary | null;
+  hasPendingThreadDelete: () => boolean;
   togglePinThread: (sessionId: string) => boolean;
   toggleArchiveThread: (sessionId: string) => boolean;
   addProject: (body: { path: string; name?: string; description?: string }) => Promise<ProjectInfo | null>;
@@ -88,6 +137,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   drawerOpen: false,
   drawerTab: "diff",
   guideOpen: false,
+  guideTab: "current",
   addProjectOpen: false,
   preferredProviderId: "",
   preferredPermissionPolicy: "auto_safe_all",
@@ -98,7 +148,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     try {
       const [pRes, tRes] = await Promise.all([api.listProjects(), api.listThreads("thread")]);
       const projects = pRes.projects || [];
-      const threads = tRes.threads || [];
+      const hiddenId = pendingThreadDelete?.thread.session_id;
+      const threads = (tRes.threads || []).filter((t) => t.session_id !== hiddenId);
       const curProj = get().selectedProjectId;
       const validProj =
         curProj === NO_PROJECT_ID
@@ -115,22 +166,40 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   refreshThreads: async () => {
     try {
       const tRes = await api.listThreads("thread");
-      set({ threads: tRes.threads || [] });
+      const hiddenId = pendingThreadDelete?.thread.session_id;
+      const threads = (tRes.threads || []).filter((t) => t.session_id !== hiddenId);
+      set({ threads });
     } catch {
       // non-fatal
     }
   },
 
-  patchThreadStatus: (sessionId, status) => {
+  patchThreadStatus: (sessionId, status, title) => {
     const up = String(status || "").toUpperCase();
     const isLive = up === "RUNNING" || up === "READY" || up === "WAITING_PERMISSION";
+    const cleanTitle = typeof title === "string" && title.trim() ? title.trim() : undefined;
     set((s) => {
       let changed = false;
       const next = s.threads.map((t) => {
         if (t.session_id !== sessionId) return t;
-        if (t.status === status && Boolean(t.is_live) === isLive) return t;
+        const titleDiff = Boolean(cleanTitle && t.title !== cleanTitle);
+        if (t.status === status && Boolean(t.is_live) === isLive && !titleDiff) return t;
         changed = true;
-        return { ...t, status, is_live: isLive };
+        return { ...t, status, is_live: isLive, ...(cleanTitle ? { title: cleanTitle } : {}) };
+      });
+      return changed ? { threads: next } : s;
+    });
+  },
+
+  patchThreadTitle: (sessionId, title) => {
+    const clean = title.trim();
+    if (!clean) return;
+    set((s) => {
+      let changed = false;
+      const next = s.threads.map((t) => {
+        if (t.session_id !== sessionId || t.title === clean) return t;
+        changed = true;
+        return { ...t, title: clean };
       });
       return changed ? { threads: next } : s;
     });
@@ -167,7 +236,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
   setDrawerOpen: (drawerOpen) => set({ drawerOpen }),
   setDrawerTab: (drawerTab) => set({ drawerTab, drawerOpen: true }),
-  setGuideOpen: (guideOpen) => set({ guideOpen }),
+  setGuideOpen: (guideOpen, tab) =>
+    set((s) => ({
+      guideOpen,
+      guideTab: tab ?? (guideOpen ? s.guideTab : "current"),
+    })),
   setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),
   setPreferredProviderId: (preferredProviderId) => set({ preferredProviderId }),
   setPreferredPermissionPolicy: (preferredPermissionPolicy) => set({ preferredPermissionPolicy }),
@@ -187,7 +260,31 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
+  generateThreadTitle: async (sessionId) => {
+    try {
+      const res = await api.generateThreadTitle(sessionId);
+      const nextTitle = (res.title || res.session?.title || "").trim();
+      if (nextTitle) {
+        set((s) => ({
+          threads: s.threads.map((t) =>
+            t.session_id === sessionId ? { ...t, title: nextTitle } : t
+          ),
+        }));
+        return nextTitle;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  },
+
   deleteThread: async (sessionId) => {
+    if (pendingThreadDelete?.thread.session_id === sessionId) {
+      if (typeof window !== "undefined") {
+        window.clearTimeout(pendingThreadDelete.timerId);
+      }
+      pendingThreadDelete = null;
+    }
     try {
       await api.deleteThread(sessionId);
       set((s) => {
@@ -206,6 +303,79 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return false;
     }
   },
+
+  softDeleteThread: (sessionId, delayMs = 5200) => {
+    if (pendingThreadDelete && pendingThreadDelete.thread.session_id !== sessionId) {
+      commitPendingThreadDelete(false);
+    }
+    const state = get();
+    const index = state.threads.findIndex((t) => t.session_id === sessionId);
+    if (index === -1) return null;
+    const thread = state.threads[index];
+    const wasActive = state.activeThreadId === sessionId;
+    const wasPinned = state.pinnedThreadIds.includes(sessionId);
+    const wasArchived = state.archivedThreadIds.includes(sessionId);
+
+    const pinnedThreadIds = state.pinnedThreadIds.filter((id) => id !== sessionId);
+    const archivedThreadIds = state.archivedThreadIds.filter((id) => id !== sessionId);
+    saveThreadMeta(pinnedThreadIds, archivedThreadIds);
+    set({
+      threads: state.threads.filter((t) => t.session_id !== sessionId),
+      activeThreadId: wasActive ? null : state.activeThreadId,
+      pinnedThreadIds,
+      archivedThreadIds,
+    });
+
+    ensureUnloadFlushListener();
+    const timerId = window.setTimeout(() => {
+      commitPendingThreadDelete(false);
+    }, delayMs);
+    pendingThreadDelete = {
+      thread,
+      index,
+      wasActive,
+      wasPinned,
+      wasArchived,
+      timerId,
+    };
+    return thread;
+  },
+
+  undoLastThreadDelete: () => {
+    const pending = pendingThreadDelete;
+    if (!pending) return null;
+    pendingThreadDelete = null;
+    if (typeof window !== "undefined") {
+      window.clearTimeout(pending.timerId);
+    }
+    const sid = pending.thread.session_id;
+    set((s) => {
+      const exists = s.threads.some((t) => t.session_id === sid);
+      const nextThreads = exists ? s.threads : [...s.threads];
+      if (!exists) {
+        const insertAt = Math.min(Math.max(0, pending.index), nextThreads.length);
+        nextThreads.splice(insertAt, 0, pending.thread);
+      }
+      const pinnedThreadIds =
+        pending.wasPinned && !s.pinnedThreadIds.includes(sid)
+          ? [sid, ...s.pinnedThreadIds]
+          : s.pinnedThreadIds;
+      const archivedThreadIds =
+        pending.wasArchived && !s.archivedThreadIds.includes(sid)
+          ? [sid, ...s.archivedThreadIds]
+          : s.archivedThreadIds;
+      saveThreadMeta(pinnedThreadIds, archivedThreadIds);
+      return {
+        threads: nextThreads,
+        pinnedThreadIds,
+        archivedThreadIds,
+        activeThreadId: pending.wasActive ? sid : s.activeThreadId,
+      };
+    });
+    return pending.thread;
+  },
+
+  hasPendingThreadDelete: () => Boolean(pendingThreadDelete),
 
   togglePinThread: (sessionId) => {
     const cur = get();

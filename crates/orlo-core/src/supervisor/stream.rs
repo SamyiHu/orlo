@@ -1,0 +1,1659 @@
+//! ACP JSON-RPC notification/request stream normalization, workspace snapshots, and DSH cache usage enrichment.
+
+#[allow(unused_imports)]
+use super::*;
+#[allow(unused_imports)]
+use crate::acp::{
+    load_providers, AcpClient, AcpError, ExitHandler, NotificationHandler, RequestHandler,
+    ResolvedAcpProvider,
+};
+#[allow(unused_imports)]
+use crate::paths::norm_slash;
+#[allow(unused_imports)]
+use crate::privacy::PrivacyGate;
+#[allow(unused_imports)]
+use crate::store::{self, now_iso_utc, SupervisorEventRow, SupervisorSessionRow};
+#[allow(unused_imports)]
+use regex::Regex;
+#[allow(unused_imports)]
+use serde::{Deserialize, Serialize};
+#[allow(unused_imports)]
+use serde_json::{json, Value};
+#[allow(unused_imports)]
+use std::collections::{HashMap, HashSet};
+#[allow(unused_imports)]
+use std::fs;
+#[allow(unused_imports)]
+use std::path::{Path, PathBuf};
+#[allow(unused_imports)]
+use std::sync::{Arc, Weak};
+#[allow(unused_imports)]
+use std::time::{Duration, Instant, UNIX_EPOCH};
+#[allow(unused_imports)]
+use tokio::sync::{broadcast, oneshot, Mutex};
+
+pub fn extract_param_patches(markdown_text: &str) -> Vec<Value> {
+    let Ok(re) = Regex::new(r"(?is)```(?:wf_param_patch|json)\s*(\{.*?\})\s*```") else {
+        return Vec::new();
+    };
+    let mut patches = Vec::new();
+    for caps in re.captures_iter(markdown_text) {
+        if let Some(m) = caps.get(1) {
+            if let Ok(obj) = serde_json::from_str::<Value>(m.as_str()) {
+                if obj.get("param_patch").and_then(|v| v.as_object()).is_some() {
+                    patches.push(json!({
+                        "param_patch": obj["param_patch"].clone(),
+                        "diagnosis": obj.get("diagnosis").and_then(|v| v.as_str()).unwrap_or(""),
+                    }));
+                }
+            }
+        }
+    }
+    patches
+}
+
+pub(super) fn extract_chunk_text(update: &Value) -> String {
+    update
+        .get("content")
+        .filter(|c| c.get("type").and_then(|t| t.as_str()) == Some("text"))
+        .and_then(|c| c.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+pub(super) fn extract_tool_result_text(update: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(arr) = update.get("content").and_then(|v| v.as_array()) {
+        for item in arr {
+            let inner = if item.get("type").and_then(|t| t.as_str()) == Some("content") {
+                item.get("content").unwrap_or(item)
+            } else {
+                item
+            };
+            if inner.get("type").and_then(|t| t.as_str()) == Some("text") {
+                if let Some(t) = inner.get("text").and_then(|v| v.as_str()) {
+                    if !t.is_empty() {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        if let Some(raw_out) = update.get("rawOutput").filter(|v| !v.is_null()) {
+            let txt = match raw_out {
+                Value::String(s) => s.clone(),
+                other => serde_json::to_string(other).unwrap_or_default(),
+            };
+            if !txt.is_empty() {
+                parts.push(txt);
+            }
+        }
+    }
+    let joined = parts.join("\n").trim().to_string();
+    if joined.chars().count() > 1500 {
+        let prefix: String = joined.chars().take(1500).collect();
+        format!("{}... [truncated]", prefix)
+    } else {
+        joined
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReadFileFingerprint {
+    pub(super) mtime_ns: u128,
+    pub(super) byte_len: u64,
+    pub(super) line_count: usize,
+    pub(super) turn_index: u32,
+    pub(super) hit_count: u32,
+}
+
+pub(super) fn is_snapshot_ignored_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".git"
+            | "node_modules"
+            | "target"
+            | "runs"
+            | "dist"
+            | "dist-desktop"
+            | "build"
+            | "out"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".next"
+            | ".turbo"
+            | ".cache"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | "obj"
+            | "objects"
+            | "listings"
+            | ".idea"
+            | ".vscode"
+            | "local.overrides.json"
+            | "runtime.db"
+            | "runtime.db-wal"
+            | "runtime.db-shm"
+    ) {
+        return true;
+    }
+    lower.starts_with(".env") && lower != ".env.example"
+}
+
+pub(super) fn detect_git_branch(cwd: &Path) -> Option<String> {
+    let mut cur = Some(cwd);
+    for _ in 0..4 {
+        let dir = cur?;
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            if let Ok(head) = fs::read_to_string(dot_git.join("HEAD")) {
+                return parse_git_head_branch(&head);
+            }
+        } else if dot_git.is_file() {
+            if let Ok(pointer) = fs::read_to_string(&dot_git) {
+                if let Some(rest) = pointer.trim().strip_prefix("gitdir:") {
+                    let gd = PathBuf::from(rest.trim());
+                    let resolved = if gd.is_absolute() { gd } else { dir.join(gd) };
+                    if let Ok(head) = fs::read_to_string(resolved.join("HEAD")) {
+                        return parse_git_head_branch(&head);
+                    }
+                }
+            }
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+pub(super) fn parse_git_head_branch(head: &str) -> Option<String> {
+    let line = head.lines().next()?.trim();
+    if let Some(r) = line.strip_prefix("ref: refs/heads/") {
+        if !r.is_empty() {
+            return Some(r.to_string());
+        }
+    }
+    if line.len() >= 7 {
+        return Some(format!("detached@{}", &line[..7]));
+    }
+    None
+}
+
+pub(super) fn read_bounded_text(path: &Path, max_bytes: usize) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() as usize > max_bytes {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+/// Generates a compact, deterministic (<1.2 KB, zero subprocess) workspace snapshot
+/// injected once at session start (inspired by agy-fast SessionStart snapshots)
+/// to avoid cold-start `ls` / `git status` / manifest-probing turns while preserving
+/// prompt cache prefix alignment.
+pub(crate) fn build_workspace_snapshot(cwd: &Path) -> String {
+    if !cwd.is_dir() {
+        return String::new();
+    }
+    let Ok(rd) = fs::read_dir(cwd) else {
+        return String::new();
+    };
+
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if is_snapshot_ignored_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            dirs.push((name, path));
+        } else {
+            files.push(name);
+        }
+    }
+    dirs.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    files.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+
+    let mut tree_parts: Vec<String> = Vec::new();
+    let max_top_dirs = 10usize;
+    for (name, path) in dirs.iter().take(max_top_dirs) {
+        let mut sub_names: Vec<String> = Vec::new();
+        if let Ok(sub_rd) = fs::read_dir(path) {
+            for se in sub_rd.flatten() {
+                let sname = se.file_name().to_string_lossy().to_string();
+                if is_snapshot_ignored_name(&sname) {
+                    continue;
+                }
+                if se.path().is_dir() {
+                    sub_names.push(format!("{}/", sname));
+                } else {
+                    sub_names.push(sname);
+                }
+            }
+        }
+        sub_names.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+        if sub_names.is_empty() {
+            tree_parts.push(format!("{}/", name));
+        } else {
+            let shown: Vec<String> = sub_names.iter().take(5).cloned().collect();
+            let extra = if sub_names.len() > 5 {
+                format!(", +{}", sub_names.len() - 5)
+            } else {
+                String::new()
+            };
+            tree_parts.push(format!("{}/({}{})", name, shown.join(", "), extra));
+        }
+    }
+    let max_top_files = 8usize;
+    for f in files.iter().take(max_top_files) {
+        tree_parts.push(f.clone());
+    }
+    let omitted = dirs.len().saturating_sub(max_top_dirs) + files.len().saturating_sub(max_top_files);
+    if omitted > 0 {
+        tree_parts.push(format!("(+{}项)", omitted));
+    }
+
+    let mut manifests: Vec<String> = Vec::new();
+    if let Some(cargo) = read_bounded_text(&cwd.join("Cargo.toml"), 16_384) {
+        if cargo.contains("[workspace]") {
+            manifests.push("Rust Workspace(Cargo.toml)".to_string());
+        } else {
+            manifests.push("Rust Crate(Cargo.toml)".to_string());
+        }
+    }
+    if let Some(pkg) = read_bounded_text(&cwd.join("package.json"), 16_384) {
+        if let Ok(v) = serde_json::from_str::<Value>(&pkg) {
+            let scripts: Vec<String> = v
+                .get("scripts")
+                .and_then(|s| s.as_object())
+                .map(|m| m.keys().take(6).cloned().collect())
+                .unwrap_or_default();
+            if scripts.is_empty() {
+                manifests.push("Node(package.json)".to_string());
+            } else {
+                manifests.push(format!("npm scripts:[{}]", scripts.join(",")));
+            }
+        }
+    }
+    if cwd.join("pyproject.toml").is_file() {
+        manifests.push("Python(pyproject.toml)".to_string());
+    }
+    if cwd.join("CMakeLists.txt").is_file() {
+        manifests.push("CMake".to_string());
+    }
+    if files
+        .iter()
+        .any(|f| f.ends_with(".uvprojx") || f.ends_with(".uvproj"))
+    {
+        manifests.push("Keil uVision".to_string());
+    }
+
+    let branch = detect_git_branch(cwd).unwrap_or_else(|| "无 Git".to_string());
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("[工作区启动快照]".to_string());
+    if manifests.is_empty() {
+        lines.push(format!("分支: {}", branch));
+    } else {
+        lines.push(format!("分支: {} | 工程: {}", branch, manifests.join("; ")));
+    }
+    if !tree_parts.is_empty() {
+        lines.push(format!("目录: {}", tree_parts.join(", ")));
+    }
+    lines.push(
+        "提效约定: 多条件检索优先用 orlo-runtime 的 orlo_batch_search，多文件/大纲精读用 orlo_batch_read(自带去重)，多处修改用 orlo_batch_edit，编译测试用 orlo_run_checks(自动压缩日志)。"
+            .to_string(),
+    );
+
+    let full = lines.join("\n");
+    if full.chars().count() > WORKSPACE_SNAPSHOT_MAX_CHARS {
+        let mut clipped: String = full.chars().take(WORKSPACE_SNAPSHOT_MAX_CHARS - 3).collect();
+        clipped.push_str("...");
+        clipped
+    } else {
+        full
+    }
+}
+
+pub(super) fn short_path_tail(raw: &str) -> String {
+    let norm = raw.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let tail = if parts.len() <= 2 {
+        norm.trim().to_string()
+    } else {
+        parts[parts.len() - 2..].join("/")
+    };
+    if tail.chars().count() > 48 {
+        let s: String = tail.chars().take(47).collect();
+        format!("{}…", s)
+    } else {
+        tail
+    }
+}
+
+pub(super) fn summarize_handoff_tool_event(payload: &Value) -> (String, String) {
+    let title = payload
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let raw_kind = payload
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("other");
+    let eff_kind = infer_effective_tool_kind(raw_kind, title);
+    let verb = match eff_kind.as_str() {
+        "read" => "读取".to_string(),
+        "search" => "检索".to_string(),
+        "edit" | "write" => "修改".to_string(),
+        "execute" => "执行".to_string(),
+        "fetch" => "获取".to_string(),
+        _ => {
+            if title.is_empty() {
+                "工具".to_string()
+            } else {
+                title.to_string()
+            }
+        }
+    };
+
+    let raw_input = payload.get("raw_input");
+    let target = if let Some(obj) = raw_input.and_then(|v| v.as_object()) {
+        if let Some(p) = ["path", "file_path", "filePath", "TargetFile", "AbsolutePath", "target"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+            .filter(|s| !s.trim().is_empty())
+        {
+            short_path_tail(p)
+        } else if let Some(cmd) = ["command", "cmd", "CommandLine"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+            .filter(|s| !s.trim().is_empty())
+        {
+            let single = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+            if single.chars().count() > 36 {
+                format!("{}…", single.chars().take(35).collect::<String>())
+            } else {
+                single
+            }
+        } else if let Some(q) = ["pattern", "query", "Query", "Pattern"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+            .filter(|s| !s.trim().is_empty())
+        {
+            let single = q.split_whitespace().collect::<Vec<_>>().join(" ");
+            if single.chars().count() > 36 {
+                format!("{}…", single.chars().take(35).collect::<String>())
+            } else {
+                single
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    if !target.is_empty() {
+        return (verb, target);
+    }
+    // Extract trailing target from space-separated titles like "read_file Cargo.toml" or "edit main.c"
+    if verb != title {
+        if let Some((_, rest)) = title.split_once(' ') {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return (verb, short_path_tail(trimmed));
+            }
+        }
+    }
+    (verb, String::new())
+}
+
+pub(super) fn flush_handoff_tools(pending: &mut Vec<(String, String)>, items: &mut Vec<(String, String)>) {
+    if pending.is_empty() {
+        return;
+    }
+    let total_calls = pending.len();
+    let mut grouped: Vec<(String, String, usize)> = Vec::new();
+    for (verb, target) in pending.drain(..) {
+        if let Some(entry) = grouped
+            .iter_mut()
+            .find(|(v, t, _)| *v == verb && *t == target)
+        {
+            entry.2 += 1;
+        } else {
+            grouped.push((verb, target, 1));
+        }
+    }
+    let max_entries = 12usize;
+    let mut parts: Vec<String> = Vec::new();
+    for (verb, target, count) in grouped.iter().take(max_entries) {
+        let base = if target.is_empty() {
+            verb.clone()
+        } else {
+            format!("{} {}", verb, target)
+        };
+        if *count > 1 {
+            parts.push(format!("{}×{}", base, count));
+        } else {
+            parts.push(base);
+        }
+    }
+    if grouped.len() > max_entries {
+        parts.push(format!("等共{}次操作", total_calls));
+    }
+    items.push(("工具汇总".to_string(), parts.join("、")));
+}
+
+pub(super) fn extract_u64_keys(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    for &k in keys {
+        if let Some(v) = obj.get(k) {
+            if let Some(n) = v.as_u64() {
+                return Some(n);
+            }
+            if let Some(f) = v.as_f64() {
+                if f.is_finite() && f >= 0.0 {
+                    return Some(f.round() as u64);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn extract_nested_cache_read(obj: &serde_json::Map<String, Value>) -> Option<u64> {
+    if let Some(v) = extract_u64_keys(
+        obj,
+        &[
+            "cachedReadTokens",
+            "cacheReadTokens",
+            "cacheReadInputTokens",
+            "cachedTokens",
+            "cached_read_tokens",
+            "cache_read_tokens",
+            "cache_read_input_tokens",
+            "cached_tokens",
+            "prompt_cache_hit_tokens",
+            "promptCacheHitTokens",
+        ],
+    ) {
+        return Some(v);
+    }
+    for detail_key in [
+        "prompt_tokens_details",
+        "promptTokensDetails",
+        "input_tokens_details",
+        "inputTokensDetails",
+    ] {
+        if let Some(sub) = obj.get(detail_key).and_then(|v| v.as_object()) {
+            if let Some(v) = extract_u64_keys(
+                sub,
+                &["cached_tokens", "cachedTokens", "cache_read_tokens", "cachedReadTokens"],
+            ) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn compute_cache_hit_pct(input: u64, cache_read: u64, cache_write: u64) -> Option<f64> {
+    // Gemini / OpenAI / DeepSeek: `input` already includes `cache_read` (cache_read <= input).
+    // Anthropic: `input` can exclude `cache_read` & `cache_write` (cache_read > input).
+    let denom = if cache_read > input {
+        input.saturating_add(cache_read).saturating_add(cache_write)
+    } else {
+        input
+    };
+    if denom == 0 {
+        return None;
+    }
+    let pct = ((cache_read as f64) / (denom as f64) * 100.0).clamp(0.0, 100.0);
+    Some((pct * 10.0).round() / 10.0)
+}
+
+/// Normalizes and merges ACP `usage_update` notifications and `session/prompt` `result.usage`
+/// payloads (supporting ACP v1 camelCase, snake_case, OpenAI/Gemini/DeepSeek/Anthropic shapes)
+/// and maintains cumulative + last-turn Prompt Cache hit rates.
+pub(crate) fn merge_acp_usage(
+    next: &mut serde_json::Map<String, Value>,
+    raw: &Value,
+    is_turn_result: bool,
+) -> bool {
+    let Some(obj) = raw.as_object() else {
+        return false;
+    };
+    let mut changed = false;
+
+    if let Some(used) = extract_u64_keys(obj, &["used", "contextUsed", "context_used"]) {
+        next.insert("used".to_string(), json!(used));
+        changed = true;
+    }
+    if let Some(size) = extract_u64_keys(obj, &["size", "contextSize", "context_size", "maxTokens"]) {
+        if size > 0 {
+            next.insert("size".to_string(), json!(size));
+            changed = true;
+        }
+    }
+
+    let in_tok = extract_u64_keys(
+        obj,
+        &["inputTokens", "input_tokens", "promptTokens", "prompt_tokens"],
+    );
+    let out_tok = extract_u64_keys(
+        obj,
+        &["outputTokens", "output_tokens", "completionTokens", "completion_tokens"],
+    );
+    let cache_read = extract_nested_cache_read(obj);
+    let cache_write = extract_u64_keys(
+        obj,
+        &[
+            "cachedWriteTokens",
+            "cacheWriteTokens",
+            "cacheCreationInputTokens",
+            "cached_write_tokens",
+            "cache_write_tokens",
+            "cache_creation_input_tokens",
+        ],
+    );
+    let thought_tok = extract_u64_keys(obj, &["thoughtTokens", "thought_tokens"]);
+    let total_tok = extract_u64_keys(obj, &["totalTokens", "total_tokens"]);
+
+    if let Some(tps) = obj
+        .get("tokens_per_sec")
+        .or_else(|| obj.get("tokensPerSec"))
+        .and_then(|v| v.as_f64())
+    {
+        if tps.is_finite() && tps > 0.0 {
+            next.insert("tokens_per_sec".to_string(), json!(tps));
+            changed = true;
+        }
+    }
+    if let Some(cost) = obj
+        .get("cost_usd")
+        .and_then(|v| v.as_f64())
+        .or_else(|| obj.get("cost").and_then(|c| c.get("amount")).and_then(|v| v.as_f64()))
+    {
+        if cost.is_finite() && cost >= 0.0 {
+            next.insert("cost_usd".to_string(), json!(cost));
+            changed = true;
+        }
+    }
+
+    if is_turn_result {
+        if let Some(v) = in_tok {
+            let cum = next
+                .get("cum_input_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .saturating_add(v);
+            next.insert("last_turn_input_tokens".to_string(), json!(v));
+            next.insert("cum_input_tokens".to_string(), json!(cum));
+            next.insert("input_tokens".to_string(), json!(cum));
+            changed = true;
+        }
+        if let Some(v) = out_tok {
+            let cum = next
+                .get("cum_output_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .saturating_add(v);
+            next.insert("cum_output_tokens".to_string(), json!(cum));
+            next.insert("output_tokens".to_string(), json!(cum));
+            changed = true;
+        }
+        if let Some(v) = cache_read {
+            let cum = next
+                .get("cum_cache_read_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .saturating_add(v);
+            next.insert("last_turn_cache_read_tokens".to_string(), json!(v));
+            next.insert("cum_cache_read_tokens".to_string(), json!(cum));
+            next.insert("cache_read_tokens".to_string(), json!(cum));
+            next.insert("cached_tokens".to_string(), json!(cum));
+            changed = true;
+        }
+        if let Some(v) = cache_write {
+            let cum = next
+                .get("cum_cache_write_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .saturating_add(v);
+            next.insert("last_turn_cache_write_tokens".to_string(), json!(v));
+            next.insert("cum_cache_write_tokens".to_string(), json!(cum));
+            next.insert("cache_write_tokens".to_string(), json!(cum));
+            changed = true;
+        }
+        if let Some(v) = thought_tok {
+            let cum = next
+                .get("thought_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .saturating_add(v);
+            next.insert("thought_tokens".to_string(), json!(cum));
+            changed = true;
+        }
+        if let Some(v) = total_tok {
+            let cum = next
+                .get("cum_total_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .saturating_add(v);
+            next.insert("cum_total_tokens".to_string(), json!(cum));
+            next.insert("total_tokens".to_string(), json!(cum));
+            changed = true;
+        }
+    } else {
+        if let Some(v) = in_tok {
+            next.insert("input_tokens".to_string(), json!(v));
+            changed = true;
+        }
+        if let Some(v) = out_tok {
+            next.insert("output_tokens".to_string(), json!(v));
+            changed = true;
+        }
+        if let Some(v) = cache_read {
+            next.insert("cache_read_tokens".to_string(), json!(v));
+            next.insert("cached_tokens".to_string(), json!(v));
+            changed = true;
+        }
+        if let Some(v) = cache_write {
+            next.insert("cache_write_tokens".to_string(), json!(v));
+            changed = true;
+        }
+        if let Some(v) = thought_tok {
+            next.insert("thought_tokens".to_string(), json!(v));
+            changed = true;
+        }
+        if let Some(v) = total_tok {
+            next.insert("total_tokens".to_string(), json!(v));
+            changed = true;
+        }
+    }
+
+    // Recompute last-turn and cumulative cache hit percentages when cache_read is known
+    let last_in = next.get("last_turn_input_tokens").and_then(|v| v.as_u64());
+    let last_cr = next.get("last_turn_cache_read_tokens").and_then(|v| v.as_u64());
+    let last_cw = next
+        .get("last_turn_cache_write_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if let (Some(li), Some(lc)) = (last_in, last_cr) {
+        if let Some(pct) = compute_cache_hit_pct(li, lc, last_cw) {
+            next.insert("last_turn_cache_hit_pct".to_string(), json!(pct));
+        }
+    }
+
+    let eff_in = next
+        .get("cum_input_tokens")
+        .or_else(|| next.get("input_tokens"))
+        .or_else(|| next.get("used"))
+        .and_then(|v| v.as_u64());
+    let eff_cr = next
+        .get("cum_cache_read_tokens")
+        .or_else(|| next.get("cache_read_tokens"))
+        .or_else(|| next.get("cached_tokens"))
+        .and_then(|v| v.as_u64());
+    let eff_cw = next
+        .get("cum_cache_write_tokens")
+        .or_else(|| next.get("cache_write_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if let (Some(ei), Some(ec)) = (eff_in, eff_cr) {
+        if let Some(pct) = compute_cache_hit_pct(ei, ec, eff_cw) {
+            next.insert("cache_hit_pct".to_string(), json!(pct));
+        }
+    }
+
+    changed
+}
+
+pub(super) fn is_dsh_provider(provider_id: &str) -> bool {
+    provider_id.to_ascii_lowercase().contains("dsh")
+}
+
+pub(super) fn is_safe_session_filename(acp_session_id: &str) -> bool {
+    let s = acp_session_id.trim();
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub(super) fn dsh_projcache_session_path(acp_session_id: &str) -> Option<PathBuf> {
+    if !is_safe_session_filename(acp_session_id) {
+        return None;
+    }
+    if cfg!(test) && std::env::var_os("DSH_HOME").is_none() {
+        return None;
+    }
+    let dsh_home = std::env::var("DSH_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(crate::paths::user_home_dir()).join(".dsh"));
+    Some(
+        dsh_home
+            .join("storages")
+            .join("session_projcache")
+            .join("sessions")
+            .join(format!("{}.json", acp_session_id.trim())),
+    )
+}
+
+pub(super) fn enrich_dsh_projcache_usage_from_path(
+    next: &mut serde_json::Map<String, Value>,
+    path: &Path,
+) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 512 * 1024 {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(token_row) = root
+        .get("record")
+        .and_then(|r| r.get("rows"))
+        .and_then(|rows| rows.get("tokenUsage"))
+    else {
+        return false;
+    };
+
+    let seq = token_row.get("seq").and_then(|v| v.as_u64());
+    if let Some(s) = seq {
+        if next.get("_dsh_projcache_seq").and_then(|v| v.as_u64()) == Some(s)
+            && next.get("cache_hit_pct").is_some()
+        {
+            return false;
+        }
+    }
+
+    let Some(val) = token_row.get("val") else {
+        return false;
+    };
+    let Some(totals) = val.get("totals").and_then(|v| v.as_object()) else {
+        return false;
+    };
+
+    let uncached_in = extract_u64_keys(totals, &["uncachedInputTokens", "uncached_input_tokens"]).unwrap_or(0);
+    let cache_read = extract_u64_keys(totals, &["cacheReadTokens", "cache_read_tokens"]).unwrap_or(0);
+    let cache_write = extract_u64_keys(totals, &["cacheWriteTokens", "cache_write_tokens"]).unwrap_or(0);
+    let out_tok = extract_u64_keys(totals, &["outputTokens", "output_tokens"]).unwrap_or(0);
+    let total_in = uncached_in
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    let total_all = total_in.saturating_add(out_tok);
+    if total_in == 0 && out_tok == 0 {
+        return false;
+    }
+
+    next.insert("uncached_input_tokens".to_string(), json!(uncached_in));
+    next.insert("cum_input_tokens".to_string(), json!(total_in));
+    next.insert("input_tokens".to_string(), json!(total_in));
+    next.insert("cum_cache_read_tokens".to_string(), json!(cache_read));
+    next.insert("cache_read_tokens".to_string(), json!(cache_read));
+    next.insert("cached_tokens".to_string(), json!(cache_read));
+    next.insert("cum_cache_write_tokens".to_string(), json!(cache_write));
+    next.insert("cache_write_tokens".to_string(), json!(cache_write));
+    next.insert("cum_output_tokens".to_string(), json!(out_tok));
+    next.insert("output_tokens".to_string(), json!(out_tok));
+    next.insert("cum_total_tokens".to_string(), json!(total_all));
+    next.insert("total_tokens".to_string(), json!(total_all));
+
+    if let Some(pct) = compute_cache_hit_pct(total_in, cache_read, cache_write) {
+        next.insert("cache_hit_pct".to_string(), json!(pct));
+    }
+
+    if let Some(last_buckets) = val
+        .get("last")
+        .and_then(|l| l.get("buckets"))
+        .and_then(|b| b.as_object())
+    {
+        let l_uncached = extract_u64_keys(
+            last_buckets,
+            &["uncachedInputTokens", "uncached_input_tokens"],
+        )
+        .unwrap_or(0);
+        let l_cr = extract_u64_keys(last_buckets, &["cacheReadTokens", "cache_read_tokens"])
+            .unwrap_or(0);
+        let l_cw = extract_u64_keys(last_buckets, &["cacheWriteTokens", "cache_write_tokens"])
+            .unwrap_or(0);
+        let l_in = l_uncached.saturating_add(l_cr).saturating_add(l_cw);
+        if l_in > 0 {
+            next.insert("last_turn_input_tokens".to_string(), json!(l_in));
+            next.insert("last_turn_cache_read_tokens".to_string(), json!(l_cr));
+            next.insert("last_turn_cache_write_tokens".to_string(), json!(l_cw));
+            if let Some(lpct) = compute_cache_hit_pct(l_in, l_cr, l_cw) {
+                next.insert("last_turn_cache_hit_pct".to_string(), json!(lpct));
+            }
+        }
+    }
+
+    if let Some(s) = seq {
+        next.insert("_dsh_projcache_seq".to_string(), json!(s));
+    }
+    true
+}
+
+/// `@deepseek-ai/dsh-acp` currently emits only `{ used, size }` on ACP `usage_update`
+/// and `{ stopReason }` on `session/prompt`, omitting per-turn prompt cache token buckets
+/// on the wire. DSH persists authoritative cumulative & latest-step cache stats in
+/// `~/.dsh/storages/session_projcache/sessions/<acp_session_id>.json`; read that tiny
+/// local projection when available so DeepSeek prompt-cache hit rates display accurately.
+pub(crate) fn enrich_dsh_projcache_usage(
+    next: &mut serde_json::Map<String, Value>,
+    provider_id: &str,
+    acp_session_id: Option<&str>,
+) -> bool {
+    if !is_dsh_provider(provider_id) {
+        return false;
+    }
+    let Some(sid) = acp_session_id else {
+        return false;
+    };
+    let Some(path) = dsh_projcache_session_path(sid) else {
+        return false;
+    };
+    enrich_dsh_projcache_usage_from_path(next, &path)
+}
+
+impl SupervisorManager {
+    pub(super) fn serialize_session(rec: &SupervisorSessionRow, live_opt: Option<&LiveSession>, live_state: Option<&LiveSessionState>) -> Value {
+        let is_live = live_opt.map(|l| l.conn.client.is_running()).unwrap_or(false);
+        let can_resume = !is_live
+            && rec
+                .acp_session_id
+                .as_deref()
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+        let pending_perms: Vec<Value> = live_state
+            .map(|st| {
+                st.pending_permissions
+                    .values()
+                    .map(|p| serde_json::to_value(&p.public).unwrap_or(json!({})))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        json!({
+            "session_id": rec.session_id,
+            "run_id": rec.run_id,
+            "step_id": rec.step_id,
+            "scope_kind": rec.scope_kind,
+            "title": rec.title,
+            "project_id": rec.project_id,
+            "cwd": rec.cwd,
+            "worktree_path": rec.worktree_path,
+            "provider_id": rec.provider_id,
+            "acp_session_id": rec.acp_session_id,
+            "status": rec.status,
+            "permission_policy": rec.permission_policy,
+            "supervision_mode": rec.supervision_mode,
+            "agent_info": rec.agent_info,
+            "config_options": rec.config_options,
+            "usage": rec.usage,
+            "error": rec.error,
+            "created_at": rec.created_at,
+            "updated_at": rec.updated_at,
+            "closed_at": rec.closed_at,
+            "is_live": is_live,
+            "live": is_live,
+            "can_resume": can_resume,
+            "auto_track": false,
+            "shared_run_thread": rec.step_id.as_deref() == Some(RUN_TRACKER_STEP_ID),
+            "pending_permissions": pending_perms,
+            "_engine": "rust-native",
+        })
+    }
+
+    pub(super) fn publish_global_status(&self, rec: &SupervisorSessionRow) {
+        let _ = self.global_events_tx.send(json!({
+            "type": "supervisor_updated",
+            "session_id": rec.session_id,
+            "run_id": rec.run_id,
+            "scope_kind": rec.scope_kind,
+            "status": rec.status,
+            "title": rec.title,
+            "source": "rust-native",
+        }));
+    }
+
+    pub(super) fn persist_and_emit(
+        &self,
+        live: &LiveSession,
+        rec: &SupervisorSessionRow,
+        kind: &str,
+        payload: Value,
+    ) -> Option<SupervisorEventRow> {
+        let ev = store::append_supervisor_event(
+            &self.data_dir,
+            &rec.session_id,
+            rec.run_id.as_deref(),
+            rec.step_id.as_deref(),
+            kind,
+            &payload,
+        )
+        .ok()?;
+        let _ = live.stream_tx.send(json!({
+            "type": "event",
+            "event": ev,
+        }));
+        Some(ev)
+    }
+
+    pub(super) fn flush_thought_buf(&self, live: &LiveSession, st: &mut LiveSessionState) {
+        if st.thought_buf.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut st.thought_buf);
+        if let Some(snip) = extract_recent_rationale_snippet(&text) {
+            st.last_turn_rationale = Some(snip);
+        }
+        self.persist_and_emit(live, &st.record, "assistant_thought", json!({ "text": text }));
+    }
+
+    pub(super) fn flush_message_buf(&self, live: &LiveSession, st: &mut LiveSessionState) {
+        if st.msg_buf.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut st.msg_buf);
+        if let Some(snip) = extract_recent_rationale_snippet(&text) {
+            st.last_turn_rationale = Some(snip);
+        }
+        if st.last_assistant_reply.chars().count() < 420 {
+            if !st.last_assistant_reply.is_empty() {
+                st.last_assistant_reply.push('\n');
+            }
+            st.last_assistant_reply.push_str(&truncate_clean(&text, 420));
+        }
+        let patches = extract_param_patches(&text);
+        let payload = if patches.is_empty() {
+            json!({ "text": text })
+        } else {
+            json!({ "text": text, "suggested_patches": patches })
+        };
+        self.persist_and_emit(live, &st.record, "assistant_message", payload);
+    }
+
+    pub(super) fn flush_buffers(&self, live: &LiveSession, st: &mut LiveSessionState) {
+        self.flush_thought_buf(live, st);
+        self.flush_message_buf(live, st);
+    }
+
+    pub(super) async fn resolve_session_for_acp(
+        &self,
+        conn: &PooledConnection,
+        params: &Value,
+    ) -> Option<(String, Arc<LiveSession>)> {
+        let acp_sid = params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if acp_sid.is_empty() {
+            return None;
+        }
+        let sup_sid = conn.acp_to_sup.lock().await.get(acp_sid).cloned()?;
+        let live = self.live.lock().await.get(&sup_sid).cloned()?;
+        Some((sup_sid, live))
+    }
+
+    pub(super) async fn handle_pooled_notification(
+        &self,
+        conn: Arc<PooledConnection>,
+        method: String,
+        params: Value,
+    ) {
+        if method != "session/update" {
+            return;
+        }
+        if let Some(acp_sid) = params.get("sessionId").and_then(|v| v.as_str()) {
+            let collector = conn.ephemeral_collectors.lock().await.get(acp_sid).cloned();
+            if let Some(buf) = collector {
+                if let Some(update) = params.get("update").filter(|u| u.is_object()) {
+                    if update.get("sessionUpdate").and_then(|v| v.as_str()) == Some("agent_message_chunk") {
+                        let txt = extract_chunk_text(update);
+                        if !txt.is_empty() {
+                            buf.lock().await.push_str(&txt);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        let Some((_sup_sid, live)) = self.resolve_session_for_acp(&conn, &params).await else {
+            return;
+        };
+        let Some(update) = params.get("update").filter(|u| u.is_object()) else {
+            return;
+        };
+        let utype = update
+            .get("sessionUpdate")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        let mut st = live.state.lock().await;
+        let has_inflight_prompt = st
+            .active_turn
+            .as_ref()
+            .map(|h| !h.is_finished())
+            .unwrap_or(false);
+        let suppress_autonomous = !has_inflight_prompt
+            && st
+                .suppress_autonomous_until
+                .map(|until| Instant::now() < until)
+                .unwrap_or(false);
+        if suppress_autonomous
+            && matches!(
+                utype,
+                "agent_thought_chunk" | "agent_message_chunk" | "tool_call" | "tool_call_update"
+            )
+        {
+            return;
+        }
+        match utype {
+            "agent_thought_chunk" => {
+                let text = extract_chunk_text(update);
+                if !text.is_empty() {
+                    st.last_activity = Instant::now();
+                    if !st.msg_buf.is_empty() {
+                        self.flush_message_buf(&live, &mut st);
+                    }
+                    st.thought_buf.push_str(&text);
+                    let _ = live.stream_tx.send(json!({
+                        "type": "delta",
+                        "channel": "thought",
+                        "text": text,
+                    }));
+                }
+            }
+            "agent_message_chunk" => {
+                let text = extract_chunk_text(update);
+                if !text.is_empty() {
+                    st.last_activity = Instant::now();
+                    if !st.thought_buf.is_empty() {
+                        self.flush_thought_buf(&live, &mut st);
+                    }
+                    st.msg_buf.push_str(&text);
+                    let _ = live.stream_tx.send(json!({
+                        "type": "delta",
+                        "channel": "message",
+                        "text": text,
+                    }));
+                }
+            }
+            "tool_call" => {
+                self.flush_buffers(&live, &mut st);
+                let tc_id = update
+                    .get("toolCallId")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("tc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                let payload = json!({
+                    "tool_call_id": tc_id,
+                    "title": update.get("title").and_then(|v| v.as_str()).unwrap_or("tool"),
+                    "kind": update.get("kind").and_then(|v| v.as_str()).unwrap_or("other"),
+                    "raw_input": update.get("rawInput").cloned().unwrap_or(Value::Null),
+                    "status": update.get("status").and_then(|v| v.as_str()).unwrap_or("in_progress"),
+                });
+                st.last_activity = Instant::now();
+                if st.tool_calls.len() >= 120 {
+                    st.tool_calls.retain(|_, v| {
+                        v.get("status").and_then(|s| s.as_str()) == Some("in_progress")
+                    });
+                }
+                st.tool_calls.insert(tc_id, payload.clone());
+                self.persist_and_emit(&live, &st.record, "tool_call", payload);
+            }
+            "tool_call_update" => {
+                st.last_activity = Instant::now();
+                let tc_id = update
+                    .get("toolCallId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut existing = st
+                    .tool_calls
+                    .get(&tc_id)
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "tool_call_id": tc_id, "title": "tool", "kind": "other" }));
+                if let Some(obj) = existing.as_object_mut() {
+                    if let Some(t) = update.get("title").and_then(|v| v.as_str()) {
+                        obj.insert("title".to_string(), json!(t));
+                    }
+                    if let Some(k) = update.get("kind").and_then(|v| v.as_str()) {
+                        obj.insert("kind".to_string(), json!(k));
+                    }
+                    if let Some(ri) = update.get("rawInput") {
+                        obj.insert("raw_input".to_string(), ri.clone());
+                    }
+                    obj.insert(
+                        "status".to_string(),
+                        json!(update.get("status").and_then(|v| v.as_str()).unwrap_or("completed")),
+                    );
+                }
+                st.tool_calls.insert(tc_id.clone(), existing.clone());
+                let result_text = extract_tool_result_text(update);
+                let payload = json!({
+                    "tool_call_id": tc_id,
+                    "title": existing.get("title").cloned().unwrap_or(json!("tool")),
+                    "kind": existing.get("kind").cloned().unwrap_or(json!("other")),
+                    "raw_input": existing.get("raw_input").cloned().unwrap_or(Value::Null),
+                    "status": existing.get("status").cloned().unwrap_or(json!("completed")),
+                    "result_text": result_text,
+                });
+                self.persist_and_emit(&live, &st.record, "tool_call_update", payload);
+            }
+            "config_option_update" => {
+                if let Some(opts) = update.get("configOptions").filter(|v| v.is_array()) {
+                    st.record.config_options = opts.clone();
+                    let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+                    let _ = live.stream_tx.send(json!({
+                        "type": "config_options",
+                        "config_options": opts,
+                    }));
+                }
+            }
+            "usage_update" => {
+                let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
+                let mut changed = merge_acp_usage(&mut next, update, false);
+                if let Some(nested) = update.get("usage") {
+                    changed |= merge_acp_usage(&mut next, nested, false);
+                }
+                changed |= enrich_dsh_projcache_usage(
+                    &mut next,
+                    &st.record.provider_id,
+                    st.record.acp_session_id.as_deref(),
+                );
+                if changed {
+                    st.record.usage = Value::Object(next);
+                    let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+                    let _ = live.stream_tx.send(json!({
+                        "type": "usage",
+                        "usage": st.record.usage,
+                    }));
+                }
+            }
+            "session_info_update" => {
+                if !st.title_manually_set {
+                    if let Some(raw_title) = update.get("title").and_then(|v| v.as_str()) {
+                        if let Some(clean) = sanitize_generated_title(raw_title) {
+                            st.record.title = clean.clone();
+                            st.title_ai_generated = true;
+                            let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+                            let _ = live.stream_tx.send(json!({
+                                "type": "title",
+                                "title": clean,
+                            }));
+                            self.publish_global_status(&st.record);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) async fn handle_pooled_request(
+        &self,
+        conn: Arc<PooledConnection>,
+        method: String,
+        params: Value,
+    ) -> Result<Value, String> {
+        let Some((sup_sid, live)) = self.resolve_session_for_acp(&conn, &params).await else {
+            return Ok(json!({ "outcome": { "outcome": "cancelled" } }));
+        };
+
+        match method.as_str() {
+            "session/request_permission" => {
+                let tc_param = params.get("toolCall").cloned().unwrap_or(json!({}));
+                let tc_id = tc_param
+                    .get("toolCallId")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("tc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                let options: Vec<Value> = params
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+
+                let (tool_title, raw_kind, raw_input, policy, session_cwd) = {
+                    let st = live.state.lock().await;
+                    let cached = st.tool_calls.get(&tc_id);
+                    let title = tc_param
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| cached.and_then(|c| c.get("title")).and_then(|v| v.as_str()))
+                        .unwrap_or(&tc_id)
+                        .to_string();
+                    let kind = tc_param
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| cached.and_then(|c| c.get("kind")).and_then(|v| v.as_str()))
+                        .unwrap_or("other")
+                        .to_string();
+                    let ri = tc_param
+                        .get("rawInput")
+                        .cloned()
+                        .or_else(|| cached.and_then(|c| c.get("raw_input")).cloned())
+                        .unwrap_or(Value::Null);
+                    let cwd = st
+                        .record
+                        .worktree_path
+                        .clone()
+                        .or_else(|| st.record.cwd.clone())
+                        .unwrap_or_default();
+                    (title, kind, ri, st.record.permission_policy.clone(), cwd)
+                };
+
+                let tool_kind = infer_effective_tool_kind(&raw_kind, &tool_title);
+                let perm_key = permission_approval_key(&tool_kind, &tool_title);
+                let (is_safe_wf_read, privacy_warning) = assess_permission_privacy_for_policy(
+                    &tool_title,
+                    &raw_input,
+                    &session_cwd,
+                    &policy,
+                );
+                if let Some(ref warn) = privacy_warning {
+                    crate::privacy::record_privacy_block(
+                        &self.data_dir,
+                        "权限审批",
+                        "敏感操作拦截",
+                        &format!("{} — {}", tool_title, warn),
+                    );
+                }
+
+                let find_allow_opt = || {
+                    options.iter().find_map(|o| {
+                        let k = o.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        if k == "allow_once" || k == "allow_always" {
+                            o.get("optionId").and_then(|v| v.as_str()).map(String::from)
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let find_reject_opt = || {
+                    options.iter().find_map(|o| {
+                        let k = o.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        if k == "reject_once" || k == "reject_always" {
+                            o.get("optionId").and_then(|v| v.as_str()).map(String::from)
+                        } else {
+                            None
+                        }
+                    })
+                };
+
+                // 1. Check session-level allow_always / reject_always / policy / anti-storm circuit-breaker
+                let pre_decision: Option<(&'static str, Value, String)> = {
+                    let st = live.state.lock().await;
+                    if privacy_warning.is_none() && st.session_allow_always.contains(&perm_key) {
+                        find_allow_opt().map(|oid| {
+                            (
+                                "session_allow_always",
+                                json!({ "outcome": { "outcome": "selected", "optionId": oid } }),
+                                oid,
+                            )
+                        })
+                    } else if st.session_reject_always.contains(&perm_key) {
+                        let (out, lbl) = match find_reject_opt() {
+                            Some(oid) => (
+                                json!({ "outcome": { "outcome": "selected", "optionId": oid } }),
+                                oid,
+                            ),
+                            None => (json!({ "outcome": { "outcome": "cancelled" } }), "cancelled".to_string()),
+                        };
+                        Some(("session_reject_always", out, lbl))
+                    } else if let Some(actor) = should_auto_approve(
+                        &policy,
+                        is_safe_wf_read,
+                        &tool_kind,
+                        privacy_warning.as_deref(),
+                    ) {
+                        find_allow_opt().map(|oid| {
+                            (
+                                actor,
+                                json!({ "outcome": { "outcome": "selected", "optionId": oid } }),
+                                oid,
+                            )
+                        })
+                    } else if st
+                        .pending_permissions
+                        .values()
+                        .any(|p| p.public.tool_call_id == tc_id)
+                    {
+                        Some((
+                            "duplicate_dedup",
+                            json!({ "outcome": { "outcome": "cancelled" } }),
+                            "cancelled".to_string(),
+                        ))
+                    } else if st.rejection_streak.get(&perm_key).copied().unwrap_or(0)
+                        >= PERMISSION_STORM_REJECTION_LIMIT
+                    {
+                        let (out, lbl) = match find_reject_opt() {
+                            Some(oid) => (
+                                json!({ "outcome": { "outcome": "selected", "optionId": oid } }),
+                                oid,
+                            ),
+                            None => (json!({ "outcome": { "outcome": "cancelled" } }), "cancelled".to_string()),
+                        };
+                        Some(("storm_circuit_breaker", out, lbl))
+                    } else if st.pending_permissions.len() >= PERMISSION_MAX_PENDING_QUEUE {
+                        let (out, lbl) = match find_reject_opt() {
+                            Some(oid) => (
+                                json!({ "outcome": { "outcome": "selected", "optionId": oid } }),
+                                oid,
+                            ),
+                            None => (json!({ "outcome": { "outcome": "cancelled" } }), "cancelled".to_string()),
+                        };
+                        Some(("permission_queue_full", out, lbl))
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some((actor, outcome_val, decision_lbl)) = pre_decision {
+                    let req_id =
+                        format!("perm_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                    let is_silent_auto = matches!(
+                        actor,
+                        "policy_auto_all"
+                            | "policy_auto_safe_all"
+                            | "policy_auto_wf_read"
+                            | "policy_auto_workspace_edit"
+                            | "session_allow_always"
+                    );
+                    let st = live.state.lock().await;
+                    // For silent policy/session auto-approvals, persist only the compact `permission_decision`
+                    // audit row to halve SQLite event bloat during read-heavy sessions.
+                    if !is_silent_auto {
+                        self.persist_and_emit(
+                            &live,
+                            &st.record,
+                            "permission_request",
+                            json!({
+                                "request_id": req_id,
+                                "tool_call_id": tc_id,
+                                "tool_title": tool_title,
+                                "tool_kind": tool_kind,
+                                "raw_input": raw_input,
+                                "options": options,
+                                "privacy_warning": privacy_warning,
+                                "auto_approved": false,
+                            }),
+                        );
+                    }
+                    self.persist_and_emit(
+                        &live,
+                        &st.record,
+                        "permission_decision",
+                        json!({
+                            "request_id": req_id,
+                            "tool_call_id": tc_id,
+                            "tool_title": tool_title,
+                            "tool_kind": tool_kind,
+                            "decision": decision_lbl,
+                            "actor": actor,
+                            "auto_approved": is_silent_auto,
+                        }),
+                    );
+                    return Ok(outcome_val);
+                }
+
+                let tc_content = extract_tool_call_content_text(&tc_param);
+                let res = self
+                    .wait_for_human_permission(
+                        &live,
+                        &sup_sid,
+                        tc_id,
+                        tool_title,
+                        tool_kind,
+                        raw_input,
+                        options,
+                        privacy_warning,
+                        tc_content,
+                    )
+                    .await;
+                Ok(res)
+            }
+            "fs/read_text_file" => {
+                let raw_path = params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing path".to_string())?;
+                let cwd = {
+                    let st = live.state.lock().await;
+                    st.record
+                        .worktree_path
+                        .clone()
+                        .or_else(|| st.record.cwd.clone())
+                        .unwrap_or_else(|| self.data_dir.to_string_lossy().to_string())
+                };
+                let target = self.resolve_sandboxed_path(&cwd, raw_path)?;
+                let start_line = params
+                    .get("line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.saturating_sub(1) as usize)
+                    .unwrap_or(0);
+                let limit = params
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+
+                let file_meta = fs::metadata(&target).ok().and_then(|m| {
+                    let mtime_ns = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())?;
+                    Some((mtime_ns, m.len()))
+                });
+
+                let cache_key = (target.clone(), start_line, limit);
+                if let Some((mtime_ns, byte_len)) = file_meta {
+                    let mut st = live.state.lock().await;
+                    let cur_turn = st.turn_index;
+                    if let Some(fp) = st.read_file_cache.get_mut(&cache_key) {
+                        if fp.mtime_ns == mtime_ns
+                            && fp.byte_len == byte_len
+                            && cur_turn.saturating_sub(fp.turn_index) <= READ_DEDUP_TURN_WINDOW
+                        {
+                            fp.hit_count = fp.hit_count.saturating_add(1);
+                            let range_desc = match (start_line, limit) {
+                                (0, None) => "全文".to_string(),
+                                (s, Some(l)) => format!("第 {}-{} 行", s + 1, s + l),
+                                (s, None) => format!("第 {} 行起", s + 1),
+                            };
+                            let stub = format!(
+                                "[未变更跳过重传] `{}`（{}，共 {} 行 / {} 字节）与本次会话前次读取完全一致（mtime 未变，第 {} 次命中去重缓存），请直接沿用上文已读取内容。",
+                                short_path_tail(raw_path),
+                                range_desc,
+                                fp.line_count,
+                                fp.byte_len,
+                                fp.hit_count
+                            );
+                            return Ok(json!({ "content": stub }));
+                        }
+                    }
+                }
+
+                let content = fs::read_to_string(&target)
+                    .map_err(|e| format!("Failed to read {}: {}", raw_path, e))?;
+                let total_lines = content.lines().count();
+                let sliced = if start_line > 0 || limit.is_some() {
+                    let lines: Vec<&str> = content.lines().collect();
+                    let end = limit
+                        .map(|l| (start_line + l).min(lines.len()))
+                        .unwrap_or(lines.len());
+                    if start_line >= lines.len() {
+                        String::new()
+                    } else {
+                        lines[start_line..end].join("\n")
+                    }
+                } else {
+                    content
+                };
+                if let Some((mtime_ns, byte_len)) = file_meta {
+                    if sliced.len() >= READ_DEDUP_MIN_BYTES {
+                        let mut st = live.state.lock().await;
+                        if st.read_file_cache.len() >= READ_DEDUP_MAX_ENTRIES {
+                            st.read_file_cache.clear();
+                        }
+                        let cur_turn = st.turn_index;
+                        st.read_file_cache.insert(
+                            cache_key,
+                            ReadFileFingerprint {
+                                mtime_ns,
+                                byte_len,
+                                line_count: total_lines,
+                                turn_index: cur_turn,
+                                hit_count: 0,
+                            },
+                        );
+                    }
+                }
+                let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("文件读取");
+                Ok(json!({ "content": gate.sanitize_text(&sliced) }))
+            }
+            "fs/write_text_file" => {
+                let raw_path = params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing path".to_string())?;
+                let content = params
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing content".to_string())?;
+                let (cwd, mode, policy) = {
+                    let st = live.state.lock().await;
+                    (
+                        st.record
+                            .worktree_path
+                            .clone()
+                            .or_else(|| st.record.cwd.clone())
+                            .unwrap_or_else(|| self.data_dir.to_string_lossy().to_string()),
+                        st.record.supervision_mode.clone(),
+                        st.record.permission_policy.clone(),
+                    )
+                };
+                if mode == "triage" {
+                    return Err("Write operations are disabled in triage mode".to_string());
+                }
+                let target = self.resolve_sandboxed_path(&cwd, raw_path)?;
+                let write_perm_key = permission_approval_key("edit", "write_file");
+                let auto_write = policy == "auto_all"
+                    || policy == "auto_workspace_edit"
+                    || live.state.lock().await.session_allow_always.contains(&write_perm_key);
+                if !auto_write {
+                    let perm = self
+                        .wait_for_human_permission(
+                            &live,
+                            &sup_sid,
+                            format!("fs_write_{}", &uuid::Uuid::new_v4().simple().to_string()[..6]),
+                            format!("write_file {}", raw_path),
+                            "edit".to_string(),
+                            json!({ "path": raw_path, "bytes": content.len() }),
+                            vec![
+                                json!({ "optionId": "allow_once", "name": "允许写入", "kind": "allow_once" }),
+                                json!({ "optionId": "allow_always", "name": "本会话始终允许写入", "kind": "allow_always" }),
+                                json!({ "optionId": "reject_once", "name": "拒绝", "kind": "reject_once" }),
+                            ],
+                            None,
+                            None,
+                        )
+                        .await;
+                    let opt = perm
+                        .get("outcome")
+                        .and_then(|o| o.get("optionId"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if opt != "allow_once" && opt != "allow_always" {
+                        return Err("File write rejected or cancelled by human".to_string());
+                    }
+                }
+                if let Some(parent) = target.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                fs::write(&target, content)
+                    .map_err(|e| format!("Failed to write {}: {}", raw_path, e))?;
+                live.state
+                    .lock()
+                    .await
+                    .read_file_cache
+                    .retain(|(p, _, _), _| p != &target);
+                Ok(json!({}))
+            }
+            other => Err(format!("Unsupported client request method: {}", other)),
+        }
+    }
+
+    pub(super) async fn handle_pooled_exit(
+        &self,
+        conn: Arc<PooledConnection>,
+        rc: Option<i32>,
+        stderr_text: String,
+    ) {
+        {
+            let mut pool = self.pool.lock().await;
+            if let Some(existing) = pool.get(&conn.pool_key) {
+                if Arc::ptr_eq(existing, &conn) {
+                    pool.remove(&conn.pool_key);
+                }
+            }
+        }
+        let sup_ids: Vec<String> = conn.acp_to_sup.lock().await.values().cloned().collect();
+        for sid in sup_ids {
+            let live_opt = self.live.lock().await.remove(&sid);
+            if let Some(live) = live_opt {
+                let mut st = live.state.lock().await;
+                self.flush_buffers(&live, &mut st);
+                for (_, mut perm) in st.pending_permissions.drain() {
+                    if let Some(tx) = perm.tx.take() {
+                        let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
+                    }
+                }
+                if st.record.status != "CLOSED" {
+                    let abnormal = !matches!(rc, None | Some(0));
+                    st.record.status = if abnormal {
+                        "ERROR".to_string()
+                    } else {
+                        "CLOSED".to_string()
+                    };
+                    if abnormal {
+                        let tail: String = stderr_text
+                            .chars()
+                            .rev()
+                            .take(300)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        st.record.error = Some(format!("ACP process exited (rc={:?}): {}", rc, tail));
+                    }
+                    st.record.closed_at = Some(now_iso_utc());
+                    let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+                    let _ = live.stream_tx.send(json!({
+                        "type": "status",
+                        "status": st.record.status,
+                        "error": st.record.error,
+                    }));
+                    let _ = live.stream_tx.send(json!({ "type": "closed" }));
+                    self.publish_global_status(&st.record);
+                }
+            }
+        }
+    }
+}

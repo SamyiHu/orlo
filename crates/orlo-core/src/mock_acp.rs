@@ -1,4 +1,4 @@
-//! Built-in zero-LLM Rust Mock ACP v1 JSON-RPC 2.0 server (`orlo mock-acp` and in-process duplex).
+//! Built-in zero-LLM Rust Mock ACP v1 JSON-RPC 2.0 server (`wf mock-acp` and in-process duplex).
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -135,7 +135,7 @@ async fn call_client_permission<W: AsyncWrite + Unpin + Send>(
     )
     .await;
 
-    let waited = tokio::time::timeout(Duration::from_secs(30), async {
+    let waited = tokio::time::timeout(Duration::from_secs(300), async {
         tokio::pin!(rx);
         loop {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -260,8 +260,9 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
     let lower_full = full_text.to_lowercase();
     let is_structured_internal = lower_full.contains("wf_memory_extract_v1")
         || lower_full.contains("wf_memory_items")
-        || lower_full.contains("wf_theme_generate_v1")
-        || lower_full.contains("wf_theme_spec");
+        || lower_full.contains("orlo_theme_generate_v1")
+        || lower_full.contains("orlo_theme_spec")
+        || lower_full.contains("wf_auto_title_v1");
 
     // 2. Permission scenarios (storm > sensitive > safe_read > other_read > exec > edit/permission)
     let triggers_storm = !is_structured_internal && lower_user.contains("perm_storm");
@@ -376,7 +377,11 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
                 format!("tc_exec_{}", &uuid::Uuid::new_v4().simple().to_string()[..6]),
                 "execute cargo test".to_string(),
                 "execute",
-                json!({ "command": "cargo test" }),
+                json!({
+                    "CommandLine": "cargo test --workspace",
+                    "command": "cargo test",
+                    "toolSummary": "Run workspace tests to verify changes"
+                }),
             )
         } else {
             (
@@ -924,6 +929,45 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
             role,
             serde_json::to_string_pretty(&opinion).unwrap_or_default()
         ));
+    } else if lower_full.contains("wf_auto_title_v1") {
+        let task_line = full_text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("用户任务："))
+            .unwrap_or(user_text)
+            .trim();
+        let mut core = task_line.to_string();
+        for pfx in [
+            "请帮我", "帮我", "麻烦帮我", "麻烦", "请问", "需要给", "需要", "我想", "想要", "请",
+        ] {
+            if let Some(rest) = core.strip_prefix(pfx) {
+                let r = rest.trim();
+                if r.chars().count() >= 4 {
+                    core = r.to_string();
+                    break;
+                }
+            }
+        }
+        let summary = if core.contains("面板") && (core.contains("文件夹") || core.contains("目录")) {
+            "给工具面板添加打开文件夹入口".to_string()
+        } else if core.contains("权限") || core.contains("授权") {
+            "验证并优化工具权限审批".to_string()
+        } else if core.to_ascii_lowercase().contains("exec_cmd") {
+            "执行工作区命令与测试验证".to_string()
+        } else {
+            let first = core
+                .split(['，', ',', '。', '？', '?', '！', '!', '\n'])
+                .next()
+                .unwrap_or(&core)
+                .trim();
+            let short: String = first.chars().take(16).collect();
+            if short.chars().count() >= 2 {
+                short
+            } else {
+                "新会话".to_string()
+            }
+        };
+        reply_parts.clear();
+        reply_parts.push(summary);
     } else if lower_full.contains("wf_memory_extract_v1") || lower_full.contains("wf_memory_items") {
         // Extract source lines after SOURCE_TEXT: or CONVERSATION_EXCERPT: (fallback to user_text)
         let source_block = full_text
@@ -1039,7 +1083,7 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
             items.len(),
             serde_json::to_string_pretty(&items).unwrap_or_default()
         ));
-    } else if lower_full.contains("wf_theme_generate_v1") || lower_full.contains("wf_theme_spec") {
+    } else if lower_full.contains("orlo_theme_generate_v1") || lower_full.contains("orlo_theme_spec") {
         let theme_req = full_text
             .split_once("THEME_REQUEST:")
             .map(|(_, rest)| rest.lines().next().unwrap_or("").trim())
@@ -1171,7 +1215,7 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
 
         reply_parts.clear();
         reply_parts.push(format!(
-            "已为你生成定制主题「{}」，并附带标准主题规范（Studio 将自动保存并应用）：\n\n```wf_theme_spec\n{}\n```",
+            "已为你生成定制主题「{}」，并附带标准主题规范（Studio 将自动保存并应用）：\n\n```orlo_theme_spec\n{}\n```",
             spec["name"].as_str().unwrap_or("定制主题"),
             serde_json::to_string_pretty(&spec).unwrap_or_default()
         ));
@@ -1426,6 +1470,21 @@ where
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                if sid.starts_with("dead-") {
+                    send_json(
+                        &writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "error": {
+                                "code": -32002,
+                                "message": format!("Session not found: {}", sid)
+                            }
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
                 let opts = {
                     let mut st = state.lock().await;
                     let existing = st
@@ -1509,7 +1568,7 @@ where
     }
 }
 
-/// Serves the built-in Mock ACP v1 server on process stdin/stdout (`orlo mock-acp`).
+/// Serves the built-in Mock ACP v1 server on process stdin/stdout (`wf mock-acp`).
 pub async fn serve_stdio() {
     serve_io(tokio::io::stdin(), tokio::io::stdout()).await;
 }

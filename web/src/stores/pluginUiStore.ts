@@ -92,6 +92,21 @@ export function isPluginUiCapable(p: PluginInfo): boolean {
   return Boolean(p.web_url && isLocalHttpUrl(p.web_url));
 }
 
+export function isPluginWorkbenchCapable(p: PluginInfo): boolean {
+  const id = p.tool_id || p.id || "";
+  if (!id || id === "orlo-runtime" || p.builtin) return false;
+  if (p.ui?.surface?.includes("workbench")) return true;
+  return p.ui?.workbench_enabled === true;
+}
+
+export function resolveWorkbenchVisible(p: PluginInfo): boolean {
+  const id = p.tool_id || p.id || "";
+  if (!id || id === "orlo-runtime" || p.builtin) return false;
+  if (!p.enabled) return false;
+  if (typeof p.ui?.workbench_enabled === "boolean") return p.ui.workbench_enabled;
+  return isPluginWorkbenchCapable(p);
+}
+
 export function resolveDockVisible(
   p: PluginInfo,
   overrides: Record<string, boolean>
@@ -100,6 +115,9 @@ export function resolveDockVisible(
   if (typeof overrides[id] === "boolean") return overrides[id];
   if (!p.enabled) return false;
   if (typeof p.ui?.dock_enabled === "boolean") return p.ui.dock_enabled;
+  if (Array.isArray(p.ui?.surface) && p.ui.surface.length > 0) {
+    return p.ui.surface.includes("dock");
+  }
   return isPluginUiCapable(p);
 }
 
@@ -141,6 +159,8 @@ interface PluginUiState extends PersistedPluginPrefs {
     string,
     { connected: boolean; label: string; rate?: number; online: boolean }
   >;
+  /** Runtime sidebar badge text/number pushed by workbench plugins via ctx.get("workbench").setNavBadge(). */
+  workbenchBadges: Record<string, string | number | null>;
 
   setOpenDockPopoverId: (id: string | null) => void;
   setDockVisible: (pluginId: string, visible: boolean) => void;
@@ -155,6 +175,7 @@ interface PluginUiState extends PersistedPluginPrefs {
     pluginId: string,
     summary: { connected: boolean; label: string; rate?: number; online: boolean }
   ) => void;
+  setWorkbenchBadge: (pluginId: string, badge: string | number | null) => void;
 }
 
 function persistSnapshot(s: PluginUiState) {
@@ -172,6 +193,7 @@ export const usePluginUiStore = create<PluginUiState>((set, get) => ({
   ...INITIAL,
   openDockPopoverId: null,
   liveDockSummaries: {},
+  workbenchBadges: {},
 
   setOpenDockPopoverId: (openDockPopoverId) => set({ openDockPopoverId }),
 
@@ -271,6 +293,19 @@ export const usePluginUiStore = create<PluginUiState>((set, get) => ({
         liveDockSummaries: {
           ...s.liveDockSummaries,
           [pluginId]: summary,
+        },
+      };
+    });
+  },
+
+  setWorkbenchBadge: (pluginId, badge) => {
+    set((s) => {
+      const normalized = badge === "" || badge === undefined ? null : badge;
+      if (s.workbenchBadges[pluginId] === normalized) return s;
+      return {
+        workbenchBadges: {
+          ...s.workbenchBadges,
+          [pluginId]: normalized,
         },
       };
     });

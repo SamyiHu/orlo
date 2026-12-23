@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from "react";
+import { AutoGrowTextarea } from "./AutoGrowTextarea";
 import { createPortal } from "react-dom";
 import { FolderOpen, Play, SlidersHorizontal, X } from "lucide-react";
 import { SelectPopover } from "./SelectPopover";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
+import { useWorkbenchStore } from "../stores/workbenchStore";
 
 export const LaunchRunModal: React.FC = () => {
   const launchWorkflowId = useRunStore((s) => s.launchWorkflowId);
@@ -12,10 +14,18 @@ export const LaunchRunModal: React.FC = () => {
   const startRun = useRunStore((s) => s.startRun);
   const openFsPicker = useRunStore((s) => s.openFsPicker);
 
+  const activeTab = useGraphStore((s) => s.activeTab);
   const setMode = useGraphStore((s) => s.setMode);
   const setActiveTab = useGraphStore((s) => s.setActiveTab);
   const loadGraph = useGraphStore((s) => s.loadGraph);
   const activeGraph = useGraphStore((s) => s.activeGraph);
+
+  const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
+  const threads = useWorkbenchStore((s) => s.threads);
+  const callingThread =
+    activeTab === "threads" && activeThreadId
+      ? threads.find((t) => t.session_id === activeThreadId) || { session_id: activeThreadId, title: activeThreadId }
+      : null;
 
   const wf = overview?.workflows.find((w) => w.id === launchWorkflowId) || null;
   const [formValues, setFormValues] = useState<Record<string, any>>({});
@@ -34,7 +44,10 @@ export const LaunchRunModal: React.FC = () => {
   useEffect(() => {
     if (!launchWorkflowId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") openLaunchModal(null);
+      if (e.key === "Escape") {
+        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
+        openLaunchModal(null);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -77,10 +90,11 @@ export const LaunchRunModal: React.FC = () => {
       if (rawJsonMode) {
         params = JSON.parse(rawJson || "{}");
       }
+      const triggerSource = callingThread ? `thread:${callingThread.session_id}` : undefined;
       await loadGraph(wf.id);
       setActiveTab("studio");
       setMode("run");
-      await startRun(wf.id, params);
+      await startRun(wf.id, params, triggerSource);
     } finally {
       setSubmitting(false);
     }
@@ -100,8 +114,19 @@ export const LaunchRunModal: React.FC = () => {
         </div>
 
         <div className="modal-body">
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <span className="badge mono">{wf.id}</span>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <span className="badge mono">{wf.id}</span>
+              {callingThread && (
+                <span
+                  className="badge badge-violet"
+                  style={{ maxWidth: 210, overflow: "hidden", textOverflow: "ellipsis" }}
+                  title={`本次运行将默认由主会话「${callingThread.title || callingThread.session_id}」接管监控，也可按需派发独立监控 AI`}
+                >
+                  主会话接管监控
+                </span>
+              )}
+            </div>
             <button
               type="button"
               className="btn btn-xs btn-ghost"
@@ -117,9 +142,10 @@ export const LaunchRunModal: React.FC = () => {
           {rawJsonMode || fieldEntries.length === 0 ? (
             <div className="field-group">
               <span className="field-label">运行参数 (JSON)</span>
-              <textarea
+              <AutoGrowTextarea
                 className="textarea mono"
-                rows={8}
+                minHeight={140}
+                maxHeight={360}
                 value={rawJson}
                 onChange={(e) => setRawJson(e.target.value)}
               />

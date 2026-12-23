@@ -90,7 +90,7 @@
   --z-topbar: 30;
   --z-dropdown: 60;
   --z-modal: 100;
-  --z-toast: 140;
+  --z-toast: 3000;
 
   /* ---- Scrollbar Geometry ---- */
   --scrollbar-size: 5px;
@@ -98,18 +98,18 @@
 
 /* R2: MainChat Reading Width Presets */
 :root[data-chat-width="narrow"] {
-  --chat-max-width: 680px;
-  --chat-hero-max-width: 680px;
+  --chat-max-width: 660px;
+  --chat-hero-max-width: 660px;
 }
 
 :root[data-chat-width="standard"] {
-  --chat-max-width: clamp(820px, 66vw, 1180px);
-  --chat-hero-max-width: 740px;
+  --chat-max-width: clamp(720px, 52vw, 840px);
+  --chat-hero-max-width: 720px;
 }
 
 :root[data-chat-width="wide"] {
-  --chat-max-width: min(1440px, 94vw);
-  --chat-hero-max-width: 960px;
+  --chat-max-width: min(1320px, 90vw);
+  --chat-hero-max-width: 920px;
 }
 
 /* Automatic comfortable scale on 2K / 4K / wide monitors (overridable via Ctrl +/-) */

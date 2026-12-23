@@ -1,9 +1,8 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Check,
   ChevronDown,
-  ChevronUp,
   Folder,
   FolderGit2,
   FolderPlus,
@@ -47,6 +46,18 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [highlightIdx, setHighlightIdx] = useState(0);
+  const [listHoverPill, setListHoverPill] = useState<{ y: number; h: number; visible: boolean; instant: boolean }>({
+    y: 0,
+    h: 40,
+    visible: false,
+    instant: true,
+  });
+  const [footHoverPill, setFootHoverPill] = useState<{ y: number; h: number; visible: boolean; instant: boolean }>({
+    y: 0,
+    h: 30,
+    visible: false,
+    instant: true,
+  });
   const [placement, setPlacement] = useState<"up" | "down">("down");
   const [coords, setCoords] = useState<{ left: number; top?: number; bottom?: number; width: number }>({
     left: 12,
@@ -56,8 +67,11 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const footerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pillReadyRef = useRef(false);
 
   const isNoProject = selectedProjectId === NO_PROJECT_ID;
   const selectedProject = useMemo(
@@ -121,9 +135,49 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
     };
   }, [open, filteredProjects.length, preferDirection]);
 
+  const syncHoverPill = useCallback(
+    (idx: number, instant = false) => {
+      const projCount = filteredProjects.length;
+      if (idx >= 0 && idx < projCount) {
+        const listEl = listRef.current;
+        const optEl = itemRefs.current[idx];
+        setFootHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
+        if (!listEl || !optEl) {
+          setListHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
+          return;
+        }
+        const listRect = listEl.getBoundingClientRect();
+        const optRect = optEl.getBoundingClientRect();
+        const y = optRect.top - listRect.top + listEl.scrollTop;
+        const h = optEl.offsetHeight;
+        setListHoverPill((prev) => ({ y, h, visible: h > 0, instant: instant || !prev.visible }));
+      } else if (idx >= projCount && idx < projCount + 2) {
+        const footEl = footerRef.current;
+        const optEl = itemRefs.current[idx];
+        setListHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
+        if (!footEl || !optEl) {
+          setFootHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
+          return;
+        }
+        const footRect = footEl.getBoundingClientRect();
+        const optRect = optEl.getBoundingClientRect();
+        const y = optRect.top - footRect.top;
+        const h = optEl.offsetHeight;
+        setFootHoverPill((prev) => ({ y, h, visible: h > 0, instant: instant || !prev.visible }));
+      } else {
+        setListHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
+        setFootHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
+      }
+    },
+    [filteredProjects.length]
+  );
+
   useEffect(() => {
     if (!open) {
       setQuery("");
+      pillReadyRef.current = false;
+      setListHoverPill((p) => (p.visible ? { ...p, visible: false, instant: true } : p));
+      setFootHoverPill((p) => (p.visible ? { ...p, visible: false, instant: true } : p));
       return;
     }
     const selIdx = navEntries.findIndex((e) =>
@@ -131,12 +185,20 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
         ? e.kind === "no-project"
         : e.kind === "project" && e.project.id === selectedProject?.id
     );
-    setHighlightIdx(selIdx >= 0 ? selIdx : 0);
+    const startIdx = selIdx >= 0 ? selIdx : 0;
+    setHighlightIdx(startIdx);
     const raf = requestAnimationFrame(() => {
       searchInputRef.current?.focus({ preventScroll: true });
+      syncHoverPill(startIdx, true);
+      pillReadyRef.current = true;
     });
     return () => cancelAnimationFrame(raf);
   }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open || !pillReadyRef.current) return;
+    syncHoverPill(highlightIdx, false);
+  }, [open, highlightIdx, filteredProjects.length, syncHoverPill]);
 
   useEffect(() => {
     if (!open) return;
@@ -236,11 +298,7 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
         <span className={`sp-trigger-label ${isNoProject ? "is-muted" : ""}`}>
           {triggerLabel}
         </span>
-        {open ? (
-          <ChevronUp size={11} className="sp-chevron" />
-        ) : (
-          <ChevronDown size={11} className="sp-chevron" />
-        )}
+        <ChevronDown size={11} className="sp-chevron" />
       </button>
 
       {open &&
@@ -285,7 +343,24 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
               )}
             </div>
 
-            <div className="sp-list pp-list">
+            <div
+              ref={listRef}
+              className="sp-list pp-list"
+              onMouseLeave={() => setListHoverPill((p) => (p.visible ? { ...p, visible: false } : p))}
+            >
+              {filteredProjects.length > 0 && (
+                <div
+                  aria-hidden="true"
+                  className={`sp-hover-pill ${listHoverPill.instant ? "is-instant" : ""}`}
+                  style={{
+                    left: 5,
+                    right: 5,
+                    opacity: listHoverPill.visible ? 1 : 0,
+                    height: listHoverPill.h,
+                    transform: `translate3d(0, ${listHoverPill.y}px, 0)`,
+                  }}
+                />
+              )}
               {filteredProjects.length === 0 ? (
                 <div className="pp-empty">
                   {projects.length === 0 ? "暂无已添加项目" : "未找到匹配项目，可在下方选择新文件夹"}
@@ -326,7 +401,22 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
               )}
             </div>
 
-            <div className="pp-footer">
+            <div
+              ref={footerRef}
+              className="pp-footer"
+              onMouseLeave={() => setFootHoverPill((p) => (p.visible ? { ...p, visible: false } : p))}
+            >
+              <div
+                aria-hidden="true"
+                className={`sp-hover-pill ${footHoverPill.instant ? "is-instant" : ""}`}
+                style={{
+                  left: 5,
+                  right: 5,
+                  opacity: footHoverPill.visible ? 1 : 0,
+                  height: footHoverPill.h,
+                  transform: `translate3d(0, ${footHoverPill.y}px, 0)`,
+                }}
+              />
               <button
                 ref={(el) => {
                   itemRefs.current[filteredProjects.length] = el;

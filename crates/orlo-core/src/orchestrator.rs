@@ -157,7 +157,7 @@ pub struct OrchestratorManager {
     data_dir: PathBuf,
     supervisor: Arc<SupervisorManager>,
     state: StdMutex<OrchState>,
-    warm_pool: AsyncMutex<HashMap<String, Vec<String>>>,
+    warm_pool: AsyncMutex<HashMap<String, Vec<(String, Instant)>>>,
 }
 
 impl OrchestratorManager {
@@ -179,7 +179,7 @@ impl OrchestratorManager {
                 let mut pool = self.warm_pool.lock().await;
                 pool.get_mut(pool_key).and_then(|v| v.pop())
             };
-            let Some(sid) = candidate else {
+            let Some((sid, _ts)) = candidate else {
                 return None;
             };
             if self.supervisor.is_session_live(&sid).await {
@@ -199,7 +199,7 @@ impl OrchestratorManager {
             let slot_cap = max_slots.clamp(1, MAX_ALLOWED_CONCURRENCY);
             let bucket = pool.entry(pool_key.to_string()).or_default();
             if bucket.len() < slot_cap && total < MAX_WARM_POOL_TOTAL {
-                bucket.push(sid.clone());
+                bucket.push((sid.clone(), Instant::now()));
             } else {
                 should_close = true;
             }
@@ -207,6 +207,49 @@ impl OrchestratorManager {
         if should_close {
             let _ = self.supervisor.close_session(&sid).await;
         }
+    }
+
+    pub fn warm_worker_count_sync(&self) -> usize {
+        self.warm_pool
+            .try_lock()
+            .map(|pool| pool.values().map(|v| v.len()).sum())
+            .unwrap_or(0)
+    }
+
+    /// Evicts idle warm workers older than `ttl` (or dead) and bounds `OrchState` session maps.
+    pub async fn reap_idle_warm_workers(&self, ttl: Duration) -> usize {
+        let mut to_close: Vec<String> = Vec::new();
+        {
+            let mut pool = self.warm_pool.lock().await;
+            for bucket in pool.values_mut() {
+                let mut kept = Vec::with_capacity(bucket.len());
+                for (sid, ts) in bucket.drain(..) {
+                    if ts.elapsed() >= ttl {
+                        to_close.push(sid);
+                    } else {
+                        kept.push((sid, ts));
+                    }
+                }
+                *bucket = kept;
+            }
+            pool.retain(|_, v| !v.is_empty());
+        }
+        let reaped = to_close.len();
+        for sid in to_close {
+            let _ = self.supervisor.close_session(&sid).await;
+        }
+        if let Ok(mut st) = self.state.lock() {
+            if st.session_profiles.len() > 256 {
+                st.session_profiles.clear();
+            }
+            if st.session_depth.len() > 256 {
+                st.session_depth.clear();
+            }
+            if st.session_chain.len() > 256 {
+                st.session_chain.clear();
+            }
+        }
+        reaped
     }
 
     pub async fn warm_pool_stats(&self) -> Value {
@@ -989,6 +1032,7 @@ impl OrchestratorManager {
                     )),
                     disabled_mcp_servers: None,
                     attachments: Vec::new(),
+                    auto_title: Some(false),
                 })
                 .await
             {
@@ -1557,7 +1601,7 @@ mod tests {
                     "mock-acp": {
                         "enabled": true,
                         "label": "Mock",
-                        "command": "orlo",
+                        "command": "wf",
                         "args": ["mock-acp"],
                         "multiplex": true,
                         "pass_mcp_servers": false,
@@ -1667,7 +1711,7 @@ mod tests {
                     "mock-acp": {
                         "enabled": true,
                         "label": "Mock",
-                        "command": "orlo",
+                        "command": "wf",
                         "args": ["mock-acp"],
                         "multiplex": true,
                         "pass_mcp_servers": false,

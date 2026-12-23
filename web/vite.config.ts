@@ -23,6 +23,9 @@ export default defineConfig({
           if (id.includes("@git-diff-view")) {
             return "vendor-diff";
           }
+          if (id.includes("@xterm")) {
+            return "vendor-xterm";
+          }
           if (id.includes("highlight.js") || id.includes("lowlight")) {
             return "vendor-syntax";
           }

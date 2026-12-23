@@ -34,6 +34,7 @@ import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import type { BotDryRunResult, BotInfo, BotRunInfo, BotTemplateInfo } from "../types";
 import { SelectPopover } from "./SelectPopover";
+import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
 
 import {
   DELIVERY_LABELS,
@@ -111,6 +112,28 @@ function describeNextCronLocal(expr?: string | null): string | null {
     cursor.setMinutes(cursor.getMinutes() + 1);
   }
   return null;
+}
+
+function formatFriendlyCron(expr?: string | null): string {
+  const clean = (expr || "").trim();
+  if (!clean) return "定时计划";
+  const parts = clean.split(/\s+/);
+  if (parts.length !== 5) return `定时 · ${clean}`;
+  const [min, hour, dom, mon, dow] = parts;
+  const pad2 = (s: string) => s.padStart(2, "0");
+  if (/^\d+$/.test(min) && /^\d+$/.test(hour) && dom === "*" && mon === "*") {
+    const hm = `${pad2(hour)}:${pad2(min)}`;
+    if (dow === "*") return `每天 ${hm}`;
+    if (dow === "1-5") return `工作日 ${hm}`;
+    if (dow === "0,6" || dow === "6,0") return `周末 ${hm}`;
+  }
+  if (min.startsWith("*/") && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
+    return `每 ${min.slice(2)} 分钟`;
+  }
+  if (min === "0" && hour.startsWith("*/") && dom === "*" && mon === "*" && dow === "*") {
+    return `每 ${hour.slice(2)} 小时`;
+  }
+  return `定时 · ${clean}`;
 }
 
 export const BotsMonitorView: React.FC = () => {
@@ -195,7 +218,10 @@ export const BotsMonitorView: React.FC = () => {
   useEffect(() => {
     if (!editorOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setEditorOpen(false);
+      if (e.key === "Escape") {
+        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
+        setEditorOpen(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -348,7 +374,7 @@ export const BotsMonitorView: React.FC = () => {
       setDraft(res.draft);
       setJsonText(JSON.stringify(res.draft, null, 2));
       setJsonError(null);
-      showToast("已根据描述生成四段式哨兵草案，可按需微调", "ok");
+      showToast("已根据你的描述生成自动化任务草案，可按需微调", "ok");
     } catch (err: any) {
       showToast(err?.message || "生成草案失败", "error");
     } finally {
@@ -430,10 +456,10 @@ export const BotsMonitorView: React.FC = () => {
               <span className="bot-monitor-icon-badge">
                 <Bot size={16} />
               </span>
-              <h2>后台哨兵监控台</h2>
+              <h2>自动化任务</h2>
             </div>
             <p className="bot-monitor-subtitle">
-              四段式事件守护管线（触发源 → 零成本预过滤 → 执行器 → 交付动作），先滤噪声、再按需唤醒工作流或只读 Agent。
+              按定时计划、文件变动或外部消息自动运行任务，命中条件才启动 AI，省心又省额度。
             </p>
           </div>
           <div className="bot-monitor-actions">
@@ -447,7 +473,7 @@ export const BotsMonitorView: React.FC = () => {
             </button>
             <button type="button" className="btn btn-sm btn-primary" onClick={() => openCreateModal()}>
               <Plus size={13} />
-              <span>新建哨兵</span>
+              <span>新建任务</span>
             </button>
           </div>
         </div>
@@ -455,32 +481,32 @@ export const BotsMonitorView: React.FC = () => {
         {/* Compact Telemetry KPI Strip */}
         <div className="bot-kpi-strip">
           <div className="bot-kpi-card" onClick={() => setActiveSection("bots")}>
-            <span className="bot-kpi-label">监听中哨兵</span>
+            <span className="bot-kpi-label">运行中任务</span>
             <div className="bot-kpi-value mono">
               <span className={`dot ${activeCount > 0 ? "online" : ""}`} />
               <strong>{activeCount}</strong>
-              <span className="bot-kpi-sub">/ {bots.length} 已配置</span>
+              <span className="bot-kpi-sub">/ {bots.length} 个已配置</span>
             </div>
           </div>
           <div className="bot-kpi-card" onClick={() => setActiveSection("feed")}>
-            <span className="bot-kpi-label">今日触发命中</span>
+            <span className="bot-kpi-label">今日触发次数</span>
             <div className="bot-kpi-value mono">
               <strong>{todayTotalHits}</strong>
-              <span className="bot-kpi-sub">次事件</span>
+              <span className="bot-kpi-sub">次命中</span>
             </div>
           </div>
           <div className="bot-kpi-card" onClick={() => setActiveSection("feed")}>
-            <span className="bot-kpi-label">日志流记录</span>
+            <span className="bot-kpi-label">执行记录</span>
             <div className="bot-kpi-value mono">
               <strong>{feed.length}</strong>
-              <span className="bot-kpi-sub">条轨迹</span>
+              <span className="bot-kpi-sub">条记录</span>
             </div>
           </div>
         </div>
 
         {/* Clean Section Switcher (matches Plugins & Settings tabs) */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-          <div className="ade-pill-tabs" role="tablist" aria-label="哨兵监控视图">
+          <SlidingIndicatorTrack activeKey={activeSection} className="ade-pill-tabs" role="tablist" ariaLabel="自动化任务视图">
             <button
               type="button"
               role="tab"
@@ -489,7 +515,7 @@ export const BotsMonitorView: React.FC = () => {
               onClick={() => setActiveSection("bots")}
             >
               <Bot size={13} />
-              <span>守护哨兵</span>
+              <span>自动任务</span>
               <span className="badge mono" style={{ height: 17, padding: "0 5px", fontSize: 10.5 }}>{bots.length}</span>
             </button>
             <button
@@ -500,10 +526,10 @@ export const BotsMonitorView: React.FC = () => {
               onClick={() => setActiveSection("feed")}
             >
               <Activity size={13} />
-              <span>触发动态</span>
+              <span>触发记录</span>
               <span className="badge mono" style={{ height: 17, padding: "0 5px", fontSize: 10.5 }}>{feed.length}</span>
             </button>
-          </div>
+          </SlidingIndicatorTrack>
           {activeSection === "feed" && (
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <SelectPopover
@@ -511,7 +537,7 @@ export const BotsMonitorView: React.FC = () => {
                 options={botFilterOptions}
                 onChange={setFeedBotFilter}
                 size="sm"
-                placeholder="筛选哨兵"
+                placeholder="筛选任务"
               />
               <SelectPopover
                 value={feedStatusFilter}
@@ -532,13 +558,13 @@ export const BotsMonitorView: React.FC = () => {
               <span className="bot-empty-icon">
                 <Bot size={18} />
               </span>
-              <div className="bot-empty-title">暂未配置后台哨兵</div>
+              <div className="bot-empty-title">还没有配置自动化任务</div>
               <div className="bot-empty-desc">
-                点击右上角「新建哨兵」，从开箱模板或一句话描述快速生成。
+                点击「新建任务」，直接选用预设模板或用一句话描述想自动完成的事情。
               </div>
               <button type="button" className="btn btn-sm btn-primary" onClick={() => openCreateModal()}>
                 <Plus size={13} />
-                <span>立即创建第一个哨兵</span>
+                <span>新建第一个任务</span>
               </button>
             </div>
           ) : (
@@ -594,12 +620,23 @@ export const BotsMonitorView: React.FC = () => {
                     <Clock size={10} />
                     <span>
                       {b.trigger.kind === "cron" && b.trigger.cron
-                        ? `Cron · ${b.trigger.cron}`
+                        ? formatFriendlyCron(b.trigger.cron)
                         : TRIGGER_LABELS[b.trigger.kind] || b.trigger.kind}
                     </span>
                   </span>
                   <ArrowRight size={10} className="bot-pipe-arrow" />
-                  <span className={`bot-pipe-pill ${pfActive ? "is-active" : ""}`}>
+                  <span
+                    className={`bot-pipe-pill ${pfActive ? "is-active" : ""}`}
+                    title={
+                      pfActive
+                        ? pf?.keywords?.length
+                          ? `关键词过滤：${pf.keywords.join(" / ")}`
+                          : pf?.regex
+                            ? `正则过滤：${pf.regex}`
+                            : `文件名过滤：${pf?.filename_glob}`
+                        : "直接放行"
+                    }
+                  >
                     <Filter size={10} />
                     <span>
                       {pfActive
@@ -617,7 +654,7 @@ export const BotsMonitorView: React.FC = () => {
                     title={b.target.kind === "workflow" ? b.target.workflow_id || "workflow" : b.target.provider_id || "agent"}
                   >
                     <Cpu size={10} />
-                    <span style={{ maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    <span>
                       {b.target.kind === "workflow"
                         ? overview?.workflows?.find((w) => w.id === b.target.workflow_id)?.name ||
                           b.target.workflow_id ||
@@ -683,10 +720,11 @@ export const BotsMonitorView: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-xs btn-tinted"
+                      title="模拟执行一次，检查触发与过滤条件，不会产生实际改动"
                       onClick={() => openDryRun(b)}
                     >
                       <FlaskConical size={11} />
-                      <span>演练 (Dry Run)</span>
+                      <span>试运行</span>
                     </button>
                     <button
                       type="button"
@@ -749,7 +787,7 @@ export const BotsMonitorView: React.FC = () => {
               </span>
               <div className="bot-empty-title">暂无触发记录</div>
               <div className="bot-empty-desc">
-                点击任意哨兵卡片上的「演练 (Dry Run)」即可零副作用验证整条管线。
+                点击任意任务卡片上的「试运行」，即可在不影响正式数据的情况下先验证运行效果。
               </div>
             </div>
           ) : (
@@ -900,7 +938,7 @@ export const BotsMonitorView: React.FC = () => {
                   <div className="bot-nl-box">
                     <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, fontWeight: 600 }}>
                       <Sparkles size={13} style={{ color: "var(--accent)" }} />
-                      <span>一句话生成哨兵配置</span>
+                      <span>一句话生成自动化任务</span>
                     </div>
                     <div style={{ display: "flex", gap: 6 }}>
                       <input

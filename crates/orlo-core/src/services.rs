@@ -2,10 +2,12 @@
 
 use crate::paths::norm_slash;
 use serde::Serialize;
-use std::collections::HashSet;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Serialize)]
 pub struct MemoryTrimReport {
@@ -28,6 +30,7 @@ pub struct NativeStorageStats {
 pub struct NativePerfStats {
     pub host_pid: u32,
     pub host_rss_mb: f64,
+    pub host_private_mb: f64,
     pub sidecar_pid: Option<u32>,
     pub sidecar_rss_mb: Option<f64>,
     pub storage: NativeStorageStats,
@@ -41,6 +44,16 @@ pub struct BootMetrics {
     pub ready_ms: u64,
 }
 
+#[derive(Debug, Serialize, Default, Clone)]
+pub struct ResourceLifecycleStats {
+    pub live_sessions: usize,
+    pub pooled_connections: usize,
+    pub copilot_sessions: usize,
+    pub warm_workers: usize,
+    pub plugin_bridges: usize,
+    pub swarm_runs: usize,
+}
+
 /// Full FastAPI-compatible `PerfDiagnosticsPayload` returned by `GET /api/diagnostics/perf`.
 #[derive(Debug, Serialize)]
 pub struct PerfDiagnosticsPayload {
@@ -48,11 +61,13 @@ pub struct PerfDiagnosticsPayload {
     pub uptime_sec: f64,
     pub started_at: f64,
     pub rss_mb: f64,
+    pub private_mb: f64,
     pub threads: usize,
     pub event_loop_lag_ms: f64,
     pub active_acp_sessions: usize,
     pub sse_subscribers: usize,
     pub bots_count: usize,
+    pub lifecycle: ResourceLifecycleStats,
     pub boot_metrics: BootMetrics,
     pub storage: NativeStorageStats,
     #[serde(rename = "_engine")]
@@ -125,9 +140,9 @@ mod win_mem {
         ) -> i32;
     }
 
-    fn rss_for_handle(handle: isize) -> f64 {
+    fn mem_for_handle(handle: isize) -> (f64, f64) {
         if handle == 0 {
-            return 0.0;
+            return (0.0, 0.0);
         }
         let mut counters = ProcessMemoryCounters {
             cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
@@ -143,15 +158,22 @@ mod win_mem {
         };
         let ok = unsafe { K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) };
         if ok != 0 {
-            ((counters.working_set_size as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0
+            let ws = ((counters.working_set_size as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0;
+            let priv_mb = ((counters.pagefile_usage as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0;
+            (ws, priv_mb)
         } else {
-            0.0
+            (0.0, 0.0)
         }
     }
 
     pub fn current_rss_mb() -> f64 {
         let h = unsafe { GetCurrentProcess() };
-        rss_for_handle(h)
+        mem_for_handle(h).0
+    }
+
+    pub fn current_private_mb() -> f64 {
+        let h = unsafe { GetCurrentProcess() };
+        mem_for_handle(h).1
     }
 
     pub fn pid_rss_mb(pid: u32) -> Option<f64> {
@@ -159,7 +181,7 @@ mod win_mem {
         if h == 0 {
             return None;
         }
-        let mb = rss_for_handle(h);
+        let (mb, _) = mem_for_handle(h);
         unsafe { CloseHandle(h) };
         Some(mb)
     }
@@ -189,6 +211,9 @@ mod win_mem {
 #[cfg(not(target_os = "windows"))]
 mod win_mem {
     pub fn current_rss_mb() -> f64 {
+        0.0
+    }
+    pub fn current_private_mb() -> f64 {
         0.0
     }
     pub fn pid_rss_mb(_pid: u32) -> Option<f64> {
@@ -239,22 +264,54 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-fn compute_storage(data_dir: Option<&Path>) -> NativeStorageStats {
-    let (runs_bytes, logs_bytes, memory_bytes) = if let Some(base) = data_dir {
-        let runs = dir_size_bytes(&base.join("runs"));
-        let logs = dir_size_bytes(&base.join("runs").join("logs"));
-        let memory = dir_size_bytes(&base.join("memory"));
-        (runs, logs, memory)
-    } else {
-        (0, 0, 0)
-    };
-    let total_bytes = runs_bytes.saturating_add(memory_bytes);
-    NativeStorageStats {
-        runs_bytes,
-        logs_bytes,
-        memory_bytes,
-        total_bytes,
+fn storage_cache() -> &'static Mutex<HashMap<String, (Instant, NativeStorageStats)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, NativeStorageStats)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const STORAGE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn invalidate_storage_cache(data_dir: &Path) {
+    let key = norm_slash(data_dir);
+    if let Ok(mut g) = storage_cache().lock() {
+        g.remove(&key);
     }
+}
+
+fn compute_storage(data_dir: Option<&Path>) -> NativeStorageStats {
+    let Some(base) = data_dir else {
+        return NativeStorageStats {
+            runs_bytes: 0,
+            logs_bytes: 0,
+            memory_bytes: 0,
+            total_bytes: 0,
+        };
+    };
+    let key = norm_slash(base);
+    if let Ok(g) = storage_cache().lock() {
+        if let Some((ts, cached)) = g.get(&key) {
+            if ts.elapsed() < STORAGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let runs = dir_size_bytes(&base.join("runs"));
+    let logs = dir_size_bytes(&base.join("runs").join("logs"));
+    let memory = dir_size_bytes(&base.join("memory"));
+    let total_bytes = runs.saturating_add(memory);
+    let stats = NativeStorageStats {
+        runs_bytes: runs,
+        logs_bytes: logs,
+        memory_bytes: memory,
+        total_bytes,
+    };
+    if let Ok(mut g) = storage_cache().lock() {
+        if g.len() > 16 {
+            g.clear();
+        }
+        g.insert(key, (Instant::now(), stats.clone()));
+    }
+    stats
 }
 
 pub fn collect_perf_stats(data_dir: Option<&str>, sidecar_pid: Option<u32>) -> NativePerfStats {
@@ -262,6 +319,7 @@ pub fn collect_perf_stats(data_dir: Option<&str>, sidecar_pid: Option<u32>) -> N
     NativePerfStats {
         host_pid: std::process::id(),
         host_rss_mb: win_mem::current_rss_mb(),
+        host_private_mb: win_mem::current_private_mb(),
         sidecar_pid,
         sidecar_rss_mb: sidecar_pid.and_then(win_mem::pid_rss_mb),
         storage,
@@ -276,6 +334,7 @@ pub fn collect_perf_diagnostics_payload(
     active_acp_sessions: usize,
     sse_subscribers: usize,
     bots_count: usize,
+    lifecycle: ResourceLifecycleStats,
 ) -> PerfDiagnosticsPayload {
     let storage = compute_storage(Some(data_dir));
     let threads = std::thread::available_parallelism()
@@ -286,11 +345,13 @@ pub fn collect_perf_diagnostics_payload(
         uptime_sec: (uptime_sec * 10.0).round() / 10.0,
         started_at: started_at_unix,
         rss_mb: win_mem::current_rss_mb(),
+        private_mb: win_mem::current_private_mb(),
         threads,
         event_loop_lag_ms: 0.0,
         active_acp_sessions,
         sse_subscribers,
         bots_count,
+        lifecycle,
         boot_metrics: BootMetrics {
             env_probe_ms: 0,
             create_app_ms: 0,
@@ -308,6 +369,7 @@ pub fn cleanup_old_storage(data_dir: &str, days: u64) -> NativeCleanupReport {
         .unwrap_or(SystemTime::UNIX_EPOCH);
 
     let base = PathBuf::from(data_dir);
+    invalidate_storage_cache(&base);
     let mut removed_items = 0usize;
     let mut freed_bytes = 0u64;
 
@@ -485,6 +547,168 @@ pub fn browse_fs_filtered(
     })
 }
 
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+/// Normalizes a local filesystem path or `file:///` URI (stripping `#L...` line anchors
+/// and percent-encoding) and safely reveals it in the OS file manager without ever
+/// executing arbitrary files or binaries.
+pub fn reveal_local_path(raw_path: &str, dry_run: bool) -> Result<Value, String> {
+    reveal_local_path_in(None, raw_path, dry_run)
+}
+
+/// Same as `reveal_local_path`, additionally resolving relative paths (such as
+/// `runs/<run_id>/artifacts/...`) against `base_dir` when provided.
+pub fn reveal_local_path_in(
+    base_dir: Option<&Path>,
+    raw_path: &str,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    let without_hash = trimmed.split('#').next().unwrap_or(trimmed).trim();
+    let stripped = if let Some(rest) = without_hash
+        .strip_prefix("file:///")
+        .or_else(|| without_hash.strip_prefix("FILE:///"))
+    {
+        if cfg!(target_os = "windows") {
+            rest.to_string()
+        } else {
+            format!("/{}", rest)
+        }
+    } else if let Some(rest) = without_hash
+        .strip_prefix("file://")
+        .or_else(|| without_hash.strip_prefix("FILE://"))
+    {
+        rest.to_string()
+    } else {
+        without_hash.to_string()
+    };
+
+    let mut decoded = percent_decode_utf8(&stripped);
+    if cfg!(target_os = "windows") {
+        // Strip Windows verbatim local-path prefix `\\?\` (returned by fs::canonicalize),
+        // while keeping `\\?\UNC\...` blocked as a remote network path.
+        if let Some(rest) = decoded.strip_prefix("\\\\?\\") {
+            if !rest.to_ascii_uppercase().starts_with("UNC\\") {
+                decoded = rest.to_string();
+            }
+        }
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+            decoded = decoded[1..].to_string();
+        }
+        // Reject remote UNC share paths (\\host\share or //host/share)
+        if decoded.starts_with("\\\\") || decoded.starts_with("//") {
+            return Err("不支持打开远程网络路径".to_string());
+        }
+    }
+
+    let raw_candidate = PathBuf::from(&decoded);
+    let candidate = if raw_candidate.is_relative() {
+        if let Some(base) = base_dir {
+            let direct = base.join(&raw_candidate);
+            if direct.exists() {
+                direct
+            } else {
+                let under_runs = base.join("runs").join(&raw_candidate);
+                if under_runs.exists() {
+                    under_runs
+                } else {
+                    direct
+                }
+            }
+        } else {
+            raw_candidate
+        }
+    } else {
+        raw_candidate
+    };
+    let (target, kind, fallback_parent) = if let Ok(meta) = fs::metadata(&candidate) {
+        let canon = fs::canonicalize(&candidate).unwrap_or(candidate);
+        (canon, if meta.is_dir() { "dir" } else { "file" }, false)
+    } else if let Some(parent) = candidate.parent().filter(|p| p.is_dir()) {
+        let canon = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        (canon, "dir", true)
+    } else {
+        return Err(format!("路径不存在：{}", decoded));
+    };
+
+    let display = norm_slash(&target);
+    if dry_run {
+        return Ok(json!({
+            "ok": true,
+            "path": display,
+            "kind": kind,
+            "fallback_parent": fallback_parent,
+            "simulated": true,
+        }));
+    }
+
+    let spawn_res = if cfg!(target_os = "windows") {
+        let win_path = display.replace('/', "\\");
+        let mut cmd = std::process::Command::new("explorer");
+        if kind == "file" {
+            cmd.arg(format!("/select,{}", win_path));
+        } else {
+            cmd.arg(&win_path);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    } else if cfg!(target_os = "macos") {
+        let mut cmd = std::process::Command::new("open");
+        if kind == "file" {
+            cmd.arg("-R");
+        }
+        cmd.arg(&target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    } else {
+        let dir_to_open = if kind == "dir" {
+            target.as_path()
+        } else {
+            target.parent().unwrap_or(target.as_path())
+        };
+        std::process::Command::new("xdg-open")
+            .arg(dir_to_open)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+
+    spawn_res.map_err(|e| format!("无法打开文件位置：{}", e))?;
+    Ok(json!({
+        "ok": true,
+        "path": display,
+        "kind": kind,
+        "fallback_parent": fallback_parent,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,13 +744,22 @@ mod tests {
     fn perf_diagnostics_payload_matches_frontend_contract() {
         let dir = std::env::temp_dir().join(format!("ade_perf_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("runs").join("logs")).unwrap();
-        let p = collect_perf_diagnostics_payload(&dir, 100.0, 12.34, 2, 3, 4);
+        let p = collect_perf_diagnostics_payload(
+            &dir,
+            100.0,
+            12.34,
+            2,
+            3,
+            4,
+            ResourceLifecycleStats::default(),
+        );
         let v = serde_json::to_value(p).unwrap();
         for key in [
             "pid",
             "uptime_sec",
             "started_at",
             "rss_mb",
+            "private_mb",
             "threads",
             "event_loop_lag_ms",
             "active_acp_sessions",
@@ -534,11 +767,55 @@ mod tests {
             "bots_count",
             "boot_metrics",
             "storage",
+            "lifecycle",
         ] {
             assert!(v.get(key).is_some(), "missing key: {}", key);
         }
         assert_eq!(v["_engine"], "rust-native");
         assert_eq!(v["bots_count"], 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reveal_local_path_parses_file_uri_cjk_and_line_anchors_safely() {
+        let dir = std::env::temp_dir().join(format!("ade_reveal_{}", uuid::Uuid::new_v4().simple()));
+        let sub = dir.join("标准库");
+        fs::create_dir_all(&sub).unwrap();
+        let f = sub.join("修改日志.md");
+        fs::write(&f, "# log\n").unwrap();
+
+        let uri = format!("file:///{}#L12-L34", norm_slash(&f).replace(' ', "%20"));
+        let res = reveal_local_path(&uri, true).unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["kind"], json!("file"));
+        assert_eq!(res["fallback_parent"], json!(false));
+        assert!(res["path"].as_str().unwrap().ends_with("修改日志.md"));
+
+        // Non-existent sibling falls back to revealing existing parent directory
+        let missing = sub.join("missing_file.txt");
+        let res_parent = reveal_local_path(&missing.to_string_lossy(), true).unwrap();
+        assert_eq!(res_parent["kind"], json!("dir"));
+        assert_eq!(res_parent["fallback_parent"], json!(true));
+
+        // Windows verbatim `\\?\` prefix from fs::canonicalize MUST be accepted (not rejected as UNC)
+        if cfg!(target_os = "windows") {
+            let canon = fs::canonicalize(&f).unwrap();
+            let verbatim = canon.to_string_lossy().to_string();
+            let res_verbatim = reveal_local_path(&verbatim, true).unwrap();
+            assert_eq!(res_verbatim["ok"], json!(true));
+            assert_eq!(res_verbatim["kind"], json!("file"));
+            assert!(reveal_local_path(r"\\remote-host\share\file.txt", true).is_err());
+        }
+
+        // Relative artifact path under `runs/<run_id>/...` resolves via base_dir/runs/
+        let run_dir = dir.join("runs").join("run_demo_01");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(run_dir.join("report.md"), "# ok\n").unwrap();
+        let res_rel = reveal_local_path_in(Some(&dir), "run_demo_01/report.md", true).unwrap();
+        assert_eq!(res_rel["ok"], json!(true));
+        assert_eq!(res_rel["kind"], json!("file"));
+        assert!(res_rel["path"].as_str().unwrap().ends_with("run_demo_01/report.md"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

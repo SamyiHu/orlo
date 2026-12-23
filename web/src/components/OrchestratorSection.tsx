@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { AutoGrowTextarea } from "./AutoGrowTextarea";
 import { createPortal } from "react-dom";
 import {
   ArrowRight,
@@ -134,8 +135,8 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
       await api.updateSettings({ general: { multi_agent_approval_enabled: nextVal } });
       showToast(
         nextVal
-          ? "已开启多 Agent 审批开关 (Beta)：委派子 Agent 前需人工确认"
-          : "已关闭多 Agent 审批开关 (Beta)：允许主会话自动委派（仍守 L2 门禁与隐私隔离）",
+          ? "已开启多 Agent 审批开关 (Beta)：委派子任务前需人工确认"
+          : "已关闭多 Agent 审批开关 (Beta)：允许主会话自动委派（仍受隐私模式与关键确认保护）",
         "ok"
       );
       await load();
@@ -439,7 +440,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
               gap: 6,
               whiteSpace: "nowrap",
             }}
-            title="开启后（默认），主会话发起子 Agent 委派或并行扇出前需人工确认；不影响 L2 门禁与隐私隔离"
+            title="开启后（默认），主会话发起多子任务委派前会先征求确认；不影响隐私模式与关键节点确认"
           >
             <input
               type="checkbox"
@@ -1005,11 +1006,12 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                   </>
                 )}
 
-                <div>
+                <div className="field-group">
                   <label className="field-label">编排提示词（注入主控 ACP 系统上下文）</label>
-                  <textarea
+                  <AutoGrowTextarea
                     className="input textarea orch-editor-textarea"
-                    rows={3}
+                    minHeight={84}
+                    maxHeight={260}
                     value={editing.system_instruction || ""}
                     onChange={(e) => setEditing({ ...editing, system_instruction: e.target.value })}
                   />

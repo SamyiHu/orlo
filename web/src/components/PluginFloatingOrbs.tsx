@@ -15,19 +15,193 @@ const ORB_SIZE = 42;
 const TOP_SAFE = 56;
 const EDGE_MARGIN = 10;
 
-function clampOrbPx(x: number, y: number): { x: number; y: number } {
-  const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
-  const vh = typeof window !== "undefined" ? window.innerHeight : 900;
+interface ObstructionRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  preferLift: boolean;
+}
+
+const OBSTRUCTION_SELECTORS: Array<{ selector: string; preferLift: boolean; narrowOnly?: boolean }> = [
+  { selector: ".ade-term-drawer", preferLift: true },
+  { selector: ".ade-tour-float", preferLift: true },
+  { selector: ".react-flow__panel.react-flow__minimap", preferLift: true },
+  { selector: ".copilot-float-fab", preferLift: true },
+  { selector: ".copilot-float-card", preferLift: true },
+  { selector: ".ade-composer-dock", preferLift: true, narrowOnly: true },
+  { selector: ".ade-drawer.open", preferLift: false },
+  { selector: ".studio-body .inspector", preferLift: false },
+];
+
+function measureObstructions(vw: number): ObstructionRect[] {
+  if (typeof document === "undefined") return [];
+  const out: ObstructionRect[] = [];
+  for (const spec of OBSTRUCTION_SELECTORS) {
+    if (spec.narrowOnly && vw >= 1220) continue;
+    const nodes = document.querySelectorAll<HTMLElement>(spec.selector);
+    nodes.forEach((el) => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 12 || rect.height < 12) return;
+      const style = window.getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return;
+      out.push({
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        preferLift: spec.preferLift,
+      });
+    });
+  }
+  return out;
+}
+
+function rectsOverlap(
+  x: number,
+  y: number,
+  size: number,
+  ob: ObstructionRect,
+  pad = 10
+): boolean {
+  return (
+    x + size > ob.left - pad &&
+    x < ob.right + pad &&
+    y + size > ob.top - pad &&
+    y < ob.bottom + pad
+  );
+}
+
+function clampOrbPx(x: number, y: number, vw?: number, vh?: number): { x: number; y: number } {
+  const w = vw ?? (typeof window !== "undefined" ? window.innerWidth : 1440);
+  const h = vh ?? (typeof window !== "undefined" ? window.innerHeight : 900);
   return {
-    x: Math.min(Math.max(x, EDGE_MARGIN), Math.max(EDGE_MARGIN, vw - ORB_SIZE - EDGE_MARGIN)),
-    y: Math.min(Math.max(y, TOP_SAFE), Math.max(TOP_SAFE, vh - ORB_SIZE - EDGE_MARGIN)),
+    x: Math.min(Math.max(x, EDGE_MARGIN), Math.max(EDGE_MARGIN, w - ORB_SIZE - EDGE_MARGIN)),
+    y: Math.min(Math.max(y, TOP_SAFE), Math.max(TOP_SAFE, h - ORB_SIZE - EDGE_MARGIN)),
   };
+}
+
+function resolveSafeOrbPx(
+  rawX: number,
+  rawY: number,
+  vw: number,
+  vh: number,
+  obstructions: ObstructionRect[],
+  index: number
+): { x: number; y: number } {
+  let { x, y } = clampOrbPx(rawX, rawY, vw, vh);
+  for (let pass = 0; pass < 3; pass += 1) {
+    let shifted = false;
+    for (const ob of obstructions) {
+      if (!rectsOverlap(x, y, ORB_SIZE, ob, 10)) continue;
+      if (ob.preferLift) {
+        const liftedY = ob.top - ORB_SIZE - 14 - index * 50;
+        if (liftedY >= TOP_SAFE) {
+          y = liftedY;
+          shifted = true;
+          continue;
+        }
+      }
+      const leftX = ob.left - ORB_SIZE - 14;
+      if (leftX >= EDGE_MARGIN) {
+        x = leftX;
+        shifted = true;
+        continue;
+      }
+      const fallbackY = ob.top - ORB_SIZE - 14;
+      if (fallbackY >= TOP_SAFE) {
+        y = fallbackY;
+        shifted = true;
+      }
+    }
+    const clamped = clampOrbPx(x, y, vw, vh);
+    x = clamped.x;
+    y = clamped.y;
+    if (!shifted) break;
+  }
+  return { x, y };
+}
+
+function useViewportObstructions() {
+  const [state, setState] = useState<{ w: number; h: number; obstructions: ObstructionRect[] }>(() => {
+    const w = typeof window !== "undefined" ? window.innerWidth : 1440;
+    const h = typeof window !== "undefined" ? window.innerHeight : 900;
+    return { w, h, obstructions: [] };
+  });
+
+  useEffect(() => {
+    let rafId = 0;
+    let settleTimer = 0;
+    const measureNow = () => {
+      rafId = 0;
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const obstructions = measureObstructions(w);
+      setState((prev) => {
+        if (
+          prev.w === w &&
+          prev.h === h &&
+          prev.obstructions.length === obstructions.length &&
+          prev.obstructions.every(
+            (o, i) =>
+              Math.abs(o.left - obstructions[i].left) < 2 &&
+              Math.abs(o.top - obstructions[i].top) < 2 &&
+              Math.abs(o.right - obstructions[i].right) < 2 &&
+              Math.abs(o.bottom - obstructions[i].bottom) < 2
+          )
+        ) {
+          return prev;
+        }
+        return { w, h, obstructions };
+      });
+    };
+    const schedule = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(measureNow);
+    };
+    const scheduleWithSettle = () => {
+      schedule();
+      if (settleTimer) window.clearTimeout(settleTimer);
+      // Re-measure after CSS drawer/card slide transitions (180-240ms) settle
+      settleTimer = window.setTimeout(() => {
+        settleTimer = 0;
+        schedule();
+      }, 260);
+    };
+    scheduleWithSettle();
+    window.addEventListener("resize", scheduleWithSettle);
+    document.addEventListener("transitionend", schedule, true);
+    document.addEventListener("animationend", schedule, true);
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(scheduleWithSettle)
+        : null;
+    if (mo && document.body) {
+      mo.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "style", "data-studio-tier"],
+      });
+    }
+    return () => {
+      if (settleTimer) window.clearTimeout(settleTimer);
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", scheduleWithSettle);
+      document.removeEventListener("transitionend", schedule, true);
+      document.removeEventListener("animationend", schedule, true);
+      mo?.disconnect();
+    };
+  }, []);
+
+  return state;
 }
 
 const SinglePluginOrb: React.FC<{
   plugin: PluginInfo;
   index: number;
-}> = ({ plugin, index }) => {
+  viewport: { w: number; h: number; obstructions: ObstructionRect[] };
+}> = ({ plugin, index, viewport }) => {
   const pid = plugin.tool_id || plugin.id || "";
   const savedPos = usePluginUiStore((s) => s.bubblePos[pid]);
   const setBubblePos = usePluginUiStore((s) => s.setBubblePos);
@@ -37,20 +211,11 @@ const SinglePluginOrb: React.FC<{
 
   const [peek, setPeek] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [viewport, setViewport] = useState(() => ({
-    w: typeof window !== "undefined" ? window.innerWidth : 1440,
-    h: typeof window !== "undefined" ? window.innerHeight : 900,
-  }));
   const [dragPx, setDragPx] = useState<{ x: number; y: number } | null>(null);
   const leaveTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    const onResize = () => {
-      setViewport({ w: window.innerWidth, h: window.innerHeight });
-    };
-    window.addEventListener("resize", onResize);
     return () => {
-      window.removeEventListener("resize", onResize);
       if (leaveTimerRef.current !== null) window.clearTimeout(leaveTimerRef.current);
     };
   }, []);
@@ -67,10 +232,24 @@ const SinglePluginOrb: React.FC<{
   };
 
   const resolvedPx = dragPx
-    ? clampOrbPx(dragPx.x, dragPx.y)
+    ? clampOrbPx(dragPx.x, dragPx.y, viewport.w, viewport.h)
     : savedPos
-      ? clampOrbPx(savedPos.fx * viewport.w, savedPos.fy * viewport.h)
-      : clampOrbPx(defaultPos.x, defaultPos.y);
+      ? resolveSafeOrbPx(
+          savedPos.fx * viewport.w,
+          savedPos.fy * viewport.h,
+          viewport.w,
+          viewport.h,
+          viewport.obstructions,
+          index
+        )
+      : resolveSafeOrbPx(
+          defaultPos.x,
+          defaultPos.y,
+          viewport.w,
+          viewport.h,
+          viewport.obstructions,
+          index
+        );
 
   // Anchor to the right edge when parked on the right half so capsule expands leftward without jitter
   const anchorRight = resolvedPx.x + ORB_SIZE / 2 > viewport.w / 2;
@@ -204,6 +383,7 @@ const SinglePluginOrb: React.FC<{
 export const PluginFloatingOrbs: React.FC = () => {
   const overview = useRunStore((s) => s.overview);
   const bubbleEnabled = usePluginUiStore((s) => s.bubbleEnabled);
+  const viewport = useViewportObstructions();
 
   const activeOrbs = useMemo(() => {
     const list = (overview?.plugins || []) as PluginInfo[];
@@ -215,7 +395,7 @@ export const PluginFloatingOrbs: React.FC = () => {
   return (
     <div className="ade-plugin-orbs-layer" aria-label="插件悬浮球">
       {activeOrbs.map((p, idx) => (
-        <SinglePluginOrb key={p.tool_id || p.id || idx} plugin={p} index={idx} />
+        <SinglePluginOrb key={p.tool_id || p.id || idx} plugin={p} index={idx} viewport={viewport} />
       ))}
     </div>
   );

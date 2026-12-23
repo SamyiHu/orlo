@@ -21,6 +21,7 @@ pub mod privacy;
 pub mod process_guard;
 pub mod program;
 pub mod project_audit;
+pub mod pty;
 pub mod services;
 pub mod settings;
 pub mod skills;

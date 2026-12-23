@@ -461,6 +461,8 @@ h1, h2, h3, h4,
 .ade-thread-menu,
 .sp-popover,
 .ade-cmd-popover,
+.ade-width-popover,
+.ade-mcp-popover,
 .ade-pin-picker,
 .ade-qsearch-dialog,
 .wf-switcher-popover,
@@ -470,10 +472,69 @@ h1, h2, h3, h4,
 
 .composer-card,
 .composer-variant-hero .composer-card,
-.composer-variant-main .composer-card {
+.composer-variant-main .composer-card,
+.ade-perm-dock-card {
   border-radius: var(--radius-composer);
   border-color: var(--composer-border, var(--border));
   box-shadow: var(--composer-shadow);
+}
+
+.ade-perm-dock-card.is-compact {
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-sm);
+}
+
+.ade-perm-dock-card.privacy-danger {
+  border-color: color-mix(in srgb, var(--danger) 30%, var(--composer-border, var(--border)));
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--danger) 7%, transparent),
+    var(--composer-shadow);
+}
+
+:root[data-has-wallpaper="chat"] .ade-perm-dock-card,
+:root[data-has-wallpaper="all"] .ade-perm-dock-card {
+  background: color-mix(in srgb, var(--shell-card-bg, var(--bg-panel)) 86%, transparent);
+  backdrop-filter: var(--glass-blur);
+}
+
+:root[data-style="google"] .ade-perm-dock-detail {
+  background: var(--bg-card);
+  border-color: transparent;
+}
+
+:root[data-style="google"] .ade-perm-opt-row.is-selected {
+  background: var(--bg-card);
+  border-color: transparent;
+}
+
+:root[data-style="graphite"] .ade-perm-dock-detail {
+  border: 1px solid var(--border);
+}
+
+.ade-perm-btn-reject,
+.ade-perm-btn-submit {
+  border-radius: var(--radius-pill, 999px);
+}
+
+:root[data-style="graphite"] .ade-perm-btn-reject,
+:root[data-style="graphite"] .ade-perm-btn-submit {
+  border-radius: var(--radius-control);
+}
+
+.ade-privacy-kpi,
+.ade-privacy-test-box,
+.ade-privacy-audit-item {
+  border-radius: var(--radius-card);
+}
+
+.ade-privacy-morph,
+.ade-privacy-log-btn {
+  border-radius: var(--radius-control);
+}
+
+.ade-privacy-cat-tag,
+.ade-privacy-src-pill {
+  border-radius: var(--radius-chip);
 }
 
 .composer-card:focus-within,
@@ -587,6 +648,10 @@ h1, h2, h3, h4,
 }
 
 .sp-option,
+.sp-hover-pill,
+.ade-width-hover-pill,
+.ade-width-popover-item,
+.ade-mcp-popover-row,
 .ade-cmd-popover-item,
 .ade-thread-menu-item,
 .ade-md-split-tab {
@@ -802,6 +867,8 @@ h1, h2, h3, h4,
 /* L. Directional Multi-Layer Ambient Popovers (Upward vs Downward Light Physics) */
 .sp-popover,
 .ade-cmd-popover,
+.ade-width-popover,
+.ade-mcp-popover,
 .wf-switcher-popover,
 .model-picker-popover.is-below {
   border-color: color-mix(in srgb, var(--border) 82%, transparent);
@@ -822,6 +889,8 @@ h1, h2, h3, h4,
 
 :root[data-theme="dark"] .sp-popover,
 :root[data-theme="dark"] .ade-cmd-popover,
+:root[data-theme="dark"] .ade-width-popover,
+:root[data-theme="dark"] .ade-mcp-popover,
 :root[data-theme="dark"] .wf-switcher-popover,
 :root[data-theme="dark"] .model-picker-popover.is-below {
   box-shadow:

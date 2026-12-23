@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { FolderOpen, Loader2, Plug, Save, Terminal, X } from "lucide-react";
 import { useRunStore } from "../stores/runStore";
 import type { AcpProviderInfo, AcpProviderUpsertPayload } from "../types";
+import { SelectPopover } from "./SelectPopover";
 
 interface ProviderPreset {
   key: string;
@@ -214,7 +215,10 @@ export const AcpProviderModal: React.FC<AcpProviderModalProps> = ({
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
+        onClose();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -508,30 +512,36 @@ export const AcpProviderModal: React.FC<AcpProviderModalProps> = ({
               </>
             ) : (
               <>
-                <label className="ade-mcp-field">
+                <div className="ade-mcp-field">
                   <span>提示词传递方式</span>
-                  <select
-                    className="select"
+                  <SelectPopover
+                    size="md"
+                    minMenuWidth={300}
+                    ariaLabel="提示词传递方式"
                     value={promptMode}
-                    onChange={(e) => setPromptMode(e.target.value as "auto" | "arg" | "stdin")}
-                  >
-                    <option value="auto">自动（含 {"{{prompt}}"} 走参数，超长或未写走 stdin）</option>
-                    <option value="arg">命令行参数（{"{{prompt}}"}）</option>
-                    <option value="stdin">标准输入管道（stdin）</option>
-                  </select>
-                </label>
+                    options={[
+                      { value: "auto", label: "自动（含 {{prompt}} 走参数，超长或未写走 stdin）" },
+                      { value: "arg", label: "命令行参数（{{prompt}}）" },
+                      { value: "stdin", label: "标准输入管道（stdin）" },
+                    ]}
+                    onChange={(val) => setPromptMode(val as "auto" | "arg" | "stdin")}
+                  />
+                </div>
 
-                <label className="ade-mcp-field">
+                <div className="ade-mcp-field">
                   <span>输出流解析格式</span>
-                  <select
-                    className="select"
+                  <SelectPopover
+                    size="md"
+                    minMenuWidth={260}
+                    ariaLabel="输出流解析格式"
                     value={outputFormat}
-                    onChange={(e) => setOutputFormat(e.target.value as "text" | "stream_json")}
-                  >
-                    <option value="text">纯文本实时流 (text)</option>
-                    <option value="stream_json">NDJSON 事件流 (stream-json)</option>
-                  </select>
-                </label>
+                    options={[
+                      { value: "text", label: "纯文本实时流 (text)" },
+                      { value: "stream_json", label: "NDJSON 事件流 (stream-json)" },
+                    ]}
+                    onChange={(val) => setOutputFormat(val as "text" | "stream_json")}
+                  />
+                </div>
 
                 <label className="ade-mcp-field">
                   <span>模型切换标志（可选，如 --model 或 -m）</span>

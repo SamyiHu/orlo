@@ -65,7 +65,7 @@ export const useCopilotStore = create<CopilotStoreState>()(
         })),
     }),
     {
-      name: "orlo_copilot_threads_v1",
+      name: "wf_studio_copilot_threads_v1",
       storage: createJSONStorage(() => sessionStorage),
       partialize: (state) => ({ threads: state.threads }),
     }

@@ -14,6 +14,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
+import { SelectPopover } from "./SelectPopover";
 import type {
   QuotaBucket,
   SessionUsageInfo,
@@ -291,15 +292,18 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
   }, [configOpen, loadProviders]);
 
   useEffect(() => {
-    if (!openPanel) return;
+    if (!openPanel && !configOpen) return;
     const onDocDown = (e: MouseEvent) => {
       if (configOpen) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".sp-popover")) return;
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpenPanel(null);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
         if (configOpen) setConfigOpen(false);
         else setOpenPanel(null);
       }
@@ -972,20 +976,23 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                     </label>
                   </div>
 
-                  <label className="ade-quota-field">
+                  <div className="ade-quota-field">
                     <span>接入方式</span>
-                    <select
-                      className="input"
+                    <SelectPopover
+                      size="md"
+                      minMenuWidth={300}
+                      ariaLabel="接入方式"
                       value={formKind}
-                      onChange={(e) =>
-                        setFormKind(e.target.value as "command" | "http_json" | "manual_push")
+                      options={[
+                        { value: "command", label: "本地命令 / 脚本（stdout 输出标准 JSON）" },
+                        { value: "http_json", label: "HTTP JSON 接口（GET/POST 返回额度 JSON）" },
+                        { value: "manual_push", label: "主动推送（POST /api/usage/quotas/push）" },
+                      ]}
+                      onChange={(val) =>
+                        setFormKind(val as "command" | "http_json" | "manual_push")
                       }
-                    >
-                      <option value="command">本地命令 / 脚本（stdout 输出标准 JSON）</option>
-                      <option value="http_json">HTTP JSON 接口（GET/POST 返回额度 JSON）</option>
-                      <option value="manual_push">主动推送（POST /api/usage/quotas/push）</option>
-                    </select>
-                  </label>
+                    />
+                  </div>
 
                   {formKind === "command" && (
                     <label className="ade-quota-field">

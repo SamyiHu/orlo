@@ -173,11 +173,13 @@ impl Default for RiskLevel {
     }
 }
 
+pub const CURRENT_GRAPH_SCHEMA_VERSION: &str = "2.0";
+
 fn default_true() -> bool {
     true
 }
 fn default_schema_version() -> String {
-    "2.0".to_string()
+    CURRENT_GRAPH_SCHEMA_VERSION.to_string()
 }
 fn default_version() -> String {
     "1.0.0".to_string()
@@ -240,6 +242,8 @@ pub struct BotGroupDef {
     pub group_policy: Map<String, Value>,
     #[serde(default = "default_ui_bounds")]
     pub ui_bounds: HashMap<String, f64>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -304,12 +308,16 @@ pub struct GraphNode {
     pub outputs: Vec<PortDef>,
     #[serde(default)]
     pub config: Map<String, Value>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphEdge {
     pub id: String,
+    #[serde(alias = "from")]
     pub source: String,
+    #[serde(alias = "to")]
     pub target: String,
     #[serde(default)]
     pub source_port: Option<String>,
@@ -323,6 +331,8 @@ pub struct GraphEdge {
     pub kind: EdgeKind,
     #[serde(default)]
     pub label: String,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -331,6 +341,8 @@ pub struct GraphUI {
     pub positions: HashMap<String, HashMap<String, f64>>,
     #[serde(default = "default_viewport")]
     pub viewport: HashMap<String, f64>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl Default for GraphUI {
@@ -338,6 +350,7 @@ impl Default for GraphUI {
         Self {
             positions: HashMap::new(),
             viewport: default_viewport(),
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -376,6 +389,248 @@ pub struct GraphIR {
     pub edges: Vec<GraphEdge>,
     #[serde(default)]
     pub ui: GraphUI,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Parses `"major.minor[.patch]"` into `(major, minor)` for non-destructive schema compatibility checks.
+pub fn parse_schema_major_minor(raw: &str) -> (u32, u32) {
+    let trimmed = raw.trim().trim_start_matches('v').trim_start_matches('V');
+    let mut parts = trimmed.split('.');
+    let major = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(2);
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    (major, minor)
+}
+
+/// Migrates legacy (v1.x / minimal / alias-bearing) workflow JSON payloads into GraphIR v2.0
+/// while preserving unknown forward-compatible extension fields and higher `2.x` minor versions.
+pub fn migrate_graph_value(mut raw: Value) -> (Value, Vec<String>) {
+    let mut notes = Vec::new();
+    let Some(obj) = raw.as_object_mut() else {
+        return (raw, notes);
+    };
+
+    // 1. Schema version normalization: upgrade legacy < 2.0, preserve >= 2.0 (including future 2.1+)
+    let raw_sv = obj
+        .get("schema_version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    match raw_sv {
+        None => {
+            obj.insert(
+                "schema_version".to_string(),
+                json!(CURRENT_GRAPH_SCHEMA_VERSION),
+            );
+            notes.push(format!(
+                "defaulted missing schema_version to {}",
+                CURRENT_GRAPH_SCHEMA_VERSION
+            ));
+        }
+        Some(sv) => {
+            let (maj, _min) = parse_schema_major_minor(&sv);
+            if maj < 2 {
+                obj.entry("x_migrated_from_schema".to_string())
+                    .or_insert_with(|| json!(sv));
+                obj.insert(
+                    "schema_version".to_string(),
+                    json!(CURRENT_GRAPH_SCHEMA_VERSION),
+                );
+                notes.push(format!(
+                    "migrated schema_version {} -> {}",
+                    sv, CURRENT_GRAPH_SCHEMA_VERSION
+                ));
+            }
+        }
+    }
+
+    // 2. Fallback name from id if omitted in older minimal exports
+    let fallback_id = obj
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+        && !fallback_id.is_empty()
+    {
+        obj.insert("name".to_string(), json!(fallback_id));
+        notes.push("defaulted missing workflow name from id".to_string());
+    }
+
+    // 3. Legacy v1.x `steps` list -> `nodes` + sequential `edges` when `nodes` is missing/empty
+    let nodes_empty = obj
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(true);
+    if nodes_empty {
+        if let Some(steps) = obj.get("steps").and_then(|v| v.as_array()).cloned() {
+            if !steps.is_empty() {
+                let mut migrated_nodes = Vec::new();
+                let mut migrated_edges = Vec::new();
+                let mut prev_id: Option<String> = None;
+                for (idx, step) in steps.iter().enumerate() {
+                    let Some(sobj) = step.as_object() else {
+                        continue;
+                    };
+                    let sid = sobj
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("step_{}", idx + 1));
+                    let sname = sobj
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| sid.clone());
+                    let risk = sobj
+                        .get("risk")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("L0")
+                        .to_string();
+                    let kind = sobj
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            if risk.eq_ignore_ascii_case("L2") {
+                                "gate".to_string()
+                            } else {
+                                "script".to_string()
+                            }
+                        });
+                    let mut cfg = sobj
+                        .get("config")
+                        .and_then(|v| v.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    if let Some(cmd) = sobj.get("command").and_then(|v| v.as_str()) {
+                        cfg.entry("command".to_string()).or_insert_with(|| json!(cmd));
+                    }
+                    if let Some(op) = sobj.get("builtin_op").and_then(|v| v.as_str()) {
+                        cfg.entry("builtin_op".to_string()).or_insert_with(|| json!(op));
+                    }
+                    migrated_nodes.push(json!({
+                        "id": sid,
+                        "kind": kind,
+                        "name": sname,
+                        "description": sobj.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+                        "risk": risk,
+                        "config": cfg,
+                    }));
+                    if let Some(ref prev) = prev_id {
+                        migrated_edges.push(json!({
+                            "id": format!("e_{}_{}", prev, sid),
+                            "source": prev,
+                            "target": sid,
+                            "kind": "control",
+                        }));
+                    }
+                    prev_id = Some(sid);
+                }
+                if !migrated_nodes.is_empty() {
+                    obj.insert("nodes".to_string(), Value::Array(migrated_nodes));
+                    if obj
+                        .get("edges")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.is_empty())
+                        .unwrap_or(true)
+                    {
+                        obj.insert("edges".to_string(), Value::Array(migrated_edges));
+                    }
+                    notes.push("projected legacy steps[] into GraphIR v2.0 nodes/edges".to_string());
+                }
+            }
+        }
+    }
+
+    // 4. Normalize legacy node defaults (missing kind or name)
+    if let Some(nodes) = obj.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+        for (idx, node) in nodes.iter_mut().enumerate() {
+            let Some(nobj) = node.as_object_mut() else {
+                continue;
+            };
+            let nid = nobj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("node_{}", idx + 1));
+            if nobj.get("name").and_then(|v| v.as_str()).is_none() {
+                nobj.insert("name".to_string(), json!(nid));
+            }
+            if nobj.get("kind").and_then(|v| v.as_str()).is_none() {
+                let is_l2 = nobj
+                    .get("risk")
+                    .and_then(|v| v.as_str())
+                    .map(|r| r.eq_ignore_ascii_case("L2"))
+                    .unwrap_or(false);
+                nobj.insert("kind".to_string(), json!(if is_l2 { "gate" } else { "script" }));
+            }
+        }
+    }
+
+    // 5. Normalize legacy edge aliases (`from`/`to`, `type` -> `kind`, auto-synthesize missing `id`)
+    if let Some(edges) = obj.get_mut("edges").and_then(|v| v.as_array_mut()) {
+        for (idx, edge) in edges.iter_mut().enumerate() {
+            let Some(eobj) = edge.as_object_mut() else {
+                continue;
+            };
+            if eobj.get("source").is_none() {
+                if let Some(from) = eobj.remove("from") {
+                    eobj.insert("source".to_string(), from);
+                }
+            }
+            if eobj.get("target").is_none() {
+                if let Some(to) = eobj.remove("to") {
+                    eobj.insert("target".to_string(), to);
+                }
+            }
+            if eobj.get("kind").is_none() {
+                if let Some(ty) = eobj.remove("type") {
+                    eobj.insert("kind".to_string(), ty);
+                }
+            }
+            if eobj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true)
+            {
+                let src = eobj.get("source").and_then(|v| v.as_str()).unwrap_or("s");
+                let dst = eobj.get("target").and_then(|v| v.as_str()).unwrap_or("t");
+                eobj.insert("id".to_string(), json!(format!("e_{}_{}_{}", src, dst, idx)));
+            }
+        }
+    }
+
+    (raw, notes)
+}
+
+/// Parses a workflow JSON `Value` through the version-compatibility migration pipeline.
+pub fn parse_graph_value(raw: Value) -> Result<(GraphIR, Vec<String>), String> {
+    let (migrated, notes) = migrate_graph_value(raw);
+    let g: GraphIR = serde_json::from_value(migrated).map_err(|e| e.to_string())?;
+    Ok((g, notes))
+}
+
+/// Parses a workflow JSON string through the version-compatibility migration pipeline.
+pub fn parse_graph_str(text: &str) -> Result<(GraphIR, Vec<String>), String> {
+    let raw: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    parse_graph_value(raw)
 }
 
 fn canonicalize_json(val: &Value) -> Value {
@@ -1349,6 +1604,33 @@ pub fn validate_graph(
     available_providers: Option<&HashSet<String>>,
 ) -> ValidationResult {
     let mut issues = Vec::new();
+    let (sv_major, sv_minor) = parse_schema_major_minor(&graph.schema_version);
+    let (cur_major, cur_minor) = parse_schema_major_minor(CURRENT_GRAPH_SCHEMA_VERSION);
+    if sv_major > cur_major {
+        issues.push(issue(
+            "warning",
+            "UNSUPPORTED_SCHEMA_MAJOR",
+            format!(
+                "该工作流由更高主版本 Schema (v{}) 创建，当前引擎支持 v{}；保存时将保留未知扩展字段，但建议升级 Orlo 后再编辑结构。",
+                graph.schema_version, CURRENT_GRAPH_SCHEMA_VERSION
+            ),
+            None,
+            None,
+            None,
+        ));
+    } else if sv_major == cur_major && sv_minor > cur_minor {
+        issues.push(issue(
+            "warning",
+            "NEWER_SCHEMA_MINOR",
+            format!(
+                "该工作流采用较新次版本 Schema (v{}，当前内置 v{})，未知扩展字段将在加载与保存时自动无损保留。",
+                graph.schema_version, CURRENT_GRAPH_SCHEMA_VERSION
+            ),
+            None,
+            None,
+            None,
+        ));
+    }
     if graph.id.is_empty() || !node_id_re().is_match(&graph.id) {
         issues.push(issue(
             "error",
@@ -2334,6 +2616,7 @@ fn project_python_workflow_to_graph(wf_id: &str, path: &Path) -> GraphIR {
                 input_ports: Vec::new(),
                 outputs: Vec::new(),
                 config: cfg,
+                extra: BTreeMap::new(),
             });
             let mut xy = HashMap::new();
             xy.insert("x".to_string(), 60.0 + idx as f64 * 280.0);
@@ -2350,6 +2633,7 @@ fn project_python_workflow_to_graph(wf_id: &str, path: &Path) -> GraphIR {
                     target_handle: None,
                     kind: EdgeKind::Control,
                     label: String::new(),
+                    extra: BTreeMap::new(),
                 });
             }
             prev = Some(sid);
@@ -2370,6 +2654,7 @@ fn project_python_workflow_to_graph(wf_id: &str, path: &Path) -> GraphIR {
             input_ports: Vec::new(),
             outputs: Vec::new(),
             config: Map::new(),
+            extra: BTreeMap::new(),
         });
         nodes.push(GraphNode {
             id: "legacy_python_body".to_string(),
@@ -2381,6 +2666,7 @@ fn project_python_workflow_to_graph(wf_id: &str, path: &Path) -> GraphIR {
             input_ports: Vec::new(),
             outputs: Vec::new(),
             config: cfg,
+            extra: BTreeMap::new(),
         });
         edges.push(GraphEdge {
             id: "e_in_legacy".to_string(),
@@ -2392,6 +2678,7 @@ fn project_python_workflow_to_graph(wf_id: &str, path: &Path) -> GraphIR {
             target_handle: None,
             kind: EdgeKind::Control,
             label: String::new(),
+            extra: BTreeMap::new(),
         });
         let mut p1 = HashMap::new();
         p1.insert("x".to_string(), 40.0);
@@ -2404,7 +2691,7 @@ fn project_python_workflow_to_graph(wf_id: &str, path: &Path) -> GraphIR {
     }
 
     GraphIR {
-        schema_version: "2.0".to_string(),
+        schema_version: CURRENT_GRAPH_SCHEMA_VERSION.to_string(),
         id: wf_id.to_string(),
         name,
         version,
@@ -2423,7 +2710,9 @@ fn project_python_workflow_to_graph(wf_id: &str, path: &Path) -> GraphIR {
         ui: GraphUI {
             positions,
             viewport: default_viewport(),
+            extra: BTreeMap::new(),
         },
+        extra: BTreeMap::new(),
     }
 }
 
@@ -2448,9 +2737,9 @@ pub fn discover_graphs_and_workflows(data_dir: &Path) -> (Vec<GraphIR>, HashMap<
         let stem = fname.trim_end_matches(".graph.json");
         match fs::read_to_string(p)
             .map_err(|e| e.to_string())
-            .and_then(|txt| serde_json::from_str::<GraphIR>(&txt).map_err(|e| e.to_string()))
+            .and_then(|txt| parse_graph_str(&txt))
         {
-            Ok(mut g) => {
+            Ok((mut g, _notes)) => {
                 g.source_format = "graph_json".to_string();
                 g.editable = true;
                 seen.insert(g.id.clone());
@@ -2513,8 +2802,8 @@ pub fn validate_graph_for_dir(data_dir: &Path, graph: &GraphIR) -> ValidationRes
 }
 
 pub fn validate_graph_payload(data_dir: &Path, payload: &Value) -> Value {
-    match serde_json::from_value::<GraphIR>(payload.clone()) {
-        Ok(g) => serde_json::to_value(validate_graph_for_dir(data_dir, &g))
+    match parse_graph_value(payload.clone()) {
+        Ok((g, _notes)) => serde_json::to_value(validate_graph_for_dir(data_dir, &g))
             .unwrap_or_else(|_| json!({ "valid": false, "issues": [] })),
         Err(err) => json!({
             "valid": false,
@@ -2549,7 +2838,7 @@ pub fn save_graph(data_dir: &Path, payload: &Value, force_id: Option<&str>) -> R
             obj.insert("id".to_string(), json!(fid));
         }
     }
-    let mut g: GraphIR = serde_json::from_value(data)
+    let (mut g, migration_notes) = parse_graph_value(data)
         .map_err(|e| IrError::bad_request(format!("Invalid GraphIR schema: {}", e)))?;
     if !node_id_re().is_match(&g.id) {
         return Err(IrError::bad_request(format!("工作流 ID 无效：{}", g.id)));
@@ -2564,6 +2853,33 @@ pub fn save_graph(data_dir: &Path, payload: &Value, force_id: Option<&str>) -> R
             g.id
         )));
     }
+    // Preserve a one-time pre-migration backup under `runs/migration_backups/` whenever
+    // an on-disk legacy workflow (< 2.0 or missing schema_version) is upgraded on save.
+    let mut backup_rel_path: Option<String> = None;
+    if graph_path.is_file() {
+        if let Ok(existing_raw) = fs::read_to_string(&graph_path) {
+            let needs_backup = serde_json::from_str::<Value>(&existing_raw)
+                .ok()
+                .map(|v| {
+                    let old_sv = v
+                        .get("schema_version")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    old_sv.is_empty() || parse_schema_major_minor(old_sv).0 < 2
+                })
+                .unwrap_or(false);
+            if needs_backup {
+                let bak_dir = data_dir.join("runs").join("migration_backups");
+                let _ = fs::create_dir_all(&bak_dir);
+                let bak_name = format!("{}.pre_v2.graph.json.bak", g.id);
+                let bak_path = bak_dir.join(&bak_name);
+                if !bak_path.exists() && fs::write(&bak_path, &existing_raw).is_ok() {
+                    backup_rel_path = Some(format!("runs/migration_backups/{}", bak_name));
+                }
+            }
+        }
+    }
     g.source_format = "graph_json".to_string();
     g.editable = true;
     let val = validate_graph_for_dir(data_dir, &g);
@@ -2577,6 +2893,8 @@ pub fn save_graph(data_dir: &Path, payload: &Value, force_id: Option<&str>) -> R
         "graph": g,
         "validation": val,
         "workflow": meta,
+        "migration_notes": migration_notes,
+        "backup_path": backup_rel_path,
     }))
 }
 
@@ -2707,6 +3025,7 @@ pub fn scaffold_workflow(data_dir: &Path, req: CreateWorkflowInput) -> Result<Va
             description: String::new(),
         }],
         config: input_cfg,
+        extra: BTreeMap::new(),
     });
     current_stage_ids.push("input_setup".to_string());
 
@@ -2804,6 +3123,7 @@ pub fn scaffold_workflow(data_dir: &Path, req: CreateWorkflowInput) -> Result<Va
                 description: String::new(),
             }],
             config: cfg,
+            extra: BTreeMap::new(),
         });
 
         for dep in &prev_stage_ids {
@@ -2817,12 +3137,13 @@ pub fn scaffold_workflow(data_dir: &Path, req: CreateWorkflowInput) -> Result<Va
                 target_handle: None,
                 kind: EdgeKind::Control,
                 label: String::new(),
+                extra: BTreeMap::new(),
             });
         }
     }
 
     let mut graph = GraphIR {
-        schema_version: "2.0".to_string(),
+        schema_version: CURRENT_GRAPH_SCHEMA_VERSION.to_string(),
         id: wid.clone(),
         name: clean_name.clone(),
         version: "1.0.0".to_string(),
@@ -2839,6 +3160,7 @@ pub fn scaffold_workflow(data_dir: &Path, req: CreateWorkflowInput) -> Result<Va
         nodes,
         edges,
         ui: GraphUI::default(),
+        extra: BTreeMap::new(),
     };
     auto_layout_graph(&mut graph);
 
@@ -2860,7 +3182,7 @@ pub fn scaffold_workflow(data_dir: &Path, req: CreateWorkflowInput) -> Result<Va
          - 目标与逻辑：{}\n\
          - 涉及插件/工具：{}\n\
          - 要求：\n\
-           1. 脱离 AI 可通过 `orlo run {}` 确定性运行；\n\
+           1. 脱离 AI 可通过 `wf run {}` 确定性运行；\n\
            2. 合理使用 DAG `edges` 表达串/并行步骤；\n\
            3. 高危/正式发布步骤标 `L2` 并保留人工确认门 (`gate`)。",
         rel_path,
@@ -2913,9 +3235,11 @@ mod tests {
                 input_ports: vec![],
                 outputs: vec![],
                 config: Map::new(),
+                extra: BTreeMap::new(),
             }],
             edges: vec![],
             ui: GraphUI::default(),
+            extra: BTreeMap::new(),
         };
         let h1 = g1.content_hash();
         assert_eq!(h1.len(), 16);

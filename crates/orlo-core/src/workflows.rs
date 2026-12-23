@@ -304,7 +304,29 @@ pub fn get_native_overview(data_dir: &Path) -> Value {
     let mut plugins: Vec<Value> = Vec::with_capacity(tools_map.len());
     for (tid, cfg) in &tools_map {
         let enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-        let status = if tid == "orlo-runtime" {
+        let has_client_bundle = crate::mcp::resolve_plugin_client_script(data_dir, tid).is_some();
+        let has_web_url = cfg
+            .get("web_url")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let has_api_url = cfg
+            .get("api_url")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let has_bridge = cfg
+            .get("bridge_script")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let is_native_client_only = tid != "orlo-runtime"
+            && enabled
+            && has_client_bundle
+            && !has_web_url
+            && !has_api_url
+            && !has_bridge;
+        let status = if tid == "orlo-runtime" || is_native_client_only {
             "ONLINE"
         } else if enabled {
             "CONFIGURED"
@@ -313,10 +335,17 @@ pub fn get_native_overview(data_dir: &Path) -> Value {
         };
         let detail = if tid == "orlo-runtime" {
             "核心引擎在线"
+        } else if is_native_client_only {
+            "原生模块就绪"
         } else if enabled {
             "已配置，待探活"
         } else {
             "已停用"
+        };
+        let latency_ms = if tid == "orlo-runtime" || is_native_client_only {
+            json!(0)
+        } else {
+            Value::Null
         };
         plugins.push(json!({
             "tool_id": tid,
@@ -327,15 +356,15 @@ pub fn get_native_overview(data_dir: &Path) -> Value {
             "builtin": tid == "orlo-runtime",
             "is_custom": !builtin_tool_ids.contains(tid),
             "status": status,
-            "latency_ms": if tid == "orlo-runtime" { json!(0) } else { Value::Null },
+            "latency_ms": latency_ms,
             "probe_detail": detail,
             "detail": detail,
             "web_url": cfg.get("web_url").cloned().unwrap_or(Value::Null),
             "api_url": cfg.get("api_url").cloned().unwrap_or(Value::Null),
             "bridge_script": cfg.get("bridge_script").cloned().unwrap_or(Value::Null),
             "client_script": cfg.get("client_script").cloned().unwrap_or(Value::Null),
-            "has_bridge": cfg.get("bridge_script").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false),
-            "has_client_bundle": crate::mcp::resolve_plugin_client_script(data_dir, tid).is_some(),
+            "has_bridge": has_bridge,
+            "has_client_bundle": has_client_bundle,
             "ui": cfg.get("ui").cloned().unwrap_or(Value::Null),
             "has_mcp": cfg.get("mcp").map(|m| !m.is_null()).unwrap_or(false),
             "total_calls": 0,
@@ -593,7 +622,7 @@ mod tests {
         let logs_dir = dir.join("runs").join("logs");
         fs::create_dir_all(&logs_dir).unwrap();
         fs::write(
-            logs_dir.join("orlo.log"),
+            logs_dir.join("workflow-ade.log"),
             "2026-12-20 INFO workflow.server started\n2026-12-20 ERROR workflow.acp boom\n2026-12-20 WARNING workflow.http slow\n",
         )
         .unwrap();

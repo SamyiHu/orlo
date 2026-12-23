@@ -7,6 +7,8 @@ export type SelectStatusDot = "online" | "offline" | "warn" | "accent" | "none";
 export interface SelectOption {
   value: string;
   label: string;
+  /** Optional concise label shown in the closed trigger button while full `label` shows in the menu. */
+  shortLabel?: string;
   subtitle?: string;
   statusDot?: SelectStatusDot;
   badge?: string;
@@ -321,7 +323,7 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
           <span className={statusDotClass(selectedOption.statusDot) || undefined} />
         )}
         <span className={`sp-trigger-label ${!selectedOption ? "placeholder" : ""}`}>
-          {selectedOption ? selectedOption.label : placeholder}
+          {selectedOption ? selectedOption.shortLabel || selectedOption.label : placeholder}
         </span>
         <ChevronDown size={size === "pill" || size === "xs" ? 11 : 13} className="sp-chevron" />
       </button>

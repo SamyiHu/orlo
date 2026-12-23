@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { OrchestratorSection } from "./OrchestratorSection";
-import { HarnessProbeCard } from "./HarnessProbeCard";
 import { HarnessAvatar } from "./HarnessAvatar";
 import { AcpProviderModal } from "./AcpProviderModal";
 import { ExternalPluginModal } from "./ExternalPluginModal";
@@ -22,6 +21,7 @@ import {
   Eye,
   Globe,
   KeyRound,
+  LayoutGrid,
   Loader2,
   Lock,
   LogIn,
@@ -39,7 +39,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
-import { useGraphStore } from "../stores/graphStore";
+import { makePluginWorkbenchTab, useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
@@ -47,6 +47,7 @@ import {
   isPluginUiCapable,
   resolveBubbleEnabled,
   resolveDockVisible,
+  resolveWorkbenchVisible,
   usePluginUiStore,
 } from "../stores/pluginUiStore";
 import { openPluginFloatingWindow } from "./PluginDockBar";
@@ -58,7 +59,6 @@ import type {
   AuthProviderStatus,
   McpServerConfig,
   PluginInfo,
-  ProposalRecord,
   SkillInfo,
 } from "../types";
 
@@ -92,8 +92,14 @@ export const PluginsView: React.FC = () => {
   const [pluginModalTab, setPluginModalTab] = useState<"import" | "form">("import");
   const [editingPlugin, setEditingPlugin] = useState<PluginInfo | null>(null);
   const [togglingPluginId, setTogglingPluginId] = useState<string | null>(null);
+  const [togglingWorkbenchId, setTogglingWorkbenchId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [sectionFilter, setSectionFilter] = useState<"acp" | "orchestrator" | "mcp" | "skills" | "plugins">("acp");
+  const pageScrollRef = useRef<HTMLDivElement | null>(null);
+  const switchSection = (next: "acp" | "orchestrator" | "mcp" | "skills" | "plugins") => {
+    setSectionFilter(next);
+    pageScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  };
   const [orchMatchCount, setOrchMatchCount] = useState<number>(0);
   const [orchProfilesMeta, setOrchProfilesMeta] = useState<Array<{
     id: string;
@@ -294,7 +300,10 @@ export const PluginsView: React.FC = () => {
   useEffect(() => {
     if (!showMcpForm) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setShowMcpForm(false);
+      if (e.key === "Escape") {
+        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
+        setShowMcpForm(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -423,6 +432,44 @@ export const PluginsView: React.FC = () => {
       showToast(err?.message || "切换插件开关失败", "error");
     } finally {
       setTogglingPluginId(null);
+    }
+  };
+
+  const handleTogglePluginWorkbench = async (p: PluginInfo) => {
+    const pid = p.tool_id || p.id || "";
+    if (!pid || pid === "orlo-runtime" || p.builtin) return;
+    const currentlyVisible = resolveWorkbenchVisible(p);
+    const nextVisible = !currentlyVisible;
+    const existingSurface = Array.isArray(p.ui?.surface)
+      ? [...p.ui.surface]
+      : isPluginUiCapable(p)
+        ? (["dock", "floating", "inline"] as const)
+        : (["floating"] as const);
+    const withoutWb = existingSurface.filter((s) => s !== "workbench");
+    const nextSurface = nextVisible ? [...withoutWb, "workbench" as const] : withoutWb;
+    setTogglingWorkbenchId(pid);
+    try {
+      const res = await api.patchPlugin(pid, {
+        ui: {
+          ...(p.ui || {}),
+          surface: nextSurface,
+          workbench_enabled: nextVisible,
+        },
+      });
+      if (Array.isArray(res.plugins)) {
+        setPlugins(res.plugins);
+      }
+      void refreshOverview();
+      showToast(
+        nextVisible
+          ? `已将「${p.label || pid}」挂载为左侧一级工作台`
+          : `已从左侧工作台隐藏「${p.label || pid}」`,
+        "info"
+      );
+    } catch (err: any) {
+      showToast(err?.message || "切换工作台挂载状态失败", "error");
+    } finally {
+      setTogglingWorkbenchId(null);
     }
   };
 
@@ -555,7 +602,11 @@ export const PluginsView: React.FC = () => {
     }
   };
 
-  const readyProvidersCount = providers.filter((p) => p.available).length;
+  const realProviders = providers.filter(
+    (p) => !String(p.provider_id || p.id || "").toLowerCase().includes("mock")
+  );
+  const readyRealProvidersCount = realProviders.filter((p) => p.available).length;
+  const hasMockProvider = providers.length > realProviders.length;
   const onlinePluginsCount = effectivePlugins.filter((p) => {
     const st = String(p.live_status || p.status || "").toUpperCase();
     return st === "ONLINE" || st === "READY";
@@ -580,7 +631,7 @@ export const PluginsView: React.FC = () => {
   };
 
   return (
-    <div className="secondary-view">
+    <div className="secondary-view" ref={pageScrollRef}>
       <div className="ade-page-container">
         {/* Minimalist Clean Header */}
         <div className="ade-clean-head">
@@ -588,11 +639,13 @@ export const PluginsView: React.FC = () => {
             <h2 className="ade-clean-title">引擎与插件</h2>
           </div>
           <div className="ade-clean-actions">
-            <div className="ade-pill-tabs">
+            <SlidingIndicatorTrack activeKey={sectionFilter} className="ade-pill-tabs" role="tablist" ariaLabel="引擎与插件分区">
               <button
                 type="button"
+                role="tab"
+                aria-selected={sectionFilter === "acp"}
                 className={`ade-pill-tab ${sectionFilter === "acp" ? "active" : ""}`}
-                onClick={() => setSectionFilter("acp")}
+                onClick={() => switchSection("acp")}
               >
                 <span>ACP 引擎</span>
                 {queryLower && filteredProviders.length > 0 && (
@@ -603,8 +656,10 @@ export const PluginsView: React.FC = () => {
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={sectionFilter === "orchestrator"}
                 className={`ade-pill-tab ${sectionFilter === "orchestrator" ? "active" : ""}`}
-                onClick={() => setSectionFilter("orchestrator")}
+                onClick={() => switchSection("orchestrator")}
               >
                 <span>模型编排</span>
                 {queryLower && (() => {
@@ -628,8 +683,10 @@ export const PluginsView: React.FC = () => {
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={sectionFilter === "mcp"}
                 className={`ade-pill-tab ${sectionFilter === "mcp" ? "active" : ""}`}
-                onClick={() => setSectionFilter("mcp")}
+                onClick={() => switchSection("mcp")}
               >
                 <span>MCP 服务</span>
                 {queryLower && filteredMcpServers.length > 0 && (
@@ -640,8 +697,10 @@ export const PluginsView: React.FC = () => {
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={sectionFilter === "skills"}
                 className={`ade-pill-tab ${sectionFilter === "skills" ? "active" : ""}`}
-                onClick={() => setSectionFilter("skills")}
+                onClick={() => switchSection("skills")}
               >
                 <span>本地 Skill</span>
                 {queryLower && filteredSkills.length > 0 && (
@@ -652,8 +711,10 @@ export const PluginsView: React.FC = () => {
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={sectionFilter === "plugins"}
                 className={`ade-pill-tab ${sectionFilter === "plugins" ? "active" : ""}`}
-                onClick={() => setSectionFilter("plugins")}
+                onClick={() => switchSection("plugins")}
               >
                 <span>外部插件</span>
                 {queryLower && filteredPlugins.length > 0 && (
@@ -662,7 +723,7 @@ export const PluginsView: React.FC = () => {
                   </span>
                 )}
               </button>
-            </div>
+            </SlidingIndicatorTrack>
             <button
               type="button"
               className="btn btn-sm btn-secondary"
@@ -670,7 +731,7 @@ export const PluginsView: React.FC = () => {
               onClick={() => void load(true)}
             >
               <RefreshCw size={13} className={probing ? "spin" : ""} />
-              <span>{probing ? "探活中..." : "探活"}</span>
+              <span>{probing ? "检测中..." : "检测状态"}</span>
             </button>
           </div>
         </div>
@@ -707,15 +768,15 @@ export const PluginsView: React.FC = () => {
           <section className="ade-dir-section">
             <div
               className="ade-dir-section-head"
-              style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}
+              style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}
             >
-              <div>
-                <h3>Agent 引擎与 CLI 绑定</h3>
+              <div style={{ flex: "1 1 320px", minWidth: 0 }}>
+                <h3>本地 AI 引擎</h3>
                 <p>
-                  支持标准 ACP 协议与直接调用本地 CLI（{readyProvidersCount}/{providers.length} 就绪），可随时新建绑定、零 Token 探测与切换默认引擎。
+                  接入并管理本机已安装的 AI 引擎（{readyRealProvidersCount}/{realProviders.length} 真实引擎可用{hasMockProvider ? " · 另含内置 Mock" : ""}），支持一键检查登录状态与切换默认引擎。
                 </p>
               </div>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", gap: 8, flexWrap: "nowrap", flexShrink: 0, alignItems: "center" }}>
                 <button
                   type="button"
                   className="btn btn-sm btn-secondary"
@@ -1427,7 +1488,13 @@ export const PluginsView: React.FC = () => {
                   const detailText = !isEnabled
                     ? "已停用"
                     : p.probe_detail || p.detail || p.description || "已注册插件";
-                  const urlLabel = p.web_url ? p.web_url.replace(/^https?:\/\//, "") : "";
+                  const urlLabel = isCore
+                    ? typeof window !== "undefined"
+                      ? window.location.host
+                      : ""
+                    : p.web_url
+                      ? p.web_url.replace(/^https?:\/\//, "")
+                      : "";
                   const metaText = [
                     p.latency_ms != null && isEnabled && !detailText.includes(`${p.latency_ms}ms`) ? `${p.latency_ms}ms` : "",
                     urlLabel,
@@ -1437,6 +1504,8 @@ export const PluginsView: React.FC = () => {
                   const uiCapable = isPluginUiCapable(p);
                   const inDock = uiCapable ? resolveDockVisible(p, dockVisibleMap) : false;
                   const inBubble = uiCapable ? resolveBubbleEnabled(p, bubbleEnabledMap) : false;
+                  const inWorkbench = !isCore ? resolveWorkbenchVisible(p) : false;
+                  const canToggleWorkbench = !isCore && isEnabled && (uiCapable || Boolean(p.has_client_bundle));
                   return (
                     <div key={pid} className="ade-dir-item-wrap">
                       <div className={`ade-engine-card ${isEnabled ? "" : "is-muted"}`} data-testid={`plugin-card-${pid}`}>
@@ -1527,6 +1596,18 @@ export const PluginsView: React.FC = () => {
                                 </button>
                               </>
                             )}
+                            {canToggleWorkbench && (
+                              <button
+                                type="button"
+                                className={`ade-dir-ghost-toggle ${inWorkbench ? "active" : ""}`}
+                                data-testid={`plugin-workbench-toggle-${pid}`}
+                                disabled={togglingWorkbenchId === pid}
+                                title={inWorkbench ? "已挂载为左侧一级工作台，点击取消" : "挂载为左侧一级工作台"}
+                                onClick={() => void handleTogglePluginWorkbench(p)}
+                              >
+                                工作台
+                              </button>
+                            )}
                             {!isCore && (
                               <button
                                 type="button"
@@ -1564,7 +1645,20 @@ export const PluginsView: React.FC = () => {
                                 <span>{startingSk ? "启动中" : "启动"}</span>
                               </button>
                             )}
-                            {(uiCapable || p.web_url) && isEnabled && (
+                            {!isCore && isEnabled && inWorkbench && (
+                              <button
+                                type="button"
+                                className="ade-dir-btn primary"
+                                data-testid={`plugin-open-workbench-${pid}`}
+                                style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                                title={`进入「${p.ui?.nav_label || p.label || pid}」全屏工作台`}
+                                onClick={() => setActiveTab(makePluginWorkbenchTab(pid))}
+                              >
+                                <LayoutGrid size={12} />
+                                <span>进入工作台</span>
+                              </button>
+                            )}
+                            {!isCore && (uiCapable || p.web_url) && isEnabled && (
                               <button
                                 type="button"
                                 className="ade-dir-btn"
@@ -1575,7 +1669,7 @@ export const PluginsView: React.FC = () => {
                                 <span>{p.has_client_bundle ? "编辑器" : "打开"}</span>
                               </button>
                             )}
-                            {p.web_url && (
+                            {!isCore && p.web_url && (
                               <a
                                 href={p.web_url}
                                 target="_blank"
@@ -1653,254 +1747,6 @@ export const PluginsView: React.FC = () => {
   );
 };
 
-export const ProposalsView: React.FC = () => {
-  const showToast = useRunStore((s) => s.showToast);
-  const refreshOverview = useRunStore((s) => s.refreshOverview);
-  const overview = useRunStore((s) => s.overview);
-  const [items, setItems] = useState<ProposalRecord[]>([]);
-  const [treeHash, setTreeHash] = useState<string>("");
-  const [treeComponentCount, setTreeComponentCount] = useState<number>(0);
-  const [autoEvolve, setAutoEvolve] = useState<boolean>(false);
-  const [evolveTrigger, setEvolveTrigger] = useState<"on_failure" | "always">("on_failure");
-  const [verifierCmd, setVerifierCmd] = useState<string>("");
-  const [savingEvo, setSavingEvo] = useState<boolean>(false);
-
-  const load = async () => {
-    try {
-      const [propsList, treeRes, settingsRes] = await Promise.all([
-        api.listProposals(),
-        api.getHarnessTree().catch(() => null),
-        api.getSettings().catch(() => null),
-      ]);
-      setItems(propsList);
-      if (treeRes?.tree_hash) {
-        setTreeHash(String(treeRes.tree_hash));
-        setTreeComponentCount(Object.keys(treeRes.components || {}).length);
-      }
-      const he = (settingsRes as any)?.app?.harness_evolution || (settingsRes as any)?.harness_evolution;
-      if (he) {
-        setAutoEvolve(Boolean(he.auto_enabled));
-        setEvolveTrigger(he.trigger === "always" ? "always" : "on_failure");
-        setVerifierCmd(typeof he.verifier_cmd === "string" ? he.verifier_cmd : "");
-      }
-    } catch {
-      // non-fatal
-    }
-  };
-
-  useEffect(() => {
-    void load();
-  }, []);
-
-  const saveEvoConfig = async (patch: {
-    auto_enabled?: boolean;
-    trigger?: "on_failure" | "always";
-    verifier_cmd?: string;
-  }) => {
-    setSavingEvo(true);
-    const nextAuto = patch.auto_enabled ?? autoEvolve;
-    const nextTrig = patch.trigger ?? evolveTrigger;
-    const nextVerifier = patch.verifier_cmd ?? verifierCmd;
-    try {
-      await api.updateSettings({
-        harness_evolution: {
-          auto_enabled: nextAuto,
-          trigger: nextTrig,
-          verifier_cmd: nextVerifier.trim(),
-        },
-      });
-      setAutoEvolve(nextAuto);
-      setEvolveTrigger(nextTrig);
-      setVerifierCmd(nextVerifier);
-      showToast("已保存 Harness² 演化配置", "ok");
-    } catch (err: any) {
-      showToast(err?.message || "保存配置失败", "error");
-    } finally {
-      setSavingEvo(false);
-    }
-  };
-
-  const handleReview = async (id: string, accept: boolean) => {
-    try {
-      await api.reviewProposal(id, accept);
-      showToast(accept ? "已批准并应用提案" : "已拒绝提案", "ok");
-      await load();
-      void refreshOverview();
-    } catch (err: any) {
-      showToast(err?.message || "审核失败", "error");
-    }
-  };
-
-  const activeDefaultPid =
-    overview?.default_provider_id ||
-    overview?.acp_providers?.find((p) => p.available && !p.builtin_mock)?.provider_id ||
-    "mock-acp";
-
-  return (
-    <div className="secondary-view">
-      <div className="ade-page-container">
-        <div className="ade-clean-head">
-          <div>
-            <h2 className="ade-clean-title">进化提案 · Harness²</h2>
-            <p className="ade-clean-subtitle">
-              隔离沙箱对比探测产出的提示词、规则与 Playbook 改进会在此预览 Diff，经 L2 人工批准后才会写入正式资产（共 {items.length} 项）。
-            </p>
-          </div>
-          <button type="button" className="btn btn-sm btn-secondary" onClick={() => void load()}>
-            <RefreshCw size={13} />
-            <span>刷新</span>
-          </button>
-        </div>
-
-        {/* Compact Harness2 Status, Auto-Trigger & Objective Verifier Control Bar */}
-        <div className="ade-harness2-bar" data-testid="harness2-control-bar">
-          <div className="ade-harness2-bar-top">
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
-              <span className="badge badge-violet mono">Harness²</span>
-              {treeHash && (
-                <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }} title={treeHash}>
-                  Tree {treeHash.slice(0, 12)} · {treeComponentCount} 组件
-                </span>
-              )}
-              <span className="mono" style={{ fontSize: 11.5, color: "var(--text-subtle)" }}>
-                引擎：{activeDefaultPid}
-              </span>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <SelectPopover
-                size="xs"
-                value={evolveTrigger}
-                minMenuWidth={150}
-                options={[
-                  { value: "on_failure", label: "仅失败/异常时探测" },
-                  { value: "always", label: "每次运行结束探测" },
-                ]}
-                onChange={(val) => void saveEvoConfig({ trigger: val === "always" ? "always" : "on_failure" })}
-              />
-              <label
-                className="ade-switch"
-                title="开启后，工作流运行结束时自动在隔离沙箱跑一次 Propose–Probe–Compose，产出待审提案（仍需人工批准才落盘）"
-              >
-                <input
-                  type="checkbox"
-                  data-testid="harness2-auto-toggle"
-                  checked={autoEvolve}
-                  disabled={savingEvo}
-                  onChange={(e) => void saveEvoConfig({ auto_enabled: e.target.checked })}
-                />
-                <span style={{ fontSize: 12 }}>运行后自动探测</span>
-              </label>
-            </div>
-          </div>
-          <div className="ade-harness2-verifier-row">
-            <span style={{ fontSize: 11.5, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
-              客观 Verifier 命令（可选）：
-            </span>
-            <input
-              className="input mono"
-              style={{ flex: 1, minWidth: 180, height: 28, fontSize: 11.5 }}
-              data-testid="harness2-verifier-input"
-              placeholder="如 cargo test / pytest / npm run build（沙箱重跑后按真实退出码硬打分，留空则按步骤状态打分）"
-              value={verifierCmd}
-              onChange={(e) => setVerifierCmd(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn btn-xs btn-secondary"
-              disabled={savingEvo}
-              data-testid="harness2-save-verifier-btn"
-              onClick={() => void saveEvoConfig({ verifier_cmd: verifierCmd })}
-            >
-              保存
-            </button>
-          </div>
-        </div>
-
-        {items.length === 0 ? (
-          <div className="bot-empty-panel">
-            <Sparkles size={18} style={{ color: "var(--text-muted)", marginBottom: 4 }} />
-            <div className="bot-empty-title">暂无知识进化提案</div>
-            <div className="bot-empty-desc">
-              当工作流或 AI 在排障中提炼出新的 Playbook 建议时，待审 Diff 会显示在这里。
-            </div>
-          </div>
-        ) : (
-        <div className="ade-list-stack">
-          {items.map((p) => {
-            const comparison = p.payload?.comparison;
-            const rawDiff =
-              p.diff_preview ||
-              (typeof p.payload?.diff_preview === "string" ? p.payload.diff_preview : "") ||
-              (p.payload && !comparison ? JSON.stringify(p.payload, null, 2) : "");
-            return (
-              <div key={p.proposal_id} className="info-card">
-                <div className="ade-card-top">
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                    <span style={{ fontWeight: 600 }}>{p.title}</span>
-                    {p.kind === "harness_upgrade" && (
-                      <span className="badge badge-violet mono">Harness²</span>
-                    )}
-                    {p.target_file && (
-                      <span className="mono" style={{ fontSize: 11, color: "var(--text-subtle)" }}>
-                        {p.target_file}
-                      </span>
-                    )}
-                  </div>
-                  <span className={`badge ${p.status === "PENDING" ? "badge-amber" : "badge-emerald"}`}>
-                    {p.status}
-                  </span>
-                </div>
-                <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>{p.rationale}</div>
-                {comparison ? (
-                  <HarnessProbeCard
-                    comparison={comparison}
-                    keptBase={false}
-                  />
-                ) : rawDiff ? (
-                  <pre
-                    className="mono"
-                    style={{
-                      margin: 0,
-                      padding: 9,
-                      borderRadius: "var(--radius-card)",
-                      background: "var(--bg-code)",
-                      fontSize: 11.5,
-                      overflowX: "auto",
-                    }}
-                  >
-                    {rawDiff}
-                  </pre>
-                ) : null}
-                {p.status === "PENDING" && (
-                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-danger-tinted"
-                      onClick={() => void handleReview(p.proposal_id, false)}
-                    >
-                      <X size={13} />
-                      <span>拒绝</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      onClick={() => void handleReview(p.proposal_id, true)}
-                    >
-                      <Check size={13} />
-                      <span>批准写入</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-        )}
-      </div>
-    </div>
-  );
-};
-
 const LOCK_TTL_OPTIONS = [
   { value: "600", label: "10 分钟", subtitle: "短时调试 / 临时互斥" },
   { value: "1800", label: "30 分钟", subtitle: "常规任务 / 维护窗口（推荐）" },
@@ -1949,7 +1795,7 @@ function formatRemainingSec(sec: number): string {
   return `${s}s`;
 }
 
-export const LocksView: React.FC = () => {
+export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const overview = useRunStore((s) => s.overview);
   const refreshOverview = useRunStore((s) => s.refreshOverview);
   const selectRun = useRunStore((s) => s.selectRun);
@@ -2106,17 +1952,54 @@ export const LocksView: React.FC = () => {
     }
   };
 
-  return (
-    <div className="secondary-view">
-      <div className="ade-page-container">
+  const innerContent = (
+    <>
+      {embedded ? (
+        <div className="ade-settings-card-head">
+          <div>
+            <h3 style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <Lock size={15} style={{ color: "var(--accent)" }} />
+              <span>资源锁与并发保护</span>
+            </h3>
+            <p>防止多个任务同时抢占同一串口、硬件设备、目录或共享环境，支持临时锁定、续期与一键释放。</p>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-xs btn-secondary"
+              disabled={pruning}
+              onClick={() => void handlePrune()}
+            >
+              {pruning ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
+              <span>清理过期</span>
+            </button>
+            <button type="button" className="btn btn-xs btn-secondary" onClick={() => void refreshOverview()}>
+              <RefreshCw size={12} />
+              <span>刷新</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              data-testid="locks-acquire-open-btn"
+              onClick={() => {
+                setAcquireStatus("idle");
+                setAcquireOpen(true);
+              }}
+            >
+              <Plus size={12} />
+              <span>新建锁定</span>
+            </button>
+          </div>
+        </div>
+      ) : (
         <div className="ade-clean-head" style={{ alignItems: "center" }}>
           <div style={{ flex: "1 1 360px", minWidth: 0 }}>
             <h2 className="ade-clean-title" style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Lock size={19} style={{ color: "var(--accent)" }} />
-              <span>资源锁治理</span>
+              <span>资源锁</span>
             </h2>
             <p className="ade-clean-subtitle">
-              协调跨工作流与多任务对独占资源（环境、端口/设备、分支目录或配额槽位）的互斥访问，支持预占、续期与释放。
+              防止多个任务同时抢占同一串口、硬件设备、目录或共享环境，支持临时锁定、续期与一键释放。
             </p>
           </div>
           <div className="ade-clean-actions" style={{ flexShrink: 0 }}>
@@ -2143,10 +2026,11 @@ export const LocksView: React.FC = () => {
               }}
             >
               <Plus size={13} />
-              <span>新建预占锁</span>
+              <span>新建锁定</span>
             </button>
           </div>
         </div>
+      )}
 
         {/* KPI Overview Strip */}
         <div className="bot-kpi-strip cols-4">
@@ -2225,7 +2109,7 @@ export const LocksView: React.FC = () => {
             </div>
             <div className="bot-empty-desc">
               {locks.length === 0
-                ? "所有受控独占资源（运行环境、仓库分支、端口/设备或外部配额槽位）均空闲可用；如需独占维护窗口，可点击右上角「新建预占锁」。"
+                ? "当前所有设备、端口与共享环境均空闲可用；如需临时独占维护，点击「新建锁定」。"
                 : "请调整筛选标签或搜索关键词。"}
             </div>
           </div>
@@ -2440,7 +2324,20 @@ export const LocksView: React.FC = () => {
             </div>,
             document.body
           )}
-      </div>
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <section className="info-card ade-settings-card" data-testid="settings-locks-card">
+        {innerContent}
+      </section>
+    );
+  }
+
+  return (
+    <div className="secondary-view">
+      <div className="ade-page-container">{innerContent}</div>
     </div>
   );
 };

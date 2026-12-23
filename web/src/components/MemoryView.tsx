@@ -77,6 +77,13 @@ export const MemoryView: React.FC = () => {
   const [silentState, setSilentState] = useState<SilentExtractStatusResponse | null>(null);
   const [silentUpdating, setSilentUpdating] = useState(false);
   const [silentTicking, setSilentTicking] = useState(false);
+  const [dailyTimeDraft, setDailyTimeDraft] = useState("22:00");
+
+  // Auto post-run review & optimization config (migrated from standalone Proposals view)
+  const [autoEvolve, setAutoEvolve] = useState(false);
+  const [evolveTrigger, setEvolveTrigger] = useState<"on_failure" | "always">("on_failure");
+  const [verifierCmd, setVerifierCmd] = useState("");
+  const [savingEvo, setSavingEvo] = useState(false);
 
   // R4: Active Agent extraction modal
   const [agentModalOpen, setAgentModalOpen] = useState(false);
@@ -164,6 +171,17 @@ export const MemoryView: React.FC = () => {
 
   useEffect(() => {
     void loadSilentStatus();
+    void api
+      .getSettings()
+      .then((res: any) => {
+        const he = res?.app?.harness_evolution || res?.harness_evolution;
+        if (he) {
+          setAutoEvolve(Boolean(he.auto_enabled));
+          setEvolveTrigger(he.trigger === "always" ? "always" : "on_failure");
+          setVerifierCmd(typeof he.verifier_cmd === "string" ? he.verifier_cmd : "");
+        }
+      })
+      .catch(() => {});
     const onSilentExtracted = () => {
       void loadSilentStatus();
       void loadMemories();
@@ -171,6 +189,34 @@ export const MemoryView: React.FC = () => {
     window.addEventListener("wf:memory_silent_extracted", onSilentExtracted);
     return () => window.removeEventListener("wf:memory_silent_extracted", onSilentExtracted);
   }, [loadSilentStatus, loadMemories]);
+
+  const handleSaveAutoEvolve = async (patch: {
+    auto_enabled?: boolean;
+    trigger?: "on_failure" | "always";
+    verifier_cmd?: string;
+  }) => {
+    setSavingEvo(true);
+    const nextAuto = patch.auto_enabled ?? autoEvolve;
+    const nextTrig = patch.trigger ?? evolveTrigger;
+    const nextVerifier = patch.verifier_cmd ?? verifierCmd;
+    try {
+      await api.updateSettings({
+        harness_evolution: {
+          auto_enabled: nextAuto,
+          trigger: nextTrig,
+          verifier_cmd: nextVerifier.trim(),
+        },
+      });
+      setAutoEvolve(nextAuto);
+      setEvolveTrigger(nextTrig);
+      setVerifierCmd(nextVerifier);
+      showToast("已保存自动复盘优化设置（改进提案将进入「待办审批」确认）", "ok");
+    } catch (err: any) {
+      showToast(err?.message || "保存自动复盘设置失败", "error");
+    } finally {
+      setSavingEvo(false);
+    }
+  };
 
   const handleToggleSilent = async (enabled: boolean) => {
     setSilentUpdating(true);
@@ -185,14 +231,57 @@ export const MemoryView: React.FC = () => {
     }
   };
 
-  const handleIntervalChange = async (intervalSec: number) => {
+  useEffect(() => {
+    const dt = silentState?.config?.daily_time;
+    if (dt) setDailyTimeDraft(dt);
+  }, [silentState?.config?.daily_time]);
+
+  const handleScheduleChange = async (val: string) => {
     setSilentUpdating(true);
     try {
-      const res = await api.updateSilentExtractConfig({ interval_sec: intervalSec });
-      setSilentState({ config: res.config, status: res.status });
-      showToast(`静默提取周期已调整为 ${Math.round(intervalSec / 60)} 分钟`, "ok");
+      if (val === "daily") {
+        const targetTime = dailyTimeDraft || silentState?.config?.daily_time || "22:00";
+        const res = await api.updateSilentExtractConfig({
+          schedule_mode: "daily",
+          daily_time: targetTime,
+        });
+        setSilentState({ config: res.config, status: res.status });
+        showToast(`已切换为每天 ${res.config.daily_time || targetTime} 定时整理（更省 Token）`, "ok");
+      } else {
+        const sec = Number(val.replace(/^interval:/, ""));
+        if (!Number.isFinite(sec) || sec <= 0) return;
+        const res = await api.updateSilentExtractConfig({
+          schedule_mode: "interval",
+          interval_sec: sec,
+        });
+        setSilentState({ config: res.config, status: res.status });
+        const label =
+          sec >= 3600 ? `每 ${Math.round(sec / 3600)} 小时` : `每 ${Math.max(1, Math.round(sec / 60))} 分钟`;
+        showToast(`静默提取周期已调整为 ${label}`, "ok");
+      }
     } catch (err: any) {
-      showToast(err?.message || "更新周期失败", "error");
+      showToast(err?.message || "更新提取计划失败", "error");
+    } finally {
+      setSilentUpdating(false);
+    }
+  };
+
+  const handleDailyTimeCommit = async (nextTime: string) => {
+    const clean = (nextTime || "").trim();
+    if (!/^\d{2}:\d{2}$/.test(clean)) return;
+    if (clean === (silentState?.config?.daily_time || "") && silentState?.config?.schedule_mode === "daily") {
+      return;
+    }
+    setSilentUpdating(true);
+    try {
+      const res = await api.updateSilentExtractConfig({
+        schedule_mode: "daily",
+        daily_time: clean,
+      });
+      setSilentState({ config: res.config, status: res.status });
+      showToast(`已设定每天 ${res.config.daily_time || clean} 定时静默整理`, "ok");
+    } catch (err: any) {
+      showToast(err?.message || "更新定时时间失败", "error");
     } finally {
       setSilentUpdating(false);
     }
@@ -280,15 +369,33 @@ export const MemoryView: React.FC = () => {
     return () => window.removeEventListener("keydown", onKey);
   }, [modalOpen, agentModalOpen]);
 
-  const silentIntervalOptions = useMemo<SelectOption[]>(
-    () => [
-      { value: "60", label: "每 1 分钟", subtitle: "高频扫描空闲会话" },
-      { value: "300", label: "每 5 分钟", subtitle: "推荐默认周期" },
-      { value: "900", label: "每 15 分钟", subtitle: "低频节能" },
-      { value: "1800", label: "每 30 分钟", subtitle: "长周期静默整理" },
-    ],
-    []
-  );
+  const silentScheduleValue =
+    silentState?.config?.schedule_mode === "daily"
+      ? "daily"
+      : `interval:${silentState?.config?.interval_sec ?? 300}`;
+
+  const silentScheduleOptions = useMemo<SelectOption[]>(() => {
+    const base: SelectOption[] = [
+      { value: "daily", label: "每天定时", subtitle: "按设定时间每日整理 1 次（最省 Token）" },
+      { value: "interval:7200", label: "每 2 小时", subtitle: "低频省 Token" },
+      { value: "interval:21600", label: "每 6 小时", subtitle: "半日静默整理" },
+      { value: "interval:43200", label: "每 12 小时", subtitle: "早晚各整理一次" },
+      { value: "interval:86400", label: "每 24 小时", subtitle: "按 24 小时间隔整理" },
+      { value: "interval:1800", label: "每 30 分钟", subtitle: "较高频静默扫描" },
+    ];
+    if (
+      silentScheduleValue.startsWith("interval:") &&
+      !base.some((o) => o.value === silentScheduleValue)
+    ) {
+      const sec = Number(silentScheduleValue.replace("interval:", ""));
+      const customLabel =
+        sec >= 3600
+          ? `每 ${Math.round((sec / 3600) * 10) / 10} 小时`
+          : `每 ${Math.max(1, Math.round(sec / 60))} 分钟`;
+      base.push({ value: silentScheduleValue, label: customLabel, subtitle: "当前已配置间隔" });
+    }
+    return base;
+  }, [silentScheduleValue]);
 
   const scopeOptions = useMemo<SelectOption[]>(
     () => [
@@ -466,7 +573,7 @@ export const MemoryView: React.FC = () => {
               <span>记忆库</span>
             </h2>
             <p className="ade-clean-subtitle">
-              本地长期项目记忆（支持全文检索与本地镜像{stats?.memory_dir ? ` · ${stats.memory_dir}` : ""}），新建会话时按项目自动注入。
+              记住你的常用习惯、项目规范与历史结论，新对话自动生效，无需反复交代。
             </p>
           </div>
           <div className="ade-clean-actions">
@@ -515,22 +622,24 @@ export const MemoryView: React.FC = () => {
               <span className={`dot ${(stats?.active ?? 0) > 0 ? "online" : ""}`} />
               <strong>{stats?.active ?? 0}</strong>
               <span className="bot-kpi-sub">
-                条 · 全局 {stats?.by_scope?.global ?? 0} · 项目 {stats?.by_scope?.project ?? 0}
+                <span className="bot-kpi-sub-part">条</span>
+                <span className="bot-kpi-sub-part">· 全局 {stats?.by_scope?.global ?? 0}</span>
+                <span className="bot-kpi-sub-part">· 项目 {stats?.by_scope?.project ?? 0}</span>
               </span>
             </div>
           </div>
           <div className="bot-kpi-card">
-            <span className="bot-kpi-label">会话折叠摘要</span>
+            <span className="bot-kpi-label">会话要点摘要</span>
             <div className="bot-kpi-value mono">
               <strong>{stats?.by_scope?.episode ?? 0}</strong>
               <span className="bot-kpi-sub">条自动提炼</span>
             </div>
           </div>
           <div className="bot-kpi-card">
-            <span className="bot-kpi-label">失效历史归档</span>
+            <span className="bot-kpi-label">已更新历史</span>
             <div className="bot-kpi-value mono">
               <strong>{stats?.invalidated ?? 0}</strong>
-              <span className="bot-kpi-sub">条双时态留痕</span>
+              <span className="bot-kpi-sub">条归档留痕</span>
             </div>
           </div>
         </div>
@@ -552,20 +661,38 @@ export const MemoryView: React.FC = () => {
             </label>
             <SelectPopover
               size="xs"
-              ariaLabel="静默提取间隔"
+              ariaLabel="静默提取计划"
               testId="memory-silent-interval"
-              minMenuWidth={150}
-              maxMenuWidth={220}
-              style={{ width: 112 }}
-              value={String(silentState?.config?.interval_sec ?? 300)}
-              options={silentIntervalOptions}
+              minMenuWidth={220}
+              maxMenuWidth={280}
+              style={{ width: 118 }}
+              value={silentScheduleValue}
+              options={silentScheduleOptions}
               disabled={silentUpdating}
-              onChange={(val) => void handleIntervalChange(Number(val))}
+              onChange={(val) => void handleScheduleChange(val)}
             />
+            {silentState?.config?.schedule_mode === "daily" && (
+              <input
+                type="time"
+                className="ade-silent-time-input mono"
+                data-testid="memory-silent-daily-time"
+                aria-label="每日定时提取时间"
+                title="设定每天自动静默整理的本地时间（24 小时制）"
+                value={dailyTimeDraft}
+                disabled={silentUpdating}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setDailyTimeDraft(next);
+                  void handleDailyTimeCommit(next);
+                }}
+              />
+            )}
             <span className="wf-muted" style={{ fontSize: 11.5 }}>
               {silentState?.status?.last_run_at
-                ? `上次扫描：新增 ${silentState.status.memories_added} 条 / 扫描 ${silentState.status.sessions_scanned} 会话（共 ${silentState.status.total_runs} 次）`
-                : "后台仅在会话空闲时静默运行，零弹窗打扰"}
+                ? `${silentState.config.schedule_mode === "daily" ? `每天 ${silentState.config.daily_time || "22:00"} · ` : ""}上次扫描：新增 ${silentState.status.memories_added} 条 / 扫描 ${silentState.status.sessions_scanned} 会话（共 ${silentState.status.total_runs} 次）`
+                : silentState?.config?.schedule_mode === "daily"
+                  ? `每天 ${silentState.config.daily_time || "22:00"} 静默整理一次，白天零 Token 消耗`
+                  : "后台仅在会话空闲时静默运行，零弹窗打扰"}
             </span>
           </div>
           <div className="ade-silent-bar-right">
@@ -582,6 +709,69 @@ export const MemoryView: React.FC = () => {
           </div>
         </div>
 
+        {/* Auto post-run workflow review & optimization settings */}
+        <div className="ade-harness2-bar" data-testid="memory-auto-evolve-bar">
+          <div className="ade-harness2-bar-top">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+              <Sparkles size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+              <strong style={{ fontSize: 12.5 }}>流程自动复盘与优化</strong>
+              <span className="wf-muted" style={{ fontSize: 11.5 }}>
+                生成的改进建议会送入「待办审批」，经你确认后才会正式生效
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <SelectPopover
+                size="xs"
+                ariaLabel="自动分析时机"
+                value={evolveTrigger}
+                minMenuWidth={150}
+                options={[
+                  { value: "on_failure", label: "仅失败/异常时分析" },
+                  { value: "always", label: "每次运行后自动分析" },
+                ]}
+                onChange={(val) => void handleSaveAutoEvolve({ trigger: val === "always" ? "always" : "on_failure" })}
+              />
+              <label
+                className="ade-switch"
+                title="开启后，工作流运行结束时自动分析改进点并生成对比提案（需人工确认后才会生效）"
+              >
+                <input
+                  type="checkbox"
+                  data-testid="harness2-auto-toggle"
+                  checked={autoEvolve}
+                  disabled={savingEvo}
+                  onChange={(e) => void handleSaveAutoEvolve({ auto_enabled: e.target.checked })}
+                />
+                <span style={{ fontSize: 12 }}>运行后自动分析优化</span>
+              </label>
+            </div>
+          </div>
+          {autoEvolve && (
+            <div className="ade-harness2-verifier-row">
+              <span style={{ fontSize: 11.5, color: "var(--text-muted)", whiteSpace: "nowrap" }}>
+                自动验证命令（可选）：
+              </span>
+              <input
+                className="input mono"
+                style={{ flex: 1, minWidth: 180, height: 28, fontSize: 11.5 }}
+                data-testid="harness2-verifier-input"
+                placeholder="如 cargo test / pytest / npm run build（用于自动验证优化效果，留空按运行结果判定）"
+                value={verifierCmd}
+                onChange={(e) => setVerifierCmd(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-xs btn-secondary"
+                disabled={savingEvo}
+                data-testid="harness2-save-verifier-btn"
+                onClick={() => void handleSaveAutoEvolve({ verifier_cmd: verifierCmd })}
+              >
+                保存
+              </button>
+            </div>
+          )}
+        </div>
+
         {/* Hybrid Search + Kind Filter Bar */}
         <div className="mem-toolbar">
           <div
@@ -594,7 +784,7 @@ export const MemoryView: React.FC = () => {
             <Search size={14} className="mem-search-ico" />
             <input
               className="mem-search-input"
-              placeholder="混合检索记忆（支持中文关键词、实体型号如架构规范、偏好、标签）..."
+              placeholder="混合检索记忆（支持中文关键词、实体型号如 W6855、标签）..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -643,10 +833,9 @@ export const MemoryView: React.FC = () => {
             <div className="bot-empty-icon">
               <Sparkles size={18} />
             </div>
-            <div className="bot-empty-title">{query.trim() ? "没有匹配的记忆条目" : "本地记忆库还是空的"}</div>
+            <div className="bot-empty-title">{query.trim() ? "没有匹配的记忆条目" : "记忆库还是空的"}</div>
             <p className="bot-empty-desc">
-              你可以手动添加全局偏好或项目规范，也可以在任意对话顶部点击「提炼记忆」，或在对话中让 Agent 调用{" "}
-              <code className="mono">wf_memory_save</code> 自动沉淀。
+              你可以手动记录个人偏好或项目规范，也可以在任意对话顶部点击「提炼记忆」，让 AI 自动沉淀常用经验。
             </p>
             {!query.trim() && (
               <button type="button" className="btn btn-sm btn-primary" onClick={openCreate}>
@@ -749,7 +938,7 @@ export const MemoryView: React.FC = () => {
                 <label className="field-label">标题</label>
                 <input
                   className="input"
-                  placeholder="例如：示例项目 固件编译链约定 / 代码风格偏好"
+                  placeholder="例如：W6855 固件编译链约定 / 代码风格偏好"
                   value={formTitle}
                   onChange={(e) => setFormTitle(e.target.value)}
                 />
@@ -803,7 +992,7 @@ export const MemoryView: React.FC = () => {
               )}
 
               <div>
-                <label className="field-label">记忆内容（将同步落盘为 Markdown 并建 FTS5 索引）</label>
+                <label className="field-label">记忆内容（本地保存，支持中英文快速搜索）</label>
                 <textarea
                   className="input"
                   rows={5}
@@ -817,7 +1006,7 @@ export const MemoryView: React.FC = () => {
                 <label className="field-label">标签（逗号分隔，可选）</label>
                 <input
                   className="input"
-                  placeholder="例如：示例项目, 编译链, Keil"
+                  placeholder="例如：W6855, 编译链, Keil"
                   value={formTags}
                   onChange={(e) => setFormTags(e.target.value)}
                 />
@@ -890,7 +1079,7 @@ export const MemoryView: React.FC = () => {
                 </div>
               ) : (
                 <div>
-                  <label className="field-label">待提炼文本（自动经 PrivacyGate 脱敏后再交由 Agent 提炼）</label>
+                  <label className="field-label">待提炼文本（按隐私模式自动隐藏敏感信息后再交由 AI 提炼）</label>
                   <textarea
                     className="input"
                     rows={5}

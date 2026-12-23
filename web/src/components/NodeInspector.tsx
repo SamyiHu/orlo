@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { AutoGrowTextarea } from "./AutoGrowTextarea";
 import { SelectPopover } from "./SelectPopover";
 import {
   AlertCircle,
@@ -16,10 +17,11 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
+import { api } from "../api/client";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
-import type { EdgeKind, GraphNode, InputFieldDef, PortType, RiskLevel } from "../types";
+import type { EdgeKind, GraphNode, InputFieldDef, PortType, RiskLevel, ToolPack } from "../types";
 import { ArtifactKindIcon, detectArtifactKind } from "./ArtifactPreviewPane";
 import {
   extractGateSummaryEntries,
@@ -79,7 +81,23 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
   const [newContractKey, setNewContractKey] = useState("");
   const [expandedInputIdx, setExpandedInputIdx] = useState<number | null>(null);
   const [botAdvancedOpen, setBotAdvancedOpen] = useState(false);
+  const [availableToolPacks, setAvailableToolPacks] = useState<ToolPack[]>([]);
   const inspectorBodyRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void api
+      .listToolPacks()
+      .then((res) => {
+        if (alive && Array.isArray(res?.packs)) {
+          setAvailableToolPacks(res.packs);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (inspectorBodyRef.current) {
@@ -173,6 +191,21 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
                   </span>
                 </span>
                 <Eye size={12} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                title={`在文件夹中显示 ${art.name}`}
+                aria-label={`在文件夹中显示 ${art.name}`}
+                style={{ flexShrink: 0, padding: "0 7px" }}
+                onClick={() => {
+                  void api
+                    .revealRunArtifact(activeRun.run_id, art.artifact_id)
+                    .then(() => showToast(`已在文件夹中显示：${art.name}`, "ok"))
+                    .catch((err: any) => showToast(err?.message || "无法打开所在文件夹", "error"));
+                }}
+              >
+                <FolderOpen size={12} />
               </button>
               <a
                 href={externalUrl}
@@ -469,7 +502,17 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
             <button
               type="button"
               className="btn btn-xs btn-danger"
-              onClick={() => deleteEdge(selectedEdge.id)}
+              title="删除连线 (Delete / Backspace)"
+              onClick={() => {
+                deleteEdge(selectedEdge.id);
+                showToast("已删除连线", "info", {
+                  actionLabel: "撤回",
+                  onAction: () => {
+                    useGraphStore.getState().undo();
+                    showToast("已撤回画布修改", "ok");
+                  },
+                });
+              }}
             >
               <Trash2 size={12} />
               <span>删除</span>
@@ -610,9 +653,12 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
             </div>
             <div className="field-group">
               <span className="field-label">说明</span>
-              <textarea
+              <AutoGrowTextarea
                 className="textarea"
+                minHeight={72}
+                maxHeight={260}
                 disabled={readOnly}
+                placeholder="简要说明该工作流的目标、输入输出与执行阶段..."
                 value={activeGraph.description}
                 onChange={(e) => updateGraphMeta({ description: e.target.value })}
               />
@@ -740,7 +786,18 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
             <button
               type="button"
               className="btn btn-xs btn-danger"
-              onClick={() => deleteNode(selectedNode.id)}
+              title="删除节点 (Delete / Backspace)"
+              onClick={() => {
+                const label = selectedNode.name || selectedNode.id;
+                deleteNode(selectedNode.id);
+                showToast(`已删除节点「${label}」`, "info", {
+                  actionLabel: "撤回",
+                  onAction: () => {
+                    useGraphStore.getState().undo();
+                    showToast("已撤回画布修改", "ok");
+                  },
+                });
+              }}
             >
               <Trash2 size={12} />
               <span>删除</span>
@@ -800,9 +857,10 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
           </div>
           <div className="field-group">
             <span className="field-label">节点说明</span>
-            <textarea
+            <AutoGrowTextarea
               className="textarea"
-              rows={2}
+              minHeight={64}
+              maxHeight={220}
               disabled={readOnly}
               placeholder="简要描述该节点的职责与输入输出说明"
               value={selectedNode.description}
@@ -1361,7 +1419,7 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
               <input
                 className="input mono"
                 disabled={readOnly}
-                placeholder="如 node scripts/step_runner.mjs ingest"
+                placeholder="如 node tools/wechat_oa/pipeline_cli.mjs ingest"
                 value={selectedNode.config.command || ""}
                 onChange={(e) => patchConfig({ command: e.target.value || undefined })}
               />
@@ -1465,21 +1523,80 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
                     </label>
                   </div>
                   <div className="field-group">
-                    <span className="field-label">挂载 ToolPack ID（逗号分隔）</span>
-                    <input
-                      className="input mono"
-                      disabled={readOnly}
-                      placeholder="pack_readonly_scout, pack_worker_core"
-                      value={Array.isArray(selectedNode.config.tool_packs) ? selectedNode.config.tool_packs.join(", ") : ""}
-                      onChange={(e) =>
-                        patchConfig({
-                          tool_packs: e.target.value
-                            .split(",")
-                            .map((s) => s.trim())
-                            .filter(Boolean),
-                        })
-                      }
-                    />
+                    <span className="field-label">可用工具包（按需勾选授权范围）</span>
+                    {(() => {
+                      const currentIds: string[] = Array.isArray(selectedNode.config.tool_packs)
+                        ? selectedNode.config.tool_packs.filter((x: unknown): x is string => typeof x === "string" && x.trim().length > 0)
+                        : [];
+                      const knownIds = new Set(availableToolPacks.map((p) => p.id));
+                      const customIds = currentIds.filter((id) => !knownIds.has(id));
+                      const togglePack = (packId: string) => {
+                        const next = currentIds.includes(packId)
+                          ? currentIds.filter((id) => id !== packId)
+                          : [...currentIds, packId];
+                        patchConfig({ tool_packs: next });
+                      };
+                      const riskLabel = (risk?: string) =>
+                        risk === "L0" ? "只读" : risk === "L2" ? "需确认" : "可读写";
+                      const riskBadgeCls = (risk?: string) =>
+                        risk === "L0" ? "badge-emerald" : risk === "L2" ? "badge-amber" : "badge-accent";
+                      return (
+                        <div className="ade-toolpack-picker" data-testid="node-toolpacks-picker">
+                          {availableToolPacks.length === 0 ? (
+                            <span style={{ fontSize: 11.5, color: "var(--text-subtle)" }}>
+                              暂无预置工具包，可在 registry/tool_packs.json 中扩展
+                            </span>
+                          ) : (
+                            availableToolPacks.map((pack) => {
+                              const checked = currentIds.includes(pack.id);
+                              return (
+                                <label
+                                  key={pack.id}
+                                  className={`ade-toolpack-item ${checked ? "is-checked" : ""}`}
+                                  title={pack.description || pack.id}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    disabled={readOnly}
+                                    checked={checked}
+                                    onChange={() => togglePack(pack.id)}
+                                  />
+                                  <span className="ade-toolpack-meta">
+                                    <span className="ade-toolpack-name">{pack.name || pack.id}</span>
+                                    {pack.description && (
+                                      <span className="ade-toolpack-desc">{pack.description}</span>
+                                    )}
+                                  </span>
+                                  <span className={`badge ${riskBadgeCls(pack.risk)}`}>
+                                    {riskLabel(pack.risk)}
+                                  </span>
+                                </label>
+                              );
+                            })
+                          )}
+                          {customIds.length > 0 && (
+                            <div className="ade-toolpack-custom-row">
+                              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>自定义：</span>
+                              {customIds.map((cid) => (
+                                <span key={cid} className="badge mono" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                  <span>{cid}</span>
+                                  {!readOnly && (
+                                    <button
+                                      type="button"
+                                      className="ctx-chip-x"
+                                      title={`移除 ${cid}`}
+                                      onClick={() => togglePack(cid)}
+                                    >
+                                      ×
+                                    </button>
+                                  )}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               )}
@@ -1645,10 +1762,11 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
               </div>
               <div className="field-group">
                 <span className="field-label">内联 Python (stdout 输出 JSON)</span>
-                <textarea
+                <AutoGrowTextarea
                   className="textarea mono"
+                  minHeight={120}
+                  maxHeight={380}
                   disabled={readOnly}
-                  rows={6}
                   style={{ fontSize: 11.5 }}
                   value={selectedNode.config.inline_python || ""}
                   onChange={(e) => patchConfig({ inline_python: e.target.value })}
@@ -1755,8 +1873,10 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
             <div className="section-title">人工确认门与打回策略</div>
             <div className="field-group">
               <span className="field-label">审阅提示</span>
-              <textarea
+              <AutoGrowTextarea
                 className="textarea"
+                minHeight={72}
+                maxHeight={240}
                 disabled={readOnly}
                 value={selectedNode.config.reason || ""}
                 onChange={(e) => patchConfig({ reason: e.target.value })}

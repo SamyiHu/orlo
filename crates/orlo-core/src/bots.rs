@@ -14,7 +14,7 @@ use crate::supervisor::SupervisorManager;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -231,8 +231,16 @@ impl Default for BotPolicyConfig {
     }
 }
 
+pub const CURRENT_BOT_SCHEMA_VERSION: &str = "1.0";
+
+fn default_bot_schema_version() -> String {
+    CURRENT_BOT_SCHEMA_VERSION.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotConfig {
+    #[serde(default = "default_bot_schema_version")]
+    pub schema_version: String,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -251,6 +259,8 @@ pub struct BotConfig {
     pub policy: BotPolicyConfig,
     #[serde(default = "default_notify_on")]
     pub notify_on: Vec<String>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 fn match_cron_field(expr: &str, value: u32, min_val: u32, max_val: u32) -> bool {
@@ -585,7 +595,7 @@ pub fn get_bot_templates() -> Vec<Value> {
                 },
                 "target": {
                     "kind": "workflow",
-                    "workflow_id": "quickstart_demo",
+                    "workflow_id": "pr_code_audit",
                     "params": {}
                 },
                 "delivery": { "mode": "gate_review", "notify_desktop": true },
@@ -1021,7 +1031,7 @@ impl BotManager {
             let p = expand_dir(sf, &self.data_dir);
             if p.is_file() { Some(p) } else { None }
         } else if sample_text.is_none() {
-            let fallback = self.data_dir.join("logs").join("sample.log");
+            let fallback = self.data_dir.join("fixtures").join("ft_lot_f407_51core_sample.csv");
             if fallback.is_file() { Some(fallback) } else { None }
         } else {
             None
@@ -1335,6 +1345,7 @@ impl BotManager {
                             extra_preamble: None,
                             disabled_mcp_servers: None,
                             attachments: Vec::new(),
+                            auto_title: Some(false),
                         })
                         .await
                         .map_err(|e| e.message)?;
@@ -1417,6 +1428,7 @@ impl BotManager {
                     extra_preamble: None,
                     disabled_mcp_servers: None,
                     attachments: Vec::new(),
+                    auto_title: Some(false),
                 })
                 .await
             {
@@ -1831,10 +1843,10 @@ mod tests {
             "id": "wh_bot",
             "name": "Webhook",
             "trigger": { "kind": "webhook" },
-            "runner": { "kind": "workflow", "workflow_id": "pr_code_audit" }
+            "runner": { "kind": "workflow", "workflow_id": "ftcode_porting_check" }
         }))
         .unwrap();
-        assert_eq!(cfg.target.workflow_id.as_deref(), Some("pr_code_audit"));
+        assert_eq!(cfg.target.workflow_id.as_deref(), Some("ftcode_porting_check"));
         // Fail-closed check using ct_eq directly
         assert!(cfg.trigger.webhook_secret.is_none());
         assert!(!ct_eq("abc", "abd"));

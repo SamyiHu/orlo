@@ -32,6 +32,16 @@ function statusBadgeClass(status?: string): string {
   return "badge-accent";
 }
 
+function statusBadgeLabel(status?: string): string {
+  const s = (status || "").toUpperCase();
+  if (s === "SUCCEEDED") return "通过";
+  if (s === "WAITING_HUMAN") return "待确认";
+  if (s === "FAILED") return "失败";
+  if (s === "CANCELLED") return "已取消";
+  if (s === "RUNNING") return "运行中";
+  return status || "-";
+}
+
 export const HarnessProbeCard: React.FC<HarnessProbeCardProps> = React.memo(
   ({
     comparison,
@@ -46,10 +56,10 @@ export const HarnessProbeCard: React.FC<HarnessProbeCardProps> = React.memo(
     const [diffOpen, setDiffOpen] = useState(!compact);
 
     const columns: Array<{ key: string; label: string; col: ProbeColumnSummary | null | undefined }> = [
-      { key: "base", label: "Base", col: comparison.base },
-      { key: "invariant", label: "Invariant", col: comparison.invariant },
-      { key: "domain", label: "Domain", col: comparison.domain },
-      { key: "composed", label: "Composed", col: comparison.composed },
+      { key: "base", label: "当前基准", col: comparison.base },
+      { key: "invariant", label: "通用规则优化", col: comparison.invariant },
+      { key: "domain", label: "场景经验优化", col: comparison.domain },
+      { key: "composed", label: "综合优化方案", col: comparison.composed },
     ];
 
     const baseScore = comparison.base?.score ?? 0;
@@ -59,14 +69,15 @@ export const HarnessProbeCard: React.FC<HarnessProbeCardProps> = React.memo(
         <div className="h2-probe-head">
           <div className="h2-probe-title">
             <GitCompareArrows size={13.5} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            <span>Harness² Probe 四列对比</span>
+            <span>优化方案效果对比</span>
             {mode && (
-              <span className="h2-probe-chip mono">
-                {mode} · k={k ?? 1}
+              <span className="h2-probe-chip">
+                {mode === "parallel" ? "并行对比" : mode === "serial" ? "串行对比" : mode}
+                {typeof k === "number" && k > 1 ? ` · ${k} 轮` : ""}
               </span>
             )}
-            {dryRun && <span className="h2-probe-chip is-accent">Dry-Run 预览</span>}
-            {keptBase && <span className="h2-probe-chip is-muted">保留 Base</span>}
+            {dryRun && <span className="h2-probe-chip is-accent">模拟演练</span>}
+            {keptBase && <span className="h2-probe-chip is-muted">维持原方案</span>}
           </div>
           <div className="h2-probe-head-right">
             {proposalId && onOpenProposals && (
@@ -74,7 +85,7 @@ export const HarnessProbeCard: React.FC<HarnessProbeCardProps> = React.memo(
                 type="button"
                 className="btn btn-xs btn-tinted"
                 onClick={onOpenProposals}
-                title="前往进化提案进行 L2 人工审批"
+                title="前往待办审批查看并决定是否采用此优化方案"
               >
                 <Sparkles size={11} />
                 <span>审批提案</span>
@@ -86,7 +97,7 @@ export const HarnessProbeCard: React.FC<HarnessProbeCardProps> = React.memo(
               onClick={() => setDiffOpen((v) => !v)}
             >
               {diffOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-              <span>{diffOpen ? "收起 Diff" : "查看 Diff"}</span>
+              <span>{diffOpen ? "收起改动" : "查看改动详情"}</span>
             </button>
           </div>
         </div>
@@ -103,11 +114,11 @@ export const HarnessProbeCard: React.FC<HarnessProbeCardProps> = React.memo(
                 <div className="h2-probe-col-top">
                   <span className="h2-probe-col-name">{label}</span>
                   {col ? (
-                    <span className={`badge mono ${statusBadgeClass(col.metrics.status)}`}>
-                      {col.metrics.status || "-"}
+                    <span className={`badge ${statusBadgeClass(col.metrics.status)}`}>
+                      {statusBadgeLabel(col.metrics.status)}
                     </span>
                   ) : (
-                    <span className="badge mono">--</span>
+                    <span className="badge">--</span>
                   )}
                 </div>
 
@@ -123,7 +134,7 @@ export const HarnessProbeCard: React.FC<HarnessProbeCardProps> = React.memo(
                     </div>
                     <div className="h2-probe-kv-list mono">
                       <div>
-                        <span>步骤</span>
+                        <span>完成步骤</span>
                         <strong>
                           {col.metrics.succeeded_steps}/{col.metrics.total_steps}
                         </strong>
@@ -139,19 +150,19 @@ export const HarnessProbeCard: React.FC<HarnessProbeCardProps> = React.memo(
                         </strong>
                       </div>
                       <div>
-                        <span>Hash</span>
-                        <strong>{shortHash(col.tree_hash)}</strong>
+                        <span>方案标识</span>
+                        <strong title={col.tree_hash || undefined}>{shortHash(col.tree_hash)}</strong>
                       </div>
                     </div>
                     {col.fell_back && (
                       <div className="h2-probe-fallback-note" title={col.failure_reason || undefined}>
                         <ShieldAlert size={11} />
-                        <span>已回退 Base ({col.attempts}次)</span>
+                        <span>未通过验证，已自动回退（{col.attempts} 次）</span>
                       </div>
                     )}
                   </>
                 ) : (
-                  <div className="h2-probe-empty">未生成候选</div>
+                  <div className="h2-probe-empty">暂无对比项</div>
                 )}
               </div>
             );

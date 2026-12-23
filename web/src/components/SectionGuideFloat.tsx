@@ -3,29 +3,28 @@ import {
   Blocks,
   Brain,
   Clock,
-  GitPullRequest,
   History,
   Inbox,
   Layers,
-  Lock,
   MessageSquare,
   Settings,
   Workflow,
   X,
 } from "lucide-react";
-import { useGraphStore, type StudioTab } from "../stores/graphStore";
+import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import { loadUiPrefs, saveUiPrefs, subscribeUiPrefs } from "../utils/uiPrefs";
 import {
+  getSectionGuide,
   loadSeenSectionGuides,
   markSectionGuideSeen,
   OPEN_SECTION_GUIDE_EVENT,
-  SECTION_GUIDE_MAP,
   SECTION_GUIDES_CHANGED_EVENT,
+  type BuiltinGuideTab,
 } from "../features/guide/sectionGuides";
 
-export const SECTION_ICONS: Record<StudioTab, React.FC<{ size?: number }>> = {
+export const SECTION_ICONS: Record<BuiltinGuideTab, React.FC<{ size?: number }>> = {
   threads: MessageSquare,
   inbox: Inbox,
   studio: Workflow,
@@ -34,8 +33,6 @@ export const SECTION_ICONS: Record<StudioTab, React.FC<{ size?: number }>> = {
   bots: Clock,
   plugins: Blocks,
   memory: Brain,
-  proposals: GitPullRequest,
-  locks: Lock,
   settings: Settings,
 };
 
@@ -49,8 +46,17 @@ export const SectionGuideFloat: React.FC = () => {
   const showToast = useRunStore((s) => s.showToast);
 
   const [guidesEnabled, setGuidesEnabled] = useState<boolean>(() => loadUiPrefs().sectionGuidesEnabled !== false);
-  const [seenTabs, setSeenTabs] = useState<Set<StudioTab>>(() => loadSeenSectionGuides());
-  const [manualTab, setManualTab] = useState<StudioTab | null>(null);
+  const [seenTabs, setSeenTabs] = useState<Set<string>>(() => loadSeenSectionGuides());
+  const [manualTab, setManualTab] = useState<string | null>(null);
+  const [isWideViewport, setIsWideViewport] = useState<boolean>(() =>
+    typeof window === "undefined" ? true : window.innerWidth >= 1140
+  );
+
+  useEffect(() => {
+    const onResize = () => setIsWideViewport(window.innerWidth >= 1140);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   useEffect(() => {
     const unsubPrefs = subscribeUiPrefs((next) => {
@@ -58,7 +64,7 @@ export const SectionGuideFloat: React.FC = () => {
     });
     const onChanged = () => setSeenTabs(loadSeenSectionGuides());
     const onOpenReq = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ tab?: StudioTab }>).detail;
+      const detail = (ev as CustomEvent<{ tab?: string }>).detail;
       const target = detail?.tab || useGraphStore.getState().activeTab;
       setManualTab(target);
     };
@@ -78,9 +84,9 @@ export const SectionGuideFloat: React.FC = () => {
   }, [activeTab, manualTab]);
 
   const isManual = manualTab === activeTab;
-  const isAutoVisible = guidesEnabled && !seenTabs.has(activeTab);
+  const isAutoVisible = guidesEnabled && isWideViewport && !seenTabs.has(activeTab);
   const visible = isManual || isAutoVisible;
-  const spec = SECTION_GUIDE_MAP[activeTab];
+  const spec = getSectionGuide(activeTab);
 
   const handleDismiss = () => {
     setManualTab(null);
@@ -100,7 +106,7 @@ export const SectionGuideFloat: React.FC = () => {
     if (!visible) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (document.querySelector(".modal-backdrop, .ade-prog-modal-backdrop, .sp-popover")) return;
+        if (document.querySelector(".modal-backdrop, .ade-prog-modal-backdrop, .sp-popover, .model-picker-popover")) return;
         handleDismiss();
       }
     };

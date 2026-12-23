@@ -802,6 +802,7 @@ struct BridgeWorker {
     child: Child,
     stdin: ChildStdin,
     stdout_lines: Lines<BufReader<ChildStdout>>,
+    last_used: Instant,
 }
 
 impl BridgeWorker {
@@ -835,6 +836,7 @@ impl BridgeWorker {
             child,
             stdin,
             stdout_lines,
+            last_used: Instant::now(),
         })
     }
 
@@ -890,6 +892,52 @@ impl PluginBridgePool {
         }
     }
 
+    pub fn active_worker_count(&self) -> usize {
+        let Ok(slots) = self.slots.try_lock() else {
+            return 0;
+        };
+        slots
+            .values()
+            .filter(|slot| slot.try_lock().map(|g| g.is_some()).unwrap_or(false))
+            .count()
+    }
+
+    /// Terminates external `--serve` bridge child processes idle longer than `ttl` (or exited).
+    pub async fn reap_idle_workers(&self, ttl: Duration) -> usize {
+        let slot_list: Vec<Arc<AsyncMutex<Option<BridgeWorker>>>> = {
+            self.slots.lock().await.values().cloned().collect()
+        };
+        let mut reaped = 0usize;
+        for slot in slot_list {
+            let Ok(mut guard) = slot.try_lock() else {
+                continue;
+            };
+            let should_reap = match guard.as_mut() {
+                Some(w) => !w.is_alive() || w.last_used.elapsed() >= ttl,
+                None => false,
+            };
+            if should_reap {
+                if let Some(mut old) = guard.take() {
+                    let _ = old.child.kill().await;
+                    reaped += 1;
+                }
+            }
+        }
+        reaped
+    }
+
+    pub async fn shutdown_all(&self) {
+        let slot_list: Vec<Arc<AsyncMutex<Option<BridgeWorker>>>> = {
+            self.slots.lock().await.values().cloned().collect()
+        };
+        for slot in slot_list {
+            let mut guard = slot.lock().await;
+            if let Some(mut worker) = guard.take() {
+                let _ = worker.child.kill().await;
+            }
+        }
+    }
+
     pub async fn get_agent_enabled(&self, tool_id: &str) -> bool {
         let guard = self.agent_prefs.lock().await;
         guard.get(tool_id).copied().unwrap_or(true)
@@ -938,9 +986,11 @@ impl PluginBridgePool {
                 *guard = Some(BridgeWorker::spawn(&py_path, &script_path)?);
             }
             let worker = guard.as_mut().expect("worker spawned");
+            worker.last_used = Instant::now();
             let res = tokio::time::timeout(Duration::from_secs(25), worker.roundtrip(&req_line)).await;
             match res {
                 Ok(Ok(line)) => {
+                    worker.last_used = Instant::now();
                     return serde_json::from_str::<Value>(&line).map_err(|e| {
                         McpError::internal(format!("Invalid JSON from bridge script: {}", e))
                     });
@@ -976,7 +1026,7 @@ pub fn load_mcp_servers(data_dir: &Path) -> Vec<Value> {
         "name": "orlo-runtime",
         "label": "Orlo 核心引擎",
         "description": "内置工作流运行、状态检视、知识库检索与进化提案 MCP（所有对话自动挂载）",
-        "command": "orlo",
+        "command": "wf",
         "args": ["mcp"],
         "env": { "ORLO_ROOT": root_str },
         "enabled": true,

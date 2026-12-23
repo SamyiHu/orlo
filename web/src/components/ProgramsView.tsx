@@ -31,22 +31,23 @@ import type {
   ProgramSummary,
 } from "../types";
 import { DiffReviewPane, type DiffFileDetail } from "./DiffReviewPane";
+import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
 
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   PLANNING: { label: "筹备中", cls: "badge-muted" },
-  DELIBERATING: { label: "联席评审中", cls: "badge-violet" },
-  WAITING_HUMAN: { label: "待人工签批", cls: "badge-amber" },
-  EXECUTING: { label: "统筹执行中", cls: "badge-info" },
-  REVIEW_READY: { label: "待统筹复核", cls: "badge-amber" },
+  DELIBERATING: { label: "方案评审中", cls: "badge-violet" },
+  WAITING_HUMAN: { label: "待人工确认", cls: "badge-amber" },
+  EXECUTING: { label: "推进中", cls: "badge-info" },
+  REVIEW_READY: { label: "待复核", cls: "badge-amber" },
   DONE: { label: "已完成", cls: "badge-emerald" },
   SUCCEEDED: { label: "通过", cls: "badge-emerald" },
-  BLOCKED_L2: { label: "L2 门禁挂起", cls: "badge-amber" },
-  PENDING: { label: "待执行", cls: "badge-muted" },
-  RUNNING: { label: "运行中", cls: "badge-info" },
+  BLOCKED_L2: { label: "等待人工确认", cls: "badge-amber" },
+  PENDING: { label: "待开始", cls: "badge-muted" },
+  RUNNING: { label: "执行中", cls: "badge-info" },
   FAILED: { label: "异常", cls: "badge-danger" },
-  PENDING_HUMAN: { label: "待签批 (L2)", cls: "badge-amber" },
-  AUTO_CONSENSUS: { label: "共识通过", cls: "badge-emerald" },
-  APPROVED: { label: "已签批采纳", cls: "badge-emerald" },
+  PENDING_HUMAN: { label: "待人工确认", cls: "badge-amber" },
+  AUTO_CONSENSUS: { label: "评审通过", cls: "badge-emerald" },
+  APPROVED: { label: "已批准", cls: "badge-emerald" },
   REJECTED: { label: "已驳回", cls: "badge-danger" },
 };
 
@@ -452,7 +453,7 @@ export const ProgramsView: React.FC = () => {
           <div>
             <h2 className="ade-clean-title">多工程统筹</h2>
             <p className="ade-clean-subtitle">
-              集团化三级统筹模式（专项 Program → 子项目 ProjectUnit → 任务切片 TaskSlice）：总办只读统筹对账，三角色两轮联席评审，跨工程变更与 P0 分歧必经人工签批。
+              同时推进跨多个项目的复杂任务：集中查看各项目进度与改动，关键变更前自动交由人工确认。
             </p>
           </div>
           <div className="ade-clean-actions">
@@ -513,7 +514,7 @@ export const ProgramsView: React.FC = () => {
             </div>
             <div className="bot-empty-title">尚未创建多工程专项</div>
             <p className="bot-empty-desc">
-              点击右上角「新建专项」，选择多个已登记工程目录即可拉起总办只读统筹总表与三角色联席评审。
+              点击「新建专项」勾选需要协同的多个项目，即可统一跟踪整体进度、代码改动与方案审核。
             </p>
             <button type="button" className="btn btn-sm btn-primary" onClick={handleOpenCreate}>
               <Plus size={13} />
@@ -534,13 +535,13 @@ export const ProgramsView: React.FC = () => {
                 </span>
               </div>
               <div className="ade-prog-kpi">
-                <span className="ade-prog-kpi-label">待人工签批 (L2)</span>
+                <span className="ade-prog-kpi-label">待人工确认</span>
                 <span className="ade-prog-kpi-val" style={{ color: pendingBoardCount + pendingUnitGates > 0 ? "var(--amber)" : undefined }}>
                   {pendingBoardCount + pendingUnitGates}
                 </span>
               </div>
               <div className="ade-prog-kpi">
-                <span className="ade-prog-kpi-label">跨项目对账告警</span>
+                <span className="ade-prog-kpi-label">跨项目提醒</span>
                 <span className="ade-prog-kpi-val" style={{ color: detail.program.alerts.length > 0 ? "var(--danger)" : undefined }}>
                   {detail.program.alerts.length}
                 </span>
@@ -561,9 +562,9 @@ export const ProgramsView: React.FC = () => {
                 <div>
                   <div className="ade-prog-section-title">
                     <ShieldCheck size={15} />
-                    <span>L0 · 统筹总表（{detail.program.title}）</span>
+                    <span>项目总览（{detail.program.title}）</span>
                     {detail.program.cross_interface_change && (
-                      <span className="badge badge-amber">跨工程接口变更 · 硬 L2</span>
+                      <span className="badge badge-amber">涉及跨项目接口 · 需人工确认</span>
                     )}
                   </div>
                   {(detail.program.goal || detail.program.summary) && (
@@ -580,14 +581,14 @@ export const ProgramsView: React.FC = () => {
                     onClick={() => void handleDispatch()}
                   >
                     {busyAction === "dispatch" ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
-                    <span>下发统筹执行</span>
+                    <span>开始统筹执行</span>
                   </button>
                   <button
                     type="button"
                     className="btn btn-xs btn-secondary"
                     disabled={busyAction !== null}
                     onClick={() => {
-                      setBoardTopic(`${detail.program.title} · 跨子项目技术方案评审`);
+                      setBoardTopic(`${detail.program.title} · 跨项目方案评审`);
                       setBoardContext(detail.program.goal || "");
                       setBoardCrossIface(detail.program.cross_interface_change);
                       setBoardForceGate(false);
@@ -595,7 +596,7 @@ export const ProgramsView: React.FC = () => {
                     }}
                   >
                     <Scale size={12} />
-                    <span>发起联席评审</span>
+                    <span>发起方案评审</span>
                   </button>
                   <button
                     type="button"
@@ -604,7 +605,7 @@ export const ProgramsView: React.FC = () => {
                     onClick={() => void handleEvolveProgram()}
                   >
                     {busyAction === "evolve" ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
-                    <span>提炼 Harness² 升级</span>
+                    <span>生成优化建议</span>
                   </button>
                   <button
                     type="button"
@@ -623,11 +624,11 @@ export const ProgramsView: React.FC = () => {
                   <thead>
                     <tr>
                       <th>子项目 / 目录</th>
-                      <th>权限边界</th>
-                      <th>切片进度</th>
-                      <th>机器门禁与简报</th>
-                      <th>代码变更</th>
-                      <th>待批门禁</th>
+                      <th className="ade-prog-col-secondary">访问模式</th>
+                      <th>任务进度</th>
+                      <th>检查结果与摘要</th>
+                      <th className="ade-prog-col-secondary">代码改动</th>
+                      <th>待确认</th>
                       <th>状态</th>
                     </tr>
                   </thead>
@@ -642,32 +643,39 @@ export const ProgramsView: React.FC = () => {
                           onClick={() => setSelectedUnitId(row.unit_id)}
                         >
                           <td>
-                            <div className="ade-prog-unit-name">{row.project_name}</div>
+                            <div className="ade-prog-unit-name" title={row.project_name}>
+                              {row.project_name}
+                            </div>
                             <div className="ade-prog-unit-path mono" title={row.workspace_path}>
                               {row.workspace_path}
                             </div>
                           </td>
-                          <td>
+                          <td className="ade-prog-col-secondary">
                             <span className="badge badge-muted mono">
                               {row.access_mode === "readonly" ? "只读隔离" : row.access_mode}
                             </span>
                           </td>
-                          <td className="mono">{row.slice_progress}</td>
+                          <td className="mono" style={{ whiteSpace: "nowrap" }}>
+                            {row.slice_progress}
+                          </td>
                           <td>
                             {row.collapsed_green ? (
                               <span className="ade-prog-green-fold">
                                 <CheckCircle2 size={12} />
                                 <span>
-                                  切片全绿 · +{row.diff_stats.added}/-{row.diff_stats.deleted} · 0 告警
+                                  全部通过 · +{row.diff_stats.added}/-{row.diff_stats.deleted} · 无异常
                                 </span>
                               </span>
                             ) : (
-                              <span style={{ color: "var(--text-secondary)", fontSize: 12 }}>
-                                {row.digest_summary || row.gate_checks.detail || "待总办下发"}
+                              <span
+                                className="ade-prog-digest-text"
+                                title={row.digest_summary || row.gate_checks.detail || "等待开始"}
+                              >
+                                {row.digest_summary || row.gate_checks.detail || "等待开始"}
                               </span>
                             )}
                           </td>
-                          <td className="mono" style={{ whiteSpace: "nowrap" }}>
+                          <td className="ade-prog-col-secondary mono" style={{ whiteSpace: "nowrap" }}>
                             <span style={{ color: "var(--emerald)" }}>+{row.diff_stats.added}</span>
                             {" / "}
                             <span style={{ color: "var(--danger)" }}>-{row.diff_stats.deleted}</span>
@@ -677,14 +685,14 @@ export const ProgramsView: React.FC = () => {
                               </span>
                             )}
                           </td>
-                          <td className="mono">
+                          <td className="mono" style={{ whiteSpace: "nowrap" }}>
                             {row.pending_gates > 0 ? (
                               <span className="badge badge-amber">{row.pending_gates} 待签批</span>
                             ) : (
                               <span style={{ color: "var(--text-subtle)" }}>0</span>
                             )}
                           </td>
-                          <td>
+                          <td style={{ whiteSpace: "nowrap" }}>
                             <span className={`badge ${st.cls}`}>{st.label}</span>
                           </td>
                         </tr>
@@ -700,7 +708,7 @@ export const ProgramsView: React.FC = () => {
               <div className="ade-prog-section-head">
                 <div className="ade-prog-section-title">
                   <Scale size={15} />
-                  <span>L1 · 联席评审呈批与跨项目对账</span>
+                  <span>方案评审与跨项目提醒</span>
                 </div>
                 <span className="mono" style={{ fontSize: 11.5, color: "var(--text-subtle)" }}>
                   3 角色 · 最多 2 轮 · 硬熔断 {detail.program.budget_max_tokens} tok / {detail.program.budget_timeout_sec}s
@@ -867,7 +875,7 @@ export const ProgramsView: React.FC = () => {
                     <span>L2 · 子项目底稿钻取（{selectedUnit.project_name}）</span>
                     <span className="badge badge-muted mono">{selectedUnit.project_id}</span>
                   </div>
-                  <div className="ade-pill-tabs" role="tablist">
+                  <SlidingIndicatorTrack activeKey={drillTab} className="ade-pill-tabs" role="tablist">
                     <button
                       type="button"
                       role="tab"
@@ -886,7 +894,7 @@ export const ProgramsView: React.FC = () => {
                     >
                       工程代码变更 Diff ({selectedUnit.diff_stats.files})
                     </button>
-                  </div>
+                  </SlidingIndicatorTrack>
                 </div>
 
                 {drillTab === "slices" ? (

@@ -11,20 +11,24 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Compass,
   Copy,
+  Cpu,
   Eye,
   EyeOff,
   FolderGit2,
+  FolderKanban,
   FolderPlus,
   FolderSearch,
   FolderX,
+  Focus,
   GitBranch,
   HelpCircle,
   History,
   Inbox,
+  LayoutGrid,
   Layers,
   Loader2,
-  Lock,
   Moon,
   MoreVertical,
   PanelLeftClose,
@@ -36,11 +40,12 @@ import {
   Plus,
   Search,
   Settings,
-  Shield,
+  ShieldCheck,
   ShieldOff,
   SlidersHorizontal,
   Sparkles,
   SquarePen,
+  SquareTerminal,
   Sun,
   Trash2,
   Webhook,
@@ -48,12 +53,19 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
-import { loadUiPrefs, subscribeUiPrefs } from "../utils/uiPrefs";
-import { useGraphStore } from "../stores/graphStore";
+import { loadUiPrefs, saveUiPrefs, subscribeUiPrefs, type SidebarMode } from "../utils/uiPrefs";
+import { SmoothCollapse } from "./SmoothCollapse";
+import {
+  extractPluginIdFromTab,
+  isPluginWorkbenchTab,
+  makePluginWorkbenchTab,
+  useGraphStore,
+} from "../stores/graphStore";
+import { resolveWorkbenchVisible, usePluginUiStore } from "../stores/pluginUiStore";
 import { useRunStore } from "../stores/runStore";
 import { NO_PROJECT_ID, useWorkbenchStore } from "../stores/workbenchStore";
 import { useWindowStore } from "../stores/windowStore";
-import type { BotInfo, SupervisorSessionSummary, WorkflowMeta } from "../types";
+import type { BotInfo, PluginNavPlacement, SupervisorSessionSummary, WorkflowMeta } from "../types";
 
 interface AppSidebarProps {
   theme: "dark" | "light";
@@ -65,6 +77,15 @@ type PinnedKey = string; // "bot:<id>" | "wf:<id>"
 
 const PINNED_ITEMS_KEY = "wf_sidebar_pinned_items_v1";
 const PREFERRED_WF_ORDER = ["quickstart_demo", "pr_code_audit", "research_swarm_report"];
+
+const FOLDABLE_WORKBENCH_TABS: Record<string, string> = {
+  studio: "工作流",
+  programs: "多工程统筹",
+  history: "运行历史",
+  bots: "自动化",
+  plugins: "引擎与插件",
+  memory: "记忆库",
+};
 
 function loadPinnedKeys(): PinnedKey[] | null {
   if (typeof window === "undefined") return null;
@@ -114,7 +135,7 @@ function getThreadStatus(t: SupervisorSessionSummary): ThreadStatusMeta {
       key: "running",
       dotClass: "running",
       label: "运行中",
-      tooltip: "运行中 — AI 正在思考、生成回复或调用工具",
+      tooltip: "正在运行",
     };
   }
   if (st === "WAITING_PERMISSION") {
@@ -122,7 +143,7 @@ function getThreadStatus(t: SupervisorSessionSummary): ThreadStatusMeta {
       key: "warn",
       dotClass: "warn",
       label: "待授权",
-      tooltip: "等待人工授权 — ACP 工具调用等待确认",
+      tooltip: "等待工具确认",
     };
   }
   if (st === "ERROR") {
@@ -130,22 +151,14 @@ function getThreadStatus(t: SupervisorSessionSummary): ThreadStatusMeta {
       key: "error",
       dotClass: "error",
       label: "异常",
-      tooltip: "会话异常 — ACP 连接或执行失败，点击查看详情",
-    };
-  }
-  if (t.is_live || st === "READY") {
-    return {
-      key: "online",
-      dotClass: "online",
-      label: "在线",
-      tooltip: "ACP 进程在线待命 — 热连接已保持，发消息即时响应",
+      tooltip: "执行出错，点击查看",
     };
   }
   return {
     key: "idle",
     dotClass: "",
     label: null,
-    tooltip: "ACP 进程休眠 — 点击顶部「待连接」或发消息自动唤醒",
+    tooltip: "",
   };
 }
 
@@ -184,6 +197,28 @@ function getWorkflowIcon(wf: WorkflowMeta): React.ReactNode {
   return <Workflow size={13} />;
 }
 
+function renderWorkbenchIcon(navIcon?: string, size = 14): React.ReactNode {
+  switch ((navIcon || "").trim().toLowerCase()) {
+    case "folder-kanban":
+    case "kanban":
+      return <FolderKanban size={size} />;
+    case "compass":
+      return <Compass size={size} />;
+    case "cpu":
+      return <Cpu size={size} />;
+    case "terminal":
+      return <SquareTerminal size={size} />;
+    case "sparkles":
+      return <Sparkles size={size} />;
+    case "git-branch":
+      return <GitBranch size={size} />;
+    case "activity":
+      return <Activity size={size} />;
+    default:
+      return <Blocks size={size} />;
+  }
+}
+
 export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, onOpenQuickSearch }) => {
   const brandGradId = `ade-brand-bg-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const activeTab = useGraphStore((s) => s.activeTab);
@@ -208,30 +243,106 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   const openFsPicker = useRunStore((s) => s.openFsPicker);
   const showToast = useRunStore((s) => s.showToast);
   const openWindow = useWindowStore((s) => s.openWindow);
+  const workbenchBadges = usePluginUiStore((s) => s.workbenchBadges);
   const [showSidebarPerfHud, setShowSidebarPerfHud] = useState<boolean>(() => Boolean(loadUiPrefs().showSidebarPerfHud));
+  const [sidebarMode, setSidebarMode] = useState<SidebarMode>(() => loadUiPrefs().sidebarMode || "focus");
+  const [focusMoreOpen, setFocusMoreOpen] = useState<boolean>(false);
   const [privacyEnabled, setPrivacyEnabled] = useState<boolean>(true);
   const [togglingPrivacy, setTogglingPrivacy] = useState<boolean>(false);
+  const [privacyAuditTotal, setPrivacyAuditTotal] = useState<number>(0);
 
-  useEffect(() => subscribeUiPrefs((next) => setShowSidebarPerfHud(Boolean(next.showSidebarPerfHud))), []);
+  const workbenchPlugins = useMemo(
+    () =>
+      (overview?.plugins || [])
+        .filter((p) => (p.tool_id || p.id) !== "orlo-runtime" && resolveWorkbenchVisible(p))
+        .sort((a, b) => (a.ui?.nav_order ?? 0) - (b.ui?.nav_order ?? 0)),
+    [overview?.plugins]
+  );
+
+  const activeFoldableLabel = useMemo(() => {
+    if (activeTab in FOLDABLE_WORKBENCH_TABS) {
+      return FOLDABLE_WORKBENCH_TABS[activeTab];
+    }
+    if (isPluginWorkbenchTab(activeTab)) {
+      const pid = extractPluginIdFromTab(activeTab);
+      const matched = workbenchPlugins.find((p) => (p.tool_id || p.id) === pid);
+      if (matched && (matched.ui?.nav_after || "programs") !== "inbox") {
+        return (matched.ui?.nav_label || matched.label || pid || "").trim();
+      }
+    }
+    return null;
+  }, [activeTab, workbenchPlugins]);
+
+  useEffect(
+    () =>
+      subscribeUiPrefs((next) => {
+        setShowSidebarPerfHud(Boolean(next.showSidebarPerfHud));
+        setSidebarMode(next.sidebarMode || "focus");
+      }),
+    []
+  );
+
+  // When navigating (e.g. via Ctrl+K) into a tab folded inside "更多工作台", auto-expand so active item is visible.
+  useEffect(() => {
+    if (sidebarMode === "focus" && activeFoldableLabel) {
+      setFocusMoreOpen(true);
+    }
+  }, [activeFoldableLabel, sidebarMode]);
+
+  const handleToggleSidebarMode = () => {
+    const next: SidebarMode = sidebarMode === "focus" ? "full" : "focus";
+    saveUiPrefs({ sidebarMode: next });
+    showToast(
+      next === "focus" ? "已切换为「专注模式」：次级工作台已收拢至折叠区" : "已切换为「完整控制台」：展开全部主导航入口",
+      "info"
+    );
+  };
 
   useEffect(() => {
-    void api
-      .getSettings()
-      .then((res) => {
-        if (typeof res?.privacy?.enabled === "boolean") {
-          setPrivacyEnabled(res.privacy.enabled);
-        }
-      })
-      .catch(() => {});
+    const fetchPrivacyState = () => {
+      void api
+        .getPrivacyAudit(1)
+        .then((res) => {
+          if (typeof res?.enabled === "boolean") setPrivacyEnabled(res.enabled);
+          setPrivacyAuditTotal(res?.summary?.total ?? 0);
+        })
+        .catch(() => {
+          void api
+            .getSettings()
+            .then((res) => {
+              if (typeof res?.privacy?.enabled === "boolean") {
+                setPrivacyEnabled(res.privacy.enabled);
+              }
+            })
+            .catch(() => {});
+        });
+    };
+    fetchPrivacyState();
     const onPrivacyUpdated = (e: Event) => {
       const detail = (e as CustomEvent<{ enabled?: boolean }>).detail;
       if (typeof detail?.enabled === "boolean") {
         setPrivacyEnabled(detail.enabled);
       }
+      fetchPrivacyState();
     };
+    const onAuditUpdated = () => fetchPrivacyState();
     window.addEventListener("wf:privacy-updated", onPrivacyUpdated);
-    return () => window.removeEventListener("wf:privacy-updated", onPrivacyUpdated);
+    window.addEventListener("wf:privacy-audit-updated", onAuditUpdated);
+    return () => {
+      window.removeEventListener("wf:privacy-updated", onPrivacyUpdated);
+      window.removeEventListener("wf:privacy-audit-updated", onAuditUpdated);
+    };
   }, []);
+
+  const openPrivacyLogs = () => {
+    try {
+      window.sessionStorage.setItem("wf_settings_subtab", "security");
+    } catch {
+      // ignore
+    }
+    setActiveTab("settings");
+    window.dispatchEvent(new CustomEvent("wf:open-settings-tab", { detail: "security" }));
+  };
 
   const handleTogglePrivacy = async () => {
     if (togglingPrivacy) return;
@@ -243,13 +354,13 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
       window.dispatchEvent(new CustomEvent("wf:privacy-updated", { detail: { enabled: next } }));
       showToast(
         next
-          ? "隐私门禁已开启：AI 视图与外发消息将自动脱敏"
-          : "隐私门禁已关闭：可随时再次点击开启",
+          ? "隐私模式已开启：敏感信息与密钥将自动隐藏保护"
+          : "隐私模式已关闭：可随时再次点击开启",
         next ? "ok" : "info"
       );
     } catch (err: any) {
       setPrivacyEnabled(!next);
-      showToast(err?.message || "切换隐私门禁失败", "error");
+      showToast(err?.message || "切换隐私模式失败", "error");
     } finally {
       setTogglingPrivacy(false);
     }
@@ -266,7 +377,10 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   const selectThread = useWorkbenchStore((s) => s.selectThread);
   const startNewThreadDraft = useWorkbenchStore((s) => s.startNewThreadDraft);
   const renameThread = useWorkbenchStore((s) => s.renameThread);
-  const deleteThread = useWorkbenchStore((s) => s.deleteThread);
+  const generateThreadTitle = useWorkbenchStore((s) => s.generateThreadTitle);
+  const [generatingTitleId, setGeneratingTitleId] = useState<string | null>(null);
+  const softDeleteThread = useWorkbenchStore((s) => s.softDeleteThread);
+  const undoLastThreadDelete = useWorkbenchStore((s) => s.undoLastThreadDelete);
   const togglePinThread = useWorkbenchStore((s) => s.togglePinThread);
   const toggleArchiveThread = useWorkbenchStore((s) => s.toggleArchiveThread);
   const addProject = useWorkbenchStore((s) => s.addProject);
@@ -327,6 +441,31 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
     if (ok) showToast("已重命名会话", "ok");
   };
 
+  const handleSoftDeleteThread = (sessionId: string) => {
+    const removed = softDeleteThread(sessionId);
+    if (!removed) return;
+    showToast(`已删除会话「${removed.title || "未命名会话"}」`, "info", {
+      actionLabel: "撤回",
+      onAction: () => {
+        const restored = undoLastThreadDelete();
+        if (restored) {
+          showToast(`已撤回删除「${restored.title || "未命名会话"}」`, "ok");
+        }
+      },
+    });
+  };
+
+  const handleToggleArchiveWithUndo = (sessionId: string) => {
+    const archived = toggleArchiveThread(sessionId);
+    showToast(archived ? "已归档会话" : "已恢复会话", archived ? "info" : "ok", {
+      actionLabel: "撤回",
+      onAction: () => {
+        const reverted = toggleArchiveThread(sessionId);
+        showToast(reverted ? "已重新归档会话" : "已恢复会话", "ok");
+      },
+    });
+  };
+
   const handleCopyThread = async (t: SupervisorSessionSummary) => {
     setMenuState(null);
     try {
@@ -344,7 +483,6 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   };
 
   const inboxCount = overview?.inbox_count || 0;
-  const pendingProposals = overview?.pending_proposals || 0;
   const locksCount = overview?.locks?.length || 0;
   const workflows = overview?.workflows || [];
   const workflowsCount = workflows.length;
@@ -544,20 +682,43 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
     return (
       <div
         key={t.session_id}
+        tabIndex={0}
         className={`ade-thread-item ${archived ? "is-archived" : ""} ${isActive ? "active" : ""} ${isMenuOpen ? "menu-open" : ""} is-state-${st.key}`}
         onClick={() => {
           if (renamingId === t.session_id) return;
           setActiveTab("threads");
           selectThread(t.session_id);
         }}
+        onKeyDown={(e) => {
+          if (renamingId === t.session_id) return;
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setActiveTab("threads");
+            selectThread(t.session_id);
+          } else if (e.key === "F2" && !archived) {
+            e.preventDefault();
+            setRenameDraft(t.title || "");
+            setRenamingId(t.session_id);
+          } else if (
+            e.key === "Delete" ||
+            ((e.ctrlKey || e.metaKey) && e.key === "Backspace")
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            handleSoftDeleteThread(t.session_id);
+          }
+        }}
       >
-        <span className="ade-thread-status-ico" title={st.tooltip} aria-label={st.tooltip}>
-          {st.key === "running" ? (
-            <Loader2 size={11} className="ade-thread-spinner spin" />
-          ) : (
-            <span className={`dot ${st.dotClass}`} style={{ width: 6, height: 6 }} />
-          )}
-        </span>
+        {st.key !== "idle" && (
+          <span className="ade-thread-status-ico" title={st.tooltip} aria-label={st.tooltip}>
+            {st.key === "running" ? (
+              <Loader2 size={11} className="ade-thread-spinner spin" />
+            ) : (
+              <span className={`dot ${st.dotClass}`} style={{ width: 6, height: 6 }} />
+            )}
+          </span>
+        )}
         <div className="ade-thread-main">
           {renamingId === t.session_id && !archived ? (
             <input
@@ -601,8 +762,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
             title={archived ? "取消归档" : "归档会话"}
             onClick={(e) => {
               e.stopPropagation();
-              toggleArchiveThread(t.session_id);
-              showToast(archived ? "已恢复会话" : "已归档会话", archived ? "ok" : "info");
+              handleToggleArchiveWithUndo(t.session_id);
             }}
           >
             {archived ? <ArchiveRestore size={12} /> : <Archive size={12} />}
@@ -626,6 +786,55 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
         </div>
       </div>
     );
+  };
+
+  const renderWorkbenchPluginItems = (anchor: PluginNavPlacement, collapsed = false) => {
+    const matched = workbenchPlugins.filter((p) => (p.ui?.nav_after || "programs") === anchor);
+    if (matched.length === 0) return null;
+    return matched.map((p) => {
+      const pid = p.tool_id || p.id || "";
+      const tabKey = makePluginWorkbenchTab(pid);
+      const navLabel = (p.ui?.nav_label || p.label || pid).trim();
+      const rawBadge = workbenchBadges[pid];
+      const badgeVal =
+        rawBadge !== undefined && rawBadge !== null && String(rawBadge) !== ""
+          ? rawBadge
+          : pid === "project-mode"
+            ? projects.length
+            : null;
+      if (collapsed) {
+        return (
+          <button
+            key={tabKey}
+            type="button"
+            className={`ade-icon-btn ${activeTab === tabKey ? "active" : ""}`}
+            title={navLabel}
+            tabIndex={sidebarCollapsed ? 0 : -1}
+            onClick={() => setActiveTab(tabKey)}
+          >
+            {renderWorkbenchIcon(p.ui?.nav_icon, 16)}
+          </button>
+        );
+      }
+      return (
+        <button
+          key={tabKey}
+          type="button"
+          className={`ade-nav-item ${activeTab === tabKey ? "active" : ""}`}
+          data-testid={`sidebar-nav-plugin-${pid}`}
+          title={p.description || navLabel}
+          onClick={() => setActiveTab(tabKey)}
+        >
+          {renderWorkbenchIcon(p.ui?.nav_icon, 14)}
+          <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {navLabel}
+          </span>
+          {badgeVal !== null && badgeVal !== undefined && String(badgeVal) !== "" && (
+            <span className="ade-nav-count mono">{badgeVal}</span>
+          )}
+        </button>
+      );
+    });
   };
 
   return (
@@ -676,6 +885,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
             <Inbox size={16} />
             {inboxCount > 0 && <span className="ade-icon-badge">{inboxCount}</span>}
           </button>
+          {renderWorkbenchPluginItems("inbox", true)}
           <button
             type="button"
             className={`ade-icon-btn ${activeTab === "studio" ? "active" : ""}`}
@@ -685,6 +895,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           >
             <Workflow size={16} />
           </button>
+          {renderWorkbenchPluginItems("studio", true)}
           <button
             type="button"
             className={`ade-icon-btn ${activeTab === "programs" ? "active" : ""}`}
@@ -694,6 +905,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           >
             <Layers size={16} />
           </button>
+          {renderWorkbenchPluginItems("programs", true)}
           <button
             type="button"
             className={`ade-icon-btn ${activeTab === "history" ? "active" : ""}`}
@@ -703,6 +915,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           >
             <History size={16} />
           </button>
+          {renderWorkbenchPluginItems("history", true)}
           <button
             type="button"
             className={`ade-icon-btn ${activeTab === "bots" ? "active" : ""}`}
@@ -712,6 +925,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           >
             <Bot size={16} />
           </button>
+          {renderWorkbenchPluginItems("bots", true)}
           <button
             type="button"
             className={`ade-icon-btn ${activeTab === "plugins" ? "active" : ""}`}
@@ -721,6 +935,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           >
             <Blocks size={16} />
           </button>
+          {renderWorkbenchPluginItems("plugins", true)}
           <button
             type="button"
             className={`ade-icon-btn ${activeTab === "memory" ? "active" : ""}`}
@@ -730,20 +945,22 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           >
             <Brain size={16} />
           </button>
+          {renderWorkbenchPluginItems("memory", true)}
         </nav>
 
         <div className="ade-sidebar-bottom collapsed">
           <button
             type="button"
             className="ade-icon-btn"
-            style={{ color: privacyEnabled ? "var(--emerald)" : "var(--amber)" }}
-            title={privacyEnabled ? "隐私门禁已开启（点击快捷关闭）" : "隐私门禁已关闭（点击快捷开启）"}
+            style={{ color: privacyEnabled ? "var(--emerald)" : "var(--text-muted)" }}
+            title={privacyEnabled ? "隐私模式：已开启（点击关闭）" : "隐私模式：已关闭（点击开启）"}
             disabled={togglingPrivacy}
-            aria-pressed={privacyEnabled}
+            role="switch"
+            aria-checked={privacyEnabled}
             tabIndex={sidebarCollapsed ? 0 : -1}
             onClick={() => void handleTogglePrivacy()}
           >
-            {privacyEnabled ? <Shield size={15} /> : <ShieldOff size={15} />}
+            {privacyEnabled ? <ShieldCheck size={15} /> : <ShieldOff size={15} />}
           </button>
           <button
             type="button"
@@ -757,9 +974,9 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           <button
             type="button"
             className="ade-icon-btn"
-            title="功能说明与快速上手"
+            title="使用指南与快捷键速查 (Ctrl+/ 或 ?)"
             tabIndex={sidebarCollapsed ? 0 : -1}
-            onClick={() => setGuideOpen(true)}
+            onClick={() => setGuideOpen(true, "all")}
           >
             <HelpCircle size={15} />
           </button>
@@ -854,7 +1071,12 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
         </div>
 
         {/* 3. Primary Navigation */}
-        <nav className="ade-nav-section" aria-label="主导航">
+        <nav
+          className={`ade-nav-section ${sidebarMode === "focus" ? "is-focus-mode" : ""}`}
+          aria-label="主导航"
+          data-testid="sidebar-primary-nav"
+          data-sidebar-mode={sidebarMode}
+        >
           <button
             type="button"
             className={`ade-nav-item ${activeTab === "inbox" ? "active" : ""}`}
@@ -864,58 +1086,168 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
             <span>待办审批</span>
             {inboxCount > 0 && <span className="ade-nav-pill amber mono">{inboxCount}</span>}
           </button>
+          {renderWorkbenchPluginItems("inbox", false)}
 
-          <button
-            type="button"
-            className={`ade-nav-item ${activeTab === "studio" ? "active" : ""}`}
-            onClick={() => setActiveTab("studio")}
-          >
-            <Workflow size={14} />
-            <span>工作流</span>
-            <span className="ade-nav-count mono">{workflowsCount}</span>
-          </button>
+          {sidebarMode === "focus" ? (
+            <>
+              <button
+                type="button"
+                className={`ade-nav-item ade-nav-more-toggle ${focusMoreOpen ? "is-open" : ""} ${
+                  activeFoldableLabel ? "is-active-child" : ""
+                }`}
+                aria-expanded={focusMoreOpen}
+                data-testid="sidebar-more-toggle"
+                onClick={() => setFocusMoreOpen((v) => !v)}
+              >
+                <LayoutGrid size={14} />
+                <span className="ade-nav-more-label">更多工作台</span>
+                {!focusMoreOpen && activeFoldableLabel && (
+                  <span className="ade-nav-more-active-pill" title={activeFoldableLabel}>
+                    {activeFoldableLabel}
+                  </span>
+                )}
+                {!focusMoreOpen && !activeFoldableLabel && locksCount > 0 && (
+                  <span className="ade-nav-pill mono" title={`${locksCount} 项活跃资源锁`}>
+                    {locksCount}
+                  </span>
+                )}
+                <ChevronDown size={13} className={`ade-nav-more-chevron ${focusMoreOpen ? "is-open" : ""}`} />
+              </button>
 
-          <button
-            type="button"
-            className={`ade-nav-item ${activeTab === "programs" ? "active" : ""}`}
-            onClick={() => setActiveTab("programs")}
-          >
-            <Layers size={14} />
-            <span>多工程统筹</span>
-            <span className="ade-nav-count mono">{programsCount}</span>
-          </button>
+              <SmoothCollapse open={focusMoreOpen} className="ade-nav-more-collapse">
+                <div className="ade-nav-more-list" data-testid="sidebar-more-list">
+                  <button
+                    type="button"
+                    className={`ade-nav-item ${activeTab === "studio" ? "active" : ""}`}
+                    onClick={() => setActiveTab("studio")}
+                  >
+                    <Workflow size={14} />
+                    <span>工作流</span>
+                    <span className="ade-nav-count mono">{workflowsCount}</span>
+                  </button>
+                  {renderWorkbenchPluginItems("studio", false)}
 
-          <button
-            type="button"
-            className={`ade-nav-item ${activeTab === "history" ? "active" : ""}`}
-            onClick={() => setActiveTab("history")}
-          >
-            <History size={14} />
-            <span>运行历史</span>
-            <span className="ade-nav-count mono">{(runsTotal || runs.length) + botFeed.length}</span>
-          </button>
+                  <button
+                    type="button"
+                    className={`ade-nav-item ${activeTab === "programs" ? "active" : ""}`}
+                    onClick={() => setActiveTab("programs")}
+                  >
+                    <Layers size={14} />
+                    <span>多工程统筹</span>
+                    <span className="ade-nav-count mono">{programsCount}</span>
+                  </button>
+                  {renderWorkbenchPluginItems("programs", false)}
 
-          <button
-            type="button"
-            className={`ade-nav-item ${activeTab === "bots" ? "active" : ""}`}
-            onClick={() => setActiveTab("bots")}
-          >
-            <Bot size={14} />
-            <span>自动化</span>
-            <span className="ade-nav-count mono">{botsCount}</span>
-          </button>
+                  <button
+                    type="button"
+                    className={`ade-nav-item ${activeTab === "history" ? "active" : ""}`}
+                    onClick={() => setActiveTab("history")}
+                  >
+                    <History size={14} />
+                    <span>运行历史</span>
+                    <span className="ade-nav-count mono">{(runsTotal || runs.length) + botFeed.length}</span>
+                  </button>
+                  {renderWorkbenchPluginItems("history", false)}
 
-          <button
-            type="button"
-            className={`ade-nav-item ${activeTab === "plugins" ? "active" : ""}`}
-            onClick={() => setActiveTab("plugins")}
-          >
-            <Blocks size={14} />
-            <span>引擎与插件</span>
-            <span className="ade-nav-count mono">
-              {onlinePlugins}/{plugins.length}
-            </span>
-          </button>
+                  <button
+                    type="button"
+                    className={`ade-nav-item ${activeTab === "bots" ? "active" : ""}`}
+                    onClick={() => setActiveTab("bots")}
+                  >
+                    <Bot size={14} />
+                    <span>自动化</span>
+                    <span className="ade-nav-count mono">{botsCount}</span>
+                  </button>
+                  {renderWorkbenchPluginItems("bots", false)}
+
+                  <button
+                    type="button"
+                    className={`ade-nav-item ${activeTab === "plugins" ? "active" : ""}`}
+                    title={`${availableProviders} 个真实 ACP 引擎可用 · ${onlinePlugins}/${plugins.length} 个外部插件在线`}
+                    onClick={() => setActiveTab("plugins")}
+                  >
+                    <Blocks size={14} />
+                    <span>引擎与插件</span>
+                    <span className="ade-nav-count mono">
+                      {onlinePlugins > 0 ? `${availableProviders}+${onlinePlugins}` : `${availableProviders}`}
+                    </span>
+                  </button>
+                  {renderWorkbenchPluginItems("plugins", false)}
+
+                  <button
+                    type="button"
+                    className={`ade-nav-item ${activeTab === "memory" ? "active" : ""}`}
+                    onClick={() => setActiveTab("memory")}
+                  >
+                    <Brain size={14} />
+                    <span>记忆库</span>
+                  </button>
+                  {renderWorkbenchPluginItems("memory", false)}
+                </div>
+              </SmoothCollapse>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={`ade-nav-item ${activeTab === "studio" ? "active" : ""}`}
+                onClick={() => setActiveTab("studio")}
+              >
+                <Workflow size={14} />
+                <span>工作流</span>
+                <span className="ade-nav-count mono">{workflowsCount}</span>
+              </button>
+              {renderWorkbenchPluginItems("studio", false)}
+
+              <button
+                type="button"
+                className={`ade-nav-item ${activeTab === "programs" ? "active" : ""}`}
+                onClick={() => setActiveTab("programs")}
+              >
+                <Layers size={14} />
+                <span>多工程统筹</span>
+                <span className="ade-nav-count mono">{programsCount}</span>
+              </button>
+              {renderWorkbenchPluginItems("programs", false)}
+
+              <button
+                type="button"
+                className={`ade-nav-item ${activeTab === "history" ? "active" : ""}`}
+                onClick={() => setActiveTab("history")}
+              >
+                <History size={14} />
+                <span>运行历史</span>
+                <span className="ade-nav-count mono">{(runsTotal || runs.length) + botFeed.length}</span>
+              </button>
+              {renderWorkbenchPluginItems("history", false)}
+
+              <button
+                type="button"
+                className={`ade-nav-item ${activeTab === "bots" ? "active" : ""}`}
+                onClick={() => setActiveTab("bots")}
+              >
+                <Bot size={14} />
+                <span>自动化</span>
+                <span className="ade-nav-count mono">{botsCount}</span>
+              </button>
+              {renderWorkbenchPluginItems("bots", false)}
+
+              <button
+                type="button"
+                className={`ade-nav-item ${activeTab === "plugins" ? "active" : ""}`}
+                title={`${availableProviders} 个真实 ACP 引擎可用 · ${onlinePlugins}/${plugins.length} 个外部插件在线`}
+                onClick={() => setActiveTab("plugins")}
+              >
+                <Blocks size={14} />
+                <span>引擎与插件</span>
+                <span className="ade-nav-count mono">
+                  {onlinePlugins > 0 ? `${availableProviders}+${onlinePlugins}` : `${availableProviders}`}
+                </span>
+              </button>
+              {renderWorkbenchPluginItems("plugins", false)}
+              {renderWorkbenchPluginItems("memory", false)}
+            </>
+          )}
         </nav>
 
         {/* 4. Scrollable Middle Area: Projects/Threads + Pinned Micro-Cards */}
@@ -928,7 +1260,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                 {threadActivity.running > 0 ? (
                   <span
                     className="ade-section-live-pill is-running"
-                    title={`${threadActivity.running} 个会话运行中${threadActivity.warn ? ` · ${threadActivity.warn} 个待授权` : ""}${threadActivity.online ? ` · ${threadActivity.online} 个在线待命` : ""}`}
+                    title={`${threadActivity.running} 个会话运行中`}
                   >
                     <Loader2 size={9} className="spin" />
                     <span>{threadActivity.running} 运行中</span>
@@ -936,16 +1268,9 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                 ) : threadActivity.warn > 0 ? (
                   <span
                     className="ade-section-live-pill is-warn"
-                    title={`${threadActivity.warn} 个会话等待工具授权`}
+                    title={`${threadActivity.warn} 个会话等待确认`}
                   >
                     <span>{threadActivity.warn} 待授权</span>
-                  </span>
-                ) : threadActivity.online > 0 ? (
-                  <span
-                    className="ade-section-live-pill is-online"
-                    title={`${threadActivity.online} 个会话 ACP 进程在线待命`}
-                  >
-                    <span>{threadActivity.online} 在线</span>
                   </span>
                 ) : null}
               </div>
@@ -1270,6 +1595,31 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                   <button
                     type="button"
                     className="ade-thread-menu-item"
+                    disabled={generatingTitleId === menuState.thread.session_id}
+                    onClick={() => {
+                      const target = menuState.thread;
+                      setMenuState(null);
+                      setGeneratingTitleId(target.session_id);
+                      showToast("正在让 AI 概括任务标题…", "info");
+                      void generateThreadTitle(target.session_id)
+                        .then((next) => {
+                          if (next) {
+                            showToast(`已生成标题：${next}`, "ok");
+                          } else {
+                            showToast("AI 未能生成有效标题，请重试", "error");
+                          }
+                        })
+                        .finally(() => {
+                          setGeneratingTitleId((cur) => (cur === target.session_id ? null : cur));
+                        });
+                    }}
+                  >
+                    <Sparkles size={13} />
+                    <span>{generatingTitleId === menuState.thread.session_id ? "正在生成…" : "AI 生成标题"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ade-thread-menu-item"
                     onClick={() => {
                       const pinned = togglePinThread(menuState.thread.session_id);
                       setMenuState(null);
@@ -1292,9 +1642,9 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                     type="button"
                     className="ade-thread-menu-item"
                     onClick={() => {
-                      const archived = toggleArchiveThread(menuState.thread.session_id);
+                      const id = menuState.thread.session_id;
                       setMenuState(null);
-                      showToast(archived ? "已归档会话" : "已取消归档", "info");
+                      handleToggleArchiveWithUndo(id);
                     }}
                   >
                     {groupedThreads.archivedSet.has(menuState.thread.session_id) ? (
@@ -1307,12 +1657,11 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                   <button
                     type="button"
                     className="ade-thread-menu-item danger"
+                    title="删除会话（支持 5 秒内撤回）"
                     onClick={() => {
                       const id = menuState.thread.session_id;
                       setMenuState(null);
-                      void deleteThread(id).then((ok) => {
-                        if (ok) showToast("已删除会话", "info");
-                      });
+                      handleSoftDeleteThread(id);
                     }}
                   >
                     <Trash2 size={13} />
@@ -1324,62 +1673,95 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           </div>
         </div>
 
-        {/* 5. Compact System Footer: 2×2 Grid + Utility Bar */}
+        {/* 5. Compact System Footer: Clean Row + Utility Bar */}
         <div className="ade-sidebar-bottom">
-          <div className="ade-sys-grid">
-            <button
-              type="button"
-              className={`ade-sys-chip ${activeTab === "memory" ? "active" : ""}`}
-              onClick={() => setActiveTab("memory")}
-            >
-              <Brain size={12} />
-              <span>记忆库</span>
-            </button>
-            <button
-              type="button"
-              className={`ade-sys-chip ${activeTab === "proposals" ? "active" : ""}`}
-              onClick={() => setActiveTab("proposals")}
-            >
-              <Sparkles size={12} />
-              <span>进化提案</span>
-              {pendingProposals > 0 && <span className="ade-sys-badge amber mono">{pendingProposals}</span>}
-            </button>
-            <button
-              type="button"
-              className={`ade-sys-chip ${activeTab === "locks" ? "active" : ""}`}
-              onClick={() => setActiveTab("locks")}
-            >
-              <Lock size={12} />
-              <span>资源锁</span>
-              {locksCount > 0 && <span className="ade-sys-badge mono">{locksCount}</span>}
-            </button>
+          <div className={`ade-sys-grid ${sidebarMode === "focus" ? "is-single" : ""}`}>
+            {sidebarMode !== "focus" && (
+              <button
+                type="button"
+                className={`ade-sys-chip ${activeTab === "memory" ? "active" : ""}`}
+                onClick={() => setActiveTab("memory")}
+              >
+                <Brain size={12} />
+                <span>记忆库</span>
+              </button>
+            )}
             <button
               type="button"
               className={`ade-sys-chip ${activeTab === "settings" ? "active" : ""}`}
               onClick={() => setActiveTab("settings")}
+              title={locksCount > 0 ? `设置与日志（当前有 ${locksCount} 项活跃资源锁）` : "设置与日志"}
             >
               <Settings size={12} />
               <span>设置与日志</span>
+              {locksCount > 0 && <span className="ade-sys-badge mono">{locksCount}</span>}
             </button>
           </div>
 
           <div className="ade-footer-bar">
-            <button
-              type="button"
-              className={`ade-privacy-pill ${privacyEnabled ? "privacy-on" : "privacy-off"}`}
-              data-testid="sidebar-privacy-toggle-btn"
-              disabled={togglingPrivacy}
-              aria-pressed={privacyEnabled}
-              title={
-                privacyEnabled
-                  ? "点击快捷关闭隐私门禁（当前已开启脱敏保护，写操作与敏感目录仍需人工授权）"
-                  : "点击快捷开启隐私门禁（当前已关闭敏感词脱敏）"
-              }
-              onClick={() => void handleTogglePrivacy()}
-            >
-              {privacyEnabled ? <Shield size={12} /> : <ShieldOff size={12} />}
-              <span>{privacyEnabled ? "隐私门禁已开启" : "隐私门禁已关闭"}</span>
-            </button>
+            <div className="ade-privacy-group">
+              <button
+                type="button"
+                className={`btn btn-xs btn-ghost wf-morph-btn ade-privacy-morph ${
+                  togglingPrivacy ? "is-loading" : privacyEnabled ? "is-on" : "is-off"
+                }`}
+                data-testid="sidebar-privacy-toggle-btn"
+                disabled={togglingPrivacy}
+                role="switch"
+                aria-checked={privacyEnabled}
+                title={
+                  privacyEnabled
+                    ? "隐私模式已开启：自动隐藏密钥与敏感信息（点击关闭）"
+                    : "隐私模式已关闭（点击开启，自动隐藏密钥与敏感信息）"
+                }
+                onClick={() => void handleTogglePrivacy()}
+              >
+                <span
+                  className={`wf-morph-slot ${
+                    !togglingPrivacy && privacyEnabled ? "is-active" : "is-hidden-above"
+                  }`}
+                  aria-hidden={togglingPrivacy || !privacyEnabled}
+                >
+                  <ShieldCheck size={13} className="ade-privacy-on-ico" />
+                  <span>隐私模式</span>
+                </span>
+                <span
+                  className={`wf-morph-slot ${
+                    togglingPrivacy ? "is-active" : privacyEnabled ? "is-hidden-below" : "is-hidden-above"
+                  }`}
+                  aria-hidden={!togglingPrivacy}
+                >
+                  <Loader2 size={12} className="spin" />
+                  <span>切换中…</span>
+                </span>
+                <span
+                  className={`wf-morph-slot ${
+                    !togglingPrivacy && !privacyEnabled ? "is-active" : "is-hidden-below"
+                  }`}
+                  aria-hidden={togglingPrivacy || privacyEnabled}
+                >
+                  <ShieldOff size={13} />
+                  <span>隐私已关</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`ade-privacy-log-btn ${privacyAuditTotal > 0 ? "has-hits" : ""}`}
+                data-testid="sidebar-privacy-log-btn"
+                title={
+                  privacyAuditTotal > 0
+                    ? `已保护 ${privacyAuditTotal} 次（点击查看拦截与脱敏记录）`
+                    : "查看隐私拦截与脱敏记录"
+                }
+                aria-label="查看隐私拦截与脱敏记录"
+                onClick={openPrivacyLogs}
+              >
+                <History size={12} />
+                {privacyAuditTotal > 0 && (
+                  <span className="mono">{privacyAuditTotal > 99 ? "99+" : privacyAuditTotal}</span>
+                )}
+              </button>
+            </div>
 
             <div style={{ display: "flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
               {showSidebarPerfHud && (
@@ -1435,9 +1817,23 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
               )}
               <button
                 type="button"
+                className={`ade-icon-btn sm ${sidebarMode === "focus" ? "is-mode-focus" : ""}`}
+                data-testid="sidebar-mode-quick-toggle"
+                title={
+                  sidebarMode === "focus"
+                    ? "当前：侧栏专注模式（点击展开完整控制台）"
+                    : "当前：完整控制台（点击切换专注模式）"
+                }
+                aria-label={sidebarMode === "focus" ? "切换完整控制台" : "切换专注模式"}
+                onClick={handleToggleSidebarMode}
+              >
+                {sidebarMode === "focus" ? <LayoutGrid size={13.5} /> : <Focus size={13.5} />}
+              </button>
+              <button
+                type="button"
                 className="ade-icon-btn sm"
-                title="功能说明与快速上手"
-                onClick={() => setGuideOpen(true)}
+                title="使用指南与快捷键速查 (Ctrl+/ 或 ?)"
+                onClick={() => setGuideOpen(true, "all")}
               >
                 <HelpCircle size={14} />
               </button>

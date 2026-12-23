@@ -11,8 +11,31 @@ import type {
 } from "../types";
 
 export type StudioMode = "build" | "run";
-export type StudioTab = "studio" | "programs" | "history" | "inbox" | "threads" | "bots" | "plugins" | "memory" | "proposals" | "locks" | "settings";
+export type BuiltinStudioTab =
+  | "studio"
+  | "programs"
+  | "history"
+  | "inbox"
+  | "threads"
+  | "bots"
+  | "plugins"
+  | "memory"
+  | "settings";
+export type PluginWorkbenchTab = `plugin:${string}`;
+export type StudioTab = BuiltinStudioTab | PluginWorkbenchTab;
 export type RightDockTab = "copilot" | "inspector";
+
+export function isPluginWorkbenchTab(tab: string): tab is PluginWorkbenchTab {
+  return tab.startsWith("plugin:") && tab.length > "plugin:".length;
+}
+
+export function extractPluginIdFromTab(tab: string): string | null {
+  return isPluginWorkbenchTab(tab) ? tab.slice("plugin:".length) : null;
+}
+
+export function makePluginWorkbenchTab(pluginId: string): PluginWorkbenchTab {
+  return `plugin:${pluginId}`;
+}
 
 interface GraphState {
   activeGraph: GraphIR | null;
@@ -54,7 +77,14 @@ interface GraphState {
   addNode: (kind: NodeKind, position?: { x: number; y: number }) => GraphNode | null;
   updateNode: (nodeId: string, updater: (node: GraphNode) => GraphNode) => void;
   deleteNode: (nodeId: string) => void;
+  duplicateNode: (nodeId: string) => GraphNode | null;
+  pasteNodeSnapshot: (
+    snapshot: GraphNode,
+    basePos?: { x: number; y: number },
+    offset?: { dx: number; dy: number }
+  ) => GraphNode | null;
   setNodePositions: (updates: Record<string, { x: number; y: number }>) => void;
+  recordDragHistory: (beforeGraph: GraphIR) => void;
   connectEdge: (params: {
     source: string;
     target: string;
@@ -75,6 +105,17 @@ let validateTimer: ReturnType<typeof setTimeout> | null = null;
 
 function cloneGraph(g: GraphIR): GraphIR {
   return JSON.parse(JSON.stringify(g)) as GraphIR;
+}
+
+function makeUniqueNodeId(baseId: string, existingIds: Set<string>): string {
+  const stripped = baseId.replace(/_copy(?:_\d+)?$/, "").replace(/_\d+$/, "") || "node";
+  let idx = 1;
+  let candidate = `${stripped}_${idx}`;
+  while (existingIds.has(candidate)) {
+    idx += 1;
+    candidate = `${stripped}_${idx}`;
+  }
+  return candidate;
 }
 
 function makeDefaultNode(kind: NodeKind, existingIds: Set<string>): GraphNode {
@@ -357,7 +398,7 @@ export const useGraphStore = create<GraphState>((set, get) => {
           savedSnapshot: JSON.stringify(res.graph),
           validation: res.validation,
           isDirty: false,
-          selectedNodeId: res.graph.nodes[0]?.id ?? null,
+          selectedNodeId: null,
           selectedEdgeId: null,
           past: [],
           future: [],
@@ -376,7 +417,7 @@ export const useGraphStore = create<GraphState>((set, get) => {
       set({
         activeGraph: cloneGraph(graph),
         validation: null,
-        selectedNodeId: graph.nodes[0]?.id ?? null,
+        selectedNodeId: null,
         selectedEdgeId: null,
         isDirty: false,
         past: [],
@@ -390,7 +431,7 @@ export const useGraphStore = create<GraphState>((set, get) => {
         activeGraph: cloneGraph(graph),
         validation,
         isDirty: true,
-        selectedNodeId: graph.nodes[0]?.id ?? null,
+        selectedNodeId: null,
         selectedEdgeId: null,
         mode: "build",
         activeTab: "studio",
@@ -542,6 +583,34 @@ export const useGraphStore = create<GraphState>((set, get) => {
       }
     },
 
+    pasteNodeSnapshot: (snapshot, basePos, offset = { dx: 36, dy: 36 }) => {
+      const cur = get().activeGraph;
+      if (!cur || !cur.editable) return null;
+      const next = cloneGraph(cur);
+      const ids = new Set(next.nodes.map((n) => n.id));
+      const cloned: GraphNode = JSON.parse(JSON.stringify(snapshot));
+      cloned.id = makeUniqueNodeId(snapshot.id, ids);
+      const cleanName = (snapshot.name || snapshot.id).replace(/\s*\(副本(?:\s*\d+)?\)$/, "");
+      cloned.name = `${cleanName} (副本)`;
+      next.nodes.push(cloned);
+      const origin = basePos || cur.ui?.positions?.[snapshot.id] || { x: 140, y: 140 };
+      next.ui.positions[cloned.id] = {
+        x: Math.round(origin.x + offset.dx),
+        y: Math.round(origin.y + offset.dy),
+      };
+      pushHistory(next);
+      set({ selectedNodeId: cloned.id, selectedEdgeId: null });
+      return cloned;
+    },
+
+    duplicateNode: (nodeId) => {
+      const cur = get().activeGraph;
+      if (!cur || !cur.editable) return null;
+      const target = cur.nodes.find((n) => n.id === nodeId);
+      if (!target) return null;
+      return get().pasteNodeSnapshot(target, cur.ui?.positions?.[nodeId], { dx: 36, dy: 36 });
+    },
+
     setNodePositions: (updates) => {
       const cur = get().activeGraph;
       if (!cur) return;
@@ -550,6 +619,29 @@ export const useGraphStore = create<GraphState>((set, get) => {
         next.ui.positions[nid] = { x: Math.round(pos.x), y: Math.round(pos.y) };
       }
       set({ activeGraph: next, isDirty: cur.editable ? true : get().isDirty });
+    },
+
+    recordDragHistory: (beforeGraph) => {
+      const cur = get().activeGraph;
+      if (!cur || !cur.editable || cur.id !== beforeGraph.id) return;
+      const beforePos = beforeGraph.ui?.positions || {};
+      const afterPos = cur.ui?.positions || {};
+      const keys = new Set([...Object.keys(beforePos), ...Object.keys(afterPos)]);
+      let moved = false;
+      for (const k of keys) {
+        const a = beforePos[k];
+        const b = afterPos[k];
+        if (!a || !b || a.x !== b.x || a.y !== b.y) {
+          moved = true;
+          break;
+        }
+      }
+      if (!moved) return;
+      set((s) => ({
+        past: [...s.past.slice(-39), cloneGraph(beforeGraph)],
+        future: [],
+        isDirty: s.savedSnapshot ? JSON.stringify(cur) !== s.savedSnapshot : true,
+      }));
     },
 
     connectEdge: ({ source, target, sourceHandle, targetHandle }) => {

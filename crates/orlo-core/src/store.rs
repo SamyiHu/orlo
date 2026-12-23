@@ -80,7 +80,7 @@ pub(crate) fn open_readonly_db(db_path: &Path) -> Result<Connection, String> {
     })
     .map_err(|e| format!("open sqlite failed: {}", e))?;
     let _ = conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+    let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -1024; PRAGMA temp_store = MEMORY;");
     Ok(conn)
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn open_readwrite_db(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| format!("open rw sqlite failed: {}", e))?;
     let _ = conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS));
     let _ = conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size = -1024; PRAGMA temp_store = MEMORY;",
     );
     Ok(conn)
 }
@@ -128,6 +128,8 @@ impl DbVersionWatcher {
                 return None;
             }
             let conn = open_readonly_db(&self.db_path).ok()?;
+            // Persistent watcher only queries PRAGMA data_version; keep minimal page cache.
+            let _ = conn.execute_batch("PRAGMA cache_size = -128;");
             let ver = conn
                 .query_row("PRAGMA data_version;", [], |r| r.get::<_, i64>(0))
                 .ok()?;
@@ -2213,6 +2215,7 @@ pub fn save_supervisor_session(
             project_id=excluded.project_id,
             cwd=excluded.cwd,
             worktree_path=excluded.worktree_path,
+            provider_id=excluded.provider_id,
             acp_session_id=excluded.acp_session_id,
             status=excluded.status,
             permission_policy=excluded.permission_policy,
@@ -2248,6 +2251,70 @@ pub fn save_supervisor_session(
     )
     .map_err(|e| format!("save supervisor_session failed: {}", e))?;
     Ok(())
+}
+
+/// One-time / idempotent self-healing backfill for sessions created before v2.0.11 fixed
+/// `save_supervisor_session` omitting `provider_id` in `ON CONFLICT(session_id) DO UPDATE`.
+/// Aligns `supervisor_sessions.provider_id` with the latest `provider_switched` event's
+/// `to_provider` without touching messages, `acp_session_id`, or `PRAGMA user_version`.
+pub fn repair_switched_session_providers(data_dir: &Path) -> Result<usize, String> {
+    let conn = ensure_supervisor_tables(data_dir)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.session_id, s.provider_id,
+                    (SELECT e.payload_json FROM supervisor_events e
+                     WHERE e.session_id = s.session_id AND e.kind = 'provider_switched'
+                     ORDER BY e.event_id DESC LIMIT 1) AS last_sw
+             FROM supervisor_sessions s
+             WHERE EXISTS (
+                 SELECT 1 FROM supervisor_events e
+                 WHERE e.session_id = s.session_id AND e.kind = 'provider_switched'
+             )",
+        )
+        .map_err(|e| format!("prepare repair_switched_session_providers failed: {}", e))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|e| format!("query repair_switched_session_providers failed: {}", e))?;
+
+    let mut fixes: Vec<(String, String)> = Vec::new();
+    for item in rows.flatten() {
+        let (sid, cur_pid, last_sw_opt) = item;
+        if let Some(raw) = last_sw_opt {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(to_pid) = v
+                    .get("to_provider")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if to_pid != cur_pid {
+                        fixes.push((sid, to_pid.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    drop(stmt);
+
+    let mut repaired = 0usize;
+    for (sid, to_pid) in fixes {
+        if conn
+            .execute(
+                "UPDATE supervisor_sessions SET provider_id = ?1 WHERE session_id = ?2",
+                rusqlite::params![to_pid, sid],
+            )
+            .is_ok()
+        {
+            repaired += 1;
+        }
+    }
+    Ok(repaired)
 }
 
 pub fn get_supervisor_session(

@@ -88,7 +88,10 @@ export const FsPickerModal: React.FC = () => {
   useEffect(() => {
     if (!fsPicker) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") openFsPicker(null);
+      if (e.key === "Escape") {
+        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
+        openFsPicker(null);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

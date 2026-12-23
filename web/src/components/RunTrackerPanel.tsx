@@ -2,11 +2,14 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
-  AlertTriangle,
+  ArrowUpRight,
+  Bot,
   ChevronDown,
   ChevronRight,
   ClipboardList,
   Loader2,
+  MessageSquare,
+  Play,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -18,8 +21,9 @@ import {
 import { api, appendAuthToken } from "../api/client";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
+import { useWorkbenchStore } from "../stores/workbenchStore";
 import { useWindowStore } from "../stores/windowStore";
-import type { EvoLedger, SupervisorMessage, SupervisorPermission } from "../types";
+import type { EvoLedger, SupervisorMessage, SupervisorPermission, SupervisorSessionSummary } from "../types";
 import { HarnessProbeCard } from "./HarnessProbeCard";
 import {
   eventsToMessages,
@@ -32,6 +36,7 @@ import {
 import { AgentComposer, type ConfigOptionItem, type SlashCommandDef } from "./AgentComposer";
 import { AgentMarkdown } from "./AgentMarkdown";
 import { LiveElapsedBadge } from "./LiveElapsedBadge";
+import { PermissionApprovalCard } from "./PermissionApprovalCard";
 
 const TRACKER_SLASH_COMMANDS: SlashCommandDef[] = [
   { cmd: "status", label: "当前进展", desc: "总结各节点状态、卡点与已产出文件", template: "总结当前运行进度、卡点与已产出文件" },
@@ -42,13 +47,17 @@ const TRACKER_SLASH_COMMANDS: SlashCommandDef[] = [
 
 export const RunTrackerPanel: React.FC = () => {
   const activeRun = useRunStore((s) => s.activeRun);
+  const runs = useRunStore((s) => s.runs);
   const overview = useRunStore((s) => s.overview);
   const showToast = useRunStore((s) => s.showToast);
   const selectRun = useRunStore((s) => s.selectRun);
   const rerunFromStep = useRunStore((s) => s.rerunFromStep);
+  const openLaunchModal = useRunStore((s) => s.openLaunchModal);
 
   const activeGraph = useGraphStore((s) => s.activeGraph);
   const setActiveTab = useGraphStore((s) => s.setActiveTab);
+  const setGraphFromSnapshot = useGraphStore((s) => s.setGraphFromSnapshot);
+  const selectThread = useWorkbenchStore((s) => s.selectThread);
   const openWindow = useWindowStore((s) => s.openWindow);
 
   const providers = overview?.acp_providers || [];
@@ -56,9 +65,11 @@ export const RunTrackerPanel: React.FC = () => {
 
   const [providerId, setProviderId] = useState<string>("");
   const [sessionId, setSessionId] = useState<string>("");
+  const [parentSession, setParentSession] = useState<SupervisorSessionSummary | null>(null);
+  const [dedicatedSession, setDedicatedSession] = useState<SupervisorSessionSummary | null>(null);
+  const [takeoverMode, setTakeoverMode] = useState<"main_thread" | "dedicated">("dedicated");
   const [configOptions, setConfigOptions] = useState<ConfigOptionItem[]>([]);
   const [isLive, setIsLive] = useState(false);
-  const [isSharedThread, setIsSharedThread] = useState(false);
   const [autoTrack, setAutoTrack] = useState(false);
   const [turning, setTurning] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -84,8 +95,10 @@ export const RunTrackerPanel: React.FC = () => {
 
   useEffect(() => {
     setSessionId("");
+    setParentSession(null);
+    setDedicatedSession(null);
+    setTakeoverMode("dedicated");
     setIsLive(false);
-    setIsSharedThread(false);
     setAutoTrack(false);
     setConfigOptions([]);
     setMessages([]);
@@ -109,13 +122,22 @@ export const RunTrackerPanel: React.FC = () => {
     void api.listRunSessions(activeRun.run_id).then((res) => {
       if (cancelled) return;
       const list = res.sessions || [];
-      const tracker = list.find((s: any) => s.step_id === "__run_tracker__");
+      const tracker = list.find((s: any) => s.step_id === "__run_tracker__") || null;
+      const parent = res.parent_session || null;
+      setParentSession(parent);
+      setDedicatedSession(tracker);
       if (tracker) {
+        setTakeoverMode("dedicated");
         setSessionId(tracker.session_id);
         setProviderId(tracker.provider_id);
         setIsLive(Boolean((tracker as any).is_live));
-        setIsSharedThread(Boolean((tracker as any).shared_run_thread));
         setAutoTrack(Boolean((tracker as any).auto_track));
+      } else if (parent) {
+        // Run was invoked from a main thread -> let main thread take over monitoring directly
+        setTakeoverMode("main_thread");
+        setSessionId(parent.session_id);
+        setProviderId(parent.provider_id);
+        setIsLive(Boolean((parent as any).is_live));
       }
     });
     return () => {
@@ -132,7 +154,6 @@ export const RunTrackerPanel: React.FC = () => {
         if (msg.type === "snapshot") {
           const s = msg.session || {};
           setIsLive(Boolean(s.is_live));
-          setIsSharedThread(Boolean(s.shared_run_thread));
           setAutoTrack(Boolean(s.auto_track));
           setConfigOptions(s.config_options || []);
           setTurning(s.status === "RUNNING");
@@ -194,9 +215,42 @@ export const RunTrackerPanel: React.FC = () => {
   }, [sessionId]);
 
   if (!activeRun) {
+    const latestRun =
+      (activeGraph ? runs.find((r) => r.workflow_id === activeGraph.id) : null) || runs[0] || null;
     return (
-      <div style={{ padding: 18, color: "var(--text-subtle)", fontSize: 12.5, lineHeight: 1.6 }}>
-        尚未选中运行记录。请在左侧「运行记录」中点选一次运行，或点击画布顶栏「运行」启动新任务，AI 全流程监工将自动挂载连续 Harness 会话进行全程跟踪。
+      <div className="tracker-empty-box">
+        <div className="tracker-empty-title">
+          <Activity size={14} style={{ color: "var(--emerald)" }} />
+          <span>轻量运行监控</span>
+        </div>
+        <div className="tracker-empty-desc">
+          主会话调用的工作流将自动由主会话接管；也可随时挂载任意记录或派发独立只读监控 AI。
+        </div>
+        <div className="tracker-empty-actions">
+          {latestRun && (
+            <button
+              type="button"
+              className="btn btn-xs btn-secondary"
+              onClick={async () => {
+                const run = await selectRun(latestRun.run_id);
+                if (run?.graph_snapshot) setGraphFromSnapshot(run.graph_snapshot);
+              }}
+            >
+              <Activity size={12} />
+              <span className="mono">挂载最近 ({latestRun.run_id.slice(-8)})</span>
+            </button>
+          )}
+          {activeGraph && (
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              onClick={() => openLaunchModal(activeGraph.id)}
+            >
+              <Play size={11} />
+              <span>启动运行</span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -206,22 +260,31 @@ export const RunTrackerPanel: React.FC = () => {
     .filter((p) => (p.provider_id || p.id) !== currentPid && p.available)
     .map((p) => p.provider_id || p.id || "");
 
-  const ensureTracker = async (overrideProvider?: string): Promise<string | null> => {
+  const ensureTracker = async (overrideProvider?: string, forceDedicated = false): Promise<string | null> => {
     setConnecting(true);
     try {
       const targetPid = overrideProvider || currentPid;
       const res = await api.ensureRunTracker(activeRun.run_id, {
         provider_id: targetPid,
         auto_track: autoTrack,
+        force_dedicated: forceDedicated,
       });
       const s = res.session || {};
+      const nextMode: "main_thread" | "dedicated" =
+        res.takeover_mode === "main_thread" ? "main_thread" : "dedicated";
+      setTakeoverMode(nextMode);
       setSessionId(s.session_id);
       setProviderId(s.provider_id || targetPid);
       setIsLive(Boolean(s.is_live));
-      setIsSharedThread(Boolean(s.shared_run_thread));
       setAutoTrack(Boolean(s.auto_track));
       setConfigOptions(s.config_options || []);
-      setMessages(eventsToMessages(res.events));
+      if (Array.isArray(res.events)) setMessages(eventsToMessages(res.events));
+      if (nextMode === "dedicated" && s.session_id) {
+        setDedicatedSession(s);
+      }
+      if (forceDedicated) {
+        showToast("已由主会话派发独立只读监控 AI（不污染主会话上下文）", "ok");
+      }
       return s.session_id;
     } catch (err: any) {
       showToast(err?.message || "连接全流程监工失败", "error");
@@ -229,6 +292,31 @@ export const RunTrackerPanel: React.FC = () => {
     } finally {
       setConnecting(false);
     }
+  };
+
+  const handleJumpToMainThread = () => {
+    if (!parentSession?.session_id) return;
+    selectThread(parentSession.session_id);
+    setActiveTab("threads");
+  };
+
+  const handleSwitchBackToMainThread = () => {
+    if (!parentSession) return;
+    setTakeoverMode("main_thread");
+    setSessionId(parentSession.session_id);
+    setProviderId(parentSession.provider_id || currentPid);
+    setIsLive(Boolean((parentSession as any).is_live));
+  };
+
+  const handleDispatchDedicated = async () => {
+    if (dedicatedSession) {
+      setTakeoverMode("dedicated");
+      setSessionId(dedicatedSession.session_id);
+      setProviderId(dedicatedSession.provider_id || currentPid);
+      setIsLive(Boolean((dedicatedSession as any).is_live));
+      return;
+    }
+    await ensureTracker(undefined, true);
   };
 
   const handleToggleAutoTrack = async (next: boolean) => {
@@ -260,7 +348,8 @@ export const RunTrackerPanel: React.FC = () => {
       sid = created;
     }
     try {
-      await api.sendPrompt(sid, composed, "__run_tracker__", true);
+      const stepContext = takeoverMode === "main_thread" ? undefined : "__run_tracker__";
+      await api.sendPrompt(sid, composed, stepContext, true);
     } catch (err: any) {
       showToast(err?.message || "发送指令失败", "error");
     }
@@ -314,29 +403,13 @@ export const RunTrackerPanel: React.FC = () => {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
-      {/* Slim Live Run Progress + Auto-Track Bar */}
-      <div
-        style={{
-          padding: "7px 10px",
-          borderBottom: "1px solid var(--border)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 6,
-          flexWrap: "wrap",
-          background: "var(--bg-panel)",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+      {/* Lightweight single-row run status & controls */}
+      <div className="studio-mini-bar">
+        <div className="studio-mini-bar-left">
           <span className={`dot ${turning ? "running" : isLive ? "online" : ""}`} />
           <span className="badge mono" style={{ height: 19, fontSize: 10.5 }}>
-            {doneSteps}/{totalSteps} 步
+            {doneSteps}/{totalSteps}
           </span>
-          {isSharedThread && (
-            <span className="badge badge-violet" style={{ height: 19, fontSize: 10 }}>
-              Harness 共享主线程
-            </span>
-          )}
           {healedSteps > 0 && (
             <span className="badge badge-emerald" style={{ height: 19, fontSize: 10 }}>
               自愈 {healedSteps}
@@ -344,28 +417,22 @@ export const RunTrackerPanel: React.FC = () => {
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <label
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-              fontSize: 11.5,
-              color: autoTrack ? "var(--accent)" : "var(--text-muted)",
-              cursor: "pointer",
-            }}
-            title="开启后在门禁/报错/完工等关键节点由 Harness 自动播报；关闭时零额外 Token"
+        <div className="studio-mini-bar-right">
+          <button
+            type="button"
+            className={`studio-pill-toggle ${autoTrack ? "is-on" : ""}`}
+            title="开启后在门禁/报错/完工等关键节点由监控 AI 自动播报；关闭时仅零 Token 静默同步"
+            onClick={() => void handleToggleAutoTrack(!autoTrack)}
           >
-            <input type="checkbox" checked={autoTrack} onChange={(e) => void handleToggleAutoTrack(e.target.checked)} />
-            <Radio size={11} />
-            <span>自动盯盘</span>
-          </label>
+            <Radio size={10} />
+            <span>盯盘</span>
+          </button>
 
           <button
             type="button"
-            className="btn btn-xs"
+            className="btn btn-xs btn-ghost"
             disabled={evolving || !activeRun}
-            title="使用当前默认 ACP 引擎运行 Harness² 隔离对比探测（k=1 并行），产出 L2 待审进化提案"
+            title="使用当前默认引擎对比分析可优化点，生成改进提案并送入「待办审批」"
             onClick={async () => {
               if (!activeRun || evolving) return;
               setEvolving(true);
@@ -384,25 +451,26 @@ export const RunTrackerPanel: React.FC = () => {
                 setEvoLedger(res.ledger);
                 showToast(
                   res.proposal
-                    ? `Harness² 对比完成（${res.ledger.provider_id}），已生成待审提案 ${res.proposal.proposal_id}`
-                    : `Harness² 对比完成（${res.ledger.provider_id} · 保持 Base Harness）`,
+                    ? `优化对比完成（${res.ledger.provider_id}），已生成改进提案并送入「待办审批」`
+                    : `优化对比完成（${res.ledger.provider_id} · 当前方案已最优，维持原方案）`,
                   "ok"
                 );
               } catch (err: any) {
-                showToast(err?.message || "Harness² 演化探测失败", "error");
+                showToast(err?.message || "优化对比分析失败", "error");
               } finally {
                 setEvolving(false);
               }
             }}
           >
             {evolving ? <Loader2 size={11} className="spin" /> : <Sparkles size={11} />}
-            <span>{evolving ? "探测中" : "演化"}</span>
+            <span>{evolving ? "分析中" : "优化"}</span>
           </button>
 
           <button
             type="button"
-            className="btn btn-xs"
+            className="btn btn-xs btn-ghost"
             disabled={connecting || turning}
+            title="生成本次运行全流程深度复盘"
             onClick={() => void handlePostMortem()}
           >
             <ClipboardList size={11} />
@@ -411,8 +479,70 @@ export const RunTrackerPanel: React.FC = () => {
         </div>
       </div>
 
-      {/* Modern Full-Width Editorial Run Feed */}
-      <div ref={scrollRef} className="agent-feed">
+      {/* Main-Thread Handover / Dedicated Monitor Dispatch Strip */}
+      {parentSession && (
+        <div
+          className={`tracker-takeover-bar ${takeoverMode === "main_thread" ? "is-main" : "is-dedicated"}`}
+          data-testid="tracker-takeover-bar"
+          data-takeover-mode={takeoverMode}
+        >
+          <div className="tracker-takeover-info">
+            {takeoverMode === "main_thread" ? (
+              <MessageSquare size={12} style={{ color: "var(--violet)", flexShrink: 0 }} />
+            ) : (
+              <Bot size={12} style={{ color: "var(--emerald)", flexShrink: 0 }} />
+            )}
+            <span className="tracker-takeover-badge">
+              {takeoverMode === "main_thread" ? "主会话接管" : "独立监控 AI"}
+            </span>
+            <span
+              className="tracker-takeover-title"
+              title={parentSession.title || parentSession.session_id}
+            >
+              {parentSession.title || parentSession.session_id}
+            </span>
+          </div>
+          <div className="tracker-takeover-actions">
+            {takeoverMode === "main_thread" ? (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                data-testid="tracker-dispatch-dedicated-btn"
+                disabled={connecting}
+                title="由主会话派发独立只读监控 AI（隔离上下文，不打扰主会话）"
+                onClick={() => void handleDispatchDedicated()}
+              >
+                <Bot size={11} />
+                <span>派发监控 AI</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                data-testid="tracker-back-main-takeover-btn"
+                title="切回主会话直接接管监控"
+                onClick={handleSwitchBackToMainThread}
+              >
+                <MessageSquare size={11} />
+                <span>主会话接管</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-xs btn-tinted"
+              data-testid="tracker-open-main-thread-btn"
+              title="跳转到发起本次运行的主会话"
+              onClick={handleJumpToMainThread}
+            >
+              <ArrowUpRight size={11} />
+              <span>回主会话</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Lightweight Editorial Run Feed */}
+      <div ref={scrollRef} className="agent-feed is-compact">
         {evoLedger && (
           <HarnessProbeCard
             comparison={evoLedger.comparison}
@@ -422,56 +552,50 @@ export const RunTrackerPanel: React.FC = () => {
             keptBase={evoLedger.kept_base}
             proposalId={evoLedger.proposal_id}
             compact
-            onOpenProposals={() => setActiveTab("proposals")}
+            onOpenProposals={() => {
+              try {
+                window.sessionStorage.setItem("wf_inbox_filter", "pending_proposal");
+              } catch {
+                // ignore
+              }
+              window.dispatchEvent(
+                new CustomEvent("wf:open-inbox-filter", { detail: "pending_proposal" })
+              );
+              setActiveTab("inbox");
+            }}
           />
         )}
         {messages.length === 0 && !turning && !connecting && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 4 }}>
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13 }}>
-                <Activity size={14} style={{ color: "var(--emerald)" }} />
-                <span>全流程 AI 监工（Harness 承载连续记忆）</span>
-              </div>
-              <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                运行 <code className="md-inline-code mono">{activeRun.run_id}</code> · 当前状态{" "}
-                <strong>
-                  {({
-                    SUCCEEDED: "已成功",
-                    RUNNING: "运行中",
-                    PENDING: "排队中",
-                    FAILED: "执行失败",
-                    WAITING_HUMAN: "等待人工审批",
-                    WAITING_AI: "等待 AI 诊断",
-                    CANCELLED: "已取消",
-                    REJECTED: "已驳回",
-                  } as Record<string, string>)[activeRun.status] || activeRun.status}
-                </strong>
-                。随时输入 <code className="md-inline-code mono">@节点</code> 提问排查，或点击「复盘」生成全局总结。
-              </div>
+          <div className="studio-light-empty">
+            <div className="studio-light-hint">
+              <code className="md-inline-code mono">{activeRun.run_id}</code> ·{" "}
+              <strong>
+                {({
+                  SUCCEEDED: "已成功",
+                  RUNNING: "运行中",
+                  PENDING: "排队中",
+                  FAILED: "执行失败",
+                  WAITING_HUMAN: "等待人工审批",
+                  WAITING_AI: "等待 AI 诊断",
+                  CANCELLED: "已取消",
+                  REJECTED: "已驳回",
+                } as Record<string, string>)[activeRun.status] || activeRun.status}
+              </strong>
+              {" "}· 支持 <code className="md-inline-code mono">@节点</code> 提问
             </div>
-
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+            <div className="studio-quick-chips">
               {TRACKER_SLASH_COMMANDS.map((cmd) => (
                 <button
                   key={cmd.cmd}
                   type="button"
-                  className="btn"
-                  style={{
-                    height: "auto",
-                    padding: "8px 9px",
-                    flexDirection: "column",
-                    alignItems: "flex-start",
-                    gap: 2,
-                    whiteSpace: "normal",
-                    textAlign: "left",
-                  }}
+                  className="studio-quick-chip"
+                  title={cmd.desc}
                   onClick={() => {
                     const tpl = cmd.template || `/${cmd.cmd}`;
                     void handleSend(tpl, tpl);
                   }}
                 >
-                  <span style={{ fontSize: 12, fontWeight: 600 }}>{cmd.label}</span>
-                  <span style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 400 }}>{cmd.desc}</span>
+                  <span>{cmd.label}</span>
                 </button>
               ))}
             </div>
@@ -479,6 +603,14 @@ export const RunTrackerPanel: React.FC = () => {
         )}
 
         {messages.map((m, idx) => {
+          if (m.role === "system") {
+            return (
+              <div key={idx} className="tracker-milestone-pill">
+                <Activity size={11} style={{ flexShrink: 0, color: "var(--accent)" }} />
+                <span>{m.content}</span>
+              </div>
+            );
+          }
           if (m.role === "user") {
             return (
               <div key={idx} className="agent-turn-user">
@@ -619,27 +751,14 @@ export const RunTrackerPanel: React.FC = () => {
         )}
 
         {permissions.map((perm) => (
-          <div key={perm.request_id} className={`perm-card ${perm.privacy_warning ? "privacy-danger" : ""}`}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 12 }}>
-              <AlertTriangle size={13} />
-              <span>权限请求：{perm.title || perm.kind || perm.request_id}</span>
-            </div>
-            {perm.privacy_warning && (
-              <div style={{ fontSize: 11.5, color: "var(--danger)", fontWeight: 500 }}>{perm.privacy_warning}</div>
-            )}
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-              {perm.options.map((opt) => (
-                <button
-                  key={opt.optionId}
-                  type="button"
-                  className={`btn btn-xs ${opt.kind?.includes("reject") ? "btn-danger" : "btn-primary"}`}
-                  onClick={() => sessionId && void api.resolvePermission(sessionId, perm.request_id, opt.optionId)}
-                >
-                  {opt.name}
-                </button>
-              ))}
-            </div>
-          </div>
+          <PermissionApprovalCard
+            key={perm.request_id}
+            perm={perm}
+            compact
+            onSelectOption={(optionId) => {
+              if (sessionId) void api.resolvePermission(sessionId, perm.request_id, optionId);
+            }}
+          />
         ))}
       </div>
 

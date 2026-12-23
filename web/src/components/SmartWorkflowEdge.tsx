@@ -1,4 +1,5 @@
 import React from "react";
+import { AlertTriangle } from "lucide-react";
 import {
   BaseEdge,
   EdgeLabelRenderer,
@@ -24,6 +25,8 @@ export interface SmartWorkflowEdgeData extends Record<string, unknown> {
   isFlowing?: boolean;
   emphasis?: "normal" | "highlighted" | "dimmed";
   showLabel?: boolean;
+  collidingNodeNames?: string[];
+  onAutoLayoutFix?: () => void;
 }
 
 const UNIFIED_CORNER_RADIUS = 12;
@@ -72,11 +75,17 @@ export const SmartWorkflowEdge: React.FC<EdgeProps> = ({
         cy,
         fromBottom,
         plan.exitOffset ?? 26,
-        plan.entryOffset ?? 30
+        plan.entryOffset ?? 30,
+        plan.reworkDropY,
+        plan.reworkDropX
       );
       edgePath = res.path;
       const entryX = targetX - (plan.entryOffset ?? 30);
-      const horizStart = fromBottom ? sourceX : sourceX + (plan.exitOffset ?? 26);
+      const horizStart = fromBottom
+        ? typeof plan.reworkDropX === "number"
+          ? plan.reworkDropX
+          : sourceX
+        : sourceX + (plan.exitOffset ?? 26);
       labelX = (horizStart + entryX) / 2 + (plan.labelShiftX ?? 0);
       labelY = cy + (plan.labelShiftY ?? 0);
     } else if (plan?.mode === "bypass" && typeof plan.corridorY === "number") {
@@ -115,13 +124,23 @@ export const SmartWorkflowEdge: React.FC<EdgeProps> = ({
       const entryX = targetX - (plan.entryOffset ?? 30);
       const pts =
         sourcePosition === Position.Bottom
-          ? [
-              { x: sourceX, y: sourceY },
-              { x: sourceX, y: cy },
-              { x: entryX, y: cy },
-              { x: entryX, y: targetY },
-              { x: targetX, y: targetY },
-            ]
+          ? typeof plan.reworkDropY === "number" && typeof plan.reworkDropX === "number"
+            ? [
+                { x: sourceX, y: sourceY },
+                { x: sourceX, y: plan.reworkDropY },
+                { x: plan.reworkDropX, y: plan.reworkDropY },
+                { x: plan.reworkDropX, y: cy },
+                { x: entryX, y: cy },
+                { x: entryX, y: targetY },
+                { x: targetX, y: targetY },
+              ]
+            : [
+                { x: sourceX, y: sourceY },
+                { x: sourceX, y: cy },
+                { x: entryX, y: cy },
+                { x: entryX, y: targetY },
+                { x: targetX, y: targetY },
+              ]
           : [
               { x: sourceX, y: sourceY },
               { x: sourceX + (plan.exitOffset ?? 26), y: sourceY },
@@ -132,7 +151,11 @@ export const SmartWorkflowEdge: React.FC<EdgeProps> = ({
             ];
       edgePath = buildRoundedOrthoPath(pts, UNIFIED_CORNER_RADIUS);
       const horizStart =
-        sourcePosition === Position.Bottom ? sourceX : sourceX + (plan.exitOffset ?? 26);
+        sourcePosition === Position.Bottom
+          ? typeof plan.reworkDropX === "number"
+            ? plan.reworkDropX
+            : sourceX
+          : sourceX + (plan.exitOffset ?? 26);
       labelX = (horizStart + entryX) / 2 + (plan.labelShiftX ?? 0);
       labelY = cy + (plan.labelShiftY ?? 0);
     } else if (plan?.mode === "bypass" && typeof plan.corridorY === "number") {
@@ -168,36 +191,81 @@ export const SmartWorkflowEdge: React.FC<EdgeProps> = ({
 
   const baseOpacity =
     emphasis === "dimmed" ? 0.18 : emphasis === "highlighted" || selected ? 1 : 0.88;
+  const isActive = emphasis === "highlighted" || selected;
+  const collidingNames = edgeData.collidingNodeNames || [];
+  const hasCollision = Boolean(plan?.collidingNodeIds && plan.collidingNodeIds.length > 0);
+  const collisionX = plan?.collisionPoint?.x ?? labelX;
+  const collisionY = plan?.collisionPoint?.y ?? labelY;
+  const collisionTip = collidingNames.length
+    ? `连线穿过节点「${collidingNames.join("、")}」——拖动节点腾出空间或点击整理布局`
+    : "连线穿过节点——拖动节点腾出空间或点击整理布局";
+  const shouldShowLabel = Boolean(
+    labelText &&
+      (isActive || (showLabel && !plan?.hideLabelWhenIdle))
+  );
 
   return (
     <>
+      {hasCollision && (
+        <path
+          d={edgePath}
+          fill="none"
+          className="wf-edge-collision-halo"
+        />
+      )}
       <BaseEdge
         id={id}
         path={edgePath}
         markerEnd={markerEnd}
         interactionWidth={18}
+        className={hasCollision ? "wf-edge-collision-stroke" : undefined}
         style={{
           ...style,
+          stroke: hasCollision ? "var(--danger)" : style?.stroke,
+          strokeWidth: hasCollision ? 2.4 : style?.strokeWidth,
+          strokeDasharray: hasCollision ? "6 4" : style?.strokeDasharray,
           strokeLinecap: "round",
           strokeLinejoin: "round",
-          opacity: baseOpacity,
+          opacity: hasCollision ? 1 : baseOpacity,
           transition: "opacity 180ms ease, stroke-width 180ms ease",
         }}
       />
-      {labelText && (showLabel || emphasis === "highlighted" || selected) && (
+      {shouldShowLabel && (
         <EdgeLabelRenderer>
           <div
             className={`wf-edge-pill nodrag nopan ${isRework ? "is-rework" : isData ? "is-data" : ""} ${
-              emphasis === "highlighted" || selected ? "is-highlighted" : emphasis === "dimmed" ? "is-dimmed" : ""
+              isActive ? "is-highlighted" : emphasis === "dimmed" ? "is-dimmed" : ""
             }`.trim()}
             title={labelText}
             style={{
               position: "absolute",
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
+              maxWidth: !isActive && plan?.labelMaxWidth ? `${plan.labelMaxWidth}px` : undefined,
             }}
           >
             {labelText}
           </div>
+        </EdgeLabelRenderer>
+      )}
+      {hasCollision && (
+        <EdgeLabelRenderer>
+          <button
+            type="button"
+            className="wf-edge-collision-badge nodrag nopan"
+            data-testid={`edge-collision-warning-${id}`}
+            title={collisionTip}
+            style={{
+              position: "absolute",
+              transform: `translate(-50%, -50%) translate(${collisionX}px, ${collisionY}px)`,
+            }}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              edgeData.onAutoLayoutFix?.();
+            }}
+          >
+            <AlertTriangle size={11} />
+            <span>穿节点</span>
+          </button>
         </EdgeLabelRenderer>
       )}
     </>

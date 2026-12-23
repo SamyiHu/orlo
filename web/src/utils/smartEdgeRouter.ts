@@ -31,6 +31,17 @@ export interface SmartRoutePlan {
   /** Preferred label X/Y nudge computed by 2D collision solver */
   labelShiftX?: number;
   labelShiftY?: number;
+  /** Max pill width when squeezed in a narrow horizontal gap between nodes */
+  labelMaxWidth?: number;
+  /** Hide label when idle if gap is physically too small (still shown on hover/select) */
+  hideLabelWhenIdle?: boolean;
+  /** Optional step-around detour for bottom-handle rework edges when another node sits directly below */
+  reworkDropY?: number;
+  reworkDropX?: number;
+  /** Node IDs physically crossed by the routed path (shown as a clear visual warning) */
+  collidingNodeIds?: string[];
+  /** Midpoint of the first detected segment-node intrusion for placing a warning badge */
+  collisionPoint?: Point2D;
 }
 
 export interface Point2D {
@@ -226,6 +237,8 @@ export function buildSmoothBypassBezierPath(
 
 /**
  * C1-continuous sweeping cubic Bezier return ribbon for rework/backward edges.
+ * Automatically handles corridors below, above, or strictly between source & target
+ * (S-shaped middle-gap backtrack) without kinks or inverted loops.
  */
 export function buildSmoothReworkBezierPath(
   sx: number,
@@ -235,48 +248,100 @@ export function buildSmoothReworkBezierPath(
   corridorY: number,
   sourceFromBottom: boolean,
   exitOffset = 26,
-  entryOffset = 30
+  entryOffset = 30,
+  reworkDropY?: number,
+  reworkDropX?: number
 ): { path: string; spanStartX: number; spanEndX: number } {
-  const entryX = tx - Math.max(36, entryOffset + 8);
-  const drop = Math.max(24, Math.abs(corridorY - sy));
-  const climb = Math.max(24, Math.abs(corridorY - ty));
-  const turnInR = Math.min(44, Math.max(22, climb * 0.44));
-  const midY = (corridorY + ty) / 2;
+  const entryX = tx - Math.max(12, entryOffset);
+  const exitX = sourceFromBottom
+    ? typeof reworkDropX === "number"
+      ? reworkDropX
+      : sx
+    : sx + Math.max(18, exitOffset);
+  const drop = Math.max(10, Math.abs(corridorY - (typeof reworkDropY === "number" ? reworkDropY : sy)));
+  const climb = Math.max(10, Math.abs(ty - corridorY));
+  const horizSpan = Math.max(16, Math.abs(exitX - entryX));
+  const dirOut = corridorY >= sy ? 1 : -1;
+  const turnInR = Math.min(36, Math.max(10, climb * 0.44), Math.max(10, horizSpan * 0.36));
+  const midInY = (corridorY + ty) / 2;
 
   const segs: string[] = [`M ${sx.toFixed(1)} ${sy.toFixed(1)}`];
-  let flatRightX = sx;
+  let flatRightX = exitX;
 
-  if (sourceFromBottom) {
-    const bendR = Math.min(48, Math.max(24, drop * 0.52), Math.max(24, Math.abs(sx - entryX) * 0.28));
+  if (sourceFromBottom && typeof reworkDropY === "number" && typeof reworkDropX === "number") {
+    // Smooth detour from bottom handle through the gap (sx, sy) -> (sx, dropY) -> (dropX, dropY) -> (dropX, corridorY)
+    const jogDirX = reworkDropX >= sx ? 1 : -1;
+    const d1 = Math.max(4, Math.abs(reworkDropY - sy));
+    const dxJog = Math.max(8, Math.abs(reworkDropX - sx));
+    const d2 = Math.max(10, Math.abs(corridorY - reworkDropY));
+    const r1 = Math.min(12, d1 * 0.48, dxJog * 0.35);
+    const r2 = Math.min(18, dxJog * 0.35, d2 * 0.42);
+    const k1 = r1 * 0.58;
+    const k2 = r2 * 0.58;
+
+    const p1y = reworkDropY - dirOut * r1;
+    if ((dirOut > 0 && p1y > sy + 0.5) || (dirOut < 0 && p1y < sy - 0.5)) {
+      segs.push(`L ${sx.toFixed(1)} ${p1y.toFixed(1)}`);
+    }
+    const p2x = sx + jogDirX * r1;
+    segs.push(
+      `C ${sx.toFixed(1)} ${(p1y + dirOut * k1).toFixed(1)}, ${(p2x - jogDirX * k1).toFixed(1)} ${reworkDropY.toFixed(1)}, ${p2x.toFixed(1)} ${reworkDropY.toFixed(1)}`
+    );
+    const p3x = reworkDropX - jogDirX * r2;
+    if ((jogDirX > 0 && p3x > p2x + 0.5) || (jogDirX < 0 && p3x < p2x - 0.5)) {
+      segs.push(`L ${p3x.toFixed(1)} ${reworkDropY.toFixed(1)}`);
+    }
+    const p4y = reworkDropY + dirOut * r2;
+    segs.push(
+      `C ${(p3x + jogDirX * k2).toFixed(1)} ${reworkDropY.toFixed(1)}, ${reworkDropX.toFixed(1)} ${(p4y - dirOut * k2).toFixed(1)}, ${reworkDropX.toFixed(1)} ${p4y.toFixed(1)}`
+    );
+
+    const bendR = Math.min(36, Math.max(12, Math.abs(corridorY - p4y) * 0.5), Math.max(12, horizSpan * 0.32));
+    const k3 = bendR * 0.58;
+    const cornerY = corridorY - dirOut * bendR;
+    if ((dirOut > 0 && cornerY > p4y + 0.5) || (dirOut < 0 && cornerY < p4y - 0.5)) {
+      segs.push(`L ${reworkDropX.toFixed(1)} ${cornerY.toFixed(1)}`);
+    }
+    const turnDir = entryX <= reworkDropX ? -1 : 1;
+    flatRightX = reworkDropX + turnDir * bendR;
+    segs.push(
+      `C ${reworkDropX.toFixed(1)} ${(cornerY + dirOut * k3).toFixed(1)}, ${(flatRightX - turnDir * k3).toFixed(1)} ${corridorY.toFixed(1)}, ${flatRightX.toFixed(1)} ${corridorY.toFixed(1)}`
+    );
+  } else if (sourceFromBottom) {
+    const bendR = Math.min(44, Math.max(14, drop * 0.5), Math.max(14, horizSpan * 0.32));
     const k = bendR * 0.58;
-    const cornerY = corridorY - bendR;
-    if (cornerY > sy + 1) {
+    const cornerY = corridorY - dirOut * bendR;
+    if ((dirOut > 0 && cornerY > sy + 1) || (dirOut < 0 && cornerY < sy - 1)) {
       segs.push(`L ${sx.toFixed(1)} ${cornerY.toFixed(1)}`);
     }
     flatRightX = sx - bendR;
     segs.push(
-      `C ${sx.toFixed(1)} ${(cornerY + k).toFixed(1)}, ${(flatRightX + k).toFixed(1)} ${corridorY.toFixed(1)}, ${flatRightX.toFixed(1)} ${corridorY.toFixed(1)}`
+      `C ${sx.toFixed(1)} ${(cornerY + dirOut * k).toFixed(1)}, ${(flatRightX + k).toFixed(1)} ${corridorY.toFixed(1)}, ${flatRightX.toFixed(1)} ${corridorY.toFixed(1)}`
     );
   } else {
-    const exitX = sx + Math.max(32, exitOffset + 8);
     const midExitY = (sy + corridorY) / 2;
-    const turnOutR = Math.min(40, Math.max(20, drop * 0.42));
+    const turnOutR = Math.min(34, Math.max(10, drop * 0.44), Math.max(10, horizSpan * 0.36));
     flatRightX = exitX - turnOutR;
     segs.push(
       `C ${(sx + (exitX - sx) * 0.6).toFixed(1)} ${sy.toFixed(1)}, ${exitX.toFixed(1)} ${(sy + (midExitY - sy) * 0.35).toFixed(1)}, ${exitX.toFixed(1)} ${midExitY.toFixed(1)}`,
-      `C ${exitX.toFixed(1)} ${(corridorY - (corridorY - midExitY) * 0.35).toFixed(1)}, ${(exitX - turnOutR * 0.12).toFixed(1)} ${corridorY.toFixed(1)}, ${flatRightX.toFixed(1)} ${corridorY.toFixed(1)}`
+      `C ${exitX.toFixed(1)} ${(midExitY + (corridorY - midExitY) * 0.65).toFixed(1)}, ${(exitX - turnOutR * 0.12).toFixed(1)} ${corridorY.toFixed(1)}, ${flatRightX.toFixed(1)} ${corridorY.toFixed(1)}`
     );
   }
 
   const flatLeftX = entryX + turnInR;
   if (flatRightX > flatLeftX + 1) {
     segs.push(`L ${flatLeftX.toFixed(1)} ${corridorY.toFixed(1)}`);
+  } else if (Math.abs(flatRightX - flatLeftX) > 1) {
+    const midFlatX = (flatRightX + flatLeftX) / 2;
+    segs.push(
+      `C ${midFlatX.toFixed(1)} ${corridorY.toFixed(1)}, ${midFlatX.toFixed(1)} ${corridorY.toFixed(1)}, ${flatLeftX.toFixed(1)} ${corridorY.toFixed(1)}`
+    );
   }
 
-  // Sweeping C-loop around entryX into target left handle (tx, ty)
+  // Sweeping C-turn around entryX into target left handle (tx, ty)
   segs.push(
-    `C ${(entryX + turnInR * 0.12).toFixed(1)} ${corridorY.toFixed(1)}, ${entryX.toFixed(1)} ${(corridorY - (corridorY - midY) * 0.35).toFixed(1)}, ${entryX.toFixed(1)} ${midY.toFixed(1)}`,
-    `C ${entryX.toFixed(1)} ${(ty + (midY - ty) * 0.35).toFixed(1)}, ${(tx - (tx - entryX) * 0.6).toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`
+    `C ${(entryX + turnInR * 0.12).toFixed(1)} ${corridorY.toFixed(1)}, ${entryX.toFixed(1)} ${(corridorY + (midInY - corridorY) * 0.65).toFixed(1)}, ${entryX.toFixed(1)} ${midInY.toFixed(1)}`,
+    `C ${entryX.toFixed(1)} ${(midInY + (ty - midInY) * 0.35).toFixed(1)}, ${(tx - (tx - entryX) * 0.6).toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`
   );
 
   return {
@@ -319,6 +384,180 @@ function bezierIntersectsBox(
     }
   }
   return false;
+}
+
+/**
+ * Exact intersection test for a single orthogonal segment against a padded node rectangle.
+ */
+function segHitsNodeBox(a: Point2D, b: Point2D, box: NodeBox, padX = 6, padY = 6): boolean {
+  const minX = Math.min(a.x, b.x);
+  const maxX = Math.max(a.x, b.x);
+  const minY = Math.min(a.y, b.y);
+  const maxY = Math.max(a.y, b.y);
+  if (maxX - minX < 0.5 && maxY - minY < 0.5) return false;
+  return (
+    maxX > box.x - padX &&
+    minX < box.x + box.width + padX &&
+    maxY > box.y - padY &&
+    minY < box.y + box.height + padY
+  );
+}
+
+/**
+ * Counts how many orthogonal polyline segments intrude into any node box.
+ * The very first stub is allowed to touch `srcId` and the very last stub `tgtId`;
+ * every intermediate vertical/horizontal segment must clear ALL nodes including src & tgt.
+ */
+function countPathNodeHits(
+  points: Point2D[],
+  nodes: NodeBox[],
+  srcId: string,
+  tgtId: string,
+  padX = 6,
+  padY = 6
+): number {
+  let hits = 0;
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const isFirst = i === 0;
+    const isLast = i === points.length - 2;
+    for (const n of nodes) {
+      if (isFirst && n.id === srcId) continue;
+      if (isLast && n.id === tgtId) continue;
+      if (segHitsNodeBox(a, b, n, padX, padY)) hits++;
+    }
+  }
+  return hits;
+}
+
+/**
+ * Finds all nodes whose card interior is physically crossed by an orthogonal polyline
+ * and returns the midpoint of the first intrusion for rendering a collision badge.
+ */
+function findPathNodeCollisions(
+  points: Point2D[],
+  nodes: NodeBox[],
+  srcId: string,
+  tgtId: string,
+  inset = 2
+): { nodeIds: string[]; point?: Point2D } {
+  const hitSet = new Set<string>();
+  let firstPoint: Point2D | undefined;
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const isFirst = i === 0;
+    const isLast = i === points.length - 2;
+    const minX = Math.min(a.x, b.x);
+    const maxX = Math.max(a.x, b.x);
+    const minY = Math.min(a.y, b.y);
+    const maxY = Math.max(a.y, b.y);
+    if (maxX - minX < 0.5 && maxY - minY < 0.5) continue;
+
+    for (const n of nodes) {
+      if (isFirst && n.id === srcId) continue;
+      if (isLast && n.id === tgtId) continue;
+      const left = n.x + inset;
+      const right = n.x + n.width - inset;
+      const top = n.y + inset;
+      const bottom = n.y + n.height - inset;
+      if (maxX > left && minX < right && maxY > top && minY < bottom) {
+        hitSet.add(n.id);
+        if (!firstPoint) {
+          const ox1 = Math.max(minX, left);
+          const ox2 = Math.min(maxX, right);
+          const oy1 = Math.max(minY, top);
+          const oy2 = Math.min(maxY, bottom);
+          firstPoint = {
+            x: Math.round((ox1 + ox2) / 2),
+            y: Math.round((oy1 + oy2) / 2),
+          };
+        }
+      }
+    }
+  }
+  return { nodeIds: Array.from(hitSet), point: firstPoint };
+}
+
+/**
+ * Finds nodes crossed by a direct horizontal-tangent cubic Bezier curve.
+ */
+function findDirectBezierCollisions(
+  sx: number,
+  sy: number,
+  tx: number,
+  ty: number,
+  nodes: NodeBox[],
+  srcId: string,
+  tgtId: string,
+  inset = 3
+): { nodeIds: string[]; point?: Point2D } {
+  const hitSet = new Set<string>();
+  let firstPoint: Point2D | undefined;
+  const dx = tx - sx;
+  const c = Math.max(24, Math.abs(dx) * 0.42);
+  const c1x = sx + c;
+  const c2x = tx - c;
+
+  for (let i = 1; i <= 18; i++) {
+    const t = i / 19;
+    const mt = 1 - t;
+    const px = mt * mt * mt * sx + 3 * mt * mt * t * c1x + 3 * mt * t * t * c2x + t * t * t * tx;
+    const py = sy + (ty - sy) * (t * t * (3 - 2 * t));
+    for (const n of nodes) {
+      if (n.id === srcId || n.id === tgtId) continue;
+      if (px > n.x + inset && px < n.x + n.width - inset && py > n.y + inset && py < n.y + n.height - inset) {
+        hitSet.add(n.id);
+        if (!firstPoint) {
+          firstPoint = { x: Math.round(px), y: Math.round(py) };
+        }
+      }
+    }
+  }
+  return { nodeIds: Array.from(hitSet), point: firstPoint };
+}
+
+function polylineLength(points: Point2D[]): number {
+  let len = 0;
+  for (let i = 0; i < points.length - 1; i++) {
+    len += Math.abs(points[i + 1].x - points[i].x) + Math.abs(points[i + 1].y - points[i].y);
+  }
+  return len;
+}
+
+/**
+ * Pushes a vertical segment's X coordinate outward (dir: +1 right, -1 left)
+ * until it clears every node whose Y span overlaps [min(y1,y2), max(y1,y2)].
+ */
+function resolveSafeVerticalX(
+  x0: number,
+  y1: number,
+  y2: number,
+  dir: 1 | -1,
+  nodes: NodeBox[],
+  excludeId: string,
+  padX = 14,
+  padY = 6
+): number {
+  const minY = Math.min(y1, y2);
+  const maxY = Math.max(y1, y2);
+  if (maxY - minY < 1) return x0;
+  let x = x0;
+  for (let iter = 0; iter < nodes.length + 4; iter++) {
+    const blocker = nodes.find(
+      (n) =>
+        n.id !== excludeId &&
+        maxY > n.y - padY &&
+        minY < n.y + n.height + padY &&
+        x > n.x - padX &&
+        x < n.x + n.width + padX
+    );
+    if (!blocker) break;
+    x = dir > 0 ? blocker.x + blocker.width + padX + 2 : blocker.x - padX - 2;
+  }
+  return x;
 }
 
 /**
@@ -436,7 +675,7 @@ export function computeSmartEdgeRoutes(
 
   const usedCorridors: Array<{ y: number; x1: number; x2: number }> = [];
 
-  const reserveCorridorY = (preferredY: number, dir: -1 | 1, x1: number, x2: number): number => {
+  const findOuterCorridorY = (preferredY: number, dir: -1 | 1, x1: number, x2: number): number => {
     const lo = Math.min(x1, x2) - 12;
     const hi = Math.max(x1, x2) + 12;
     let y = preferredY;
@@ -449,13 +688,46 @@ export function computeSmartEdgeRoutes(
         return horizOverlap && y >= n.y - 18 && y <= n.y + n.height + 18;
       });
       if (!conflictWithCorridor && !conflictWithNode) {
-        usedCorridors.push({ y, x1: lo, x2: hi });
         return y;
       }
       y += dir * 28;
     }
-    usedCorridors.push({ y, x1: lo, x2: hi });
     return y;
+  };
+
+  const reserveCorridorY = (preferredY: number, dir: -1 | 1, x1: number, x2: number): number => {
+    const y = findOuterCorridorY(preferredY, dir, x1, x2);
+    usedCorridors.push({ y, x1: Math.min(x1, x2) - 12, x2: Math.max(x1, x2) + 12 });
+    return y;
+  };
+
+  const findGapCorridorY = (
+    preferredY: number,
+    minY: number,
+    maxY: number,
+    x1: number,
+    x2: number,
+    minLaneSpacing = 12
+  ): number | null => {
+    if (minY > maxY) return null;
+    const lo = Math.min(x1, x2) - 6;
+    const hi = Math.max(x1, x2) + 6;
+    const offsets = [0, 10, -10, 14, -14, 8, -8, 18, -18, 24, -24];
+    for (const off of offsets) {
+      const y = preferredY + off;
+      if (y < minY || y > maxY) continue;
+      const conflictWithCorridor = usedCorridors.some(
+        (c) => Math.abs(c.y - y) < minLaneSpacing && !(hi < c.x1 || lo > c.x2)
+      );
+      const conflictWithNode = nodes.some((n) => {
+        const horizOverlap = !(hi < n.x - 6 || lo > n.x + n.width + 6);
+        return horizOverlap && y > n.y - 5 && y < n.y + n.height + 5;
+      });
+      if (!conflictWithCorridor && !conflictWithNode) {
+        return y;
+      }
+    }
+    return null;
   };
 
   // Shorter direct edges first, longer skip edges & reworks after so corridors stack neatly outward
@@ -481,25 +753,26 @@ export function computeSmartEdgeRoutes(
     preferHorizontal: boolean;
     spanMinX?: number;
     spanMaxX?: number;
+    directGapX?: number;
   }
 
-  const verticalSegs: VerticalSeg[] = [];
-  const pendingLabels: PendingLabel[] = [];
+  interface ReworkMeta {
+    edgeId: string;
+    targetId: string;
+    isRework: boolean;
+    sx: number;
+    sy: number;
+    tx: number;
+    ty: number;
+    corridorY: number;
+    exitOffset: number;
+    reworkDropY?: number;
+    reworkDropX?: number;
+  }
 
-  const recordVertSegs = (edgeId: string, pts: Point2D[]) => {
-    for (let i = 0; i < pts.length - 1; i++) {
-      const a = pts[i];
-      const b = pts[i + 1];
-      if (Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y) > 4) {
-        verticalSegs.push({
-          edgeId,
-          x: a.x,
-          y1: Math.min(a.y, b.y),
-          y2: Math.max(a.y, b.y),
-        });
-      }
-    }
-  };
+  const edgePoints = new Map<string, Point2D[]>();
+  const pendingLabels: PendingLabel[] = [];
+  const reworkMetas: ReworkMeta[] = [];
 
   for (const e of sortedEdges) {
     const src = nodeMap.get(e.source);
@@ -519,11 +792,12 @@ export function computeSmartEdgeRoutes(
     const ins = inList.get(e.target) || [e.id];
     const outIdx = Math.max(0, outs.indexOf(e.id));
     const inIdx = Math.max(0, ins.indexOf(e.id));
-    const exitOffset = 26 + outIdx * 10;
-    const entryOffset = 26 + inIdx * 10;
+    const exitOffset = 22 + outIdx * 10;
+    const entryOffset = 22 + inIdx * 10;
 
-    // 1. Rework or backward edge -> dedicated lower return lane below spanned nodes
-    if (isRework || tx <= sx + 12) {
+    // 1. Explicit rework edge -> dedicated lower return lane below spanned nodes,
+    // with automatic horizontal step-around when another node sits directly underneath the bottom handle.
+    if (isRework) {
       const spanMinX = Math.min(sx, tx) - 36;
       const spanMaxX = Math.max(sx, tx) + 36;
       const spanned = nodes.filter(
@@ -534,34 +808,115 @@ export function computeSmartEdgeRoutes(
         : Math.max(src.y + src.height, tgt.y + tgt.height);
 
       const corridorY = reserveCorridorY(maxBottom + 44, 1, spanMinX, spanMaxX);
-      const reworkEntry = 30 + inIdx * 12;
+      const reworkEntry = 22 + inIdx * 14;
+      const entryX = tx - reworkEntry;
+
+      // Check whether any node sits directly beneath the bottom handle (sx, sy .. corridorY)
+      const underneathBlockers = nodes
+        .filter(
+          (n) =>
+            n.id !== e.source &&
+            n.y + n.height > sy + 2 &&
+            n.y < corridorY - 2 &&
+            sx > n.x - 10 &&
+            sx < n.x + n.width + 10
+        )
+        .sort((a, b) => a.y - b.y);
+
+      let reworkDropY: number | undefined;
+      let reworkDropX: number | undefined;
+
+      if (underneathBlockers.length > 0) {
+        const topBlocker = underneathBlockers[0];
+        const gapHeight = topBlocker.y - sy;
+        if (gapHeight >= 14) {
+          const margin = Math.min(7, Math.max(5, gapHeight * 0.22));
+          const minGapY = sy + margin;
+          const maxGapY = topBlocker.y - margin;
+          const prefY = (minGapY + maxGapY) / 2;
+          const laneSpacing = gapHeight >= 30 ? 10 : 7;
+
+          const trySide = (dir: -1 | 1) => {
+            const rawX = dir < 0 ? topBlocker.x - 36 : topBlocker.x + topBlocker.width + 36;
+            const safeX = resolveSafeVerticalX(rawX, prefY, corridorY, dir, nodes, e.source, 12, 6);
+            const dropY =
+              findGapCorridorY(prefY, minGapY, maxGapY, sx, safeX, laneSpacing) ??
+              findGapCorridorY(prefY, minGapY, maxGapY, sx, safeX, 4);
+            if (dropY === null) return null;
+            const candPts: Point2D[] = [
+              { x: sx, y: sy },
+              { x: sx, y: dropY },
+              { x: safeX, y: dropY },
+              { x: safeX, y: corridorY },
+              { x: entryX, y: corridorY },
+              { x: entryX, y: ty },
+              { x: tx, y: ty },
+            ];
+            const hits = countPathNodeHits(candPts, nodes, e.source, e.target, 3, 3);
+            return { dropY, dropX: safeX, pts: candPts, hits, len: polylineLength(candPts) };
+          };
+
+          const leftCand = trySide(-1);
+          const rightCand = trySide(1);
+          const validCands = [leftCand, rightCand].filter((c): c is NonNullable<typeof c> => Boolean(c));
+          validCands.sort((a, b) => (a.hits !== b.hits ? a.hits - b.hits : a.len - b.len));
+
+          const best = validCands[0];
+          if (best && best.hits === 0) {
+            reworkDropY = best.dropY;
+            reworkDropX = best.dropX;
+            usedCorridors.push({
+              y: best.dropY,
+              x1: Math.min(sx, best.dropX) - 6,
+              x2: Math.max(sx, best.dropX) + 6,
+            });
+          }
+        }
+      }
+
       const plan: SmartRoutePlan = {
         mode: "rework",
         corridorY,
         exitOffset,
         entryOffset: reworkEntry,
+        reworkDropY,
+        reworkDropX,
       };
-      const entryX = tx - reworkEntry;
-      const pts: Point2D[] = isRework
-        ? [
-            { x: sx, y: sy },
-            { x: sx, y: corridorY },
-            { x: entryX, y: corridorY },
-            { x: entryX, y: ty },
-            { x: tx, y: ty },
-          ]
-        : [
-            { x: sx, y: sy },
-            { x: sx + exitOffset, y: sy },
-            { x: sx + exitOffset, y: corridorY },
-            { x: entryX, y: corridorY },
-            { x: entryX, y: ty },
-            { x: tx, y: ty },
-          ];
-      recordVertSegs(e.id, pts);
+      const pts: Point2D[] =
+        typeof reworkDropY === "number" && typeof reworkDropX === "number"
+          ? [
+              { x: sx, y: sy },
+              { x: sx, y: reworkDropY },
+              { x: reworkDropX, y: reworkDropY },
+              { x: reworkDropX, y: corridorY },
+              { x: entryX, y: corridorY },
+              { x: entryX, y: ty },
+              { x: tx, y: ty },
+            ]
+          : [
+              { x: sx, y: sy },
+              { x: sx, y: corridorY },
+              { x: entryX, y: corridorY },
+              { x: entryX, y: ty },
+              { x: tx, y: ty },
+            ];
+      edgePoints.set(e.id, pts);
+      reworkMetas.push({
+        edgeId: e.id,
+        targetId: e.target,
+        isRework: true,
+        sx,
+        sy,
+        tx,
+        ty,
+        corridorY,
+        exitOffset,
+        reworkDropY,
+        reworkDropX,
+      });
 
+      const horizStart = typeof reworkDropX === "number" ? reworkDropX : sx;
       if (e.label) {
-        const horizStart = isRework ? sx : sx + exitOffset;
         pendingLabels.push({
           edgeId: e.id,
           label: e.label,
@@ -570,6 +925,144 @@ export function computeSmartEdgeRoutes(
           preferHorizontal: true,
           spanMinX: Math.min(horizStart, entryX) + 16,
           spanMaxX: Math.max(horizStart, entryX) - 16,
+        });
+      }
+      plans[e.id] = plan;
+      continue;
+    }
+
+    // 1b. Non-rework backward or staggered-overlap edge (tx <= sx + 12)
+    // Evaluate middle vertical gap corridor (S-backtrack) vs outer top/bottom corridors,
+    // strictly clearing all nodes on exit, corridor, and entry segments.
+    if (tx <= sx + 12) {
+      interface BacktrackCandidate {
+        corridorY: number;
+        exitOffset: number;
+        entryOffset: number;
+        pts: Point2D[];
+        hits: number;
+        score: number;
+        isOuter: boolean;
+      }
+
+      const buildCandidate = (
+        corridorY: number,
+        weight: number,
+        isOuter: boolean
+      ): BacktrackCandidate => {
+        const rawExitX = sx + exitOffset;
+        const rawEntryX = tx - entryOffset;
+        const safeExitX = resolveSafeVerticalX(rawExitX, sy, corridorY, 1, nodes, e.source, 12, 6);
+        const safeEntryX = resolveSafeVerticalX(rawEntryX, ty, corridorY, -1, nodes, e.target, 12, 6);
+        const effExitOffset = Math.max(16, safeExitX - sx);
+        const effEntryOffset = Math.max(16, tx - safeEntryX);
+        const pts: Point2D[] = [
+          { x: sx, y: sy },
+          { x: sx + effExitOffset, y: sy },
+          { x: sx + effExitOffset, y: corridorY },
+          { x: tx - effEntryOffset, y: corridorY },
+          { x: tx - effEntryOffset, y: ty },
+          { x: tx, y: ty },
+        ];
+        const hits = countPathNodeHits(pts, nodes, e.source, e.target, 5, 5);
+        return {
+          corridorY,
+          exitOffset: effExitOffset,
+          entryOffset: effEntryOffset,
+          pts,
+          hits,
+          score: polylineLength(pts) * weight,
+          isOuter,
+        };
+      };
+
+      const candidates: BacktrackCandidate[] = [];
+
+      // Candidate A: clean horizontal gap strictly between src and tgt rows
+      const srcAbove = src.y + src.height < tgt.y;
+      const tgtAbove = tgt.y + tgt.height < src.y;
+      if (srcAbove || tgtAbove) {
+        const gapTop = srcAbove ? src.y + src.height : tgt.y + tgt.height;
+        const gapBottom = srcAbove ? tgt.y : src.y;
+        const gapHeight = gapBottom - gapTop;
+        if (gapHeight >= 14) {
+          const margin = Math.min(8, Math.max(5, gapHeight * 0.25));
+          const midY = (gapTop + gapBottom) / 2;
+          const gapY = findGapCorridorY(
+            midY,
+            gapTop + margin,
+            gapBottom - margin,
+            sx + exitOffset,
+            tx - entryOffset
+          );
+          if (gapY !== null) {
+            candidates.push(buildCandidate(gapY, 0.85, false));
+          }
+        }
+      }
+
+      // Candidates B & C: outer bottom and outer top corridors around spanned nodes
+      const spanMinX = Math.min(sx, tx) - 40;
+      const spanMaxX = Math.max(sx, tx) + 40;
+      const spanned = nodes.filter(
+        (n) => n.x + n.width >= spanMinX && n.x <= spanMaxX
+      );
+      const maxBottom = spanned.length
+        ? Math.max(...spanned.map((n) => n.y + n.height))
+        : Math.max(src.y + src.height, tgt.y + tgt.height);
+      const minTop = spanned.length
+        ? Math.min(...spanned.map((n) => n.y))
+        : Math.min(src.y, tgt.y);
+
+      const bottomY = findOuterCorridorY(maxBottom + 38, 1, spanMinX, spanMaxX);
+      candidates.push(buildCandidate(bottomY, 1.0, true));
+
+      const topY = findOuterCorridorY(minTop - 38, -1, spanMinX, spanMaxX);
+      candidates.push(buildCandidate(topY, 1.02, true));
+
+      candidates.sort((a, b) => {
+        if (a.hits !== b.hits) return a.hits - b.hits;
+        return a.score - b.score;
+      });
+      const chosen = candidates[0];
+      const bx1 = sx + chosen.exitOffset;
+      const bx2 = tx - chosen.entryOffset;
+      usedCorridors.push({
+        y: chosen.corridorY,
+        x1: Math.min(bx1, bx2) - 8,
+        x2: Math.max(bx1, bx2) + 8,
+      });
+
+      const plan: SmartRoutePlan = {
+        mode: "rework",
+        corridorY: chosen.corridorY,
+        exitOffset: chosen.exitOffset,
+        entryOffset: chosen.entryOffset,
+      };
+      edgePoints.set(e.id, chosen.pts);
+      if (chosen.isOuter) {
+        reworkMetas.push({
+          edgeId: e.id,
+          targetId: e.target,
+          isRework: false,
+          sx,
+          sy,
+          tx,
+          ty,
+          corridorY: chosen.corridorY,
+          exitOffset: chosen.exitOffset,
+        });
+      }
+
+      if (e.label) {
+        pendingLabels.push({
+          edgeId: e.id,
+          label: e.label,
+          baseX: (bx1 + bx2) / 2,
+          baseY: chosen.corridorY,
+          preferHorizontal: true,
+          spanMinX: Math.min(bx1, bx2) + 16,
+          spanMaxX: Math.max(bx1, bx2) - 16,
         });
       }
       plans[e.id] = plan;
@@ -609,15 +1102,21 @@ export function computeSmartEdgeRoutes(
         tx - entryOffset
       );
 
+      // Ensure vertical risers clear all non-source / non-target nodes
+      const safeExitX = resolveSafeVerticalX(sx + exitOffset, sy, corridorY, 1, nodes, e.source, 12, 6);
+      const safeEntryX = resolveSafeVerticalX(tx - entryOffset, ty, corridorY, -1, nodes, e.target, 12, 6);
+      const effExitOffset = Math.max(16, safeExitX - sx);
+      const effEntryOffset = Math.max(16, tx - safeEntryX);
+
       const plan: SmartRoutePlan = {
         mode: "bypass",
         corridorY,
-        exitOffset,
-        entryOffset,
+        exitOffset: effExitOffset,
+        entryOffset: effEntryOffset,
       };
-      const bx1 = sx + exitOffset;
-      const bx2 = tx - entryOffset;
-      recordVertSegs(e.id, [
+      const bx1 = sx + effExitOffset;
+      const bx2 = tx - effEntryOffset;
+      edgePoints.set(e.id, [
         { x: sx, y: sy },
         { x: bx1, y: sy },
         { x: bx1, y: corridorY },
@@ -642,6 +1141,7 @@ export function computeSmartEdgeRoutes(
     }
 
     // 3. Direct unobstructed forward edge
+    const isNearHorizontal = Math.abs(ty - sy) <= 24;
     if (edgeStyle === "bezier") {
       const plan: SmartRoutePlan = {
         mode: "direct",
@@ -653,9 +1153,10 @@ export function computeSmartEdgeRoutes(
           label: e.label,
           baseX: (sx + tx) / 2,
           baseY: (sy + ty) / 2,
-          preferHorizontal: isLongHoriz,
-          spanMinX: isLongHoriz ? sx + 22 : undefined,
-          spanMaxX: isLongHoriz ? tx - 22 : undefined,
+          preferHorizontal: isLongHoriz || isNearHorizontal,
+          spanMinX: isLongHoriz || isNearHorizontal ? sx + 8 : undefined,
+          spanMaxX: isLongHoriz || isNearHorizontal ? tx - 8 : undefined,
+          directGapX: isNearHorizontal ? tx - sx : undefined,
         });
       }
       plans[e.id] = plan;
@@ -670,7 +1171,7 @@ export function computeSmartEdgeRoutes(
       mode: "direct",
       midX,
     };
-    recordVertSegs(e.id, directGeom.points);
+    edgePoints.set(e.id, directGeom.points);
 
     if (e.label) {
       pendingLabels.push({
@@ -679,11 +1180,182 @@ export function computeSmartEdgeRoutes(
         baseX: directGeom.baseLabelX,
         baseY: directGeom.baseLabelY,
         preferHorizontal: directGeom.preferHorizontal,
-        spanMinX: directGeom.preferHorizontal ? sx + 18 : undefined,
-        spanMaxX: directGeom.preferHorizontal ? Math.max(midX, tx) - 18 : undefined,
+        spanMinX: directGeom.preferHorizontal ? sx + 8 : undefined,
+        spanMaxX: directGeom.preferHorizontal ? Math.max(midX, tx) - 8 : undefined,
+        directGapX: isNearHorizontal ? tx - sx : undefined,
       });
     }
     plans[e.id] = plan;
+  }
+
+  // Pass 1.5: Concentric nesting & left-barrier confinement for rework/outer-return risers
+  // entering the same target node — eliminates riser crossings and prevents intruding into
+  // an immediately adjacent node on the left.
+  const reworkByTarget = new Map<string, ReworkMeta[]>();
+  for (const rm of reworkMetas) {
+    const arr = reworkByTarget.get(rm.targetId) || [];
+    arr.push(rm);
+    reworkByTarget.set(rm.targetId, arr);
+  }
+
+  for (const [targetId, group] of reworkByTarget.entries()) {
+    const tgt = nodeMap.get(targetId);
+    if (!tgt) continue;
+    const below = group.filter((g) => g.corridorY >= tgt.y + tgt.height);
+    const above = group.filter((g) => g.corridorY <= tgt.y);
+
+    const assignConcentricEntries = (subset: ReworkMeta[], fromBelow: boolean) => {
+      if (subset.length === 0) return;
+      // Shallowest corridor (closest to target) takes innermost lane (smallest entryOffset);
+      // deeper corridors step progressively outward -> strictly nested, zero crossings.
+      subset.sort((a, b) => (fromBelow ? a.corridorY - b.corridorY : b.corridorY - a.corridorY));
+      const tx = tgt.x;
+      const ty = tgt.y + tgt.height / 2;
+      const extremeY = fromBelow
+        ? Math.max(...subset.map((g) => g.corridorY))
+        : Math.min(...subset.map((g) => g.corridorY));
+      const minY = Math.min(ty, extremeY);
+      const maxY = Math.max(ty, extremeY);
+
+      // Find nearest node barrier directly to the left of tx within the riser Y span
+      let leftBarrierX = -Infinity;
+      for (const n of nodes) {
+        if (n.id === targetId) continue;
+        if (n.x + n.width >= tx - 2) continue;
+        if (maxY > n.y - 6 && minY < n.y + n.height + 6) {
+          leftBarrierX = Math.max(leftBarrierX, n.x + n.width);
+        }
+      }
+
+      const k = subset.length;
+      const availGap = Number.isFinite(leftBarrierX) ? tx - leftBarrierX : Infinity;
+      const idealMaxOffset = 22 + (k - 1) * 14;
+
+      subset.forEach((g, rank) => {
+        let entryOffset: number;
+        if (availGap >= idealMaxOffset + 12) {
+          entryOffset = 22 + rank * 14;
+        } else if (availGap >= 22) {
+          // Compress evenly inside the clear gap between leftBarrierX and tx
+          const leftMargin = Math.min(12, Math.max(7, availGap * 0.22));
+          const rightMargin = Math.min(18, Math.max(12, availGap * 0.28));
+          const usable = Math.max(0, availGap - leftMargin - rightMargin);
+          const step = k > 1 ? Math.min(14, usable / (k - 1)) : 0;
+          entryOffset = Math.round((rightMargin + rank * step) * 10) / 10;
+        } else {
+          // No gap to the left: push cleanly outside all blocking nodes
+          const safeX = resolveSafeVerticalX(
+            tx - (22 + rank * 14),
+            ty,
+            g.corridorY,
+            -1,
+            nodes,
+            targetId,
+            12,
+            6
+          );
+          entryOffset = Math.max(18, tx - safeX);
+        }
+
+        // Verify the chosen entryX still clears any other unexpected overlapping node
+        const entryX = tx - entryOffset;
+        const safeEntryX = resolveSafeVerticalX(entryX, ty, g.corridorY, -1, nodes, targetId, 6, 4);
+        const finalOffset = Math.max(11, Math.round((tx - safeEntryX) * 10) / 10);
+        const plan = plans[g.edgeId];
+        if (plan) {
+          plan.entryOffset = finalOffset;
+        }
+        const finalEntryX = tx - finalOffset;
+        edgePoints.set(
+          g.edgeId,
+          g.isRework
+            ? typeof g.reworkDropY === "number" && typeof g.reworkDropX === "number"
+              ? [
+                  { x: g.sx, y: g.sy },
+                  { x: g.sx, y: g.reworkDropY },
+                  { x: g.reworkDropX, y: g.reworkDropY },
+                  { x: g.reworkDropX, y: g.corridorY },
+                  { x: finalEntryX, y: g.corridorY },
+                  { x: finalEntryX, y: g.ty },
+                  { x: g.tx, y: g.ty },
+                ]
+              : [
+                  { x: g.sx, y: g.sy },
+                  { x: g.sx, y: g.corridorY },
+                  { x: finalEntryX, y: g.corridorY },
+                  { x: finalEntryX, y: g.ty },
+                  { x: g.tx, y: g.ty },
+                ]
+            : [
+                { x: g.sx, y: g.sy },
+                { x: g.sx + g.exitOffset, y: g.sy },
+                { x: g.sx + g.exitOffset, y: g.corridorY },
+                { x: finalEntryX, y: g.corridorY },
+                { x: finalEntryX, y: g.ty },
+                { x: g.tx, y: g.ty },
+              ]
+        );
+        const lbl = pendingLabels.find((p) => p.edgeId === g.edgeId);
+        if (lbl) {
+          const horizStart = g.isRework
+            ? typeof g.reworkDropX === "number"
+              ? g.reworkDropX
+              : g.sx
+            : g.sx + g.exitOffset;
+          lbl.baseX = (horizStart + finalEntryX) / 2;
+          lbl.spanMinX = Math.min(horizStart, finalEntryX) + 16;
+          lbl.spanMaxX = Math.max(horizStart, finalEntryX) - 16;
+        }
+      });
+    };
+
+    assignConcentricEntries(below, true);
+    assignConcentricEntries(above, false);
+  }
+
+  // Pass 1.75: Detect any remaining physical edge-through-node intrusions so the UI can surface a clear warning
+  for (const e of sortedEdges) {
+    const plan = plans[e.id];
+    const src = nodeMap.get(e.source);
+    const tgt = nodeMap.get(e.target);
+    if (!plan || !src || !tgt) continue;
+
+    let col: { nodeIds: string[]; point?: Point2D };
+    const pts = edgePoints.get(e.id);
+    if (pts && pts.length >= 2) {
+      col = findPathNodeCollisions(pts, nodes, e.source, e.target, 2);
+    } else if (edgeStyle === "bezier" && plan.mode === "direct") {
+      const isRework = e.kind === "rework" || e.sourceHandle === "rework";
+      const sx = isRework ? src.x + src.width / 2 : src.x + src.width;
+      const sy = isRework ? src.y + src.height : src.y + src.height / 2;
+      const tx = tgt.x;
+      const ty = tgt.y + tgt.height / 2;
+      col = findDirectBezierCollisions(sx, sy, tx, ty, nodes, e.source, e.target, 3);
+    } else {
+      col = { nodeIds: [] };
+    }
+
+    if (col.nodeIds.length > 0) {
+      plan.collidingNodeIds = col.nodeIds;
+      plan.collisionPoint = col.point;
+    }
+  }
+
+  // Collect finalized vertical stems for label collision avoidance
+  const verticalSegs: VerticalSeg[] = [];
+  for (const [edgeId, pts] of edgePoints.entries()) {
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y) > 4) {
+        verticalSegs.push({
+          edgeId,
+          x: a.x,
+          y1: Math.min(a.y, b.y),
+          y2: Math.max(a.y, b.y),
+        });
+      }
+    }
   }
 
   // Pass 2: 2D collision-free label placement against nodes, prior labels, AND other edges' vertical stems
@@ -699,6 +1371,28 @@ export function computeSmartEdgeRoutes(
     const plan = plans[item.edgeId];
     if (!plan) continue;
     const sz = estimateLabelSize(item.label);
+
+    // Narrow horizontal gap between adjacent nodes: clamp static pill width so it never overlaps node titles
+    if (typeof item.directGapX === "number" && item.directGapX < sz.w + 10) {
+      if (item.directGapX < 38) {
+        plan.hideLabelWhenIdle = true;
+        plan.labelShiftX = 0;
+        plan.labelShiftY = 0;
+        continue;
+      }
+      const clampedW = Math.max(30, Math.floor(item.directGapX - 10));
+      plan.labelMaxWidth = clampedW;
+      plan.labelShiftX = 0;
+      plan.labelShiftY = 0;
+      placedLabels.push({
+        x1: item.baseX - clampedW / 2,
+        y1: item.baseY - sz.h / 2,
+        x2: item.baseX + clampedW / 2,
+        y2: item.baseY + sz.h / 2,
+      });
+      continue;
+    }
+
     const otherVerts = verticalSegs.filter((v) => v.edgeId !== item.edgeId);
     const placed = resolveLabelPosition(
       item.baseX,

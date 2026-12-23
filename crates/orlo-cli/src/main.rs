@@ -79,6 +79,7 @@ fn prepare_test_mode_sandbox(source_root: &Path) -> Result<PathBuf, String> {
     // Copy read-only template definitions without touching user local overrides or runtime DB
     copy_dir_recursive_shallow(&source_root.join("workflows"), &sandbox.join("workflows"), &[]);
     copy_dir_recursive_shallow(&source_root.join("knowledge"), &sandbox.join("knowledge"), &[]);
+    copy_dir_recursive_shallow(&source_root.join("plugins"), &sandbox.join("plugins"), &[]);
     copy_dir_recursive_shallow(
         &source_root.join("registry"),
         &sandbox.join("registry"),

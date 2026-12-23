@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResourceQuota {
@@ -151,6 +152,8 @@ pub struct SwarmRunState {
     pub blackboard: serde_json::Map<String, Value>,
     pub dedup_index: HashMap<String, String>,
     pub events: Vec<Value>,
+    #[serde(skip, default = "Instant::now")]
+    pub last_touched: Instant,
 }
 
 impl SwarmRunState {
@@ -164,6 +167,7 @@ impl SwarmRunState {
             blackboard: serde_json::Map::new(),
             dedup_index: HashMap::new(),
             events: Vec::new(),
+            last_touched: Instant::now(),
         }
     }
 }
@@ -201,7 +205,33 @@ impl SwarmEngine {
         }
     }
 
+    pub fn active_run_count(&self) -> usize {
+        self.runs.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Evicts oldest in-memory Swarm run states when count exceeds `max_runs` to bound RAM usage.
+    pub fn prune_stale_runs(&self, max_runs: usize) -> usize {
+        let cap = max_runs.max(4);
+        let Ok(mut g) = self.runs.lock() else {
+            return 0;
+        };
+        if g.len() <= cap {
+            return 0;
+        }
+        let mut order: Vec<(String, Instant)> = g
+            .iter()
+            .map(|(k, v)| (k.clone(), v.last_touched))
+            .collect();
+        order.sort_by_key(|(_, ts)| *ts);
+        let remove_n = order.len().saturating_sub(cap);
+        for (rid, _) in order.into_iter().take(remove_n) {
+            g.remove(&rid);
+        }
+        remove_n
+    }
+
     fn record_event(state: &mut SwarmRunState, kind: &str, mut payload: Value) {
+        state.last_touched = Instant::now();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("ts".to_string(), json!(utc_now_iso()));
             obj.insert("kind".to_string(), json!(kind));

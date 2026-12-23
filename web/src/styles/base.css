@@ -123,6 +123,7 @@ body,
   border-radius: 999px;
   background: var(--surface-rail, var(--bg-input));
   border: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .seg-btn {
@@ -137,8 +138,10 @@ body,
   color: var(--text-muted);
   font-size: 12px;
   font-weight: 500;
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
@@ -355,13 +358,43 @@ body,
 
 .textarea {
   display: block;
-  resize: vertical;
+  resize: none;
+  field-sizing: content;
   height: auto;
-  min-height: 76px;
-  max-height: 180px;
+  min-height: 68px;
+  max-height: 280px;
+  padding: 9px 11px;
   overflow-y: auto;
-  line-height: 1.5;
+  line-height: 1.65;
+  letter-spacing: 0.01em;
+  word-break: break-word;
+  overflow-wrap: anywhere;
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text-subtle) 35%, transparent) transparent;
+}
+
+.textarea::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.textarea::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.textarea::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-subtle) 35%, transparent);
+  border-radius: 999px;
+}
+
+.textarea::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--text-subtle) 58%, transparent);
+}
+
+.textarea.mono {
+  line-height: 1.58;
+  letter-spacing: 0;
 }
 
 .badge {

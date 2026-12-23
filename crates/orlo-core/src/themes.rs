@@ -44,6 +44,12 @@ const MAX_WALLPAPER_BYTES: usize = 15 * 1024 * 1024;
 pub const VALID_WALLPAPER_FITS: &[&str] = &["cover", "contain", "tile"];
 pub const VALID_WALLPAPER_SCOPES: &[&str] = &["all", "chat"];
 
+pub const CURRENT_THEME_SCHEMA_VERSION: u32 = 1;
+
+fn default_theme_schema_version() -> u32 {
+    CURRENT_THEME_SCHEMA_VERSION
+}
+
 fn default_wallpaper_opacity() -> f64 {
     0.24
 }
@@ -74,6 +80,8 @@ pub struct ThemeWallpaper {
     pub scope: String,
     #[serde(default = "default_wallpaper_scrim")]
     pub scrim: f64,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 impl Default for ThemeWallpaper {
@@ -85,6 +93,7 @@ impl Default for ThemeWallpaper {
             fit: default_wallpaper_fit(),
             scope: default_wallpaper_scope(),
             scrim: default_wallpaper_scrim(),
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -133,6 +142,8 @@ pub struct ActiveTheme {
     pub tokens: BTreeMap<String, String>,
     #[serde(default)]
     pub wallpaper: ThemeWallpaper,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 fn default_mode() -> String {
@@ -152,6 +163,7 @@ impl Default for ActiveTheme {
             custom_colors: CustomColors::default(),
             tokens: BTreeMap::new(),
             wallpaper: ThemeWallpaper::default(),
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -178,18 +190,35 @@ pub struct CustomTheme {
     pub updated_at: f64,
     #[serde(default = "default_source")]
     pub source: String,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 fn default_source() -> String {
     "user".to_string()
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThemeStoreData {
+    #[serde(default = "default_theme_schema_version")]
+    pub schema_version: u32,
     #[serde(default)]
     pub active: ActiveTheme,
     #[serde(default)]
     pub custom_themes: Vec<CustomTheme>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for ThemeStoreData {
+    fn default() -> Self {
+        Self {
+            schema_version: default_theme_schema_version(),
+            active: ActiveTheme::default(),
+            custom_themes: Vec::new(),
+            extra: BTreeMap::new(),
+        }
+    }
 }
 
 pub fn built_in_styles_json() -> Value {
@@ -324,6 +353,7 @@ pub fn validate_wallpaper(wp: &ThemeWallpaper) -> Result<ThemeWallpaper, String>
         fit: fit_norm,
         scope: scope_norm,
         scrim,
+        extra: wp.extra.clone(),
     })
 }
 
@@ -627,6 +657,7 @@ pub fn get_active_theme(data_dir: &Path) -> ActiveTheme {
 pub fn list_themes_json(data_dir: &Path) -> Value {
     let store = load_themes(data_dir);
     json!({
+        "schema_version": store.schema_version,
         "built_in_styles": built_in_styles_json(),
         "built_in_modes": built_in_modes_json(),
         "allowed_tokens": ALLOWED_THEME_TOKENS,
@@ -805,12 +836,11 @@ pub fn save_custom_theme(
     let mut store = read_store_unlocked(data_dir);
     let now = now_unix_f64();
 
-    let created_at = store
-        .custom_themes
-        .iter()
-        .find(|t| t.id == id)
-        .map(|t| t.created_at)
-        .unwrap_or(now);
+    let existing_theme = store.custom_themes.iter().find(|t| t.id == id);
+    let created_at = existing_theme.map(|t| t.created_at).unwrap_or(now);
+    let preserved_extra = existing_theme
+        .map(|t| t.extra.clone())
+        .unwrap_or_default();
 
     let theme = CustomTheme {
         id: id.clone(),
@@ -824,6 +854,7 @@ pub fn save_custom_theme(
         created_at,
         updated_at: now,
         source,
+        extra: preserved_extra,
     };
 
     if let Some(pos) = store.custom_themes.iter().position(|t| t.id == id) {
@@ -833,6 +864,7 @@ pub fn save_custom_theme(
     }
 
     if should_apply || store.active.custom_theme_id.as_deref() == Some(id.as_str()) {
+        let active_extra = store.active.extra.clone();
         store.active = ActiveTheme {
             mode,
             style: base_style,
@@ -840,6 +872,7 @@ pub fn save_custom_theme(
             custom_colors,
             tokens,
             wallpaper,
+            extra: active_extra,
         };
     }
 
@@ -890,9 +923,9 @@ pub fn reset_theme(data_dir: &Path) -> Result<ActiveTheme, String> {
     Ok(active)
 }
 
-/// Parses a fenced ```` ```wf_theme_spec ... ``` ```` JSON object from an Agent response.
+/// Parses a fenced ```` ```orlo_theme_spec ... ``` ```` JSON object from an Agent response.
 pub fn parse_theme_spec_from_text(text: &str) -> Option<Value> {
-    let re = Regex::new(r"(?s)```wf_theme_spec\s*(\{.*?\})\s*```").ok()?;
+    let re = Regex::new(r"(?s)```orlo_theme_spec\s*(\{.*?\})\s*```").ok()?;
     if let Some(cap) = re.captures(text) {
         if let Ok(val) = serde_json::from_str::<Value>(cap[1].trim()) {
             if val.is_object() {
@@ -1026,8 +1059,8 @@ mod tests {
         assert!(after_del.custom_theme_id.is_none());
         assert!(after_del.tokens.is_empty());
 
-        // Parse fenced wf_theme_spec
-        let sample = "好的！\n```wf_theme_spec\n{\"name\":\"Ocean\",\"mode\":\"dark\",\"tokens\":{\"--accent\":\"#38bdf8\"}}\n```";
+        // Parse fenced orlo_theme_spec
+        let sample = "好的！\n```orlo_theme_spec\n{\"name\":\"Ocean\",\"mode\":\"dark\",\"tokens\":{\"--accent\":\"#38bdf8\"}}\n```";
         let spec = parse_theme_spec_from_text(sample).unwrap();
         assert_eq!(spec["name"], "Ocean");
 

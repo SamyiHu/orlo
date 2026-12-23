@@ -1,22 +1,281 @@
 import React, { useState } from "react";
-import { Copy } from "lucide-react";
+import {
+  Copy,
+  ExternalLink,
+  File,
+  FileCode2,
+  FileJson,
+  FileSpreadsheet,
+  FileText,
+  FolderOpen,
+} from "lucide-react";
+import { api } from "../api/client";
+import { useRunStore } from "../stores/runStore";
 import { MorphActionButton } from "./MorphActionButton";
 
-function renderInline(text: string): React.ReactNode[] {
-  const tokens = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
-  return tokens.map((tok, i) => {
-    if (tok.startsWith("`") && tok.endsWith("`") && tok.length >= 2) {
-      return (
-        <code key={i} className="md-inline-code mono">
-          {tok.slice(1, -1)}
-        </code>
+interface ParsedFileHref {
+  localPath: string;
+  displayPath: string;
+  lineTag: string;
+  ext: string;
+  isDir: boolean;
+}
+
+function parseFileHref(rawHref: string): ParsedFileHref {
+  const hashIdx = rawHref.indexOf("#");
+  const baseHref = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+  const rawHash = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : "";
+  const lineMatch = rawHash.match(/^(L\d+(?:-L?\d+)?)$/i);
+  const lineTag = lineMatch ? lineMatch[1] : "";
+
+  let pathPart = baseHref.replace(/^file:\/\//i, "");
+  try {
+    pathPart = decodeURIComponent(pathPart);
+  } catch {
+    // Keep raw path if malformed escape sequence
+  }
+  if (/^\/[A-Za-z]:\//.test(pathPart)) {
+    pathPart = pathPart.slice(1);
+  }
+  const isDir = pathPart.endsWith("/") || pathPart.endsWith("\\");
+  const cleanName = pathPart.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "";
+  const dotIdx = cleanName.lastIndexOf(".");
+  const ext = dotIdx > 0 ? cleanName.slice(dotIdx + 1).toLowerCase() : "";
+  const displayPath = /^[A-Za-z]:\//.test(pathPart) ? pathPart.replace(/\//g, "\\") : pathPart;
+
+  return {
+    localPath: pathPart,
+    displayPath,
+    lineTag,
+    ext,
+    isDir,
+  };
+}
+
+function renderFileLinkIcon(ext: string, isDir: boolean): React.ReactNode {
+  if (isDir) return <FolderOpen size={12} className="md-file-icon" />;
+  if (["xlsx", "xls", "csv", "tsv"].includes(ext)) {
+    return <FileSpreadsheet size={12} className="md-file-icon" />;
+  }
+  if (["json", "jsonl", "yaml", "yml", "toml", "xml", "svd"].includes(ext)) {
+    return <FileJson size={12} className="md-file-icon" />;
+  }
+  if (
+    ["rs", "ts", "tsx", "js", "jsx", "py", "c", "h", "cpp", "hpp", "css", "html", "sh", "ps1", "sql"].includes(ext)
+  ) {
+    return <FileCode2 size={12} className="md-file-icon" />;
+  }
+  if (["md", "txt", "log"].includes(ext)) {
+    return <FileText size={12} className="md-file-icon" />;
+  }
+  return <File size={12} className="md-file-icon" />;
+}
+
+const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }) => {
+  const showToast = useRunStore((s) => s.showToast);
+  const parsed = React.useMemo(() => parseFileHref(href), [href]);
+  const cleanLabel = label.replace(/^`(.+)`$/, "$1").trim() || parsed.displayPath;
+
+  const handleClick = async (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    if (e.shiftKey) {
+      try {
+        await navigator.clipboard?.writeText(parsed.displayPath);
+        showToast(`已复制路径：${cleanLabel}`, "ok");
+      } catch {
+        showToast("复制路径失败", "error");
+      }
+      return;
+    }
+    if (!e.altKey && !parsed.isDir) {
+      const ev = new CustomEvent("wf:preview-local-file", {
+        cancelable: true,
+        detail: {
+          href,
+          path: parsed.localPath,
+          displayPath: parsed.displayPath,
+          label: cleanLabel,
+          lineTag: parsed.lineTag,
+        },
+      });
+      const notHandled = window.dispatchEvent(ev);
+      if (!notHandled) {
+        return;
+      }
+    }
+    try {
+      const res = await api.revealLocalPath(href);
+      showToast(
+        res.fallback_parent
+          ? `未找到原文件，已打开所在目录：${cleanLabel}`
+          : `已在资源管理器中定位：${cleanLabel}`,
+        "ok"
       );
+    } catch {
+      try {
+        await navigator.clipboard?.writeText(parsed.displayPath);
+        showToast(`无法定位文件，已复制路径：${cleanLabel}`, "info");
+      } catch {
+        showToast(`无法打开路径：${parsed.displayPath}`, "error");
+      }
     }
-    if (tok.startsWith("**") && tok.endsWith("**") && tok.length >= 4) {
-      return <strong key={i}>{tok.slice(2, -2)}</strong>;
+  };
+
+  return (
+    <button
+      type="button"
+      className="md-file-link"
+      title={`${parsed.displayPath}${parsed.lineTag ? ` (${parsed.lineTag})` : ""}\n${
+        parsed.isDir
+          ? "点击在资源管理器中打开 · Shift+点击复制路径"
+          : "点击在右侧内联预览代码 · Alt+点击在资源管理器定位 · Shift+点击复制路径"
+      }`}
+      onClick={(e) => void handleClick(e)}
+    >
+      {renderFileLinkIcon(parsed.ext, parsed.isDir)}
+      <span className="md-file-label">{cleanLabel}</span>
+      {parsed.lineTag && <span className="md-file-line mono">{parsed.lineTag}</span>}
+    </button>
+  );
+};
+
+function findClosingParen(text: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    } else if (ch === "\n") {
+      return -1;
     }
-    return <React.Fragment key={i}>{tok}</React.Fragment>;
-  });
+  }
+  return -1;
+}
+
+function renderInline(text: string, depth = 0): React.ReactNode[] {
+  if (!text || depth > 4) return [text];
+  const out: React.ReactNode[] = [];
+  let i = 0;
+  let plain = "";
+  let keySeq = 0;
+
+  const flushPlain = () => {
+    if (plain) {
+      out.push(<React.Fragment key={`t-${depth}-${keySeq++}`}>{plain}</React.Fragment>);
+      plain = "";
+    }
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    // 1. Inline code `...`
+    if (ch === "`") {
+      const end = text.indexOf("`", i + 1);
+      if (end > i + 1) {
+        flushPlain();
+        out.push(
+          <code key={`c-${depth}-${keySeq++}`} className="md-inline-code mono">
+            {text.slice(i + 1, end)}
+          </code>
+        );
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // 2. Markdown link [label](url) — supports file:///, http(s)://, CJK paths, balanced parens
+    if (ch === "[") {
+      const closeBracket = text.indexOf("]", i + 1);
+      if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
+        const closeParen = findClosingParen(text, closeBracket + 1);
+        if (closeParen > closeBracket + 2) {
+          const rawLabel = text.slice(i + 1, closeBracket);
+          const rawHref = text.slice(closeBracket + 2, closeParen).trim();
+          const lowHref = rawHref.toLowerCase();
+          if (lowHref.startsWith("file://")) {
+            flushPlain();
+            out.push(
+              <FileLinkChip key={`f-${depth}-${keySeq++}`} label={rawLabel} href={rawHref} />
+            );
+            i = closeParen + 1;
+            continue;
+          }
+          if (lowHref.startsWith("https://") || lowHref.startsWith("http://")) {
+            flushPlain();
+            out.push(
+              <a
+                key={`a-${depth}-${keySeq++}`}
+                href={rawHref}
+                target="_blank"
+                rel="noreferrer"
+                className="md-link"
+                title={rawHref}
+              >
+                <span>{renderInline(rawLabel, depth + 1)}</span>
+                <ExternalLink size={11} className="md-link-ext" />
+              </a>
+            );
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    // 3. Bold **...** (recursively parses inline code & links inside bold!)
+    if (ch === "*" && text[i + 1] === "*") {
+      const end = text.indexOf("**", i + 2);
+      if (end > i + 2) {
+        flushPlain();
+        out.push(
+          <strong key={`b-${depth}-${keySeq++}`}>
+            {renderInline(text.slice(i + 2, end), depth + 1)}
+          </strong>
+        );
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // 4. Strikethrough ~~...~~
+    if (ch === "~" && text[i + 1] === "~") {
+      const end = text.indexOf("~~", i + 2);
+      if (end > i + 2) {
+        flushPlain();
+        out.push(
+          <del key={`d-${depth}-${keySeq++}`} className="md-del">
+            {renderInline(text.slice(i + 2, end), depth + 1)}
+          </del>
+        );
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // 5. Italic *...* (only when tightly wrapped around non-space characters)
+    if (ch === "*" && text[i + 1] !== "*" && text[i + 1] && !/\s/.test(text[i + 1])) {
+      const end = text.indexOf("*", i + 1);
+      if (end > i + 1 && !/\s/.test(text[end - 1]) && text[end + 1] !== "*") {
+        flushPlain();
+        out.push(
+          <em key={`e-${depth}-${keySeq++}`}>
+            {renderInline(text.slice(i + 1, end), depth + 1)}
+          </em>
+        );
+        i = end + 1;
+        continue;
+      }
+    }
+
+    plain += ch;
+    i += 1;
+  }
+
+  flushPlain();
+  return out;
 }
 
 
@@ -140,6 +399,13 @@ const AgentMarkdownInner: React.FC<{ content: string }> = ({ content }) => {
 
           if (!trimmed) {
             flushList(key);
+            return;
+          }
+
+          // Horizontal rule: ---, ***, ___
+          if (/^([-*_])(?:\s*\1){2,}$/.test(trimmed)) {
+            flushList(key);
+            nodes.push(<div key={key} className="md-hr" role="separator" />);
             return;
           }
 

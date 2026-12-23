@@ -5,6 +5,7 @@ import {
   Bot,
   Clock,
   Eye,
+  FolderOpen,
   History,
   Play,
   RefreshCw,
@@ -20,6 +21,7 @@ import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import { useWindowStore } from "../stores/windowStore";
 import type { BotRunInfo, RunSummary } from "../types";
+import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
 
 type SourceFilter = "all" | "workflow" | "bot";
 type StatusFilter = "all" | "ok" | "running" | "warn" | "fail";
@@ -362,15 +364,15 @@ export const HistoryView: React.FC = () => {
               <span>运行历史与统计</span>
             </h2>
             <p className="ade-clean-subtitle">
-              汇总工作流与后台哨兵的运行趋势、成功率、耗时分布与历史明细。
+              查看工作流与自动化任务的执行趋势、成功率、耗时与历史记录。
             </p>
           </div>
           <div className="ade-clean-actions">
-            <div className="ade-pill-tabs" role="tablist" aria-label="按来源筛选运行记录">
+            <SlidingIndicatorTrack activeKey={sourceFilter} className="ade-pill-tabs" role="tablist" ariaLabel="按来源筛选运行记录">
               {([
                 ["all", "全部"],
                 ["workflow", "工作流"],
-                ["bot", "哨兵"],
+                ["bot", "自动化"],
               ] as const).map(([key, label]) => (
                 <button
                   key={key}
@@ -386,7 +388,7 @@ export const HistoryView: React.FC = () => {
                   {label}
                 </button>
               ))}
-            </div>
+            </SlidingIndicatorTrack>
             <button type="button" className="btn btn-sm btn-secondary" disabled={loading} aria-busy={loading} onClick={() => void fetchAll()}>
               <RefreshCw size={13} className={loading ? "spin" : ""} />
               <span>刷新</span>
@@ -640,6 +642,20 @@ export const HistoryView: React.FC = () => {
                         >
                           <ScrollText size={12} />
                           <span>日志</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          title="在文件夹中打开该次运行的产物目录"
+                          aria-label="在文件夹中打开产物目录"
+                          onClick={() => {
+                            void api
+                              .revealRunDir(entry.runId!)
+                              .then(() => showToast("已打开产物所在文件夹", "ok"))
+                              .catch((err: any) => showToast(err?.message || "无法打开产物目录", "error"));
+                          }}
+                        >
+                          <FolderOpen size={12} />
                         </button>
                       </>
                     )}

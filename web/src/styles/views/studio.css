@@ -22,7 +22,7 @@
   top: 66px;
   left: 14px;
   bottom: 14px;
-  width: 256px;
+  width: 220px;
   display: flex;
   flex-direction: column;
   background: color-mix(in srgb, var(--bg-panel) 92%, transparent);
@@ -50,6 +50,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
+  white-space: nowrap;
   padding: 10px 12px 8px;
   font-size: 11px;
   font-weight: 600;
@@ -114,23 +116,25 @@
 }
 
 .palette-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px 10px;
 }
 
 .palette-item {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 9px;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border);
   background: var(--bg-card);
   cursor: grab;
   transition: transform 0.12s, border-color 0.14s, background 0.14s;
   user-select: none;
+  min-width: 0;
 }
 
 .palette-item:hover {
@@ -143,18 +147,44 @@
   cursor: grabbing;
 }
 
-.palette-item-top {
-  display: flex;
+.palette-item-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.palette-item-text {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.palette-item-title {
   font-size: 12px;
   font-weight: 600;
   color: var(--text);
+  line-height: 1.25;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .palette-item-desc {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--text-muted);
+  line-height: 1.25;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---- Canvas Area ---- */
@@ -203,6 +233,7 @@
 
 /* ---- React Flow Custom Node Card (Soft 18px Airy Squircle) ---- */
 .wf-node {
+  position: relative;
   width: 252px;
   border-radius: var(--radius-card);
   background: var(--bg-card);
@@ -288,6 +319,52 @@
   gap: 6px;
 }
 
+.wf-node.has-branch-handles .wf-node-body {
+  padding-right: 78px;
+}
+
+.wf-branch-handle-tag {
+  position: absolute;
+  right: 9px;
+  transform: translateY(-50%);
+  max-width: 68px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface-rail, var(--bg-elevated));
+  color: var(--text-muted);
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  z-index: 3;
+}
+
+/* C3: Semantic Zoom (Bird's-eye overview LOD when zoomed out below 0.62) */
+.canvas-wrap[data-zoom-lod="overview"] .wf-node-meta,
+.canvas-wrap[data-zoom-lod="overview"] .wf-branch-handle-tag {
+  display: none;
+}
+
+.canvas-wrap[data-zoom-lod="overview"] .wf-node.has-branch-handles .wf-node-body {
+  padding-right: 10px;
+}
+
+.canvas-wrap[data-zoom-lod="overview"] .wf-node-title {
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.canvas-wrap[data-zoom-lod="overview"] .wf-edge-pill:not(.is-highlighted) {
+  opacity: 0;
+  pointer-events: none;
+}
+
 .wf-node-title {
   font-size: 13px;
   font-weight: 600;
@@ -346,6 +423,11 @@
 
 .react-flow__node {
   transition: opacity 180ms ease;
+}
+
+/* Keep edge labels cleanly above non-highlighted SVG edge wires (incl. rework strokes) */
+.react-flow__edgelabel-renderer {
+  z-index: 15 !important;
 }
 
 .wf-edge-pill {
@@ -418,6 +500,97 @@
   pointer-events: none;
 }
 
+/* Edge-through-node physical collision warning (high-visibility danger halo + interactive badge) */
+@keyframes edgeCollisionPulse {
+  0%, 100% { stroke-opacity: 0.22; }
+  50% { stroke-opacity: 0.52; }
+}
+
+.wf-edge-collision-halo {
+  stroke: var(--danger);
+  stroke-width: 9px;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+  animation: edgeCollisionPulse 1.6s ease-in-out infinite;
+}
+
+.wf-edge-collision-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--danger) 72%, transparent);
+  background: var(--danger);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--danger) 42%, transparent);
+  pointer-events: all;
+  cursor: pointer;
+  z-index: 28;
+  transition: transform 140ms ease, filter 140ms ease;
+}
+
+.wf-edge-collision-badge:hover {
+  transform: translate(-50%, -50%) scale(1.06);
+  filter: brightness(1.08);
+}
+
+.canvas-collision-banner {
+  position: absolute;
+  left: 16px;
+  top: 66px;
+  z-index: 22;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px 5px 10px;
+  border-radius: var(--radius-card);
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border));
+  background: color-mix(in srgb, var(--danger-soft) 88%, var(--bg-panel));
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  box-shadow: var(--shadow-md);
+  transition: left 240ms var(--ease-out-quint);
+}
+
+.studio-body:has(.left-rail) .canvas-collision-banner {
+  left: 226px;
+}
+
+.canvas-collision-fix-btn {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  height: 22px;
+  padding: 0 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.canvas-collision-fix-btn:hover {
+  filter: brightness(1.08);
+}
+
+.btn-danger-tinted {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
 .react-flow__controls {
   background: var(--bg-panel) !important;
   border: 1px solid var(--border) !important;
@@ -438,14 +611,19 @@
 }
 
 .react-flow__minimap {
-  background: var(--bg-elevated) !important;
-  border: 1px solid var(--border-strong) !important;
-  border-radius: 8px !important;
-  box-shadow: var(--shadow-sm);
+  background: color-mix(in srgb, var(--surface-popover, var(--bg-elevated)) 90%, var(--text) 10%) !important;
+  border: 1.5px solid var(--border-strong) !important;
+  border-radius: 10px !important;
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
 }
 
 .react-flow__minimap svg {
-  background: var(--bg-elevated) !important;
+  background: color-mix(in srgb, var(--surface-popover, var(--bg-elevated)) 90%, var(--text) 10%) !important;
+}
+
+.react-flow__minimap-mask {
+  fill: color-mix(in srgb, var(--bg-canvas) 55%, transparent);
 }
 
 .react-flow__attribution {
@@ -1093,6 +1271,12 @@
   box-shadow: var(--shadow-md);
 }
 
+.wf-toast.is-stacked > :not(.wf-toast-progress) {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease;
+}
+
 .wf-toast.is-exiting {
   pointer-events: none;
 }
@@ -1131,6 +1315,34 @@
   min-width: 0;
   word-break: break-word;
   letter-spacing: -0.005em;
+}
+
+.wf-toast-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
+}
+
+.wf-toast-action:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  border-color: var(--accent);
+}
+
+.wf-toast-action:active {
+  transform: scale(0.97);
 }
 
 .wf-toast-close {
@@ -1191,8 +1403,9 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-width: 0;
-  max-width: 340px;
+  flex: 1 1 auto;
+  min-width: 108px;
+  max-width: 280px;
   height: 28px;
   padding: 0 9px;
   border-radius: var(--radius-control, 8px);
@@ -1212,6 +1425,9 @@
 }
 
 .wf-switcher-trigger-name {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1888,31 +2104,158 @@
   bottom: 16px;
   z-index: 18;
   display: inline-flex;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 5px;
-  padding: 4px 7px;
+  gap: 4px;
+  padding: 3px 6px;
   border-radius: var(--radius-card);
   background: color-mix(in srgb, var(--bg-panel) 90%, transparent);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-md);
-  max-width: calc(100% - 190px);
-  overflow-x: auto;
-  scrollbar-width: none;
+  max-width: calc(100% - 172px);
+  overflow: visible;
   transition: left 240ms var(--ease-out-quint), max-width 240ms var(--ease-out-quint), box-shadow 160ms ease;
 }
 
-.canvas-float-dock::-webkit-scrollbar {
-  display: none;
+.canvas-float-dock > * {
+  flex-shrink: 0;
 }
 
-/* Place zoom controls cleanly above the bottom dock (beat .react-flow__panel.bottom specificity) */
+.canvas-float-dock .btn-icon.btn-xs {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}
+
+.canvas-dock-compact-btn {
+  height: 24px;
+  padding: 0 7px;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.canvas-dock-more-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+
+@keyframes dockRevealRight {
+  0% {
+    opacity: 0;
+    transform: translateX(-10px) scaleX(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scaleX(1);
+  }
+}
+
+@keyframes dockPopoverExpandRight {
+  0% {
+    opacity: 0;
+    transform: translateX(-14px) scaleX(0.84) scaleY(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scaleX(1) scaleY(1);
+  }
+}
+
+.canvas-float-dock.is-morph-expand-right > * {
+  transform-origin: left center;
+  animation: dockRevealRight 340ms var(--ease-out-quint, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+.canvas-dock-more-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 10px);
+  z-index: 40;
+  min-width: 228px;
+  padding: 10px 11px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--bg-panel) 96%, transparent);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  transform-origin: left bottom;
+  animation: dockPopoverExpandRight 340ms var(--ease-snap, cubic-bezier(0.16, 1, 0.3, 1)) both;
+}
+
+:root[data-reduce-motion="1"] .canvas-float-dock.is-morph-expand-right > *,
+:root[data-reduce-motion="1"] .canvas-dock-more-popover {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .canvas-float-dock.is-morph-expand-right > *,
+  .canvas-dock-more-popover {
+    animation: none;
+  }
+}
+
+.canvas-float-dock:has(.canvas-dock-more-popover) {
+  z-index: 30;
+}
+
+.canvas-dock-more-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.canvas-dock-more-row.is-col {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.canvas-dock-more-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.canvas-dock-more-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.canvas-float-dock .seg-control {
+  padding: 2px;
+  gap: 1px;
+}
+
+.canvas-float-dock .seg-btn {
+  height: 24px;
+  padding: 0 5px;
+  gap: 3px;
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Place zoom controls cleanly above the bottom dock using its live measured height */
 .studio-body .react-flow__panel.react-flow__controls {
   left: 16px !important;
-  bottom: 68px !important;
+  bottom: calc(var(--canvas-dock-h, 38px) + 26px) !important;
   margin: 0 !important;
-  transition: left 240ms var(--ease-out-quint);
+  transition: left 240ms var(--ease-out-quint), bottom 180ms var(--ease-out-quint);
 }
 
 /* Place minimap cleanly above the AI Copilot FAB and shift it alongside Inspector */
@@ -1932,20 +2275,27 @@
   cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='22' height='22' viewBox='0 0 24 24' fill='%230f172a' stroke='%23ffffff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 11.5V9a2 2 0 0 0-4 0v1.4'/%3E%3Cpath d='M14 10V8a2 2 0 0 0-4 0v2'/%3E%3Cpath d='M10 9.9V9a2 2 0 0 0-4 0v5'/%3E%3Cpath d='M6 14a2 2 0 0 0-2 2v0a6 6 0 0 0 6 6h2a8 8 0 0 0 8-8v-2a2 2 0 0 0-4 0'/%3E%3C/svg%3E") 11 11, grabbing;
 }
 
-/* Smart collision avoidance when floating LeftRail or Inspector is open */
+/* Smart collision avoidance when floating LeftRail (220px) or Inspector is open */
 .studio-body:has(.left-rail) .canvas-float-dock {
-  left: 278px;
-  max-width: calc(100% - 462px);
+  left: 242px;
+  max-width: calc(100% - 360px);
 }
 .studio-body:has(.inspector) .canvas-float-dock {
-  max-width: calc(100% - 564px);
+  max-width: calc(100% - 500px);
 }
+/* When BOTH side panels are open (wide tier), lift the AI Copilot FAB above the dock so the dock claims the full center strip */
 .studio-body:has(.left-rail):has(.inspector) .canvas-float-dock {
-  left: 278px;
-  max-width: calc(100% - 786px);
+  left: 242px;
+  max-width: calc(100% - 626px);
+}
+.studio-body:has(.left-rail):has(.inspector) .copilot-float-fab {
+  bottom: calc(var(--canvas-dock-h, 38px) + 26px);
+}
+.studio-body:has(.left-rail):has(.inspector) .react-flow__panel.react-flow__minimap {
+  bottom: calc(var(--canvas-dock-h, 38px) + 74px) !important;
 }
 .studio-body:has(.left-rail) .react-flow__panel.react-flow__controls {
-  left: 278px !important;
+  left: 242px !important;
 }
 .studio-body:has(.inspector) .copilot-float-fab,
 .studio-body:has(.inspector) .copilot-float-card,
@@ -1956,9 +2306,88 @@
   opacity: 0;
   pointer-events: none;
 }
-/* Compact AI Copilot pill when both side panels are open to give the bottom dock full breathing room */
-.studio-body:has(.left-rail):has(.inspector) .copilot-float-fab kbd {
+.studio-body:has(.copilot-float-card) .canvas-float-dock {
+  max-width: calc(100% - 412px);
+}
+/* Lift Copilot float card cleanly above bottom dock on narrow tier or whenever a side panel is open */
+.studio-body[data-studio-tier="narrow"] .copilot-float-card,
+.studio-body:has(.left-rail) .copilot-float-card,
+.studio-body:has(.inspector) .copilot-float-card {
+  bottom: calc(var(--canvas-dock-h, 38px) + 26px);
+  height: min(448px, calc(100% - var(--canvas-dock-h, 38px) - 96px));
+}
+.studio-body[data-studio-tier="narrow"]:has(.copilot-float-card) .canvas-float-dock,
+.studio-body:has(.left-rail):has(.copilot-float-card) .canvas-float-dock,
+.studio-body:has(.inspector):has(.copilot-float-card) .canvas-float-dock {
+  max-width: calc(100% - 32px);
+}
+/* Compact AI Copilot pill whenever either side panel is open so the bottom dock stays full-width and unclipped */
+.studio-body:has(.left-rail) .copilot-float-fab kbd,
+.studio-body:has(.inspector) .copilot-float-fab kbd {
   display: none;
+}
+
+/* C1: Medium & Narrow Studio Tiers (responsive Inspector width + icon-only Copilot FAB on narrow split screens) */
+.studio-body[data-studio-tier="medium"] .inspector {
+  width: 308px;
+}
+.studio-body[data-studio-tier="medium"]:has(.inspector) .canvas-float-dock {
+  max-width: calc(100% - 348px);
+}
+.studio-body[data-studio-tier="medium"]:has(.left-rail) .canvas-float-dock {
+  left: 242px;
+  max-width: calc(100% - 266px);
+}
+.studio-body[data-studio-tier="medium"]:has(.inspector) .copilot-float-fab,
+.studio-body[data-studio-tier="medium"]:has(.left-rail) .copilot-float-fab {
+  bottom: calc(var(--canvas-dock-h, 38px) + 26px);
+}
+.studio-body[data-studio-tier="medium"]:has(.inspector) .react-flow__panel.react-flow__minimap,
+.studio-body[data-studio-tier="medium"]:has(.left-rail) .react-flow__panel.react-flow__minimap,
+.studio-body[data-studio-tier="narrow"] .react-flow__panel.react-flow__minimap {
+  bottom: calc(var(--canvas-dock-h, 38px) + 74px) !important;
+}
+.studio-body[data-studio-tier="medium"]:has(.inspector) .copilot-float-fab,
+.studio-body[data-studio-tier="medium"]:has(.inspector) .copilot-float-card,
+.studio-body[data-studio-tier="medium"]:has(.inspector) .react-flow__panel.react-flow__minimap {
+  right: 336px !important;
+}
+
+.studio-body[data-studio-tier="narrow"] .left-rail {
+  z-index: 28;
+}
+.studio-body[data-studio-tier="narrow"] .inspector {
+  width: min(312px, calc(100% - 24px));
+  z-index: 28;
+}
+.studio-body[data-studio-tier="narrow"] .copilot-float-fab {
+  width: 36px;
+  padding: 0;
+  justify-content: center;
+  gap: 0;
+  bottom: calc(var(--canvas-dock-h, 38px) + 26px);
+}
+.studio-body[data-studio-tier="narrow"] .copilot-float-fab-label,
+.studio-body[data-studio-tier="narrow"] .copilot-float-kbd {
+  display: none;
+}
+.studio-body[data-studio-tier="narrow"] .canvas-float-dock {
+  max-width: calc(100% - 32px);
+}
+.studio-body[data-studio-tier="narrow"]:has(.left-rail) .canvas-float-dock {
+  left: 242px;
+  max-width: calc(100% - 266px);
+}
+.studio-body[data-studio-tier="narrow"]:has(.inspector) .canvas-float-dock {
+  max-width: calc(100% - 348px);
+}
+.studio-body[data-studio-tier="narrow"]:has(.inspector) .copilot-float-fab,
+.studio-body[data-studio-tier="narrow"]:has(.inspector) .react-flow__panel.react-flow__minimap {
+  right: 340px !important;
+}
+.studio-body[data-studio-tier="narrow"] .copilot-float-card {
+  right: 16px !important;
+  z-index: 32;
 }
 
 .canvas-dock-sep {
@@ -2044,8 +2473,8 @@
   right: 16px;
   bottom: 16px;
   z-index: 26;
-  width: min(420px, calc(100% - 32px));
-  height: min(540px, calc(100% - 86px));
+  width: min(376px, calc(100% - 32px));
+  height: min(448px, calc(100% - 86px));
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-shell, 18px);
@@ -2061,7 +2490,235 @@
 
 .copilot-float-card.is-tall {
   height: calc(100% - 76px);
-  width: min(460px, calc(100% - 32px));
+  width: min(440px, calc(100% - 32px));
+}
+
+/* Lightweight shared controls for CopilotPanel & RunTrackerPanel */
+.studio-mini-bar {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  background: var(--bg-panel);
+  flex-shrink: 0;
+}
+
+.studio-mini-bar-left,
+.studio-mini-bar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.studio-pill-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-rail, var(--bg-elevated));
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.studio-pill-toggle:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.studio-pill-toggle.is-on {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  color: var(--accent);
+}
+
+.agent-feed.is-compact {
+  padding: 10px 11px;
+  gap: 8px;
+}
+
+.studio-light-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.studio-light-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.studio-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.studio-quick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.studio-quick-chip:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--bg-elevated);
+  color: var(--text);
+}
+
+.copilot-compact-error {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border));
+  background: color-mix(in srgb, var(--danger-soft) 72%, var(--bg-panel));
+}
+
+.copilot-compact-error-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.copilot-compact-error-msg {
+  font-size: 11px;
+  color: var(--danger);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.copilot-compact-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.tracker-takeover-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--violet-soft) 55%, var(--bg-panel));
+  flex-shrink: 0;
+}
+
+.tracker-takeover-bar.is-dedicated {
+  background: color-mix(in srgb, var(--emerald-soft) 45%, var(--bg-panel));
+}
+
+.tracker-takeover-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tracker-takeover-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--violet-soft);
+  color: var(--violet);
+  border: 1px solid color-mix(in srgb, var(--violet) 32%, transparent);
+}
+
+.tracker-takeover-bar.is-dedicated .tracker-takeover-badge {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  border-color: color-mix(in srgb, var(--emerald) 32%, transparent);
+}
+
+.tracker-takeover-title {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tracker-takeover-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.tracker-empty-box {
+  padding: 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tracker-empty-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.tracker-empty-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+.tracker-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tracker-milestone-pill {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  background: var(--surface-rail, var(--bg-elevated));
+  border: 1px solid var(--border);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
 }
 
 .copilot-float-head {
@@ -2529,6 +3186,82 @@
   text-align: center;
   font-size: 12px;
   color: var(--text-subtle);
+}
+
+/* Interactive ToolPack Selector (NodeInspector) */
+.ade-toolpack-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ade-toolpack-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-control, 8px);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ade-toolpack-item:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.ade-toolpack-item.is-checked {
+  border-color: color-mix(in srgb, var(--accent) 44%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-panel));
+}
+
+.ade-toolpack-item input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.ade-toolpack-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ade-toolpack-name {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-toolpack-desc {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ade-toolpack-item .badge {
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.ade-toolpack-custom-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 2px;
 }
 
 

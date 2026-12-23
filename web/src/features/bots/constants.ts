@@ -11,15 +11,15 @@ export const RUNTIME_STATUS_META: Record<
 
 export const TRIGGER_LABELS: Record<string, string> = {
   file_watch: "文件监听",
-  cron: "Cron 定时",
-  git_watch: "Git 监听",
-  webhook: "Webhook",
+  cron: "定时计划",
+  git_watch: "代码提交",
+  webhook: "消息推送",
   manual: "手动触发",
 };
 
 export const DELIVERY_LABELS: Record<string, string> = {
   silent_log: "静默记录",
-  gate_review: "L2 审批门",
+  gate_review: "人工确认",
   open_session: "自动开会话",
 };
 
@@ -46,13 +46,13 @@ export function fmtDuration(ms?: number | null): string {
 export function defaultBotDraft(): Record<string, any> {
   return {
     id: `sentinel_${Math.random().toString(36).slice(2, 7)}`,
-    name: "新建后台哨兵",
+    name: "新建自动化任务",
     description: "",
     enabled: false,
     trigger: {
       kind: "file_watch",
-      watch_dir: "${ORLO_ROOT}/logs",
-      glob: "*.log",
+      watch_dir: "${ORLO_ROOT}/fixtures",
+      glob: "*.csv",
       debounce_sec: 2.0,
       cron: "0 9 * * 1-5",
       git_repo_dir: "${ORLO_ROOT}",
@@ -60,7 +60,7 @@ export function defaultBotDraft(): Record<string, any> {
     },
     prefilter: {
       enabled: true,
-      filename_glob: "*.log",
+      filename_glob: "*.csv",
       keywords: ["FAIL", "ERROR"],
       regex: "",
       min_matches: 1,
@@ -69,7 +69,7 @@ export function defaultBotDraft(): Record<string, any> {
       kind: "workflow",
       workflow_id: "pr_code_audit",
       params: {},
-      provider_id: "mock-acp",
+      provider_id: "dsh-acp",
       project_id: "orlo-self",
       prompt_template: "",
     },

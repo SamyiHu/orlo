@@ -21,6 +21,7 @@ import {
 import { api, appendAuthToken } from "../api/client";
 import { usePluginUiStore } from "../stores/pluginUiStore";
 import type { PluginInfo } from "../types";
+import { SelectPopover } from "./SelectPopover";
 import { VisioNativeView } from "./VisioNativeView";
 
 export function getPluginProxyUrl(toolId: string, subpath: string): string {
@@ -448,32 +449,38 @@ export const SerialkitNativeView: React.FC<{
 
       {hubOnline && !connected && (
         <div className="ade-serial-connect-row">
-          <select
-            className="ade-serial-select mono"
+          <SelectPopover
+            size="xs"
+            mono
+            className="ade-serial-select"
+            style={{ flex: 1, minWidth: 0 }}
+            minMenuWidth={200}
+            ariaLabel="选择串口"
+            placeholder="无可用串口"
+            disabled={ports.length === 0}
             value={selectedPort}
-            onChange={(e) => setSelectedPort(e.target.value)}
-            aria-label="选择串口"
-          >
-            {ports.length === 0 && <option value="">无可用串口</option>}
-            {ports.map((pt) => (
-              <option key={pt.path} value={pt.path}>
-                {pt.path}
-                {pt.friendlyName ? ` — ${pt.friendlyName}` : ""}
-              </option>
-            ))}
-          </select>
-          <select
-            className="ade-serial-select ade-serial-baud mono"
+            options={
+              ports.length === 0
+                ? [{ value: "", label: "无可用串口", disabled: true }]
+                : ports.map((pt) => ({
+                    value: pt.path,
+                    label: pt.path,
+                    subtitle: pt.friendlyName || undefined,
+                  }))
+            }
+            onChange={(val) => setSelectedPort(val)}
+          />
+          <SelectPopover
+            size="xs"
+            mono
+            className="ade-serial-select ade-serial-baud"
+            style={{ width: 92, flexShrink: 0 }}
+            minMenuWidth={100}
+            ariaLabel="波特率"
             value={String(baud)}
-            onChange={(e) => setBaud(Number(e.target.value))}
-            aria-label="波特率"
-          >
-            {BAUD_RATES.map((b) => (
-              <option key={b} value={String(b)}>
-                {b}
-              </option>
-            ))}
-          </select>
+            options={BAUD_RATES.map((b) => ({ value: String(b), label: String(b) }))}
+            onChange={(val) => setBaud(Number(val))}
+          />
           <button
             type="button"
             className="btn btn-xs btn-primary"

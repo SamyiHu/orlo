@@ -135,6 +135,8 @@ fn default_app_settings() -> Value {
         },
         "memory_extraction": {
             "silent_enabled": true,
+            "schedule_mode": "interval",
+            "daily_time": "22:00",
             "interval_sec": 300,
             "idle_after_sec": 180,
             "min_new_events": 2,
@@ -148,6 +150,26 @@ fn default_app_settings() -> Value {
             "verifier_cmd": ""
         }
     })
+}
+
+pub fn normalize_daily_time(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((h_str, m_str)) = trimmed.split_once(':') {
+        if let (Ok(h), Ok(m)) = (h_str.trim().parse::<u32>(), m_str.trim().parse::<u32>()) {
+            if h <= 23 && m <= 59 {
+                return format!("{:02}:{:02}", h, m);
+            }
+        }
+    }
+    "22:00".to_string()
+}
+
+pub fn parse_daily_time_hm(raw: &str) -> (u32, u32) {
+    let norm = normalize_daily_time(raw);
+    let mut parts = norm.split(':');
+    let h = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(22);
+    let m = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    (h.min(23), m.min(59))
 }
 
 fn deep_merge(base: &mut Value, patch: &Value) {
@@ -233,11 +255,27 @@ fn normalize_app_settings(mut val: Value) -> Value {
             .get("silent_enabled")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let schedule_mode_raw = mem_obj
+            .get("schedule_mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("interval")
+            .trim()
+            .to_ascii_lowercase();
+        let schedule_mode = if schedule_mode_raw == "daily" {
+            "daily"
+        } else {
+            "interval"
+        };
+        let daily_time = mem_obj
+            .get("daily_time")
+            .and_then(|v| v.as_str())
+            .map(normalize_daily_time)
+            .unwrap_or_else(|| "22:00".to_string());
         let interval_sec = mem_obj
             .get("interval_sec")
             .and_then(|v| v.as_i64())
             .unwrap_or(300)
-            .clamp(10, 86_400);
+            .clamp(10, 604_800);
         let idle_after_sec = mem_obj
             .get("idle_after_sec")
             .and_then(|v| v.as_i64())
@@ -266,6 +304,8 @@ fn normalize_app_settings(mut val: Value) -> Value {
             .unwrap_or("")
             .to_string();
         mem_obj.insert("silent_enabled".to_string(), json!(silent_enabled));
+        mem_obj.insert("schedule_mode".to_string(), json!(schedule_mode));
+        mem_obj.insert("daily_time".to_string(), json!(daily_time));
         mem_obj.insert("interval_sec".to_string(), json!(interval_sec));
         mem_obj.insert("idle_after_sec".to_string(), json!(idle_after_sec));
         mem_obj.insert("min_new_events".to_string(), json!(min_new_events));
@@ -367,14 +407,14 @@ fn rotate_log_if_needed(log_file: &Path, max_bytes: u64, backup_count: usize) {
         return;
     }
     for i in (1..=backup_count).rev() {
-        let dst = log_file.with_file_name(format!("orlo.log.{}", i));
+        let dst = log_file.with_file_name(format!("workflow-ade.log.{}", i));
         if i == backup_count {
             let _ = fs::remove_file(&dst);
         }
         let src = if i == 1 {
             log_file.to_path_buf()
         } else {
-            log_file.with_file_name(format!("orlo.log.{}", i - 1))
+            log_file.with_file_name(format!("workflow-ade.log.{}", i - 1))
         };
         if src.is_file() {
             let _ = fs::rename(&src, &dst);
@@ -411,7 +451,7 @@ pub fn append_log_entry(data_dir: &Path, level: &str, logger: &str, msg: &str) {
     if fs::create_dir_all(&log_dir).is_err() {
         return;
     }
-    let log_file = log_dir.join("orlo.log");
+    let log_file = log_dir.join("workflow-ade.log");
     rotate_log_if_needed(&log_file, max_mb * 1024 * 1024, backup_count);
     if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&log_file) {
         if let Ok(line) = serde_json::to_string(&entry) {
@@ -475,7 +515,7 @@ pub fn read_recent_logs(
     limit: usize,
 ) -> Value {
     let log_dir = data_dir.join("runs").join("logs");
-    let log_file = log_dir.join("orlo.log");
+    let log_file = log_dir.join("workflow-ade.log");
     let lim = limit.clamp(10, 1000);
 
     let mut entries: Vec<Value> = Vec::new();
@@ -607,7 +647,7 @@ pub fn clear_logs(data_dir: &Path) -> Value {
         buf.clear();
     }
     let _guard = log_write_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let log_file = data_dir.join("runs").join("logs").join("orlo.log");
+    let log_file = data_dir.join("runs").join("logs").join("workflow-ade.log");
     let ok = if log_file.is_file() {
         fs::write(&log_file, "").is_ok()
     } else {
@@ -619,7 +659,7 @@ pub fn clear_logs(data_dir: &Path) -> Value {
 pub fn ensure_log_file(data_dir: &Path) -> Result<PathBuf, String> {
     let log_dir = data_dir.join("runs").join("logs");
     fs::create_dir_all(&log_dir).map_err(|e| format!("Failed to create log dir: {}", e))?;
-    let log_file = log_dir.join("orlo.log");
+    let log_file = log_dir.join("workflow-ade.log");
     if !log_file.is_file() {
         fs::write(&log_file, "").map_err(|e| format!("Failed to init log file: {}", e))?;
     }
@@ -983,7 +1023,7 @@ pub fn get_settings(
         .unwrap_or_else(|_| "wf".to_string());
     let db_path = norm_slash(&data_dir.join("runs").join("runtime.db"));
     let log_dir = norm_slash(&data_dir.join("runs").join("logs"));
-    let log_file = norm_slash(&data_dir.join("runs").join("logs").join("orlo.log"));
+    let log_file = norm_slash(&data_dir.join("runs").join("logs").join("workflow-ade.log"));
 
     runtime_obj.insert("python_bin".to_string(), json!("rust-native"));
     runtime_obj.insert("rust_bin".to_string(), json!(rust_bin));

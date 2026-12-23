@@ -251,7 +251,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         type="button"
         disabled={disabled}
         className={`model-picker-trigger ${open ? "open" : ""}`}
-        style={{ maxWidth }}
+        style={{ "--picker-max-w": `${maxWidth}px` } as React.CSSProperties}
         title={
           selectedMeta.groupName
             ? `${selectedMeta.groupName} / ${selectedMeta.name}（共 ${totalCount} 个可选模型）`

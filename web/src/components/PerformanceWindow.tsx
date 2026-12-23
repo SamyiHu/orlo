@@ -6,7 +6,6 @@ import { perfMonitor } from "../utils/perfMonitor";
 import {
   invokeRustPerfStats,
   invokeRustTrimMemory,
-  isTauriDesktop,
   type RustNativePerfStats,
 } from "../utils/rustBridge";
 import { loadUiPrefs, subscribeUiPrefs } from "../utils/uiPrefs";
@@ -75,6 +74,20 @@ export const PerformanceWindow: React.FC = () => {
   const handleTrimMemory = useCallback(async () => {
     setTrimming(true);
     try {
+      const apiRep = await api.trimBackendMemory().catch(() => null);
+      if (apiRep) {
+        const r = apiRep.reaped;
+        const reapedTotal = r
+          ? r.warm_workers + r.sessions + r.pools + r.copilot_sessions + r.plugin_bridges + r.swarm_runs
+          : 0;
+        const reapNote = reapedTotal > 0 ? `，回收 ${reapedTotal} 个空闲资源` : "";
+        showToast(
+          `已压缩物理内存：Rust ${apiRep.host_before_mb}→${apiRep.host_after_mb}MB${reapNote}`,
+          "ok"
+        );
+        void fetchBackend();
+        return;
+      }
       const rep = await invokeRustTrimMemory();
       if (!rep) {
         showToast("内存工作集压缩仅在桌面端（Tauri）可用", "info");
@@ -153,7 +166,14 @@ export const PerformanceWindow: React.FC = () => {
             {summary.p95}ms
           </strong>
         </div>
-        <div className="wf-perf-kpi">
+        <div
+          className="wf-perf-kpi"
+          title={
+            typeof (rustStats?.host_private_mb ?? backend?.private_mb) === "number"
+              ? `工作集 (含 OS 共享 DLL): ${rustStats?.host_rss_mb ?? backend?.rss_mb ?? "--"}MB · 实际私有堆: ${rustStats?.host_private_mb ?? backend?.private_mb}MB`
+              : undefined
+          }
+        >
           <span className="wf-perf-kpi-label">
             {rustStats ? "Rust / JS 内存" : "后端 / 前端内存"}
           </span>
@@ -203,18 +223,16 @@ export const PerformanceWindow: React.FC = () => {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          {isTauriDesktop() && (
-            <button
-              type="button"
-              className="btn btn-xs btn-secondary"
-              title="调用 Win32 API 裁剪 Rust 进程物理内存工作集"
-              disabled={trimming}
-              onClick={() => void handleTrimMemory()}
-            >
-              <Minimize2 size={12} />
-              <span>{trimming ? "压缩中" : "压缩内存"}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            className="btn btn-xs btn-secondary"
+            title="回收空闲 ACP/桥接/预热资源并裁剪 Rust 进程物理内存工作集"
+            disabled={trimming}
+            onClick={() => void handleTrimMemory()}
+          >
+            <Minimize2 size={12} />
+            <span>{trimming ? "压缩中" : "压缩内存"}</span>
+          </button>
           <button
             type="button"
             className="btn btn-xs btn-ghost"
@@ -328,9 +346,11 @@ export const PerformanceWindow: React.FC = () => {
             <div className="wf-perf-sys-card">
               <div className="wf-perf-section-title">运行时状态</div>
               <div className="wf-perf-kv"><span>后端 PID</span><code className="mono">{backend?.pid ?? rustStats?.host_pid ?? "--"}</code></div>
+              <div className="wf-perf-kv"><span>物理工作集 / 私有堆</span><code className="mono">{`${rustStats?.host_rss_mb ?? backend?.rss_mb ?? "--"}MB / ${rustStats?.host_private_mb ?? backend?.private_mb ?? "--"}MB`}</code></div>
               <div className="wf-perf-kv"><span>运行时长</span><code className="mono">{backend ? `${backend.uptime_sec}s` : "--"}</code></div>
               <div className="wf-perf-kv"><span>后端线程数</span><code className="mono">{backend?.threads ?? "--"}</code></div>
-              <div className="wf-perf-kv"><span>活跃 ACP 会话</span><code className="mono">{backend?.active_acp_sessions ?? 0}</code></div>
+              <div className="wf-perf-kv"><span>活跃 ACP / 连接池 / 副驾</span><code className="mono">{`${backend?.lifecycle?.live_sessions ?? backend?.active_acp_sessions ?? 0} / ${backend?.lifecycle?.pooled_connections ?? 0} / ${backend?.lifecycle?.copilot_sessions ?? 0}`}</code></div>
+              <div className="wf-perf-kv"><span>预热池 / 插件桥接 / Swarm</span><code className="mono">{`${backend?.lifecycle?.warm_workers ?? 0} / ${backend?.lifecycle?.plugin_bridges ?? 0} / ${backend?.lifecycle?.swarm_runs ?? 0}`}</code></div>
               <div className="wf-perf-kv"><span>SSE 活跃订阅</span><code className="mono">{backend?.sse_subscribers ?? 0}</code></div>
               <div className="wf-perf-kv"><span>DOM 节点数</span><code className="mono">{domNodes}</code></div>
               <div className="wf-perf-kv"><span>主线程卡顿 (&gt;50ms)</span><code className="mono">{summary.longTaskCount} 次（峰值 {summary.maxLongTaskMs}ms）</code></div>

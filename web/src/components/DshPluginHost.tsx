@@ -1,8 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { AlertCircle, Loader2, RefreshCw } from "lucide-react";
-import { appendAuthToken } from "../api/client";
+import { api, appendAuthToken } from "../api/client";
+import { useGraphStore, type StudioTab } from "../stores/graphStore";
+import { usePluginUiStore } from "../stores/pluginUiStore";
 import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
+import type { ProjectInfo } from "../types";
 
 interface RegisteredSlot {
   meta: Record<string, any>;
@@ -16,6 +19,16 @@ interface LoadedDshPlugin {
 }
 
 const moduleCache = new Map<string, Promise<LoadedDshPlugin>>();
+
+export function invalidateDshPluginCache(pluginId?: string): void {
+  const prefix = pluginId ? `${pluginId}::` : null;
+  for (const [key, promise] of Array.from(moduleCache.entries())) {
+    if (!prefix || key.startsWith(prefix)) {
+      moduleCache.delete(key);
+      void promise.then((entry) => entry.dispose()).catch(() => {});
+    }
+  }
+}
 
 function interpolateLocale(template: string, params?: Record<string, any>): string {
   if (!params || typeof template !== "string") return template;
@@ -64,7 +77,7 @@ function createScopedFetch(pluginId: string, routePrefix: string): typeof window
           `/api/plugins/${encodeURIComponent(pluginId)}/dsh/${sub}${qs ? `?${qs}` : ""}`
         );
         const headers = new Headers(init?.headers || {});
-        const tok = (window as any).__ORLO_ACCESS_TOKEN__;
+        const tok = (window as any).__WF_ACCESS_TOKEN__;
         if (typeof tok === "string" && tok && !headers.has("Authorization")) {
           headers.set("Authorization", `Bearer ${tok}`);
         }
@@ -105,7 +118,7 @@ function createScopedWindow(onModuleLoad: (mod: any) => void): Window {
 async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<LoadedDshPlugin> {
   const url = appendAuthToken(`/api/plugins/${encodeURIComponent(pluginId)}/client.js`);
   const headers: Record<string, string> = {};
-  const tok = (window as any).__ORLO_ACCESS_TOKEN__;
+  const tok = (window as any).__WF_ACCESS_TOKEN__;
   if (typeof tok === "string" && tok) {
     headers.Authorization = `Bearer ${tok}`;
   }
@@ -203,6 +216,150 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
       }),
   };
 
+  const activeSubs = new Set<() => void>();
+  cleanups.push(() => {
+    for (const stop of Array.from(activeSubs)) {
+      try {
+        stop();
+      } catch {
+        // ignore subscription cleanup errors
+      }
+    }
+    activeSubs.clear();
+  });
+
+  const workbenchService = {
+    getSnapshot: () => {
+      const wb = useWorkbenchStore.getState();
+      const rs = useRunStore.getState();
+      return {
+        theme:
+          typeof document !== "undefined"
+            ? document.documentElement.getAttribute("data-theme") || "dark"
+            : "dark",
+        style:
+          typeof document !== "undefined"
+            ? document.documentElement.getAttribute("data-style") || "apple"
+            : "apple",
+        selectedProjectId: wb.selectedProjectId,
+        projects: wb.projects,
+        activeThreadId: wb.activeThreadId,
+        threads: wb.threads,
+        workflows: rs.overview?.workflows || [],
+        runs: rs.runs,
+        bots: rs.bots,
+        acpProviders: rs.overview?.acp_providers || [],
+      };
+    },
+    subscribe: (listener: () => void) => {
+      const safeNotify = () => {
+        try {
+          listener();
+        } catch {
+          // ignore plugin listener exceptions
+        }
+      };
+      const unsubWb = useWorkbenchStore.subscribe(safeNotify);
+      const unsubRun = useRunStore.subscribe(safeNotify);
+      let observer: MutationObserver | null = null;
+      if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
+        observer = new MutationObserver(safeNotify);
+        observer.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["data-theme", "data-style"],
+        });
+      }
+      const stop = () => {
+        if (!activeSubs.has(stop)) return;
+        activeSubs.delete(stop);
+        unsubWb();
+        unsubRun();
+        if (observer) observer.disconnect();
+      };
+      activeSubs.add(stop);
+      return stop;
+    },
+    selectProject: (projectId: string) => {
+      useWorkbenchStore.getState().setSelectedProjectId(projectId);
+    },
+    pickAndAddProject: () =>
+      new Promise<ProjectInfo | null>((resolve) => {
+        let settled = false;
+        let pickedCalled = false;
+        const finish = (val: ProjectInfo | null) => {
+          if (settled) return;
+          settled = true;
+          resolve(val);
+        };
+        const unsub = useRunStore.subscribe((state, prev) => {
+          if (prev.fsPicker && !state.fsPicker) {
+            unsub();
+            window.setTimeout(() => {
+              if (!pickedCalled) finish(null);
+            }, 0);
+          }
+        });
+        useRunStore.getState().openFsPicker({
+          title: "选择项目目录",
+          initialPath: getActiveWorkspacePath() || undefined,
+          mode: "dir",
+          onPick: (picked) => {
+            pickedCalled = true;
+            unsub();
+            void useWorkbenchStore
+              .getState()
+              .addProject({ path: picked })
+              .then((created) => finish(created))
+              .catch(() => finish(null));
+          },
+        });
+      }),
+    openThread: (sessionId: string) => {
+      useWorkbenchStore.getState().selectThread(sessionId);
+      useGraphStore.getState().setActiveTab("threads");
+    },
+    startNewThread: (opts?: {
+      projectId?: string;
+      useWorktree?: boolean;
+      providerId?: string;
+    }) => {
+      const wb = useWorkbenchStore.getState();
+      if (opts?.providerId) {
+        wb.setPreferredProviderId(opts.providerId);
+      }
+      if (typeof opts?.useWorktree === "boolean") {
+        wb.setUseWorktreeForNew(opts.useWorktree);
+      }
+      wb.startNewThreadDraft(opts?.projectId);
+      useGraphStore.getState().setActiveTab("threads");
+    },
+    openWorkflowInStudio: (workflowId: string, mode: "build" | "run" = "build") => {
+      const gs = useGraphStore.getState();
+      void gs.loadGraph(workflowId);
+      gs.setMode(mode);
+      gs.setActiveTab("studio");
+    },
+    openLaunchWorkflowModal: (workflowId: string) => {
+      useRunStore.getState().openLaunchModal(workflowId);
+    },
+    navigateToTab: (tab: StudioTab) => {
+      useGraphStore.getState().setActiveTab(tab);
+    },
+    setNavBadge: (badge: string | number | null) => {
+      usePluginUiStore.getState().setWorkbenchBadge(pluginId, badge);
+    },
+    showToast: (text: string, tone?: "info" | "ok" | "error") => {
+      useRunStore.getState().showToast(text, tone);
+    },
+    api: {
+      listWorktrees: api.listWorktrees,
+      createWorktree: api.createWorktree,
+      listProjectDiffFiles: api.listProjectDiffFiles,
+      listProjectFiles: api.listProjectFiles,
+      runQuickAction: api.runQuickAction,
+    },
+  };
+
   const ctx = {
     locale: localeService,
     slots: slotsService,
@@ -212,6 +369,7 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
     },
     get(serviceName: string) {
       if (serviceName === "uiWorkspace") return uiWorkspaceService;
+      if (serviceName === "workbench") return workbenchService;
       if (serviceName === "locale") return localeService;
       if (serviceName === "slots") return slotsService;
       return null;

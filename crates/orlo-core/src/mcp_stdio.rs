@@ -4,7 +4,7 @@
 //! - NO tool can approve an L2 `WAITING_HUMAN` gate.
 //! - `orlo_resume_retry` refuses `WAITING_HUMAN` runs.
 //! - Every payload passes through `PrivacyGate` / `RunEngine::build_ai_view`.
-//! - `orlo_list` strips sensitive local tool keys (`uartd_bin`, `bridge_script`, `mcp`, `env`, `command`, `args`).
+//! - `orlo_list` strips sensitive local tool keys (`uartd_bin`, `bridge_script`, `client_script`, `mcp`, `env`, `command`, `args`).
 //! - Built-in batched workspace acceleration tools (`orlo_batch_search`, `orlo_batch_read`,
 //!   `orlo_batch_edit`, `orlo_run_checks`) run purely in Rust with workspace sandboxing,
 //!   read deduplication cache, and `<= 8800`-char compact output caps.
@@ -26,7 +26,15 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, Mutex};
 
-const SENSITIVE_TOOL_KEYS: &[&str] = &["uartd_bin", "bridge_script", "mcp", "env", "command", "args"];
+const SENSITIVE_TOOL_KEYS: &[&str] = &[
+    "uartd_bin",
+    "bridge_script",
+    "client_script",
+    "mcp",
+    "env",
+    "command",
+    "args",
+];
 
 fn tool_definitions() -> Value {
     json!([
@@ -501,10 +509,22 @@ pub async fn call_mcp_tool_with_state(
                 .trim()
                 .to_string();
             let params = a.get("params").cloned();
+            let trigger_source = std::env::var("ORLO_PARENT_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|sid| format!("thread:{}", sid))
+                .unwrap_or_else(|| "mcp".to_string());
             engine
-                .start_and_execute(&wid, params, "mcp")
+                .start_and_execute(&wid, params, &trigger_source)
                 .await
-                .map(|r| engine.build_ai_view(&r))
+                .map(|r| {
+                    let mut view = engine.build_ai_view(&r);
+                    if let Some(m) = view.as_object_mut() {
+                        m.insert("trigger_source".to_string(), json!(r.trigger_source));
+                    }
+                    view
+                })
                 .map_err(|e| e.message)
         }
         "orlo_inspect" => {

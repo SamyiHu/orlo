@@ -38,6 +38,7 @@ import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
 import type { ChatAttachment } from "../types";
+import { loadUiPrefs, subscribeUiPrefs, type SendShortcutMode } from "../utils/uiPrefs";
 import { ModelPickerPopover } from "./ModelPickerPopover";
 
 const ACCEPTED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
@@ -75,12 +76,22 @@ export interface ContextChip {
   value: string;
 }
 
+export interface SlashSubOption {
+  value: string;
+  label?: string;
+  desc: string;
+  /** true = clicking/Enter runs command immediately; false = fills `/${cmd} ${value}` for further typing */
+  execute?: boolean;
+}
+
 export interface SlashCommandDef {
   cmd: string;
   label: string;
   desc: string;
   kind?: "action" | "template";
   argHint?: string;
+  expectsArgs?: boolean;
+  subOptions?: SlashSubOption[];
   template?: string;
 }
 
@@ -117,6 +128,8 @@ interface AgentComposerProps {
   autoAttachSelectedNode?: boolean;
   allowImages?: boolean;
   contextMode?: "canvas" | "thread";
+  projectId?: string;
+  worktreePath?: string;
   variant?: "dock" | "hero" | "main";
   extraFooterLeft?: React.ReactNode;
   /** Optional controlled draft — lets the parent store persist unsent text/chips across unmounts. */
@@ -143,6 +156,8 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   autoAttachSelectedNode = true,
   allowImages = true,
   contextMode = "canvas",
+  projectId,
+  worktreePath,
   variant = "dock",
   extraFooterLeft,
   draftText,
@@ -160,7 +175,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   const overview = useRunStore((s) => s.overview);
   const openFsPicker = useRunStore((s) => s.openFsPicker);
   const showToast = useRunStore((s) => s.showToast);
-  const openWindow = useWindowStore((s) => s.openWindow);
+  const openImageLightbox = useWindowStore((s) => s.openImageLightbox);
 
   const [innerText, setInnerText] = useState("");
   const [innerChips, setInnerChips] = useState<ContextChip[]>([]);
@@ -179,10 +194,52 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     else setInnerChips(value);
   };
   const [dismissedAutoNode, setDismissedAutoNode] = useState<string | null>(null);
-  const [menuMode, setMenuMode] = useState<"none" | "mention" | "slash">("none");
+  const [menuMode, setMenuMode] = useState<"none" | "mention" | "slash" | "slash_arg">("none");
+  const [activeSlashCmd, setActiveSlashCmd] = useState("");
   const [menuQuery, setMenuQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [sendShortcut, setSendShortcut] = useState<SendShortcutMode>(() => loadUiPrefs().sendShortcut || "enter");
+  const [projectFiles, setProjectFiles] = useState<Array<{ path: string; name: string; dir: string; language: string }>>([]);
+  const filesCacheRef = useRef<Map<string, Array<{ path: string; name: string; dir: string; language: string }>>>(new Map());
+
+  useEffect(
+    () =>
+      subscribeUiPrefs((next) => {
+        setSendShortcut(next.sendShortcut || "enter");
+      }),
+    []
+  );
+
+  useEffect(() => {
+    if (menuMode !== "mention" || !projectId || projectId === "__none__") {
+      return;
+    }
+    const q = menuQuery.trim();
+    const cacheKey = `${projectId}::${worktreePath || ""}`;
+    if (!q && filesCacheRef.current.has(cacheKey)) {
+      setProjectFiles(filesCacheRef.current.get(cacheKey) || []);
+      return;
+    }
+    const ac = new AbortController();
+    const timer = window.setTimeout(() => {
+      void api
+        .listProjectFiles(projectId, { q: q || undefined, worktreePath, limit: 16 }, { signal: ac.signal })
+        .then((res) => {
+          if (ac.signal.aborted) return;
+          const list = Array.isArray(res?.files) ? res.files : [];
+          if (!q) {
+            filesCacheRef.current.set(cacheKey, list);
+          }
+          setProjectFiles(list);
+        })
+        .catch(() => {});
+    }, q ? 80 : 0);
+    return () => {
+      window.clearTimeout(timer);
+      ac.abort();
+    };
+  }, [menuMode, menuQuery, projectId, worktreePath]);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const plusWrapRef = useRef<HTMLDivElement>(null);
@@ -305,13 +362,17 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     setDismissedAutoNode(null);
   }, [selectedNodeId]);
 
-  // Auto-grow textarea cleanly up to 140px
+  const isDock = variant === "dock";
+
+  // Auto-grow textarea cleanly (compact 30..96px in canvas dock, spacious 44..140px in main/hero)
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    const minH = isDock ? 30 : 44;
+    const maxH = isDock ? 96 : 140;
     el.style.height = "auto";
-    el.style.height = `${Math.min(140, Math.max(44, el.scrollHeight))}px`;
-  }, [text]);
+    el.style.height = `${Math.min(maxH, Math.max(minH, el.scrollHeight))}px`;
+  }, [text, isDock]);
 
   const effectiveChips = useMemo(() => {
     const list = [...chips];
@@ -341,6 +402,17 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         }
       }
     } else {
+      if (projectId && projectId !== "__none__") {
+        for (const f of projectFiles) {
+          out.push({
+            id: `file:${f.path}`,
+            kind: "file",
+            label: f.name,
+            value: f.path,
+            sub: f.dir ? `文件 · ${f.dir}` : "项目文件",
+          });
+        }
+      }
       for (const wf of overview?.workflows || []) {
         if (!q || wf.id.toLowerCase().includes(q) || wf.name.toLowerCase().includes(q)) {
           out.push({ id: `wf:${wf.id}`, kind: "workflow", label: wf.name, value: wf.id, sub: "工作流" });
@@ -357,8 +429,8 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         out.push({ id: `tool:${tid}`, kind: "tool", label: tid, value: tid, sub: "插件工具" });
       }
     }
-    return out.slice(0, 14);
-  }, [activeGraph, contextMode, menuQuery, overview, skills]);
+    return out.slice(0, 20);
+  }, [activeGraph, contextMode, menuQuery, overview, projectFiles, projectId, skills]);
 
   const filteredSlashes = useMemo(() => {
     const q = menuQuery.toLowerCase();
@@ -367,6 +439,23 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     );
   }, [menuQuery, slashCommands]);
 
+  const activeSlashDef = useMemo(
+    () => slashCommands.find((c) => c.cmd.toLowerCase() === activeSlashCmd.toLowerCase()) || null,
+    [activeSlashCmd, slashCommands]
+  );
+
+  const filteredSlashArgs = useMemo(() => {
+    if (!activeSlashDef?.subOptions?.length) return [];
+    const q = menuQuery.trim().toLowerCase();
+    return activeSlashDef.subOptions.filter(
+      (opt) =>
+        !q ||
+        opt.value.toLowerCase().includes(q) ||
+        (opt.label || "").toLowerCase().includes(q) ||
+        opt.desc.toLowerCase().includes(q)
+    );
+  }, [activeSlashDef, menuQuery]);
+
   const handleInputChange = (val: string) => {
     setText(val);
     const mAt = val.match(/(?:^|\s)@([^\s]*)$/);
@@ -374,6 +463,21 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
       setMenuMode("mention");
       setMenuQuery(mAt[1] || "");
       setActiveIdx(0);
+      return;
+    }
+    const mSlashArg = val.match(/^\/([a-zA-Z0-9_-]+)\s+([^\n]*)$/);
+    if (mSlashArg && slashCommands.length > 0) {
+      const matchedCmd = slashCommands.find(
+        (c) => c.cmd.toLowerCase() === mSlashArg[1].toLowerCase()
+      );
+      if (matchedCmd?.subOptions?.length) {
+        setMenuMode("slash_arg");
+        setActiveSlashCmd(matchedCmd.cmd);
+        setMenuQuery(mSlashArg[2] || "");
+        setActiveIdx(0);
+        return;
+      }
+      setMenuMode("none");
       return;
     }
     const mSlash = val.match(/^\/([^\s]*)$/);
@@ -390,16 +494,27 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     setChips((prev) => (prev.some((c) => c.id === chip.id) ? prev : [...prev, chip]));
   };
 
+  const focusTextareaEnd = () => {
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    });
+  };
+
   const pickMention = (item: (typeof mentionCandidates)[number]) => {
     addChip({ id: item.id, kind: item.kind, label: item.label, value: item.value });
     setText((prev) => prev.replace(/(?:^|\s)@[^\s]*$/, (m) => (m.startsWith(" ") ? " " : "")));
     setMenuMode("none");
-    textareaRef.current?.focus();
+    focusTextareaEnd();
   };
 
-  const pickSlash = (item: SlashCommandDef) => {
-    setMenuMode("none");
-    if (item.kind === "action" && onSlashCommand) {
+  const pickSlash = (item: SlashCommandDef, forceFill = false) => {
+    const needsArgs = Boolean(item.expectsArgs || item.argHint || item.subOptions?.length);
+    if (!forceFill && item.kind === "action" && !needsArgs && onSlashCommand) {
+      setMenuMode("none");
       if (item.cmd === "clear") {
         setText("");
         setChips([]);
@@ -408,11 +523,39 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         setText("");
       }
       void onSlashCommand(item.cmd, "", effectiveChips);
-      textareaRef.current?.focus();
+      focusTextareaEnd();
       return;
     }
-    setText(item.template || `/${item.cmd} `);
-    textareaRef.current?.focus();
+    if (item.kind === "template" && item.template) {
+      setMenuMode("none");
+      setText(item.template);
+      focusTextareaEnd();
+      return;
+    }
+    // Parameterized slash command: fill `/<cmd> ` so the user can pick a sub-option or type free-form args
+    setText(`/${item.cmd} `);
+    if (item.subOptions?.length) {
+      setMenuMode("slash_arg");
+      setActiveSlashCmd(item.cmd);
+      setMenuQuery("");
+      setActiveIdx(0);
+    } else {
+      setMenuMode("none");
+    }
+    focusTextareaEnd();
+  };
+
+  const pickSlashArg = (cmd: string, opt: SlashSubOption) => {
+    setMenuMode("none");
+    if (opt.execute && onSlashCommand) {
+      setText("");
+      void onSlashCommand(cmd, opt.value.trim(), effectiveChips);
+      focusTextareaEnd();
+      return;
+    }
+    const suffix = opt.value.endsWith(" ") ? opt.value : `${opt.value} `;
+    setText(`/${cmd} ${suffix}`);
+    focusTextareaEnd();
   };
 
   const readyImages = images.filter((img) => !img.uploading && img.url);
@@ -487,12 +630,25 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   };
 
   const providers = overview?.acp_providers || [];
+  const showSlashArgPopover = menuMode === "slash_arg" && filteredSlashArgs.length > 0;
+  const showPopover =
+    menuMode === "mention" || menuMode === "slash" || showSlashArgPopover;
 
   return (
     <div className={`composer-wrap composer-variant-${variant}`}>
-      {/* Minimalist Floating @ Mention / Slash Command Popover */}
-      {menuMode !== "none" && (
-        <div className="composer-popover" role="listbox" aria-label={menuMode === "mention" ? "引用上下文" : "斜杠命令"}>
+      {/* Minimalist Floating @ Mention / Slash Command / Sub-Option Popover */}
+      {showPopover && (
+        <div
+          className="composer-popover"
+          role="listbox"
+          aria-label={
+            menuMode === "mention"
+              ? "引用上下文"
+              : menuMode === "slash_arg"
+              ? `/${activeSlashCmd} 参数选项`
+              : "斜杠命令"
+          }
+        >
           <div className="composer-popover-list" ref={popoverListRef}>
             {menuMode === "mention" ? (
               mentionCandidates.length === 0 ? (
@@ -512,7 +668,9 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     }}
                   >
                     <span className="popover-item-icon">
-                      {item.kind === "skill" ? (
+                      {item.kind === "file" ? (
+                        <FileCode2 size={15} strokeWidth={1.7} />
+                      ) : item.kind === "skill" ? (
                         <Sparkles size={15} strokeWidth={1.7} />
                       ) : item.kind === "tool" ? (
                         <Blocks size={15} strokeWidth={1.7} />
@@ -525,6 +683,29 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                   </button>
                 ))
               )
+            ) : menuMode === "slash_arg" ? (
+              filteredSlashArgs.map((opt, idx) => (
+                <button
+                  key={`${activeSlashCmd}:${opt.value}`}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === activeIdx}
+                  className={`popover-item ${idx === activeIdx ? "active" : ""}`}
+                  onMouseEnter={() => setActiveIdx(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    pickSlashArg(activeSlashCmd, opt);
+                  }}
+                >
+                  <span className="popover-item-icon">
+                    <SlashCmdIcon cmd={activeSlashCmd} size={15} />
+                  </span>
+                  <span className="popover-item-cmd">
+                    /{activeSlashCmd} {opt.label || opt.value.trim()}
+                  </span>
+                  <span className="popover-item-desc">{opt.desc}</span>
+                </button>
+              ))
             ) : filteredSlashes.length === 0 ? (
               <div className="composer-popover-empty">无匹配指令</div>
             ) : (
@@ -545,7 +726,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     <SlashCmdIcon cmd={item.cmd} size={15} />
                   </span>
                   <span className="popover-item-cmd">
-                    {item.cmd}
+                    /{item.cmd}
                     {item.argHint ? <span className="popover-item-arg">{item.argHint}</span> : null}
                   </span>
                   <span className="popover-item-desc">{item.desc}</span>
@@ -601,7 +782,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         {/* Image Attachment Thumbnail Tray */}
         {images.length > 0 && (
           <div className="composer-attachments">
-            {images.map((img) => {
+            {images.map((img, idx) => {
               const src = img.previewUrl || (img.url ? appendAuthToken(img.url) : "");
               return (
                 <div key={img.id} className="composer-img-item" title={img.name}>
@@ -610,22 +791,20 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     className="composer-img-thumb-btn"
                     onClick={() => {
                       if (!src) return;
-                      openWindow({
-                        id: `img:${img.id}`,
-                        kind: "artifact_preview",
-                        title: `图片预览 · ${img.name}`,
-                        runId: "chat",
-                        artifact: {
-                          id: img.id,
-                          title: img.name,
-                          kind: "image",
-                          content: src,
-                          mimeType: img.mime_type,
-                          externalUrl: img.url ? appendAuthToken(img.url) : undefined,
-                        },
-                        w: 760,
-                        h: 560,
-                      });
+                      const gallery = images
+                        .map((item) => {
+                          const itemSrc = item.previewUrl || (item.url ? appendAuthToken(item.url) : "");
+                          return {
+                            id: item.id,
+                            src: itemSrc,
+                            title: item.name,
+                            mimeType: item.mime_type,
+                            externalUrl: item.url ? appendAuthToken(item.url) : undefined,
+                          };
+                        })
+                        .filter((item) => Boolean(item.src));
+                      const targetIdx = gallery.findIndex((item) => item.id === img.id);
+                      openImageLightbox(gallery, targetIdx >= 0 ? targetIdx : idx);
                     }}
                   >
                     <img src={src} alt={img.name} className="composer-img-thumb" />
@@ -692,7 +871,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         <textarea
           ref={textareaRef}
           className="composer-textarea"
-          rows={2}
+          rows={isDock ? 1 : 2}
           placeholder={placeholder}
           value={text}
           onChange={(e) => handleInputChange(e.target.value)}
@@ -710,8 +889,13 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
             }
           }}
           onKeyDown={(e) => {
-            if (menuMode !== "none") {
-              const len = menuMode === "mention" ? mentionCandidates.length : filteredSlashes.length;
+            if (showPopover) {
+              const len =
+                menuMode === "mention"
+                  ? mentionCandidates.length
+                  : menuMode === "slash_arg"
+                  ? filteredSlashArgs.length
+                  : filteredSlashes.length;
               if (e.key === "ArrowDown" && len > 0) {
                 e.preventDefault();
                 setActiveIdx((i) => (i + 1) % len);
@@ -722,10 +906,16 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                 setActiveIdx((i) => (i - 1 + len) % len);
                 return;
               }
-              if (e.key === "Enter" && len > 0) {
+              if ((e.key === "Enter" || e.key === "Tab") && len > 0) {
                 e.preventDefault();
-                if (menuMode === "mention") pickMention(mentionCandidates[activeIdx]);
-                else pickSlash(filteredSlashes[activeIdx]);
+                const safeIdx = Math.min(activeIdx, len - 1);
+                if (menuMode === "mention") {
+                  pickMention(mentionCandidates[safeIdx]);
+                } else if (menuMode === "slash_arg") {
+                  pickSlashArg(activeSlashCmd, filteredSlashArgs[safeIdx]);
+                } else {
+                  pickSlash(filteredSlashes[safeIdx], e.key === "Tab");
+                }
                 return;
               }
               if (e.key === "Escape") {
@@ -734,9 +924,16 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                 return;
               }
             }
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              submit();
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              if (sendShortcut === "ctrl_enter") {
+                if (e.ctrlKey || e.metaKey) {
+                  e.preventDefault();
+                  submit();
+                }
+              } else if (!e.shiftKey || e.ctrlKey || e.metaKey) {
+                e.preventDefault();
+                submit();
+              }
             }
           }}
         />
@@ -752,7 +949,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                 aria-expanded={plusMenuOpen}
                 onClick={() => setPlusMenuOpen((v) => !v)}
               >
-                <Plus size={15} strokeWidth={2} />
+                <Plus size={isDock ? 13 : 15} strokeWidth={2} />
               </button>
 
               {plusMenuOpen && (
@@ -874,7 +1071,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                         key={opt.id}
                         option={opt}
                         placement="up"
-                        maxWidth={variant === "dock" ? 150 : 210}
+                        maxWidth={isDock ? 116 : 210}
                         onSelect={(val, label) => onChangeConfig?.(opt.id, val, label)}
                       />
                     );
@@ -907,7 +1104,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                       minMenuWidth={220}
                       maxMenuWidth={310}
                       className="composer-effort-pill"
-                      style={{ maxWidth: variant === "dock" ? 84 : 112 }}
+                      style={{ "--effort-max-w": `${isDock ? 64 : 112}px` } as React.CSSProperties}
                       title={`引擎原生选项 · ${opt.name}`}
                       value={opt.currentValue || ""}
                       options={flatOpts}
@@ -926,17 +1123,21 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                 title={stopping ? "正在中止… 再次点击强制中断" : "中止当前连接或生成"}
                 onClick={onStop}
               >
-                <Square size={12} />
+                <Square size={isDock ? 10 : 12} />
               </button>
             ) : (
               <button
                 type="button"
                 className="composer-send-btn"
                 disabled={(!text.trim() && readyImages.length === 0) || hasUploadingImages || disabled}
-                title="发送 (Enter；Shift+Enter 换行；支持粘贴/拖入图片)"
+                title={
+                  sendShortcut === "ctrl_enter"
+                    ? "发送 (Ctrl+Enter；Enter 换行；支持粘贴/拖入图片)"
+                    : "发送 (Enter；Shift+Enter 换行；支持粘贴/拖入图片)"
+                }
                 onClick={submit}
               >
-                <ArrowUp size={15} strokeWidth={2.3} />
+                <ArrowUp size={isDock ? 13 : 15} strokeWidth={2.3} />
               </button>
             )}
           </div>

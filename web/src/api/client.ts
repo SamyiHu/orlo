@@ -56,11 +56,20 @@ export interface PerfDiagnosticsPayload {
   uptime_sec: number;
   started_at: number;
   rss_mb: number;
+  private_mb?: number;
   threads: number;
   event_loop_lag_ms: number;
   active_acp_sessions: number;
   sse_subscribers: number;
   bots_count: number;
+  lifecycle?: {
+    live_sessions: number;
+    pooled_connections: number;
+    copilot_sessions: number;
+    warm_workers: number;
+    plugin_bridges: number;
+    swarm_runs: number;
+  };
   boot_metrics: {
     env_probe_ms: number;
     create_app_ms: number;
@@ -122,8 +131,12 @@ function isLocalTauriHosted(): boolean {
 
 function applyBackendEndpoint(ep: BackendEndpointInfo | null | undefined): boolean {
   if (!ep || !ep.base_url) return false;
-  (window as any).__WF_API_BASE__ = ep.base_url.replace(/\/+$/, "");
-  if (ep.token) (window as any).__WF_ACCESS_TOKEN__ = ep.token;
+  (window as any).__ORLO_API_BASE__ = ep.base_url.replace(/\/+$/, "");
+  (window as any).__WF_API_BASE__ = (window as any).__ORLO_API_BASE__;
+  if (ep.token) {
+    (window as any).__ORLO_ACCESS_TOKEN__ = ep.token;
+    (window as any).__WF_ACCESS_TOKEN__ = ep.token;
+  }
   if (_resolveBackendReady) {
     _resolveBackendReady();
     _resolveBackendReady = null;
@@ -139,7 +152,7 @@ if (typeof window !== "undefined") {
 
 export function getApiBaseUrl(): string {
   if (typeof window === "undefined") return "";
-  const injected = (window as any).__WF_API_BASE__;
+  const injected = (window as any).__ORLO_API_BASE__ || (window as any).__WF_API_BASE__;
   return typeof injected === "string" ? injected.replace(/\/+$/, "") : "";
 }
 
@@ -186,18 +199,19 @@ export async function waitForBackendReady(timeoutMs = 15000): Promise<void> {
 
 export function getAuthToken(): string {
   if (typeof window === "undefined") return "";
-  const injected = (window as any).__WF_ACCESS_TOKEN__;
-  if (typeof injected === "string" && injected.trim()) return injected.trim();
   try {
     const qs = new URLSearchParams(window.location.search);
     const fromQuery = qs.get("token");
     if (fromQuery && fromQuery.trim()) {
-      (window as any).__WF_ACCESS_TOKEN__ = fromQuery.trim();
-      return fromQuery.trim();
+      const tok = fromQuery.trim();
+      (window as any).__WF_ACCESS_TOKEN__ = tok;
+      return tok;
     }
   } catch {
     // ignore URL parse error
   }
+  const injected = (window as any).__ORLO_ACCESS_TOKEN__ || (window as any).__WF_ACCESS_TOKEN__;
+  if (typeof injected === "string" && injected.trim()) return injected.trim();
   return "";
 }
 
@@ -335,6 +349,21 @@ export async function apiFetch<T = any>(url: string, init?: RequestInit): Promis
 export const api = {
   getOverview: () => apiFetch<OverviewData>("/api/overview"),
   getPerfDiagnostics: () => apiFetch<PerfDiagnosticsPayload>("/api/diagnostics/perf"),
+  trimBackendMemory: () =>
+    apiFetch<{
+      ok: boolean;
+      host_before_mb: number;
+      host_after_mb: number;
+      trimmed: boolean;
+      reaped?: {
+        warm_workers: number;
+        sessions: number;
+        pools: number;
+        copilot_sessions: number;
+        plugin_bridges: number;
+        swarm_runs: number;
+      };
+    }>("/api/diagnostics/trim", { method: "POST" }),
   cleanupStorage: (days = 14) =>
     apiFetch<{ ok: boolean; freed_bytes: number; removed_items: number; days: number }>(
       `/api/diagnostics/cleanup?days=${encodeURIComponent(String(days))}`,
@@ -773,6 +802,36 @@ export const api = {
     if (params.accept?.length) qs.set("accept", params.accept.join(","));
     return apiFetch<FsBrowseResult>(`/api/fs/browse?${qs.toString()}`);
   },
+  revealLocalPath: (path: string) =>
+    apiFetch<{ ok: boolean; path: string; kind: "file" | "dir"; fallback_parent?: boolean; simulated?: boolean }>(
+      "/api/fs/reveal",
+      {
+        method: "POST",
+        body: JSON.stringify({ path }),
+      }
+    ),
+  previewLocalFile: (path: string) =>
+    apiFetch<{
+      ok: boolean;
+      path: string;
+      name: string;
+      language: string;
+      size_bytes: number;
+      is_binary: boolean;
+      is_truncated: boolean;
+      total_lines: number;
+      content: string;
+    }>(`/api/fs/preview?path=${encodeURIComponent(path)}`),
+  revealRunArtifact: (runId: string, artifactId: string) =>
+    apiFetch<{ ok: boolean; path: string; kind: "file" | "dir"; fallback_parent?: boolean; simulated?: boolean }>(
+      `/api/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}/reveal`,
+      { method: "POST" }
+    ),
+  revealRunDir: (runId: string) =>
+    apiFetch<{ ok: boolean; path: string; kind: "file" | "dir"; fallback_parent?: boolean; simulated?: boolean }>(
+      `/api/runs/${encodeURIComponent(runId)}/reveal`,
+      { method: "POST" }
+    ),
 
   // Runs
   listRunSummaries: async (params?: { limit?: number; status?: string; search?: string; workflow_id?: string }) => {
@@ -788,10 +847,15 @@ export const api = {
   },
   getRun: (runId: string, view: "local" | "ai" = "local") =>
     apiFetch<RunRecord>(`/api/runs/${encodeURIComponent(runId)}?view=${view}`),
-  startRun: (workflowId: string, params: Record<string, unknown>, background = true) =>
+  startRun: (workflowId: string, params: Record<string, unknown>, background = true, triggerSource?: string) =>
     apiFetch<RunRecord>(`/api/runs?background=${background ? "true" : "false"}`, {
       method: "POST",
-      body: JSON.stringify({ workflow_id: workflowId, params, background }),
+      body: JSON.stringify({
+        workflow_id: workflowId,
+        params,
+        background,
+        ...(triggerSource ? { trigger_source: triggerSource } : {}),
+      }),
     }),
   approveGate: (
     runId: string,
@@ -863,7 +927,11 @@ export const api = {
 
   // Supervisor ACP
   listRunSessions: (runId: string) =>
-    apiFetch<{ sessions: SupervisorSessionSummary[] }>(
+    apiFetch<{
+      sessions: SupervisorSessionSummary[];
+      parent_session?: SupervisorSessionSummary | null;
+      trigger_source?: string;
+    }>(
       `/api/runs/${encodeURIComponent(runId)}/supervisor/sessions`
     ),
   createSession: (
@@ -978,6 +1046,7 @@ export const api = {
       supervision_mode?: "triage" | "dev";
       permission_policy?: string;
       auto_track?: boolean | null;
+      force_dedicated?: boolean;
     }
   ) =>
     apiFetch<any>(`/api/runs/${encodeURIComponent(runId)}/tracker/session`, {
@@ -1233,7 +1302,59 @@ export const api = {
     }),
 
   // Inbox, Projects, Threads & Bots
-  getInbox: () => apiFetch<{ items: InboxItem[]; total: number }>("/api/inbox"),
+  getInbox: () =>
+    apiFetch<{ items: InboxItem[]; total: number; privacy_enabled?: boolean }>("/api/inbox"),
+
+  // E5: Lazy On-Demand ConPTY Terminal Drawer
+  listPtySessions: () =>
+    apiFetch<{
+      sessions: Array<{
+        session_id: string;
+        pid: number;
+        cwd: string;
+        shell: string;
+        cols: number;
+        rows: number;
+        alive: boolean;
+      }>;
+    }>("/api/pty/sessions"),
+  spawnPtySession: (body: {
+    project_id?: string;
+    worktree_path?: string;
+    cols?: number;
+    rows?: number;
+    shell?: string;
+  }) =>
+    apiFetch<{
+      ok: boolean;
+      session: {
+        session_id: string;
+        pid: number;
+        cwd: string;
+        shell: string;
+        cols: number;
+        rows: number;
+        alive: boolean;
+      };
+    }>("/api/pty/sessions", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  sendPtyInput: (sessionId: string, data: string) =>
+    apiFetch<{ ok: boolean }>(`/api/pty/sessions/${encodeURIComponent(sessionId)}/input`, {
+      method: "POST",
+      body: JSON.stringify({ data }),
+    }),
+  resizePtySession: (sessionId: string, cols: number, rows: number) =>
+    apiFetch<{ ok: boolean }>(`/api/pty/sessions/${encodeURIComponent(sessionId)}/resize`, {
+      method: "POST",
+      body: JSON.stringify({ cols, rows }),
+    }),
+  killPtySession: (sessionId: string) =>
+    apiFetch<{ ok: boolean; killed: boolean }>(
+      `/api/pty/sessions/${encodeURIComponent(sessionId)}`,
+      { method: "DELETE" }
+    ),
   listProjects: async () => {
     const nativeRes = await invokeRustListProjects<{ projects: ProjectInfo[] }>();
     if (nativeRes) return nativeRes;
@@ -1264,14 +1385,34 @@ export const api = {
       `/api/projects/${encodeURIComponent(projectId)}/diff${qs}`
     );
   },
+  listProjectFiles: (
+    projectId: string,
+    opts?: { q?: string; worktreePath?: string; limit?: number },
+    init?: RequestInit
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.q) qs.set("q", opts.q);
+    if (opts?.worktreePath) qs.set("worktree_path", opts.worktreePath);
+    if (opts?.limit) qs.set("limit", String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<{
+      project_id: string;
+      cwd: string;
+      files: Array<{ path: string; name: string; dir: string; language: string }>;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/files${suffix}`, init);
+  },
   listProjectDiffFiles: (projectId: string, worktreePath?: string) => {
     const qs = worktreePath ? `?worktree_path=${encodeURIComponent(worktreePath)}` : "";
     return apiFetch<{
       project_id: string;
       cwd: string;
+      branch?: string;
+      staged_count?: number;
       files: Array<{
         path: string;
         status: "M" | "A" | "D" | "R" | "?";
+        staged?: boolean;
+        unstaged?: boolean;
         language: string;
         additions: number;
         deletions: number;
@@ -1311,6 +1452,79 @@ export const api = {
         body: JSON.stringify({ path, worktree_path: worktreePath }),
       }
     ),
+  gitStageFiles: (
+    projectId: string,
+    body: { paths?: string[]; unstage?: boolean; worktree_path?: string }
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      action: "staged" | "unstaged";
+      paths: string[];
+      staged_count: number;
+      staged_files: string[];
+    }>(`/api/projects/${encodeURIComponent(projectId)}/git/stage`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  gitCommit: (
+    projectId: string,
+    body: { message: string; stage_all?: boolean; worktree_path?: string }
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      commit_hash: string;
+      commit_full_hash: string;
+      branch: string;
+      message: string;
+      summary: string;
+      changed_files: string[];
+    }>(`/api/projects/${encodeURIComponent(projectId)}/git/commit`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  gitSuggestCommitMessage: (projectId: string, worktreePath?: string) =>
+    apiFetch<{ message: string; from_staged: boolean; files: string[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/suggest-commit-message`,
+      {
+        method: "POST",
+        body: JSON.stringify({ worktree_path: worktreePath }),
+      }
+    ),
+  gitMergeWorktree: (
+    projectId: string,
+    body: {
+      worktree_path: string;
+      target_branch?: string;
+      strategy?: "ff-only" | "squash" | "merge";
+      commit_message?: string;
+      dry_run?: boolean;
+      remove_worktree?: boolean;
+    }
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      dry_run: boolean;
+      can_merge: boolean;
+      strategy: string;
+      source_branch: string;
+      target_branch: string;
+      worktree_path?: string;
+      commit_hash?: string;
+      ahead_commits: number;
+      changed_files: string[];
+      can_ff?: boolean;
+      has_conflicts?: boolean;
+      conflict_files?: string[];
+      worktree_dirty_files?: string[];
+      target_dirty_files?: string[];
+      blockers?: string[];
+      removed_worktree?: boolean;
+      deleted_branch?: boolean;
+      cleanup_warning?: string | null;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/git/worktree/merge`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   runQuickAction: (projectId: string, actionId: string, worktreePath?: string) =>
     apiFetch<any>(
       `/api/projects/${encodeURIComponent(projectId)}/quick-actions/${encodeURIComponent(actionId)}/run`,
@@ -1337,6 +1551,7 @@ export const api = {
       orchestrator_profile_id?: string;
       disabled_mcp_servers?: string[];
       attachments?: import("../types").ChatAttachment[];
+      auto_title?: boolean;
     },
     opts?: { signal?: AbortSignal }
   ) =>
@@ -1358,6 +1573,11 @@ export const api = {
       body: JSON.stringify({ title }),
     });
   },
+  generateThreadTitle: (sessionId: string) =>
+    apiFetch<{ title: string; session: SupervisorSessionSummary }>(
+      `/api/threads/${encodeURIComponent(sessionId)}/generate-title`,
+      { method: "POST" }
+    ),
   deleteThread: async (sessionId: string) => {
     const nativeRes = await invokeRustDeleteThread<{ ok: boolean; session_id: string }>(sessionId);
     if (nativeRes) return nativeRes;
@@ -1460,6 +1680,15 @@ export const api = {
     apiFetch<{ ok: boolean; path: string }>("/api/settings/open-dir", {
       method: "POST",
       body: JSON.stringify({ target }),
+    }),
+  getPrivacyAudit: (limit = 100) =>
+    apiFetch<import("../types").PrivacyAuditResponse>(`/api/privacy/audit?limit=${limit}`),
+  clearPrivacyAudit: () =>
+    apiFetch<{ ok: boolean }>("/api/privacy/audit", { method: "DELETE" }),
+  testPrivacySample: (text: string) =>
+    apiFetch<import("../types").PrivacyTestResult>("/api/privacy/test", {
+      method: "POST",
+      body: JSON.stringify({ text }),
     }),
   getLogs: (params?: { level?: string; source?: string; search?: string; limit?: number }) => {
     const qs = new URLSearchParams();

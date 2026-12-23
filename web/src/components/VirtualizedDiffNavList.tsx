@@ -4,6 +4,8 @@ import { RotateCcw, Search, X } from "lucide-react";
 export interface DiffNavFileItem {
   path: string;
   status: "M" | "A" | "D" | "R" | "?";
+  staged?: boolean;
+  unstaged?: boolean;
   language: string;
   additions: number;
   deletions: number;
@@ -17,6 +19,9 @@ interface VirtualizedDiffNavListProps {
   selectedPath: string | null;
   onSelect: (path: string) => void;
   onRevert: (path: string) => void;
+  onToggleStage?: (path: string, nextStaged: boolean) => void;
+  stagingBusy?: boolean;
+  commentCountsByPath?: Record<string, number>;
 }
 
 const ROW_HEIGHT = 44;
@@ -24,7 +29,7 @@ const OVERSCAN = 10;
 const VIRTUALIZE_THRESHOLD = 60;
 
 export const VirtualizedDiffNavList: React.FC<VirtualizedDiffNavListProps> = React.memo(
-  ({ files, selectedPath, onSelect, onRevert }) => {
+  ({ files, selectedPath, onSelect, onRevert, onToggleStage, stagingBusy, commentCountsByPath }) => {
     const [query, setQuery] = useState("");
     const [scrollTop, setScrollTop] = useState(0);
     const [viewportHeight, setViewportHeight] = useState(520);
@@ -111,13 +116,30 @@ export const VirtualizedDiffNavList: React.FC<VirtualizedDiffNavListProps> = Rea
                   : f.status === "?"
                   ? "diff-st-u"
                   : "diff-st-m";
+              const isStaged = Boolean(f.staged);
+              const commentCount = commentCountsByPath?.[f.path] || 0;
               return (
                 <div
                   key={f.path}
-                  className={`ade-diff-nav-item ${isSel ? "active" : ""}`}
+                  className={`ade-diff-nav-item ${isSel ? "active" : ""} ${isStaged ? "is-staged" : ""}`}
                   style={useVirtual ? { height: ROW_HEIGHT - 3, boxSizing: "border-box" } : undefined}
                   onClick={() => onSelect(f.path)}
                 >
+                  {onToggleStage && (
+                    <input
+                      type="checkbox"
+                      className="ade-diff-stage-chk"
+                      checked={isStaged}
+                      disabled={stagingBusy}
+                      aria-label={isStaged ? `取消暂存 ${f.path}` : `暂存 ${f.path}`}
+                      title={isStaged ? "已暂存（点击取消暂存）" : "未暂存（点击暂存）"}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => {
+                        e.stopPropagation();
+                        onToggleStage(f.path, e.target.checked);
+                      }}
+                    />
+                  )}
                   <span className={`diff-st-pill mono ${stCls}`}>{f.status}</span>
                   <div className="ade-diff-nav-meta">
                     <div className="ade-diff-nav-name mono" title={f.path}>
@@ -125,6 +147,14 @@ export const VirtualizedDiffNavList: React.FC<VirtualizedDiffNavListProps> = Rea
                     </div>
                     {dir && <div className="ade-diff-nav-dir mono">{dir}</div>}
                   </div>
+                  {commentCount > 0 && (
+                    <span
+                      className="ade-diff-comment-pill mono"
+                      title={`该文件有 ${commentCount} 条待发批注`}
+                    >
+                      {commentCount}条
+                    </span>
+                  )}
                   <div className="ade-diff-nav-stats mono">
                     {f.is_binary ? (
                       <span className="badge" style={{ fontSize: 9.5, height: 16 }}>

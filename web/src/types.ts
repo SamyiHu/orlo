@@ -278,11 +278,26 @@ export interface RunSummary {
   duration_ms?: number | null;
 }
 
+export type PluginSurfaceKind = "dock" | "floating" | "inline" | "workbench";
+export type PluginNavPlacement =
+  | "inbox"
+  | "studio"
+  | "programs"
+  | "history"
+  | "bots"
+  | "plugins"
+  | "memory";
+
 export interface PluginUiConfig {
-  surface?: Array<"dock" | "floating" | "inline">;
-  renderer?: "serialkit" | "iframe" | string;
+  surface?: PluginSurfaceKind[];
+  renderer?: "serialkit" | "iframe" | "visio" | "client_js" | string;
   dock_enabled?: boolean;
   bubble_enabled?: boolean;
+  workbench_enabled?: boolean;
+  nav_label?: string;
+  nav_icon?: string;
+  nav_after?: PluginNavPlacement;
+  nav_order?: number;
   tool_prefixes?: string[];
   default_width?: number;
   default_height?: number;
@@ -613,6 +628,11 @@ export interface SupervisorPermission {
   tool_kind?: string;
   raw_input?: Record<string, any>;
   privacy_warning?: string | null;
+  purpose?: string;
+  purpose_source?: string;
+  action_category?: string;
+  target_preview?: string | null;
+  agent_rationale?: string | null;
   auto_approved?: boolean;
   options: Array<{ optionId: string; name: string; kind?: string }>;
 }
@@ -723,6 +743,10 @@ export interface InboxItem {
   severity: "high" | "medium" | "low";
   title: string;
   summary: string;
+  purpose?: string | null;
+  action_category?: string | null;
+  target_preview?: string | null;
+  privacy_warning?: string | null;
   run_id?: string | null;
   workflow_id?: string | null;
   step_id?: string | null;
@@ -1162,11 +1186,44 @@ export interface LoginLaunchResult {
 }
 
 // ---- R2: MainChat Width Preset ----
+export interface PrivacyAuditEntry {
+  id: string;
+  timestamp: string;
+  action: "redacted" | "blocked" | string;
+  source: string;
+  categories: string[];
+  hit_count: number;
+  preview: string;
+}
+
+export interface PrivacyAuditResponse {
+  enabled: boolean;
+  summary: {
+    total: number;
+    today: number;
+    redacted_total: number;
+    blocked_total: number;
+    hit_total: number;
+    by_category: Record<string, number>;
+  };
+  entries: PrivacyAuditEntry[];
+}
+
+export interface PrivacyTestResult {
+  enabled: boolean;
+  changed: boolean;
+  hit_count: number;
+  categories: string[];
+  redacted_text: string;
+}
+
 export type ChatWidthPreset = "narrow" | "standard" | "wide";
 
 // ---- R4: Active Agent & Silent Memory Extraction ----
 export interface MemoryExtractionConfig {
   silent_enabled: boolean;
+  schedule_mode?: "daily" | "interval" | string;
+  daily_time?: string;
   interval_sec: number;
   idle_after_sec: number;
   min_new_events: number;

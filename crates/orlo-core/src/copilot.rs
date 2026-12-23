@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 
@@ -77,6 +77,16 @@ pub fn extract_graph_patch(markdown_text: &str) -> Option<Value> {
     None
 }
 
+const MAX_COPILOT_MESSAGES: usize = 120;
+
+fn push_copilot_message(messages: &mut Vec<Value>, msg: Value) {
+    messages.push(msg);
+    if messages.len() > MAX_COPILOT_MESSAGES {
+        let excess = messages.len() - MAX_COPILOT_MESSAGES;
+        messages.drain(0..excess);
+    }
+}
+
 struct CopilotSessionInner {
     session_id: String,
     provider_id: String,
@@ -88,6 +98,7 @@ struct CopilotSessionInner {
     msg_buf: String,
     thought_buf: String,
     system_sent: bool,
+    last_activity: Instant,
 }
 
 struct CopilotSession {
@@ -256,6 +267,7 @@ impl StudioCopilotManager {
             msg_buf: String::new(),
             thought_buf: String::new(),
             system_sent: false,
+            last_activity: Instant::now(),
         }));
 
         let notif_inner = Arc::clone(&inner);
@@ -446,11 +458,12 @@ impl StudioCopilotManager {
                 ));
             }
             let user_msg = json!({ "role": "user", "content": message });
-            g.messages.push(user_msg.clone());
+            push_copilot_message(&mut g.messages, user_msg.clone());
             let _ = sess.tx.send(json!({ "type": "message", "message": user_msg }));
             let inc_sys = !g.system_sent;
             g.system_sent = true;
             g.turning = true;
+            g.last_activity = Instant::now();
             g.msg_buf.clear();
             g.thought_buf.clear();
             (g.acp_session_id.clone(), g.provider_id.clone(), inc_sys)
@@ -482,13 +495,14 @@ impl StudioCopilotManager {
                         let mut g = sess_bg.inner.lock().await;
                         let r = g.msg_buf.trim().to_string();
                         let t = g.thought_buf.trim().to_string();
-                        g.msg_buf.clear();
-                        g.thought_buf.clear();
+                        g.msg_buf = String::new();
+                        g.thought_buf = String::new();
+                        g.last_activity = Instant::now();
                         (r, t)
                     };
                     if !thought.is_empty() {
                         let tmsg = json!({ "role": "thought", "content": thought });
-                        sess_bg.inner.lock().await.messages.push(tmsg.clone());
+                        push_copilot_message(&mut sess_bg.inner.lock().await.messages, tmsg.clone());
                         let _ = sess_bg.tx.send(json!({ "type": "message", "message": tmsg }));
                     }
                     let proposal = match (extract_graph_patch(&reply), graph.as_ref()) {
@@ -521,7 +535,7 @@ impl StudioCopilotManager {
                             obj.insert("proposal".to_string(), p.clone());
                         }
                     }
-                    sess_bg.inner.lock().await.messages.push(amsg.clone());
+                    push_copilot_message(&mut sess_bg.inner.lock().await.messages, amsg.clone());
                     let _ = sess_bg.tx.send(json!({ "type": "message", "message": amsg }));
                     if let Some(ref p) = proposal {
                         let _ = sess_bg
@@ -559,7 +573,7 @@ impl StudioCopilotManager {
                         "failed_prompt": msg_owned,
                         "provider_id": provider_id,
                     });
-                    sess_bg.inner.lock().await.messages.push(emsg.clone());
+                    push_copilot_message(&mut sess_bg.inner.lock().await.messages, emsg.clone());
                     let _ = sess_bg.tx.send(json!({ "type": "message", "message": emsg }));
                     let _ = sess_bg.tx.send(json!({
                         "type": "turn_error",
@@ -649,6 +663,35 @@ impl StudioCopilotManager {
         sess.client.close().await;
         let _ = sess.tx.send(json!({ "type": "closed" }));
         json!({ "ok": true, "closed": true, "session_id": session_id })
+    }
+
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.try_lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Reaps idle non-turning Copilot ACP sessions older than `ttl` (or already exited).
+    pub async fn reap_idle_sessions(&self, ttl: Duration) -> usize {
+        let snapshot: Vec<(String, Arc<CopilotSession>)> = {
+            self.sessions
+                .lock()
+                .await
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        let mut expired: Vec<String> = Vec::new();
+        for (sid, sess) in snapshot {
+            let dead = !sess.client.is_running();
+            let g = sess.inner.lock().await;
+            if !g.turning && (dead || g.last_activity.elapsed() >= ttl) {
+                expired.push(sid);
+            }
+        }
+        let count = expired.len();
+        for sid in expired {
+            self.close_session(&sid).await;
+        }
+        count
     }
 
     pub async fn shutdown_all(&self) {

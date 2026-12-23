@@ -15,7 +15,10 @@ export const StudioCopilotFloat: React.FC = () => {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
+        setOpen(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -30,14 +33,14 @@ export const StudioCopilotFloat: React.FC = () => {
       <button
         type="button"
         className="copilot-float-fab"
-        title="打开 AI 编排副驾 (Ctrl+K)"
+        title="打开 AI 编排副驾 (Ctrl+I)"
         onClick={() => setOpen(true)}
       >
         <span className="copilot-float-fab-icon">
           <Sparkles size={14} />
         </span>
         <span className="copilot-float-fab-label">AI 副驾</span>
-        <kbd className="copilot-float-kbd mono">Ctrl+K</kbd>
+        <kbd className="copilot-float-kbd mono">Ctrl+I</kbd>
       </button>
     );
   }

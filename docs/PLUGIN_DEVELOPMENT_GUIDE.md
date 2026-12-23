@@ -24,8 +24,8 @@ Orlo 支持 4 种渐进式插件形态，可按需**单独使用或自由组合*
 
 | 形态 | 适用场景 | 运行方式 | 宿主入口 | 典型案例 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 1：Stdio MCP 工具插件** | 给 AI 扩展命令行/查询/硬件/业务工具 | Stdio MCP 子进程 | ACP 对话自动透传 + 工作流节点 | 自定义 MCP 工具 |
-| **Tier 2：本地 Web + 多表面 UI 插件** | 已有本地 Web 控制台（React/Vue/FastAPI/Rust Hub） | 本地 HTTP 服务 + 宿主反向代理 + `iframe` | 底栏 Dock、悬浮窗、三态悬浮球、对话内联卡片 | `serialkit`、`local-media` |
+| **Tier 1：Stdio MCP 工具插件** | 给 AI 扩展命令行/查询/硬件/业务工具 | Stdio MCP 子进程 | ACP 对话自动透传 + 工作流节点 | `mcu-svd-cdb`、自定义 MCP |
+| **Tier 2：本地 Web + 多表面 UI 插件** | 已有本地 Web 控制台（React/Vue/FastAPI/Rust Hub） | 本地 HTTP 服务 + 宿主反向代理 + `iframe` | 底栏 Dock、悬浮窗、三态悬浮球、对话内联卡片 | `serialkit`、`mcu-svd-cdb`、`local-media` |
 | **Tier 3：无端口桥接插件（`bridge_script`）** | 轻量脚本工具（文件解析/出图/本地计算），不想常驻占用端口 | 长驻 `python <script> --serve` JSONL Worker 池 | `POST /api/plugins/{id}/bridge` 与 `/dsh/op` | `dsh-visio` |
 | **Tier 4：原生嵌入式前端模块（`client.js`）** | 零 `iframe`、原生桌面质感、深度复用宿主主题/React/目录选择器，且兼容 DSH | 宿主 `DshPluginHost` 加载 `client.js` | 悬浮窗原生模式（若同时配置 `web_url` 支持「原生/网页」一键切换） | `dsh-visio` 编辑器 |
 
@@ -95,10 +95,15 @@ Orlo 支持 4 种渐进式插件形态，可按需**单独使用或自由组合*
 | `bridge_script` | `string \| null` | 可选：Python 桥接脚本路径（相对 `data_dir` 或绝对路径） |
 | `client_script` | `string \| null` | 可选：DSH 兼容前端模块路径（也可放在 `ui.client_script`，或自动发现与 `bridge_script` 同级/上级的 `client.js`） |
 | `mcp` | `object \| null` | Stdio MCP 启动定义：`{ command, args, env }`。通过 `orlo sync` 同步到外部 harness 时支持展开 `${ORLO_ROOT}`、`${USER_HOME}`、`${ORLO_BIN}` |
-| `ui.surface` | `Array<"dock" \| "floating" \| "inline">` | 声明支持的宿主 UI 载体；配置非空 `surface` 或本地 `web_url` 即视为具备 UI 能力 |
-| `ui.renderer` | `"iframe" \| "serialkit" \| "visio"` | 渲染器类型。第三方插件请设为 `"iframe"`（若同时提供 `client.js`，悬浮窗会自动优先加载 `DshPluginHost` 原生视图） |
+| `ui.surface` | `Array<"dock" \| "floating" \| "inline" \| "workbench">` | 声明支持的宿主 UI 载体；含 `"workbench"` 时可挂载为左侧一级导航全屏工作台；配置非空 `surface` 或本地 `web_url` 即视为具备 UI 能力 |
+| `ui.renderer` | `"iframe" \| "serialkit" \| "visio" \| "client_js"` | 渲染器类型。纯原生前端插件设为 `"client_js"`，第三方 Web 插件设为 `"iframe"`（若同时提供 `client.js`，悬浮窗/工作台会自动优先加载 `DshPluginHost` 原生视图） |
 | `ui.dock_enabled` | `boolean` | 默认是否出现在对话输入框下方的 Dock 工具条（用户可在界面自行开关，偏好存于 `localStorage`） |
 | `ui.bubble_enabled` | `boolean` | 默认是否显示右下角三态悬浮球（建议默认 `false`，避免遮挡视野） |
+| `ui.workbench_enabled` | `boolean` | 显式控制是否挂载为左侧一级导航工作台（省略时默认取 `ui.surface.includes("workbench")`） |
+| `ui.nav_label` | `string` | 挂载为左侧一级工作台时的侧栏短名称（缺省回退 `label` / `tool_id`） |
+| `ui.nav_icon` | `string` | 侧栏图标标识（如 `"folder-kanban"`、`"cpu"`、`"blocks"` 等） |
+| `ui.nav_after` | `"inbox" \| "studio" \| "programs" \| "history" \| "bots" \| "plugins" \| "memory"` | 在左侧一级导航中锚定插入到哪个内置入口之后（默认 `"programs"`） |
+| `ui.nav_order` | `number` | 同锚点下多个工作台插件的升序排序权重（数值越小越靠前） |
 | `ui.tool_prefixes` | `string[]` | 大小写不敏感子串匹配：当 AI 发起的 MCP 工具名命中任一前缀时，在对话流中关联该插件的内联小窗入口 |
 | `ui.default_width` / `default_height` | `number` | 独立悬浮窗默认宽高（像素，默认 `920 × 620`），拖拽后自动记忆 |
 
@@ -150,15 +155,16 @@ Orlo 支持 4 种渐进式插件形态，可按需**单独使用或自由组合*
 
 ---
 
-## 6. Tier 3：无端口常驻桥接插件（`bridge_script`）
+## 6. Tier 3：无端口按需桥接插件（`bridge_script`）
 
-适合无需独立 Web 服务器、希望保持内存态（如文档缓存、Undo/Redo 栈）的轻量本地工具。
+适合无需独立 Web 服务器、**无状态或状态可落盘重建**（如文件解析、图形渲染、本地计算）的轻量本地工具。若插件需要长期持有串口/硬件句柄、WebSocket 长连接或不可丢失的纯内存态，请选用 **Tier 2 独立常驻本地服务**（见第 9 节）。
 
 ### 6.1 宿主执行模型（`PluginBridgePool`）
 
 - 宿主调用路由：`POST /api/plugins/{tool_id}/bridge` 或 `POST /api/plugins/{tool_id}/dsh/op`（请求体必须为 JSON Object）。
-- 宿主按 `tool_id` 惰性拉起**唯一长驻子进程**：`python <bridge_script> --serve`（Windows 自动附加 `CREATE_NO_WINDOW`，不弹黑框）。
+- 宿主按 `tool_id` 惰性拉起**唯一托管子进程**：`python <bridge_script> --serve`（Windows 自动附加 `CREATE_NO_WINDOW`，不弹黑框）。
 - 并发请求按 `tool_id` 串行排队，单次调用超时 **25 秒**；若子进程意外退出/EOF，宿主自动清理并透明重启重试 **1 次**。
+- **空闲自动回收与透明拉起**：为控制整机常驻内存，宿主后台生命周期回收器每 **60 秒**巡检一次——正在执行调用的 Worker（持锁中）**绝不会被中断**；连续闲置超过 **10 分钟**（或在性能调试面板主动触发「压缩内存」`POST /api/diagnostics/trim` 时闲置超过 **3 分钟**）的子进程会被自动结束，并在**下次请求到来时自动重新拉起**；宿主优雅退出时也会自动清理全部 Worker。
 - **严禁污染 `stdout`**：`stderr` 会被宿主丢弃，`stdout` 必须且只能输出**单行紧凑 JSON + `\n` + 立即 `flush()`**。
 
 ### 6.2 探活协议（必备 `ping` 动作）
@@ -257,6 +263,21 @@ if __name__ == "__main__":
 | `ctx.effect(fn)` | 注册卸载清理回调（如定时器、事件监听） |
 | `ctx.locale` | `{ getLocale(), register(ns, { zh, en }), bind(ns) }`，内置 `{param}` 占位符插值 |
 | `ctx.get("uiWorkspace")` | 返回 `{ pickDirectory(): Promise<string \| null> }`，调用宿主原生文件夹选择弹窗 |
+| `ctx.get("workbench")` | 返回受控宿主工作台 SDK（只读状态订阅 + 安全导航/项目/Git API，**严禁且不可绕过 `WAITING_HUMAN`（L2）或 `PrivacyGate`**），详见下方说明 |
+
+#### `ctx.get("workbench")` 宿主工作台 SDK
+
+当 `client.js` 挂载在左侧全屏工作台（`surface` 含 `"workbench"`）或悬浮窗中时，可通过 `const wb = ctx.get("workbench")` 与宿主双向协同：
+
+- `wb.getSnapshot()`：同步读取 `{ theme, style, selectedProjectId, projects, activeThreadId, threads, workflows, runs, bots, acpProviders }`。
+- `wb.subscribe(listener)`：订阅工作台/运行态变化及 `data-theme` / `data-style` 主题切换，返回取消订阅函数（模块卸载时宿主亦会自动清理）。
+- `wb.selectProject(projectId)` / `wb.pickAndAddProject()`：切换当前工程或调用原生目录选择器添加工程。
+- `wb.openThread(sessionId)` / `wb.startNewThread({ projectId?, useWorktree?, providerId? })`：跳转既有会话或在指定工程/Worktree 发起新对话。
+- `wb.openWorkflowInStudio(workflowId, mode?)` / `wb.openLaunchWorkflowModal(workflowId)`：在画布打开或弹出运行工作流。
+- `wb.navigateToTab(tab)` / `wb.setNavBadge(badge)` / `wb.showToast(text, tone?)`：切换宿主视图、更新侧栏实时徽章、触发宿主提示。
+- `wb.api`：受控只读/工程接口集合 `{ listWorktrees, createWorktree, listProjectDiffFiles, listProjectFiles, runQuickAction }`。
+
+参考完整实现：`plugins/project-mode/client.js`（单工程聚焦工作台「项目模式」）。
 
 ### 7.3 作用域 `fetch` 与 `/dsh/*` 路由表
 
@@ -434,14 +455,42 @@ Orlo 内置 **浅色 / 深色双主题**（`data-theme="light" | "dark"`）、**
 
 ---
 
-## 9. 调试、测试与发布验收清单
+## 9. 宿主资源生命周期、空闲回收与长期服务设计约束
 
-### 9.1 隔离调试（严禁污染真实聊天记录）
+Orlo 后端（`crates/orlo-server/src/lib.rs`）运行一个 **60 秒周期的资源生命周期回收器（Resource Lifecycle Reaper）**，并提供手动触发接口 `POST /api/diagnostics/trim`（性能调试面板 `Ctrl+Shift+P` →「压缩内存」）。插件开发者必须明确区分**“宿主托管的按需子进程”**与**“独立常驻服务”**的生命周期边界：
+
+### 9.1 各类插件与后台服务的回收边界
+
+| 组件 / 插件类型 | 自动回收策略（60s 巡检） | 手动「压缩内存」阈值 | 运行中保护 | 对插件的实际影响 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tier 2 独立 Web / HTTP 服务与外部 Hub**（如 SerialKit Hub、自建本地端口服务） | **永不回收** | **永不回收** | — | 宿主仅通过回环代理和健康探活访问，**不会关闭或重启**你的常驻进程 |
+| **外部客户端连接的 `orlo mcp`** | **永不回收** | **永不回收** | — | 属于外部宿主生命周期，不受桌面端回收器影响 |
+| **平台守护进程**（`BotScheduler`、定时静默记忆提取、`DbVersionWatcher`、SSE） | **永不回收** | **永不回收** | — | 持续保活；任何 `RUNNING` / `WAITING_HUMAN` / `WAITING_PERMISSION` 工作流均受保护 |
+| **Tier 3 `bridge_script` Worker**（`PluginBridgePool`） | 连续无调用 **10 分钟**结束子进程 | 闲置 **3 分钟** | `try_lock` 跳过执行中请求，**绝不中断** | 下次调用自动重新 `spawn`（冷启动约数百 ms）；**纯内存未落盘态会被重置** |
+| **Tier 1 Stdio MCP（挂在 ACP 会话下）** | 随父 ACP 会话休眠退出（会话闲置 **15 分钟** + 复用连接池闲置 **10 分钟**） | 会话 **5 分钟** / 连接池 **2 分钟** | 生成回复或等待权限审批期间**绝不回收** | 对话历史保留在 SQLite，下次发消息自动 `resume_session` 重建 ACP 与 stdio MCP；**stdio MCP 自身纯内存态会重置** |
+| **Win32 物理工作集裁剪**（`trim_all_processes`） | 发生资源回收时，或静默每 5 分钟 / 启动 10 秒后 / 最小化时 | 立即执行 | 不杀进程、不断连接 | 仅通知 OS 将不活跃物理内存页移出工作集，**不丢失任何内存数据** |
+
+### 9.2 长期有状态插件的推荐架构（避坑指南）
+
+1. **需要长期保持硬件句柄、串口、TCP/WebSocket 长连接或内存数据库**：
+   - **必须**采用 **Tier 2 独立本地服务 / Hub**（可配合 Tier 1 Stdio MCP 作为薄代理连接该 Hub，参考 `serialkit` 架构：串口连接由独立 Hub 进程持有，即使 ACP/stdio MCP 闲置重启也不会断串口）。
+   - **不要**把长期硬件句柄或不可丢的内存状态放在 Tier 3 `bridge_script` 或无独立后端的 Tier 1 Stdio MCP 进程内部。
+2. **使用 Tier 3 `bridge_script` 时的设计要求**：
+   - 将 Worker 视为**可随时被安全重启的短周期执行器**：所有用户编辑产物、项目索引或关键状态应及时落盘（或由前端 `client.js` 持有），重启后首次请求无需额外握手即可幂等恢复。
+   - 若调用 `GET /{id}/config?refresh=1`，宿主也会主动重建 Worker，插件逻辑需自然兼容此行为。
+3. **使用 Tier 1 Stdio MCP 时的设计要求**：
+   - 保证工具调用幂等，不假设单次 Stdio 进程在整个桌面端生命周期内永不退出；若需跨回合持久状态，请落盘至插件自己的数据目录或交由独立本地服务维护。
+
+---
+
+## 10. 调试、测试与发布验收清单
+
+### 10.1 隔离调试（严禁污染真实聊天记录）
 
 开发与回归测试务必使用 `--test-mode` 启动独立沙箱实例：
 
 ```powershell
-orlo serve --test-mode --host 127.0.0.1 --port 8766
+wf serve --test-mode --host 127.0.0.1 --port 8766
 ```
 
 然后可直接使用 API 验证插件注册、探活与桥接：
@@ -458,7 +507,7 @@ Invoke-RestMethod -Method Post "http://127.0.0.1:8766/api/plugins/my-plugin/brid
 Invoke-WebRequest "http://127.0.0.1:8766/api/plugins/my-plugin/client.js"
 ```
 
-### 9.2 上线前必查 Checklist
+### 10.2 上线前必查 Checklist
 
 - [ ] **脱敏合规**：`registry/tools.json` 不含任何真实密钥、私网 IP 或个人绝对路径，默认 `enabled: false`；本机启用项写在 `registry/local.overrides.json`。
 - [ ] **SSRF 与代理校验**：`web_url` 为纯回环 origin（无路径、无 HTTPS），`/api/plugins/{id}/proxy/*` 返回预期状态，非回环地址会被拒绝。
@@ -466,5 +515,6 @@ Invoke-WebRequest "http://127.0.0.1:8766/api/plugins/my-plugin/client.js"
 - [ ] **三表面体验**：验证 Dock Popover（`290px` 矮高度）、对话内联卡片（`tool_prefixes` 命中）、独立悬浮窗（缩放/拖拽/收起为悬浮球）均无裁切、无横向溢出。
 - [ ] **`client.js` 纯净度（Tier 4）**：未重复打包 React；卸载重试（「重新加载」）无内存或 `<style>` 泄漏；`DshErrorBoundary` 异常可恢复。
 - [ ] **Bridge 健壮性（Tier 3）**：`stdout` 严格单行 JSON + `flush()`；任意非法入参返回 `{"ok": false, "error": "..."}` 而非崩溃；连续调用与重启后恢复正常。
+- [ ] **生命周期与重启恢复（Tier 1 / Tier 3）**：在性能调试面板点击「压缩内存」或触发 `?refresh=1` 重建 Worker 后，插件无数据丢失且下次调用可自动拉起恢复；需要长期保持硬件连接或常驻状态的插件已拆为独立 Tier 2 服务/Hub。
 - [ ] **全主题覆盖**：分别在 **Light / Dark** × **Apple / Google Material 3 / Graphite** × **自定义背景色** 下实测无白底闪烁、无文字撞色、无按钮隐身（若需兼容 DSH，额外模拟 `--dsw-alias-border-l1: rgba(0,0,0,0.04)` 校验）。
 - [ ] **核心回归**：若改动了仓库内代码，运行 `cargo test --workspace` 与 `npm --prefix web run build` 确保全绿。

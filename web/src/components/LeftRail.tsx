@@ -61,7 +61,10 @@ function statusShortLabel(status: RunStatus): string {
   return map[status] || status;
 }
 
-export const LeftRail: React.FC<{ onCollapse?: () => void }> = ({ onCollapse }) => {
+export const LeftRail: React.FC<{ onCollapse?: () => void; autoCollapseOnAdd?: boolean }> = ({
+  onCollapse,
+  autoCollapseOnAdd = false,
+}) => {
   const mode = useGraphStore((s) => s.mode);
   const setMode = useGraphStore((s) => s.setMode);
   const activeGraph = useGraphStore((s) => s.activeGraph);
@@ -158,16 +161,23 @@ export const LeftRail: React.FC<{ onCollapse?: () => void }> = ({ onCollapse }) 
                       e.dataTransfer.effectAllowed = "move";
                     }}
                     onClick={() => {
-                      if (!disabled) addNode(item.kind);
+                      if (!disabled) {
+                        addNode(item.kind);
+                        if (autoCollapseOnAdd) onCollapse?.();
+                      }
                     }}
                   >
-                    <div className="palette-item-top">
-                      <span style={{ color: item.color, display: "inline-flex" }}>
-                        <Icon size={14} />
-                      </span>
-                      <span>{item.title}</span>
+                    <span className="palette-item-icon" style={{ color: item.color }}>
+                      <Icon size={14} />
+                    </span>
+                    <div className="palette-item-text">
+                      <div className="palette-item-title" title={item.title}>
+                        {item.title}
+                      </div>
+                      <div className="palette-item-desc" title={item.desc}>
+                        {item.desc}
+                      </div>
                     </div>
-                    <div className="palette-item-desc">{item.desc}</div>
                   </div>
                 );
               })}

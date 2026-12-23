@@ -76,7 +76,7 @@ export const LogsTab: React.FC<LogsTabProps> = ({
             <p>
               结构化 JSONL 轮转日志写入{" "}
               <code className="mono">
-                {logsData?.log_file || settings?.runtime.log_file || "runs/logs/orlo.log"}
+                {logsData?.log_file || settings?.runtime.log_file || "runs/logs/workflow-ade.log"}
               </code>
             </p>
           </div>
@@ -187,7 +187,7 @@ export const LogsTab: React.FC<LogsTabProps> = ({
               <RefreshCw size={12} className={logsLoading ? "spin" : ""} />
               <span>刷新</span>
             </button>
-            <a className="btn btn-xs btn-secondary" href={api.getLogsDownloadUrl()} download="orlo.log">
+            <a className="btn btn-xs btn-secondary" href={api.getLogsDownloadUrl()} download="workflow-ade.log">
               <Download size={12} />
               <span>下载</span>
             </a>

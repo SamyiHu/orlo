@@ -3,7 +3,13 @@ import { createPortal } from "react-dom";
 import { FileJson, FolderOpen, Plus, Upload, X } from "lucide-react";
 import { api } from "../api/client";
 import { useRunStore } from "../stores/runStore";
-import type { ExternalPluginUpsertPayload, PluginInfo, PluginUiConfig } from "../types";
+import type {
+  ExternalPluginUpsertPayload,
+  PluginInfo,
+  PluginNavPlacement,
+  PluginSurfaceKind,
+  PluginUiConfig,
+} from "../types";
 import { SelectPopover } from "./SelectPopover";
 import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
 
@@ -62,6 +68,9 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
   const [enabled, setEnabled] = useState(true);
   const [dockEnabled, setDockEnabled] = useState(true);
   const [bubbleEnabled, setBubbleEnabled] = useState(false);
+  const [workbenchEnabled, setWorkbenchEnabled] = useState(false);
+  const [navLabel, setNavLabel] = useState("");
+  const [navAfter, setNavAfter] = useState<PluginNavPlacement>("programs");
 
   useEffect(() => {
     if (!open) return;
@@ -80,6 +89,13 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
       setEnabled(Boolean(editing.enabled));
       setDockEnabled(Boolean(editing.ui?.dock_enabled));
       setBubbleEnabled(Boolean(editing.ui?.bubble_enabled));
+      setWorkbenchEnabled(
+        typeof editing.ui?.workbench_enabled === "boolean"
+          ? editing.ui.workbench_enabled
+          : Boolean(editing.ui?.surface?.includes("workbench"))
+      );
+      setNavLabel(editing.ui?.nav_label || "");
+      setNavAfter(editing.ui?.nav_after || "programs");
       if (editing.client_script || editing.has_client_bundle) {
         setTier("client");
       } else if (editing.bridge_script || editing.has_bridge) {
@@ -101,6 +117,9 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
       setEnabled(true);
       setDockEnabled(true);
       setBubbleEnabled(false);
+      setWorkbenchEnabled(false);
+      setNavLabel("");
+      setNavAfter("programs");
     }
   }, [open, initialTab, editing]);
 
@@ -108,7 +127,7 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (document.querySelector(".sp-popover")) return;
+        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
         onClose();
       }
     };
@@ -175,15 +194,31 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
     setSubmitting(true);
     try {
       const wantsUi = tier === "web" || tier === "bridge" || tier === "client";
+      const baseSurface: PluginSurfaceKind[] =
+        editing?.ui?.surface && editing.ui.surface.length > 0
+          ? [...editing.ui.surface]
+          : ["dock", "floating", "inline"];
+      const filteredSurface = baseSurface.filter((s) => s !== "workbench");
+      const nextSurface: PluginSurfaceKind[] = workbenchEnabled
+        ? [...filteredSurface, "workbench"]
+        : filteredSurface;
+      const trimmedNavLabel = navLabel.trim();
       const uiCfg: PluginUiConfig | null = wantsUi
         ? {
             ...(editing?.ui || {}),
-            surface: ["dock", "floating", "inline"],
+            surface: nextSurface,
             renderer:
               editing?.ui?.renderer ||
               (tier === "client" ? "client_js" : "iframe"),
             dock_enabled: dockEnabled,
             bubble_enabled: bubbleEnabled,
+            workbench_enabled: workbenchEnabled,
+            ...(workbenchEnabled
+              ? {
+                  nav_label: trimmedNavLabel || label.trim() || cleanId,
+                  nav_after: navAfter,
+                }
+              : {}),
             default_width: editing?.ui?.default_width || 960,
             default_height: editing?.ui?.default_height || 640,
           }
@@ -528,9 +563,47 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
                       <input type="checkbox" checked={bubbleEnabled} onChange={(e) => setBubbleEnabled(e.target.checked)} />
                       <span>默认开启悬浮球</span>
                     </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12.5, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        data-testid="plugin-form-workbench-toggle"
+                        checked={workbenchEnabled}
+                        onChange={(e) => setWorkbenchEnabled(e.target.checked)}
+                      />
+                      <span>挂载为左侧一级工作台</span>
+                    </label>
                   </>
                 )}
               </div>
+
+              {tier !== "link" && workbenchEnabled && (
+                <div className="ade-mcp-form-grid" style={{ paddingTop: 2 }}>
+                  <label className="ade-mcp-field">
+                    <span>侧栏名称 (nav_label)</span>
+                    <input
+                      className="input"
+                      data-testid="plugin-form-nav-label"
+                      placeholder={label.trim() || toolId.trim() || "如 项目模式"}
+                      value={navLabel}
+                      onChange={(e) => setNavLabel(e.target.value)}
+                    />
+                  </label>
+                  <div className="ade-mcp-field">
+                    <span>挂载位置 (nav_after)</span>
+                    <SelectPopover
+                      value={navAfter}
+                      options={[
+                        { value: "programs", label: "多工程统筹下方" },
+                        { value: "studio", label: "工作流下方" },
+                        { value: "inbox", label: "待办审批下方" },
+                        { value: "history", label: "运行历史下方" },
+                        { value: "bots", label: "自动化下方" },
+                      ]}
+                      onChange={(val) => setNavAfter(val as PluginNavPlacement)}
+                    />
+                  </div>
+                </div>
+              )}
 
               <div className="ade-mcp-form-footer" style={{ justifyContent: "space-between", alignItems: "center" }}>
                 <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>

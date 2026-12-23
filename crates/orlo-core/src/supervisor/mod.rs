@@ -1,0 +1,2852 @@
+//! Pure-Rust ACP Supervisor Control Plane.
+//!
+//! Modular layout:
+//! - `pool`: Multiplexed ACP connection pool & idle lifecycle reaper.
+//! - `permissions`: Policy evaluation, PrivacyGate boundary checks & semantic purpose synthesis.
+//! - `auto_title`: Fast one-shot ACP auto-titling & title sanitizer.
+//! - `stream`: JSON-RPC event normalization, workspace snapshots & usage/cache enrichment.
+//! - `mod`: Core public types, session lifecycle CRUD, prompting, handoff & Run Tracker.
+
+mod auto_title;
+mod permissions;
+mod pool;
+mod stream;
+#[cfg(test)]
+mod tests;
+
+#[allow(unused_imports)]
+use auto_title::{
+    build_auto_title_prompt, has_cjk, is_substantive_title_prompt, truncate_clean,
+};
+#[allow(unused_imports)]
+pub(crate) use auto_title::sanitize_generated_title;
+pub use permissions::{
+    assess_permission_privacy, assess_permission_privacy_for_policy,
+    assess_permission_privacy_with_cwd, infer_effective_tool_kind, normalize_wf_tool_name,
+    permission_approval_key, should_auto_approve, ALL_WF_TOOLS, SAFE_ACP_EDIT_KINDS,
+    SAFE_ACP_READ_KINDS, SAFE_WF_READ_TOOLS, VALID_PERMISSION_POLICIES,
+};
+#[allow(unused_imports)]
+use permissions::{
+    extract_recent_rationale_snippet, extract_tool_call_content_text, is_sensitive_text,
+    path_escapes_workspace,
+};
+#[allow(unused_imports)]
+pub(crate) use permissions::{build_permission_purpose, PermissionPurposeInfo};
+pub use pool::SupervisorReapReport;
+#[allow(unused_imports)]
+use pool::PooledConnection;
+pub use stream::extract_param_patches;
+#[allow(unused_imports)]
+use stream::{
+    enrich_dsh_projcache_usage_from_path, extract_chunk_text, extract_tool_result_text,
+    flush_handoff_tools, is_dsh_provider, is_safe_session_filename, short_path_tail,
+    summarize_handoff_tool_event, ReadFileFingerprint,
+};
+#[allow(unused_imports)]
+pub(crate) use stream::{build_workspace_snapshot, enrich_dsh_projcache_usage, merge_acp_usage};
+
+use crate::acp::{
+    load_providers, AcpClient, AcpError, ExitHandler, NotificationHandler, RequestHandler,
+};
+use crate::paths::norm_slash;
+use crate::privacy::PrivacyGate;
+use crate::store::{self, now_iso_utc, SupervisorSessionRow};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, oneshot, Mutex};
+
+const RUN_TRACKER_STEP_ID: &str = "__run_tracker__";
+
+const PERMISSION_STORM_REJECTION_LIMIT: u32 = 3;
+
+const PERMISSION_MAX_PENDING_QUEUE: usize = 12;
+
+const HANDOFF_MAX_CHARS: usize = 12_000;
+
+const WORKSPACE_SNAPSHOT_MAX_CHARS: usize = 1_200;
+
+const READ_DEDUP_MIN_BYTES: usize = 512;
+
+const READ_DEDUP_TURN_WINDOW: u32 = 6;
+
+const READ_DEDUP_MAX_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PromptAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub path: String,
+    pub url: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CreateThreadOpts {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub title: Option<String>,
+    pub project_id: Option<String>,
+    pub cwd: Option<String>,
+    pub worktree_path: Option<String>,
+    pub permission_policy: Option<String>,
+    pub supervision_mode: Option<String>,
+    pub scope_kind: Option<String>,
+    pub initial_prompt: Option<String>,
+    #[serde(default)]
+    pub inject_memory: Option<bool>,
+    #[serde(default)]
+    pub extra_preamble: Option<String>,
+    #[serde(default)]
+    pub disabled_mcp_servers: Option<Vec<String>>,
+    #[serde(default)]
+    pub attachments: Vec<PromptAttachment>,
+    #[serde(default)]
+    pub auto_title: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingPermissionPublic {
+    pub request_id: String,
+    pub session_id: String,
+    pub tool_call_id: String,
+    pub tool_title: String,
+    pub tool_kind: String,
+    pub raw_input: Value,
+    pub options: Vec<Value>,
+    pub privacy_warning: Option<String>,
+    pub purpose: String,
+    pub purpose_source: String,
+    pub action_category: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_rationale: Option<String>,
+    pub created_at: String,
+}
+
+struct PendingPermissionEntry {
+    pub(super) public: PendingPermissionPublic,
+    pub(super) tx: Option<oneshot::Sender<Value>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SupervisorError {
+    pub status_code: u16,
+    pub code: String,
+    pub message: String,
+    pub stderr_tail: String,
+    pub exit_code: Option<i32>,
+}
+
+impl SupervisorError {
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            status_code: 404,
+            code: "not_found".to_string(),
+            message: msg.into(),
+            stderr_tail: String::new(),
+            exit_code: None,
+        }
+    }
+
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status_code: 400,
+            code: "bad_request".to_string(),
+            message: msg.into(),
+            stderr_tail: String::new(),
+            exit_code: None,
+        }
+    }
+
+    pub fn from_acp(prefix: &str, err: AcpError) -> Self {
+        Self {
+            status_code: 400,
+            code: err.code,
+            message: format!("{}: {}", prefix, err.message),
+            stderr_tail: err.stderr_tail,
+            exit_code: err.exit_code,
+        }
+    }
+
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            status_code: 500,
+            code: "internal_error".to_string(),
+            message: msg.into(),
+            stderr_tail: String::new(),
+            exit_code: None,
+        }
+    }
+}
+
+struct LiveSessionState {
+    pub(super) record: SupervisorSessionRow,
+    pub(super) context_preamble: String,
+    pub(super) context_sent: bool,
+    pub(super) thought_buf: String,
+    pub(super) msg_buf: String,
+    pub(super) tool_calls: HashMap<String, Value>,
+    pub(super) pending_permissions: HashMap<String, PendingPermissionEntry>,
+    pub(super) session_allow_always: HashSet<String>,
+    pub(super) session_reject_always: HashSet<String>,
+    pub(super) rejection_streak: HashMap<String, u32>,
+    pub(super) turn_index: u32,
+    pub(super) read_file_cache: HashMap<(PathBuf, usize, Option<usize>), ReadFileFingerprint>,
+    pub(super) active_turn: Option<tokio::task::JoinHandle<()>>,
+    pub(super) cancel_requested_at: Option<Instant>,
+    pub(super) suppress_autonomous_until: Option<Instant>,
+    pub(super) last_activity: Instant,
+    pub(super) auto_title_enabled: bool,
+    pub(super) title_manually_set: bool,
+    pub(super) title_ai_generated: bool,
+    pub(super) title_auto_in_flight: bool,
+    pub(super) first_user_prompt: String,
+    pub(super) last_assistant_reply: String,
+    pub(super) last_turn_rationale: Option<String>,
+}
+
+struct LiveSession {
+    pub(super) conn: Arc<PooledConnection>,
+    pub(super) stream_tx: broadcast::Sender<Value>,
+    pub(super) state: Mutex<LiveSessionState>,
+}
+
+pub struct SupervisorManager {
+    data_dir: PathBuf,
+    global_events_tx: broadcast::Sender<Value>,
+    api_endpoint: Mutex<(String, String)>,
+    pool: Mutex<HashMap<(String, String), Arc<PooledConnection>>>,
+    pool_lock: Mutex<()>,
+    live: Mutex<HashMap<String, Arc<LiveSession>>>,
+    auto_track_runs: std::sync::Mutex<std::collections::HashSet<String>>,
+    self_weak: Mutex<Weak<SupervisorManager>>,
+}
+
+impl SupervisorManager {
+    pub fn new(data_dir: PathBuf, global_events_tx: broadcast::Sender<Value>) -> Arc<Self> {
+        let _ = store::repair_switched_session_providers(&data_dir);
+        let mgr = Arc::new(Self {
+            data_dir,
+            global_events_tx,
+            api_endpoint: Mutex::new((String::new(), String::new())),
+            pool: Mutex::new(HashMap::new()),
+            pool_lock: Mutex::new(()),
+            live: Mutex::new(HashMap::new()),
+            auto_track_runs: std::sync::Mutex::new(std::collections::HashSet::new()),
+            self_weak: Mutex::new(Weak::new()),
+        });
+        if let Ok(mut g) = mgr.self_weak.try_lock() {
+            *g = Arc::downgrade(&mgr);
+        }
+        mgr
+    }
+
+    pub fn events_sender(&self) -> broadcast::Sender<Value> {
+        self.global_events_tx.clone()
+    }
+
+    pub async fn set_api_endpoint(&self, base_url: String, token: String) {
+        *self.api_endpoint.lock().await = (base_url, token);
+    }
+
+    pub fn is_live(&self, session_id: &str) -> bool {
+        self.live
+            .try_lock()
+            .ok()
+            .and_then(|g| g.get(session_id).map(|s| s.conn.client.is_running()))
+            .unwrap_or(false)
+    }
+
+    /// True if `session_id` exists in SQLite with a non-null `run_id` (created by Python RunEngine).
+    pub fn is_run_owned_in_db(&self, session_id: &str) -> bool {
+        store::get_supervisor_session(&self.data_dir, session_id)
+            .ok()
+            .flatten()
+            .map(|r| r.run_id.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn list_providers(&self) -> Value {
+        crate::acp::list_providers_json(&self.data_dir)
+    }
+
+    pub async fn test_provider(&self, provider_id: &str) -> Value {
+        crate::acp::test_provider(&self.data_dir, provider_id).await
+    }
+
+    pub async fn wait_for_turn(
+        &self,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<(), SupervisorError> {
+        let handle_opt = {
+            let live = self
+                .live
+                .lock()
+                .await
+                .get(session_id)
+                .cloned()
+                .ok_or_else(|| {
+                    SupervisorError::not_found(format!(
+                        "Supervisor session '{}' is not active",
+                        session_id
+                    ))
+                })?;
+            let mut st = live.state.lock().await;
+            st.active_turn.take()
+        };
+        if let Some(handle) = handle_opt {
+            if tokio::time::timeout(timeout, handle).await.is_err() {
+                let _ = self.cancel_turn(session_id).await;
+                return Err(SupervisorError::bad_request(format!(
+                    "Delegated turn timed out after {}s",
+                    timeout.as_secs()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn emit_delegation_trace(&self, parent_session_id: &str, payload: Value) {
+        let live_opt = self.live.lock().await.get(parent_session_id).cloned();
+        if let Some(live) = live_opt {
+            let st = live.state.lock().await;
+            self.persist_and_emit(&live, &st.record, "delegation_event", payload);
+        } else if let Ok(Some(rec)) =
+            store::get_supervisor_session(&self.data_dir, parent_session_id)
+        {
+            let _ = store::append_supervisor_event(
+                &self.data_dir,
+                &rec.session_id,
+                rec.run_id.as_deref(),
+                rec.step_id.as_deref(),
+                "delegation_event",
+                &payload,
+            );
+        }
+    }
+
+    pub async fn create_thread_session(
+        &self,
+        opts: CreateThreadOpts,
+    ) -> Result<Value, SupervisorError> {
+        let policy = opts
+            .permission_policy
+            .unwrap_or_else(|| "ask_all".to_string());
+        if !VALID_PERMISSION_POLICIES.contains(&policy.as_str()) {
+            return Err(SupervisorError::bad_request(format!(
+                "Invalid permission_policy: {}",
+                policy
+            )));
+        }
+        let mode = opts.supervision_mode.unwrap_or_else(|| "dev".to_string());
+        if mode != "triage" && mode != "dev" {
+            return Err(SupervisorError::bad_request(format!(
+                "Invalid supervision_mode: {}",
+                mode
+            )));
+        }
+        let scope_kind = opts.scope_kind.unwrap_or_else(|| "thread".to_string());
+        if scope_kind != "thread"
+            && scope_kind != "bot"
+            && scope_kind != "copilot"
+            && scope_kind != "run_supervisor"
+        {
+            return Err(SupervisorError::bad_request(format!(
+                "Invalid scope_kind: {}",
+                scope_kind
+            )));
+        }
+
+        let mut cwd = opts.cwd.filter(|s| !s.trim().is_empty());
+        let worktree_path = opts
+            .worktree_path
+            .filter(|s| !s.trim().is_empty())
+            .map(|w| {
+                let p = PathBuf::from(&w);
+                norm_slash(&fs::canonicalize(&p).unwrap_or(p))
+            });
+
+        if let Some(pid) = opts.project_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let proj_val = store::list_projects(&self.data_dir);
+            let found = proj_val
+                .get("projects")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().find(|p| p.get("id").and_then(|i| i.as_str()) == Some(pid)));
+            let Some(proj) = found else {
+                return Err(SupervisorError::not_found(format!(
+                    "Project not found: {}",
+                    pid
+                )));
+            };
+            if cwd.is_none() {
+                cwd = proj.get("path").and_then(|v| v.as_str()).map(String::from);
+            }
+        }
+
+        let provider_id = self.resolve_default_provider(opts.provider_id.as_deref())?;
+        let spec = self.find_provider_spec(&provider_id)?;
+
+        let eff_path_raw = worktree_path
+            .as_deref()
+            .or(cwd.as_deref())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.data_dir.clone());
+        let effective_cwd = if eff_path_raw.is_dir() {
+            fs::canonicalize(&eff_path_raw).unwrap_or(eff_path_raw)
+        } else {
+            self.data_dir.clone()
+        };
+        let cwd_norm = norm_slash(&effective_cwd);
+        let session_id = opts
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("thr_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]));
+        let explicit_title = opts
+            .title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let auto_title_enabled = scope_kind == "thread"
+            && (opts.auto_title.unwrap_or(false) || explicit_title.is_none());
+        let title = explicit_title.unwrap_or_else(|| format!("{}:{}", scope_kind, provider_id));
+        let now = now_iso_utc();
+
+        let mut record = SupervisorSessionRow {
+            session_id: session_id.clone(),
+            run_id: None,
+            step_id: None,
+            scope_kind: scope_kind.clone(),
+            title: title.clone(),
+            project_id: opts.project_id.clone().filter(|s| !s.trim().is_empty()),
+            cwd: Some(cwd_norm.clone()),
+            worktree_path: worktree_path.clone(),
+            provider_id: provider_id.clone(),
+            acp_session_id: None,
+            status: "CONNECTING".to_string(),
+            permission_policy: policy,
+            supervision_mode: mode.clone(),
+            agent_info: json!({}),
+            config_options: json!([]),
+            usage: json!({}),
+            error: None,
+            created_at: now.clone(),
+            updated_at: now,
+            closed_at: None,
+        };
+        store::save_supervisor_session(&self.data_dir, &mut record)
+            .map_err(SupervisorError::internal)?;
+
+        let has_workspace_binding = record.project_id.is_some()
+            || cwd.is_some()
+            || worktree_path.is_some();
+        let mem_block = if opts.inject_memory.unwrap_or(true) {
+            store::build_memory_preamble(&self.data_dir, record.project_id.as_deref(), 8, 2200)
+        } else {
+            String::new()
+        };
+        let mut preamble = if has_workspace_binding {
+            format!(
+                "你正在 Personal AI Workbench 中运行（scope=`{}`，title=`{}`）。\n当前工作目录：`{}`{}。\n你可通过挂载的 orlo-runtime MCP 查询知识库、检索或更新本地记忆库、启动/检查确定性工作流或提交进化提案，但不得绕过 L2 人工门禁。\n执行终端命令或修改文件前，请先用一句简短中文说明操作目的。",
+                scope_kind,
+                title,
+                cwd_norm,
+                worktree_path
+                    .as_deref()
+                    .map(|wt| format!("（独立 Git Worktree：`{}`）", wt))
+                    .unwrap_or_default()
+            )
+        } else {
+            format!(
+                "你正在 Personal AI Workbench 中运行（scope=`{}`，title=`{}`）。\n当前为无项目自由对话模式（未绑定特定代码仓库，请直接围绕操作员问题回答，切勿默认假定操作员在询问工作台本身源码）。\n你可通过挂载的 orlo-runtime MCP 查询知识库、检索或更新本地记忆库、启动/检查确定性工作流，但不得绕过 L2 人工门禁。\n执行终端命令或修改文件前，请先用一句简短中文说明操作目的。",
+                scope_kind, title
+            )
+        };
+        if let Some(extra) = opts
+            .extra_preamble
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            preamble.push_str("\n\n");
+            preamble.push_str(extra);
+        }
+        if !mem_block.is_empty() {
+            preamble.push_str("\n\n");
+            preamble.push_str(&mem_block);
+        }
+        if has_workspace_binding {
+            let ws_snapshot = build_workspace_snapshot(&effective_cwd);
+            if !ws_snapshot.is_empty() {
+                let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("工作区上下文");
+                preamble.push_str("\n\n");
+                preamble.push_str(&gate.sanitize_text(&ws_snapshot));
+            }
+        }
+
+        let conn = match self.acquire_connection(&spec, &mode).await {
+            Ok(c) => c,
+            Err(e) => {
+                record.status = "ERROR".to_string();
+                record.error = Some(e.message.clone());
+                let _ = store::save_supervisor_session(&self.data_dir, &mut record);
+                self.publish_global_status(&record);
+                return Err(e);
+            }
+        };
+
+        let disabled_mcp_set: Option<HashSet<String>> = opts.disabled_mcp_servers.as_ref().map(|v| {
+            v.iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+        let mcp_servers = if spec.pass_mcp_servers && !spec.is_builtin_mock {
+            self.build_mcp_servers(
+                Some(&effective_cwd),
+                &mode,
+                disabled_mcp_set.as_ref(),
+                Some(&record.session_id),
+            )
+            .await
+        } else {
+            json!([])
+        };
+        let timeout = Duration::from_secs(spec.startup_timeout_sec.clamp(5, 60));
+        let new_res = match conn
+            .client
+            .new_session(&effective_cwd, mcp_servers.clone(), timeout)
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                record.status = "ERROR".to_string();
+                record.error = Some(err.message.clone());
+                let _ = store::save_supervisor_session(&self.data_dir, &mut record);
+                self.publish_global_status(&record);
+                if !conn.multiplex {
+                    conn.client.close().await;
+                }
+                return Err(SupervisorError::from_acp(
+                    &format!("Failed to start thread session with '{}'", provider_id),
+                    err,
+                ));
+            }
+        };
+
+        let acp_sid = new_res
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        record.acp_session_id = if acp_sid.is_empty() {
+            None
+        } else {
+            Some(acp_sid.clone())
+        };
+        record.agent_info = conn.client.agent_info().await;
+        record.config_options = new_res
+            .get("configOptions")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        record.status = "READY".to_string();
+        record.error = None;
+        store::save_supervisor_session(&self.data_dir, &mut record)
+            .map_err(SupervisorError::internal)?;
+
+        let (stream_tx, _) = broadcast::channel(512);
+        let live = Arc::new(LiveSession {
+            conn: Arc::clone(&conn),
+            stream_tx,
+            state: Mutex::new(LiveSessionState {
+                record: record.clone(),
+                context_preamble: preamble,
+                context_sent: false,
+                thought_buf: String::new(),
+                msg_buf: String::new(),
+                tool_calls: HashMap::new(),
+                pending_permissions: HashMap::new(),
+                session_allow_always: HashSet::new(),
+                session_reject_always: HashSet::new(),
+                rejection_streak: HashMap::new(),
+                turn_index: 0,
+                read_file_cache: HashMap::new(),
+                active_turn: None,
+                cancel_requested_at: None,
+                suppress_autonomous_until: None,
+                last_activity: Instant::now(),
+                auto_title_enabled,
+                title_manually_set: false,
+                title_ai_generated: false,
+                title_auto_in_flight: false,
+                first_user_prompt: String::new(),
+                last_assistant_reply: String::new(),
+                last_turn_rationale: None,
+            }),
+        });
+        if !acp_sid.is_empty() {
+            conn.acp_to_sup
+                .lock()
+                .await
+                .insert(acp_sid, session_id.clone());
+        }
+        self.live.lock().await.insert(session_id.clone(), Arc::clone(&live));
+
+        let mcp_names: Vec<String> = mcp_servers
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.persist_and_emit(
+            &live,
+            &record,
+            "system_context",
+            json!({
+                "scope_kind": scope_kind,
+                "title": record.title,
+                "project_id": record.project_id,
+                "cwd": record.cwd,
+                "worktree_path": record.worktree_path,
+                "privacy_gate": true,
+                "supervision_mode": mode,
+                "pooled_connection": conn.multiplex,
+                "mcp_attached": mcp_names,
+                "engine": "rust-native",
+            }),
+        );
+        self.publish_global_status(&record);
+
+        let has_init_prompt = opts
+            .initial_prompt
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if has_init_prompt || !opts.attachments.is_empty() {
+            let init_text = opts.initial_prompt.unwrap_or_default();
+            let _ = self
+                .send_prompt_with_attachments(
+                    &session_id,
+                    &init_text,
+                    None,
+                    false,
+                    &opts.attachments,
+                )
+                .await?;
+        }
+        self.get_session_detail(&session_id).await
+    }
+
+    pub async fn list_threads(
+        &self,
+        scope_kind: Option<&str>,
+        project_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, SupervisorError> {
+        let rows = store::list_supervisor_sessions(&self.data_dir, scope_kind, project_id, limit)
+            .map_err(SupervisorError::internal)?;
+        let live_map = self.live.lock().await.clone();
+        let mut out = Vec::with_capacity(rows.len());
+        for mut rec in rows {
+            if let Some(live) = live_map.get(&rec.session_id) {
+                let st = live.state.lock().await;
+                out.push(Self::serialize_session(&st.record, Some(live), Some(&st)));
+            } else {
+                if rec.status != "CLOSED" && rec.status != "ERROR" {
+                    rec.status = "CLOSED".to_string();
+                }
+                out.push(Self::serialize_session(&rec, None, None));
+            }
+        }
+        Ok(json!({ "threads": out, "_engine": "rust-native" }))
+    }
+
+    pub async fn get_session_detail(&self, session_id: &str) -> Result<Value, SupervisorError> {
+        let live_opt = self.live.lock().await.get(session_id).cloned();
+        let (events, total_events, has_more_earlier) =
+            store::list_latest_supervisor_events(&self.data_dir, session_id, 1200)
+                .map_err(SupervisorError::internal)?;
+        if let Some(live) = live_opt {
+            let mut st = live.state.lock().await;
+            let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
+            if enrich_dsh_projcache_usage(
+                &mut next,
+                &st.record.provider_id,
+                st.record.acp_session_id.as_deref(),
+            ) {
+                st.record.usage = Value::Object(next);
+                let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+            }
+            return Ok(json!({
+                "session": Self::serialize_session(&st.record, Some(&live), Some(&st)),
+                "events": events,
+                "total_events": total_events,
+                "has_more_earlier": has_more_earlier,
+                "live_thought": st.thought_buf,
+                "live_message": st.msg_buf,
+                "_engine": "rust-native",
+            }));
+        }
+        let Some(mut rec) = store::get_supervisor_session(&self.data_dir, session_id)
+            .map_err(SupervisorError::internal)?
+        else {
+            return Err(SupervisorError::not_found(format!(
+                "Supervisor session not found: {}",
+                session_id
+            )));
+        };
+        if rec.status != "CLOSED" && rec.status != "ERROR" {
+            rec.status = "CLOSED".to_string();
+        }
+        let mut next = rec.usage.as_object().cloned().unwrap_or_default();
+        if enrich_dsh_projcache_usage(
+            &mut next,
+            &rec.provider_id,
+            rec.acp_session_id.as_deref(),
+        ) {
+            rec.usage = Value::Object(next);
+            let _ = store::save_supervisor_session(&self.data_dir, &mut rec);
+        }
+        Ok(json!({
+            "session": Self::serialize_session(&rec, None, None),
+            "events": events,
+            "total_events": total_events,
+            "has_more_earlier": has_more_earlier,
+            "live_thought": "",
+            "live_message": "",
+            "_engine": "rust-native",
+        }))
+    }
+
+    pub fn list_earlier_events(
+        &self,
+        session_id: &str,
+        before_seq: i64,
+        limit: usize,
+    ) -> Result<Value, SupervisorError> {
+        let (events, has_more) =
+            store::list_supervisor_events_before(&self.data_dir, session_id, before_seq, limit)
+                .map_err(SupervisorError::internal)?;
+        Ok(json!({
+            "events": events,
+            "has_more_earlier": has_more,
+        }))
+    }
+
+    /// Builds a PrivacyGate-sanitized handoff transcript from persisted SQLite history
+    /// for mid-session ACP switching or `fresh_continuation` resumes.
+    /// Keeps the opening goal + as many recent turns as fit within `HANDOFF_MAX_CHARS`.
+    pub(super) fn build_handoff_context_preamble(
+        &self,
+        rec: &SupervisorSessionRow,
+        effective_cwd: &Path,
+        from_provider: Option<&str>,
+    ) -> (String, usize, usize, usize) {
+        let base_header = match from_provider {
+            Some(prev) => format!(
+                "你正在接力 Personal AI Workbench 的进行中会话（scope={}，title={}，由 `{}` 切换至 `{}`）。\n工作目录：`{}`。",
+                rec.scope_kind,
+                rec.title,
+                prev,
+                rec.provider_id,
+                norm_slash(effective_cwd)
+            ),
+            None => format!(
+                "你正在继续 Personal AI Workbench 的日常会话（scope={}，title={}）。\n工作目录：`{}`。",
+                rec.scope_kind,
+                rec.title,
+                norm_slash(effective_cwd)
+            ),
+        };
+
+        let (events, _, _) =
+            store::list_latest_supervisor_events(&self.data_dir, &rec.session_id, 600)
+                .unwrap_or_default();
+
+        let mut items: Vec<(String, String)> = Vec::new();
+        let mut pending_tools: Vec<(String, String)> = Vec::new();
+        for ev in &events {
+            match ev.kind.as_str() {
+                "user_message" => {
+                    flush_handoff_tools(&mut pending_tools, &mut items);
+                    let txt = ev.payload.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if !txt.is_empty() {
+                        let clipped: String = txt.chars().take(1200).collect();
+                        items.push(("操作员".to_string(), clipped));
+                    }
+                }
+                "assistant_message" => {
+                    flush_handoff_tools(&mut pending_tools, &mut items);
+                    let txt = ev.payload.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if !txt.is_empty() {
+                        let clipped: String = txt.chars().take(1600).collect();
+                        items.push(("助手".to_string(), clipped));
+                    }
+                }
+                "tool_call" => {
+                    let title = ev.payload.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if !title.is_empty() {
+                        pending_tools.push(summarize_handoff_tool_event(&ev.payload));
+                    }
+                }
+                _ => {}
+            }
+        }
+        flush_handoff_tools(&mut pending_tools, &mut items);
+
+        if items.is_empty() {
+            return (base_header, 0, 0, 0);
+        }
+
+        let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("会话交接");
+        let formatted: Vec<String> = items
+            .into_iter()
+            .map(|(role, body)| format!("【{}】{}", role, gate.sanitize_text(&body)))
+            .collect();
+
+        let mut kept_tail: Vec<String> = Vec::new();
+        let mut used_chars: usize = base_header.chars().count() + 120;
+        let first_line = formatted.first().cloned().unwrap_or_default();
+        let first_len = first_line.chars().count();
+
+        let mut tail_start = formatted.len();
+        for idx in (1..formatted.len()).rev() {
+            let line_len = formatted[idx].chars().count() + 2;
+            if used_chars + first_len + line_len > HANDOFF_MAX_CHARS && !kept_tail.is_empty() {
+                break;
+            }
+            used_chars += line_len;
+            kept_tail.push(formatted[idx].clone());
+            tail_start = idx;
+        }
+        kept_tail.reverse();
+
+        let omitted = tail_start.saturating_sub(1);
+        let mut transcript_lines: Vec<String> = Vec::new();
+        if !first_line.is_empty() {
+            transcript_lines.push(first_line);
+        }
+        if omitted > 0 {
+            transcript_lines.push(format!("... [中间省略 {} 条较早记录，已保留初始目标与最近上下文] ...", omitted));
+        }
+        transcript_lines.extend(kept_tail);
+
+        let handoff_turns = transcript_lines
+            .iter()
+            .filter(|l| l.starts_with("【操作员】"))
+            .count();
+        let transcript = transcript_lines.join("\n");
+        let full = format!(
+            "{}\n\n[以下是本次会话此前经过隐私脱敏的历史上下文，请无缝承接并继续完成任务]\n{}\n[历史上下文结束]",
+            base_header, transcript
+        );
+        let chars = full.chars().count();
+        (full, handoff_turns, omitted, chars)
+    }
+
+    pub async fn resume_session(&self, session_id: &str) -> Result<Value, SupervisorError> {
+        if let Some(existing) = self.live.lock().await.get(session_id).cloned() {
+            if existing.conn.client.is_running() {
+                return self.get_session_detail(session_id).await;
+            }
+        }
+        let Some(mut rec) = store::get_supervisor_session(&self.data_dir, session_id)
+            .map_err(SupervisorError::internal)?
+        else {
+            return Err(SupervisorError::not_found(format!(
+                "Supervisor session not found: {}",
+                session_id
+            )));
+        };
+        let spec = self.find_provider_spec(&rec.provider_id)?;
+        let conn = self.acquire_connection(&spec, &rec.supervision_mode).await?;
+        let eff_raw = rec
+            .worktree_path
+            .as_deref()
+            .or(rec.cwd.as_deref())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.data_dir.clone());
+        let effective_cwd = if eff_raw.is_dir() {
+            fs::canonicalize(&eff_raw).unwrap_or(eff_raw)
+        } else {
+            self.data_dir.clone()
+        };
+        let mcp_servers = if spec.pass_mcp_servers && !spec.is_builtin_mock {
+            self.build_mcp_servers(
+                Some(&effective_cwd),
+                &rec.supervision_mode,
+                None,
+                Some(&rec.session_id),
+            )
+            .await
+        } else {
+            json!([])
+        };
+        let timeout = Duration::from_secs(spec.startup_timeout_sec.clamp(5, 60));
+
+        let mut resumed_mode = "acp_resume";
+        let acp_res = if let Some(prev_sid) = rec.acp_session_id.as_deref().filter(|s| !s.is_empty())
+        {
+            if conn.client.supports_resume().await {
+                match conn
+                    .client
+                    .resume_session(prev_sid, &effective_cwd, mcp_servers.clone(), timeout)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(_) if conn.client.supports_load().await => {
+                        match conn
+                            .client
+                            .load_session(prev_sid, &effective_cwd, mcp_servers.clone(), timeout)
+                            .await
+                        {
+                            Ok(r) => {
+                                resumed_mode = "acp_load";
+                                r
+                            }
+                            Err(_) => {
+                                resumed_mode = "fresh_continuation";
+                                conn.client
+                                    .new_session(&effective_cwd, mcp_servers.clone(), timeout)
+                                    .await
+                                    .map_err(|e| {
+                                        SupervisorError::from_acp("Failed to resume session", e)
+                                    })?
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        resumed_mode = "fresh_continuation";
+                        conn.client
+                            .new_session(&effective_cwd, mcp_servers.clone(), timeout)
+                            .await
+                            .map_err(|e| SupervisorError::from_acp("Failed to resume session", e))?
+                    }
+                }
+            } else if conn.client.supports_load().await {
+                match conn
+                    .client
+                    .load_session(prev_sid, &effective_cwd, mcp_servers.clone(), timeout)
+                    .await
+                {
+                    Ok(r) => {
+                        resumed_mode = "acp_load";
+                        r
+                    }
+                    Err(_) => {
+                        resumed_mode = "fresh_continuation";
+                        conn.client
+                            .new_session(&effective_cwd, mcp_servers.clone(), timeout)
+                            .await
+                            .map_err(|e| SupervisorError::from_acp("Failed to resume session", e))?
+                    }
+                }
+            } else {
+                resumed_mode = "fresh_continuation";
+                conn.client
+                    .new_session(&effective_cwd, mcp_servers.clone(), timeout)
+                    .await
+                    .map_err(|e| SupervisorError::from_acp("Failed to resume session", e))?
+            }
+        } else {
+            resumed_mode = "fresh_continuation";
+            conn.client
+                .new_session(&effective_cwd, mcp_servers.clone(), timeout)
+                .await
+                .map_err(|e| SupervisorError::from_acp("Failed to resume session", e))?
+        };
+
+        let acp_sid = acp_res
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| {
+                if resumed_mode == "fresh_continuation" {
+                    None
+                } else {
+                    rec.acp_session_id.clone()
+                }
+            })
+            .unwrap_or_default();
+        rec.acp_session_id = if acp_sid.is_empty() {
+            None
+        } else {
+            Some(acp_sid.clone())
+        };
+        rec.agent_info = conn.client.agent_info().await;
+        if let Some(opts) = acp_res.get("configOptions").filter(|v| v.is_array()) {
+            rec.config_options = opts.clone();
+        } else if resumed_mode == "fresh_continuation" {
+            rec.config_options = json!([]);
+        }
+        rec.status = "READY".to_string();
+        rec.error = None;
+        rec.closed_at = None;
+        store::save_supervisor_session(&self.data_dir, &mut rec)
+            .map_err(SupervisorError::internal)?;
+
+        let (preamble, _, _, _) = if resumed_mode == "fresh_continuation" {
+            self.build_handoff_context_preamble(&rec, &effective_cwd, None)
+        } else {
+            (
+                format!(
+                    "你正在 Personal AI Workbench 的日常会话模式（scope={}，title={}）中协助操作员。\n工作目录：`{}`。",
+                    rec.scope_kind,
+                    rec.title,
+                    norm_slash(&effective_cwd)
+                ),
+                0,
+                0,
+                0,
+            )
+        };
+        let (stream_tx, _) = broadcast::channel(512);
+        let live = Arc::new(LiveSession {
+            conn: Arc::clone(&conn),
+            stream_tx,
+            state: Mutex::new(LiveSessionState {
+                record: rec.clone(),
+                context_preamble: preamble,
+                context_sent: resumed_mode == "acp_resume" || resumed_mode == "acp_load",
+                thought_buf: String::new(),
+                msg_buf: String::new(),
+                tool_calls: HashMap::new(),
+                pending_permissions: HashMap::new(),
+                session_allow_always: HashSet::new(),
+                session_reject_always: HashSet::new(),
+                rejection_streak: HashMap::new(),
+                turn_index: 0,
+                read_file_cache: HashMap::new(),
+                active_turn: None,
+                cancel_requested_at: None,
+                suppress_autonomous_until: None,
+                last_activity: Instant::now(),
+                auto_title_enabled: false,
+                title_manually_set: false,
+                title_ai_generated: true,
+                title_auto_in_flight: false,
+                first_user_prompt: String::new(),
+                last_assistant_reply: String::new(),
+                last_turn_rationale: None,
+            }),
+        });
+        if !acp_sid.is_empty() {
+            conn.acp_to_sup
+                .lock()
+                .await
+                .insert(acp_sid.clone(), session_id.to_string());
+        }
+        self.live
+            .lock()
+            .await
+            .insert(session_id.to_string(), Arc::clone(&live));
+
+        self.persist_and_emit(
+            &live,
+            &rec,
+            "session_resumed",
+            json!({
+                "mode": resumed_mode,
+                "acp_session_id": acp_sid,
+                "provider_id": rec.provider_id,
+                "cwd": rec.cwd,
+                "worktree_path": rec.worktree_path,
+            }),
+        );
+        self.publish_global_status(&rec);
+        self.get_session_detail(session_id).await
+    }
+
+    /// Switches an existing thread/session to another ACP/CLI provider IN PLACE,
+    /// preserving `session_id`, `cwd`, `worktree_path`, `permission_policy`, and
+    /// injecting a PrivacyGate-sanitized handoff transcript on the next turn.
+    pub async fn switch_provider(
+        &self,
+        session_id: &str,
+        next_provider_id: &str,
+    ) -> Result<Value, SupervisorError> {
+        let next_pid = next_provider_id.trim();
+        if next_pid.is_empty() {
+            return Err(SupervisorError::bad_request("provider_id is required"));
+        }
+        let spec = self.find_provider_spec(next_pid)?;
+
+        // Peek current record without tearing down the old live session until the new one connects
+        let existing_live_opt = self.live.lock().await.get(session_id).cloned();
+        let mut rec = if let Some(existing_live) = existing_live_opt.as_ref() {
+            existing_live.state.lock().await.record.clone()
+        } else {
+            store::get_supervisor_session(&self.data_dir, session_id)
+                .map_err(SupervisorError::internal)?
+                .ok_or_else(|| {
+                    SupervisorError::not_found(format!(
+                        "Supervisor session not found: {}",
+                        session_id
+                    ))
+                })?
+        };
+
+        let prev_provider = rec.provider_id.clone();
+        let conn = self.acquire_connection(&spec, &rec.supervision_mode).await?;
+        let eff_raw = rec
+            .worktree_path
+            .as_deref()
+            .or(rec.cwd.as_deref())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.data_dir.clone());
+        let effective_cwd = if eff_raw.is_dir() {
+            fs::canonicalize(&eff_raw).unwrap_or(eff_raw)
+        } else {
+            self.data_dir.clone()
+        };
+        let mcp_servers = if spec.pass_mcp_servers && !spec.is_builtin_mock {
+            self.build_mcp_servers(
+                Some(&effective_cwd),
+                &rec.supervision_mode,
+                None,
+                Some(&rec.session_id),
+            )
+            .await
+        } else {
+            json!([])
+        };
+        let timeout = Duration::from_secs(spec.startup_timeout_sec.clamp(5, 60));
+        let acp_res = conn
+            .client
+            .new_session(&effective_cwd, mcp_servers, timeout)
+            .await
+            .map_err(|e| SupervisorError::from_acp("Failed to switch ACP provider", e))?;
+
+        // New ACP session is live: now atomically detach the old live session and flush any buffered text
+        let old_live_opt = self.live.lock().await.remove(session_id);
+        let stream_tx = if let Some(old_live) = old_live_opt {
+            let mut st = old_live.state.lock().await;
+            self.flush_buffers(&old_live, &mut st);
+            if let Some(handle) = st.active_turn.take() {
+                handle.abort();
+            }
+            for (_, mut perm) in st.pending_permissions.drain() {
+                if let Some(tx) = perm.tx.take() {
+                    let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
+                }
+            }
+            if let Some(old_acp_sid) = st.record.acp_session_id.as_deref() {
+                old_live.conn.acp_to_sup.lock().await.remove(old_acp_sid);
+            }
+            rec = st.record.clone();
+            old_live.stream_tx.clone()
+        } else {
+            broadcast::channel(512).0
+        };
+
+        let acp_sid = acp_res
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_default();
+        rec.provider_id = spec.provider_id.clone();
+        rec.acp_session_id = if acp_sid.is_empty() {
+            None
+        } else {
+            Some(acp_sid.clone())
+        };
+        rec.agent_info = conn.client.agent_info().await;
+        rec.config_options = acp_res
+            .get("configOptions")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        // Reset provider-scoped context/cache metrics so old provider stats (e.g. DSH projcache)
+        // never bleed into the newly attached provider's session bar.
+        rec.usage = json!({});
+        rec.status = "READY".to_string();
+        rec.error = None;
+        rec.closed_at = None;
+        store::save_supervisor_session(&self.data_dir, &mut rec)
+            .map_err(SupervisorError::internal)?;
+
+        let (preamble, handoff_turns, omitted_turns, handoff_chars) =
+            self.build_handoff_context_preamble(&rec, &effective_cwd, Some(&prev_provider));
+
+        let live = Arc::new(LiveSession {
+            conn: Arc::clone(&conn),
+            stream_tx,
+            state: Mutex::new(LiveSessionState {
+                record: rec.clone(),
+                context_preamble: preamble,
+                context_sent: false,
+                thought_buf: String::new(),
+                msg_buf: String::new(),
+                tool_calls: HashMap::new(),
+                pending_permissions: HashMap::new(),
+                session_allow_always: HashSet::new(),
+                session_reject_always: HashSet::new(),
+                rejection_streak: HashMap::new(),
+                turn_index: 0,
+                read_file_cache: HashMap::new(),
+                active_turn: None,
+                cancel_requested_at: None,
+                suppress_autonomous_until: None,
+                last_activity: Instant::now(),
+                auto_title_enabled: false,
+                title_manually_set: false,
+                title_ai_generated: true,
+                title_auto_in_flight: false,
+                first_user_prompt: String::new(),
+                last_assistant_reply: String::new(),
+                last_turn_rationale: None,
+            }),
+        });
+        if !acp_sid.is_empty() {
+            conn.acp_to_sup
+                .lock()
+                .await
+                .insert(acp_sid.clone(), session_id.to_string());
+        }
+        self.live
+            .lock()
+            .await
+            .insert(session_id.to_string(), Arc::clone(&live));
+
+        let _ = live.stream_tx.send(json!({
+            "type": "config_options",
+            "config_options": rec.config_options,
+        }));
+        self.persist_and_emit(
+            &live,
+            &rec,
+            "provider_switched",
+            json!({
+                "from_provider": prev_provider,
+                "to_provider": rec.provider_id,
+                "acp_session_id": acp_sid,
+                "handoff_turns": handoff_turns,
+                "omitted_turns": omitted_turns,
+                "handoff_chars": handoff_chars,
+            }),
+        );
+        self.publish_global_status(&rec);
+        self.get_session_detail(session_id).await
+    }
+
+    pub(super) fn detect_image_mime(bytes: &[u8], content_type: Option<&str>, filename: &str) -> Option<(&'static str, &'static str)> {
+        if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Some(("image/png", "png"));
+        }
+        if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+            return Some(("image/jpeg", "jpg"));
+        }
+        if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+            return Some(("image/gif", "gif"));
+        }
+        if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+            return Some(("image/webp", "webp"));
+        }
+        let ct = content_type.unwrap_or("").to_ascii_lowercase();
+        let ext = Path::new(filename)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ct.contains("image/png") || ext == "png" {
+            Some(("image/png", "png"))
+        } else if ct.contains("image/jpeg") || ct.contains("image/jpg") || ext == "jpg" || ext == "jpeg" {
+            Some(("image/jpeg", "jpg"))
+        } else if ct.contains("image/webp") || ext == "webp" {
+            Some(("image/webp", "webp"))
+        } else if ct.contains("image/gif") || ext == "gif" {
+            Some(("image/gif", "gif"))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn attachments_dir(&self) -> PathBuf {
+        self.data_dir.join("runs").join("_attachments")
+    }
+
+    /// Stores a validated chat image attachment under `runs/_attachments/`.
+    pub fn save_chat_attachment(
+        &self,
+        raw_filename: &str,
+        content_type: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<PromptAttachment, SupervisorError> {
+        const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+        if bytes.is_empty() {
+            return Err(SupervisorError::bad_request("上传图片为空"));
+        }
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(SupervisorError::bad_request("单张图片大小不能超过 20 MB"));
+        }
+        let base_name = raw_filename
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(raw_filename)
+            .trim();
+        let (mime_type, default_ext) = Self::detect_image_mime(bytes, content_type, base_name)
+            .ok_or_else(|| SupervisorError::bad_request("仅支持 PNG / JPEG / WebP / GIF 图片格式"))?;
+        let cleaned: String = base_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let collapsed = cleaned.trim_start_matches('.').trim_matches('_');
+        let mut sanitized_name = if collapsed.is_empty() {
+            format!("image.{}", default_ext)
+        } else {
+            collapsed.chars().take(100).collect::<String>()
+        };
+        if Path::new(&sanitized_name).extension().is_none() {
+            sanitized_name = format!("{}.{}", sanitized_name, default_ext);
+        }
+        let dir = self.attachments_dir();
+        fs::create_dir_all(&dir).map_err(|e| SupervisorError::internal(e.to_string()))?;
+        let short_id = uuid::Uuid::new_v4().simple().to_string()[..10].to_string();
+        let stored_name = format!("{}_{}", short_id, sanitized_name);
+        let dest = dir.join(&stored_name);
+        fs::write(&dest, bytes).map_err(|e| SupervisorError::internal(e.to_string()))?;
+        Ok(PromptAttachment {
+            id: short_id,
+            name: sanitized_name,
+            mime_type: mime_type.to_string(),
+            path: format!("runs/_attachments/{}", stored_name),
+            url: format!("/api/attachments/{}", stored_name),
+            size_bytes: bytes.len() as u64,
+        })
+    }
+
+    /// Resolves a stored chat attachment strictly confined under `runs/_attachments/`.
+    pub fn resolve_chat_attachment(&self, stored_name: &str) -> Result<(PathBuf, &'static str), SupervisorError> {
+        let name = stored_name.trim();
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            return Err(SupervisorError::bad_request("无效的附件文件名"));
+        }
+        let dir = self.attachments_dir();
+        let dir_canon = fs::canonicalize(&dir)
+            .map_err(|_| SupervisorError::not_found("附件目录不存在"))?;
+        let target = dir_canon.join(name);
+        let target_canon = fs::canonicalize(&target)
+            .map_err(|_| SupervisorError::not_found("找不到指定的图片附件"))?;
+        if !target_canon.starts_with(&dir_canon) || !target_canon.is_file() {
+            return Err(SupervisorError::bad_request("附件路径越界或不存在"));
+        }
+        let ext = target_canon
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => "application/octet-stream",
+        };
+        Ok((target_canon, mime))
+    }
+
+    pub async fn is_session_live(&self, session_id: &str) -> bool {
+        let live_opt = self.live.lock().await.get(session_id).cloned();
+        let Some(live) = live_opt else {
+            return false;
+        };
+        let st = live.state.lock().await;
+        st.record.status == "READY"
+    }
+
+    pub async fn queue_session_preamble(&self, session_id: &str, preamble: String) {
+        let live_opt = self.live.lock().await.get(session_id).cloned();
+        if let Some(live) = live_opt {
+            let mut st = live.state.lock().await;
+            st.context_preamble = preamble;
+            st.context_sent = false;
+        }
+    }
+
+    pub async fn emit_user_and_assistant_messages(
+        &self,
+        session_id: &str,
+        user_text: &str,
+        assistant_text: &str,
+    ) {
+        let live_opt = self.live.lock().await.get(session_id).cloned();
+        if let Some(live) = live_opt {
+            let st = live.state.lock().await;
+            if !user_text.trim().is_empty() {
+                self.persist_and_emit(
+                    &live,
+                    &st.record,
+                    "user_message",
+                    json!({ "text": user_text.trim() }),
+                );
+            }
+            if !assistant_text.trim().is_empty() {
+                self.persist_and_emit(
+                    &live,
+                    &st.record,
+                    "assistant_message",
+                    json!({ "text": assistant_text.trim() }),
+                );
+            }
+        } else if let Ok(Some(rec)) = store::get_supervisor_session(&self.data_dir, session_id) {
+            if !user_text.trim().is_empty() {
+                let _ = store::append_supervisor_event(
+                    &self.data_dir,
+                    &rec.session_id,
+                    rec.run_id.as_deref(),
+                    rec.step_id.as_deref(),
+                    "user_message",
+                    &json!({ "text": user_text.trim() }),
+                );
+            }
+            if !assistant_text.trim().is_empty() {
+                let _ = store::append_supervisor_event(
+                    &self.data_dir,
+                    &rec.session_id,
+                    rec.run_id.as_deref(),
+                    rec.step_id.as_deref(),
+                    "assistant_message",
+                    &json!({ "text": assistant_text.trim() }),
+                );
+            }
+        }
+    }
+
+    pub async fn send_prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+        step_id: Option<&str>,
+        refresh_snapshot: bool,
+    ) -> Result<Value, SupervisorError> {
+        self.send_prompt_with_attachments(session_id, text, step_id, refresh_snapshot, &[])
+            .await
+    }
+
+    pub async fn send_prompt_with_attachments(
+        &self,
+        session_id: &str,
+        text: &str,
+        step_id: Option<&str>,
+        _refresh_snapshot: bool,
+        attachments: &[PromptAttachment],
+    ) -> Result<Value, SupervisorError> {
+        let live = self
+            .live
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| {
+                SupervisorError::not_found(format!(
+                    "Supervisor session '{}' is not active/connected",
+                    session_id
+                ))
+            })?;
+        if !live.conn.client.is_running() {
+            return Err(SupervisorError::not_found(format!(
+                "Supervisor session '{}' is not running",
+                session_id
+            )));
+        }
+        let clean = text.trim();
+        if clean.is_empty() && attachments.is_empty() {
+            return Err(SupervisorError::bad_request("Prompt text cannot be empty"));
+        }
+
+        let resolved_attachments: Vec<(PromptAttachment, Option<PathBuf>)> = attachments
+            .iter()
+            .map(|att| {
+                let stored = att
+                    .url
+                    .rsplit('/')
+                    .next()
+                    .or_else(|| att.path.rsplit(['/', '\\']).next())
+                    .unwrap_or("");
+                let abs = self.resolve_chat_attachment(stored).ok().map(|(p, _)| p);
+                (att.clone(), abs)
+            })
+            .collect();
+
+        let (acp_sid, outbound, serialized, immediate_title_job) = {
+            let mut st = live.state.lock().await;
+            if let Some(ref handle) = st.active_turn {
+                if !handle.is_finished() {
+                    return Err(SupervisorError::bad_request(
+                        "当前会话正在生成回复，请等待完成或先点击「打断」。",
+                    ));
+                }
+            }
+            if let Some(sid) = step_id.filter(|s| !s.trim().is_empty()) {
+                st.record.step_id = Some(sid.to_string());
+            }
+            st.rejection_streak.clear();
+            st.cancel_requested_at = None;
+            st.suppress_autonomous_until = None;
+            st.last_turn_rationale = None;
+            st.last_assistant_reply.clear();
+            st.last_activity = Instant::now();
+            st.turn_index = st.turn_index.saturating_add(1);
+            if st.first_user_prompt.is_empty()
+                || (!is_substantive_title_prompt(&st.first_user_prompt)
+                    && is_substantive_title_prompt(clean))
+            {
+                st.first_user_prompt = truncate_clean(clean, 600);
+            }
+            let title_job = if st.auto_title_enabled
+                && !st.title_manually_set
+                && !st.title_ai_generated
+                && !st.title_auto_in_flight
+                && st.turn_index <= 2
+                && is_substantive_title_prompt(clean)
+            {
+                st.title_auto_in_flight = true;
+                Some((
+                    st.record.session_id.clone(),
+                    st.record.provider_id.clone(),
+                    PathBuf::from(
+                        st.record
+                            .worktree_path
+                            .as_deref()
+                            .or(st.record.cwd.as_deref())
+                            .unwrap_or_else(|| self.data_dir.to_str().unwrap_or(".")),
+                    ),
+                    st.record.project_id.clone(),
+                    st.first_user_prompt.clone(),
+                ))
+            } else {
+                None
+            };
+            let step_clone = st.record.step_id.clone();
+            self.persist_and_emit(
+                &live,
+                &st.record,
+                "user_message",
+                json!({
+                    "text": clean,
+                    "step_id": step_clone,
+                    "attachments": attachments,
+                }),
+            );
+            let focus_hint = st
+                .record
+                .step_id
+                .as_deref()
+                .map(|s| format!("[当前聚焦节点: {}]\n", s))
+                .unwrap_or_default();
+            let base_text = if clean.is_empty() {
+                "请查看附带的图片并结合上下文分析。"
+            } else {
+                clean
+            };
+            let mut body_with_refs = base_text.to_string();
+            if !resolved_attachments.is_empty() {
+                let lines: Vec<String> = resolved_attachments
+                    .iter()
+                    .filter_map(|(att, abs_opt)| {
+                        abs_opt.as_ref().map(|p| {
+                            format!("- {} ({})", norm_slash(p), att.mime_type)
+                        })
+                    })
+                    .collect();
+                if !lines.is_empty() {
+                    body_with_refs.push_str(&format!(
+                        "\n\n[用户附带图片 ({} 张)]\n{}",
+                        lines.len(),
+                        lines.join("\n")
+                    ));
+                }
+            }
+            let outbound = if !st.context_sent {
+                st.context_sent = true;
+                format!(
+                    "{}\n---\n操作员消息：\n{}{}",
+                    st.context_preamble, focus_hint, body_with_refs
+                )
+            } else {
+                format!("{}{}", focus_hint, body_with_refs)
+            };
+            st.record.status = "RUNNING".to_string();
+            let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+            let _ = live
+                .stream_tx
+                .send(json!({ "type": "status", "status": "RUNNING" }));
+            self.publish_global_status(&st.record);
+            (
+                st.record.acp_session_id.clone().unwrap_or_default(),
+                outbound,
+                Self::serialize_session(&st.record, Some(&live), Some(&st)),
+                title_job,
+            )
+        };
+        *live.conn.last_activity.lock().await = Instant::now();
+        if let Some((sid_t, pid_t, cwd_t, proj_t, prompt_t)) = immediate_title_job {
+            self.spawn_auto_title_task(sid_t, pid_t, cwd_t, proj_t, prompt_t, None);
+        }
+
+        let weak_self = self.self_weak.lock().await.clone();
+        let live_turn = Arc::clone(&live);
+        let handle = tokio::spawn(async move {
+            let mut blocks = vec![json!({ "type": "text", "text": outbound })];
+            if !resolved_attachments.is_empty() && live_turn.conn.client.supports_image().await {
+                for (att, abs_opt) in &resolved_attachments {
+                    if let Some(p) = abs_opt {
+                        if let Ok(bytes) = fs::read(p) {
+                            if bytes.len() <= 12 * 1024 * 1024 {
+                                blocks.push(json!({
+                                    "type": "image",
+                                    "data": crate::acp::base64_encode(&bytes),
+                                    "mimeType": att.mime_type,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            let res = live_turn
+                .conn
+                .client
+                .prompt_blocks(&acp_sid, blocks, None)
+                .await;
+            let Some(mgr) = weak_self.upgrade() else {
+                return;
+            };
+            *live_turn.conn.last_activity.lock().await = Instant::now();
+            let mut st = live_turn.state.lock().await;
+            st.last_activity = Instant::now();
+            mgr.flush_buffers(&live_turn, &mut st);
+            match res {
+                Ok(val) => {
+                    let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
+                    let mut usage_changed = false;
+                    if let Some(usage_obj) = val.get("usage").filter(|v| v.is_object()) {
+                        usage_changed |= merge_acp_usage(&mut next, usage_obj, true);
+                    }
+                    usage_changed |= enrich_dsh_projcache_usage(
+                        &mut next,
+                        &st.record.provider_id,
+                        Some(acp_sid.as_str()),
+                    );
+                    if usage_changed {
+                        st.record.usage = Value::Object(next);
+                        let _ = store::save_supervisor_session(&mgr.data_dir, &mut st.record);
+                        let _ = live_turn.stream_tx.send(json!({
+                            "type": "usage",
+                            "usage": st.record.usage,
+                        }));
+                    }
+                    // DSH flushes `session_projcache` asynchronously with a short debounce;
+                    // schedule one lightweight post-turn check so final-step cache stats
+                    // appear immediately even on single-step turns.
+                    if is_dsh_provider(&st.record.provider_id) {
+                        let weak_post = Arc::downgrade(&mgr);
+                        let live_post = Arc::clone(&live_turn);
+                        let acp_sid_post = acp_sid.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            let Some(mgr_post) = weak_post.upgrade() else {
+                                return;
+                            };
+                            let mut st_post = live_post.state.lock().await;
+                            let mut next_post = st_post
+                                .record
+                                .usage
+                                .as_object()
+                                .cloned()
+                                .unwrap_or_default();
+                            if enrich_dsh_projcache_usage(
+                                &mut next_post,
+                                &st_post.record.provider_id,
+                                Some(acp_sid_post.as_str()),
+                            ) {
+                                st_post.record.usage = Value::Object(next_post);
+                                let _ = store::save_supervisor_session(
+                                    &mgr_post.data_dir,
+                                    &mut st_post.record,
+                                );
+                                let _ = live_post.stream_tx.send(json!({
+                                    "type": "usage",
+                                    "usage": st_post.record.usage,
+                                }));
+                            }
+                        });
+                    }
+                    // Drain any orphaned/timed-out pending permissions left behind when
+                    // the agent abandoned a permission request and completed the turn, so
+                    // zombie cards never remain stuck on READY sessions or in /api/inbox.
+                    if !st.pending_permissions.is_empty() {
+                        let orphaned: Vec<(String, PendingPermissionEntry)> =
+                            st.pending_permissions.drain().collect();
+                        for (req_id, mut perm) in orphaned {
+                            if let Some(tx) = perm.tx.take() {
+                                let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
+                            }
+                            mgr.persist_and_emit(
+                                &live_turn,
+                                &st.record,
+                                "permission_decision",
+                                json!({
+                                    "request_id": req_id,
+                                    "tool_call_id": perm.public.tool_call_id,
+                                    "tool_title": perm.public.tool_title,
+                                    "decision": "expired",
+                                    "actor": "turn_ended",
+                                }),
+                            );
+                        }
+                    }
+                    let stop_reason = val
+                        .get("stopReason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("end_turn");
+                    mgr.persist_and_emit(
+                        &live_turn,
+                        &st.record,
+                        "turn_end",
+                        json!({ "stop_reason": stop_reason }),
+                    );
+                    if st.record.status != "CLOSED" {
+                        st.cancel_requested_at = None;
+                        st.record.status = "READY".to_string();
+                        let _ = store::save_supervisor_session(&mgr.data_dir, &mut st.record);
+                        let _ = live_turn
+                            .stream_tx
+                            .send(json!({ "type": "status", "status": "READY" }));
+                        mgr.publish_global_status(&st.record);
+                    }
+                    // Post-turn fallback auto-title (only for substantive prompts or image-only turns; never re-title short greetings like "你好").
+                    let has_substantive_prompt =
+                        is_substantive_title_prompt(&st.first_user_prompt);
+                    let is_image_only_turn = st.first_user_prompt.trim().is_empty()
+                        && st.last_assistant_reply.chars().count() >= 24;
+                    let post_title_job = if st.auto_title_enabled
+                        && !st.title_manually_set
+                        && !st.title_ai_generated
+                        && !st.title_auto_in_flight
+                        && st.turn_index <= 2
+                        && (has_substantive_prompt || is_image_only_turn)
+                    {
+                        st.title_auto_in_flight = true;
+                        Some((
+                            st.record.session_id.clone(),
+                            st.record.provider_id.clone(),
+                            PathBuf::from(
+                                st.record
+                                    .worktree_path
+                                    .as_deref()
+                                    .or(st.record.cwd.as_deref())
+                                    .unwrap_or_else(|| mgr.data_dir.to_str().unwrap_or(".")),
+                            ),
+                            st.record.project_id.clone(),
+                            st.first_user_prompt.clone(),
+                            if st.last_assistant_reply.is_empty() {
+                                None
+                            } else {
+                                Some(st.last_assistant_reply.clone())
+                            },
+                        ))
+                    } else {
+                        None
+                    };
+                    drop(st);
+                    if let Some((sid_t, pid_t, cwd_t, proj_t, prompt_t, reply_t)) = post_title_job {
+                        mgr.spawn_auto_title_task(sid_t, pid_t, cwd_t, proj_t, prompt_t, reply_t);
+                    }
+                }
+                Err(err) => {
+                    if !st.pending_permissions.is_empty() {
+                        let orphaned: Vec<(String, PendingPermissionEntry)> =
+                            st.pending_permissions.drain().collect();
+                        for (req_id, mut perm) in orphaned {
+                            if let Some(tx) = perm.tx.take() {
+                                let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
+                            }
+                            mgr.persist_and_emit(
+                                &live_turn,
+                                &st.record,
+                                "permission_decision",
+                                json!({
+                                    "request_id": req_id,
+                                    "tool_call_id": perm.public.tool_call_id,
+                                    "tool_title": perm.public.tool_title,
+                                    "decision": "expired",
+                                    "actor": "turn_error",
+                                }),
+                            );
+                        }
+                    }
+                    mgr.persist_and_emit(
+                        &live_turn,
+                        &st.record,
+                        "error",
+                        json!({ "error": err.message }),
+                    );
+                    if st.record.status != "CLOSED" {
+                        let running = live_turn.conn.client.is_running();
+                        st.record.status = if running {
+                            "READY".to_string()
+                        } else {
+                            "ERROR".to_string()
+                        };
+                        st.record.error = if running {
+                            None
+                        } else {
+                            Some(err.message.clone())
+                        };
+                        let _ = store::save_supervisor_session(&mgr.data_dir, &mut st.record);
+                        let _ = live_turn.stream_tx.send(json!({
+                            "type": "status",
+                            "status": st.record.status,
+                            "error": err.message,
+                        }));
+                        mgr.publish_global_status(&st.record);
+                    }
+                }
+            }
+        });
+        live.state.lock().await.active_turn = Some(handle);
+        Ok(serialized)
+    }
+
+    pub async fn cancel_turn(&self, session_id: &str) -> Result<Value, SupervisorError> {
+        self.cancel_turn_with_options(session_id, false).await
+    }
+
+    /// Cancels an active turn — covering three real-world cases:
+    /// 1. **Autonomous background round** (e.g. DSH `goal-round-driver` continuing after
+    ///    `session/prompt` already returned `end_turn`): sends `session/cancel` to abort the
+    ///    autonomous agent round, suppresses late trailing chunks, and emits `turn_end` + `READY`
+    ///    so the UI unlocks immediately instead of staying stuck forever.
+    /// 2. **Graceful first-click cancel** (`force == false`) on an in-flight `session/prompt`:
+    ///    sends `session/cancel`, cancels pending permissions, emits `cancel_requested`, and runs
+    ///    a 4s watchdog that re-sends cancel + notifies `cancel_slow` if the engine hangs.
+    /// 3. **Force interrupt** (`force == true`, e.g. second click while stopping): aborts the
+    ///    in-flight `active_turn`, resets the wedged ACP session so the next message cleanly
+    ///    auto-resumes, emits `turn_end (force_cancelled)` + `READY`, and immediately unblocks UI.
+    pub async fn cancel_turn_with_options(
+        &self,
+        session_id: &str,
+        force: bool,
+    ) -> Result<Value, SupervisorError> {
+        let live_opt = self.live.lock().await.get(session_id).cloned();
+        let Some(live) = live_opt else {
+            if let Some(mut rec) = store::get_supervisor_session(&self.data_dir, session_id)
+                .map_err(SupervisorError::internal)?
+            {
+                if rec.status == "RUNNING" || rec.status == "WAITING_PERMISSION" {
+                    rec.status = "CLOSED".to_string();
+                    let _ = store::save_supervisor_session(&self.data_dir, &mut rec);
+                    self.publish_global_status(&rec);
+                }
+                let mut val = Self::serialize_session(&rec, None, None);
+                if let Some(m) = val.as_object_mut() {
+                    m.insert("settled".to_string(), json!(true));
+                }
+                return Ok(val);
+            }
+            return Err(SupervisorError::not_found(format!(
+                "Supervisor session '{}' is not active/connected",
+                session_id
+            )));
+        };
+
+        let (acp_sid, has_inflight_prompt, turn_idx) = {
+            let mut st = live.state.lock().await;
+            let entries: Vec<(String, PendingPermissionEntry)> =
+                st.pending_permissions.drain().collect();
+            for (req_id, mut perm) in entries {
+                if let Some(tx) = perm.tx.take() {
+                    let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
+                }
+                self.persist_and_emit(
+                    &live,
+                    &st.record,
+                    "permission_decision",
+                    json!({
+                        "request_id": req_id,
+                        "tool_call_id": perm.public.tool_call_id,
+                        "tool_title": perm.public.tool_title,
+                        "decision": "cancelled",
+                        "actor": "human_cancel",
+                    }),
+                );
+            }
+            let inflight = st
+                .active_turn
+                .as_ref()
+                .map(|h| !h.is_finished())
+                .unwrap_or(false);
+            if inflight && !force {
+                st.cancel_requested_at = Some(Instant::now());
+            }
+            (
+                st.record.acp_session_id.clone().unwrap_or_default(),
+                inflight,
+                st.turn_index,
+            )
+        };
+
+        if !acp_sid.is_empty() && live.conn.client.is_running() {
+            let _ = live.conn.client.cancel(&acp_sid).await;
+        }
+
+        // Case 1: No `session/prompt` in flight (e.g. DSH autonomous Goal Round after turn_end)
+        if !has_inflight_prompt {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let mut st = live.state.lock().await;
+            st.cancel_requested_at = None;
+            st.suppress_autonomous_until = Some(Instant::now() + Duration::from_secs(4));
+            self.flush_buffers(&live, &mut st);
+            self.persist_and_emit(
+                &live,
+                &st.record,
+                "turn_end",
+                json!({ "stop_reason": "cancelled", "autonomous": true }),
+            );
+            if st.record.status != "CLOSED" {
+                st.record.status = "READY".to_string();
+                let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+            }
+            let _ = live
+                .stream_tx
+                .send(json!({ "type": "status", "status": st.record.status }));
+            self.publish_global_status(&st.record);
+            let mut val = Self::serialize_session(&st.record, Some(&live), Some(&st));
+            if let Some(m) = val.as_object_mut() {
+                m.insert("settled".to_string(), json!(true));
+                m.insert("cancelled_autonomous".to_string(), json!(true));
+            }
+            return Ok(val);
+        }
+
+        // Case 2: Force interrupt an unresponsive in-flight turn (2nd Stop click)
+        if force {
+            let mut rec_snapshot = {
+                let mut st = live.state.lock().await;
+                if let Some(handle) = st.active_turn.take() {
+                    handle.abort();
+                }
+                st.cancel_requested_at = None;
+                st.suppress_autonomous_until = Some(Instant::now() + Duration::from_secs(4));
+                self.flush_buffers(&live, &mut st);
+                self.persist_and_emit(
+                    &live,
+                    &st.record,
+                    "turn_end",
+                    json!({ "stop_reason": "force_cancelled" }),
+                );
+                st.record.status = "READY".to_string();
+                let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+                st.record.clone()
+            };
+
+            self.live.lock().await.remove(session_id);
+            if !acp_sid.is_empty() {
+                live.conn.acp_to_sup.lock().await.remove(&acp_sid);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    live.conn.client.close_session(&acp_sid),
+                )
+                .await;
+            }
+            if !live.conn.multiplex {
+                live.conn.client.close().await;
+            }
+
+            let _ = live.stream_tx.send(json!({
+                "type": "status",
+                "status": "READY",
+                "live": false,
+                "force_cancelled": true,
+            }));
+            rec_snapshot.status = "READY".to_string();
+            self.publish_global_status(&rec_snapshot);
+            let mut val = Self::serialize_session(&rec_snapshot, None, None);
+            if let Some(m) = val.as_object_mut() {
+                m.insert("settled".to_string(), json!(true));
+                m.insert("force_cancelled".to_string(), json!(true));
+            }
+            return Ok(val);
+        }
+
+        // Case 3: Graceful 1st-click cancel on in-flight `session/prompt` + 4s escalation watchdog
+        let _ = live.stream_tx.send(json!({
+            "type": "cancel_requested",
+            "force_available": true,
+        }));
+        let weak_wd = self.self_weak.lock().await.clone();
+        let live_wd = Arc::clone(&live);
+        let acp_sid_wd = acp_sid.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            if weak_wd.upgrade().is_none() {
+                return;
+            }
+            let still_stuck = {
+                let st = live_wd.state.lock().await;
+                st.turn_index == turn_idx
+                    && st.cancel_requested_at.is_some()
+                    && st
+                        .active_turn
+                        .as_ref()
+                        .map(|h| !h.is_finished())
+                        .unwrap_or(false)
+            };
+            if still_stuck {
+                if !acp_sid_wd.is_empty() && live_wd.conn.client.is_running() {
+                    let _ = live_wd.conn.client.cancel(&acp_sid_wd).await;
+                }
+                let _ = live_wd.stream_tx.send(json!({
+                    "type": "cancel_slow",
+                    "force_available": true,
+                    "message": "引擎仍在执行中，再点一次红色停止按钮可强制中断",
+                }));
+            }
+        });
+
+        let st = live.state.lock().await;
+        let mut val = Self::serialize_session(&st.record, Some(&live), Some(&st));
+        if let Some(m) = val.as_object_mut() {
+            m.insert("settled".to_string(), json!(false));
+            m.insert("force_available".to_string(), json!(true));
+        }
+        Ok(val)
+    }
+
+    pub async fn set_config_option(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Value, SupervisorError> {
+        let live = self
+            .live
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| {
+                SupervisorError::not_found(format!(
+                    "Supervisor session '{}' is not active/connected",
+                    session_id
+                ))
+            })?;
+        let acp_sid = {
+            let st = live.state.lock().await;
+            st.record.acp_session_id.clone().unwrap_or_default()
+        };
+        if acp_sid.is_empty() {
+            return Err(SupervisorError::bad_request(
+                "ACP session is not initialized",
+            ));
+        }
+        let res = live
+            .conn
+            .client
+            .set_config_option(&acp_sid, config_id, value, Duration::from_secs(15))
+            .await
+            .map_err(|e| SupervisorError::from_acp("Failed to set config option", e))?;
+        let mut st = live.state.lock().await;
+        if let Some(opts) = res.get("configOptions").filter(|v| v.is_array()) {
+            st.record.config_options = opts.clone();
+            let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+            let _ = live.stream_tx.send(json!({
+                "type": "config_options",
+                "config_options": opts,
+            }));
+        }
+        Ok(Self::serialize_session(&st.record, Some(&live), Some(&st)))
+    }
+
+    pub async fn rewind_session(
+        &self,
+        session_id: &str,
+        from_seq: i64,
+    ) -> Result<Value, SupervisorError> {
+        let live_opt = self.live.lock().await.get(session_id).cloned();
+        if let Some(live) = live_opt.as_ref() {
+            let active = {
+                let st = live.state.lock().await;
+                st.active_turn
+                    .as_ref()
+                    .map(|h| !h.is_finished())
+                    .unwrap_or(false)
+            };
+            if active {
+                let _ = self.cancel_turn(session_id).await;
+            }
+            let mut st = live.state.lock().await;
+            st.thought_buf.clear();
+            st.msg_buf.clear();
+        }
+        store::delete_supervisor_events_from(&self.data_dir, session_id, from_seq)
+            .map_err(SupervisorError::internal)?;
+        let detail = self.get_session_detail(session_id).await?;
+        if let Some(live) = live_opt {
+            let mut snap = detail.as_object().cloned().unwrap_or_default();
+            snap.insert("type".to_string(), json!("snapshot"));
+            let _ = live.stream_tx.send(Value::Object(snap));
+        }
+        Ok(detail)
+    }
+
+    pub async fn rename_session(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<Value, SupervisorError> {
+        let clean: String = title.trim().chars().take(120).collect();
+        if clean.is_empty() {
+            return Err(SupervisorError::bad_request("Thread title cannot be empty"));
+        }
+        if let Some(live) = self.live.lock().await.get(session_id).cloned() {
+            let mut st = live.state.lock().await;
+            st.record.title = clean.clone();
+            st.title_manually_set = true;
+            store::save_supervisor_session(&self.data_dir, &mut st.record)
+                .map_err(SupervisorError::internal)?;
+            let _ = live
+                .stream_tx
+                .send(json!({ "type": "title", "title": clean }));
+            self.publish_global_status(&st.record);
+            return Ok(json!({
+                "session": Self::serialize_session(&st.record, Some(&live), Some(&st)),
+                "_engine": "rust-native",
+            }));
+        }
+        let Some(mut rec) = store::get_supervisor_session(&self.data_dir, session_id)
+            .map_err(SupervisorError::internal)?
+        else {
+            return Err(SupervisorError::not_found(format!(
+                "Supervisor session not found: {}",
+                session_id
+            )));
+        };
+        rec.title = clean;
+        store::save_supervisor_session(&self.data_dir, &mut rec)
+            .map_err(SupervisorError::internal)?;
+        self.publish_global_status(&rec);
+        Ok(json!({
+            "session": Self::serialize_session(&rec, None, None),
+            "_engine": "rust-native",
+        }))
+    }
+
+    pub async fn close_session(&self, session_id: &str) -> Result<Value, SupervisorError> {
+        let live_opt = self.live.lock().await.remove(session_id);
+        let mut rec = if let Some(ref live) = live_opt {
+            let mut st = live.state.lock().await;
+            for (_, mut perm) in st.pending_permissions.drain() {
+                if let Some(tx) = perm.tx.take() {
+                    let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
+                }
+            }
+            if let Some(handle) = st.active_turn.take() {
+                handle.abort();
+            }
+            self.flush_buffers(live, &mut st);
+            st.record.clone()
+        } else {
+            store::get_supervisor_session(&self.data_dir, session_id)
+                .map_err(SupervisorError::internal)?
+                .ok_or_else(|| {
+                    SupervisorError::not_found(format!(
+                        "Supervisor session not found: {}",
+                        session_id
+                    ))
+                })?
+        };
+
+        if let Some(ref live) = live_opt {
+            if let Some(ref acp_sid) = rec.acp_session_id {
+                live.conn.acp_to_sup.lock().await.remove(acp_sid);
+                live.conn.client.close_session(acp_sid).await;
+            }
+            if !live.conn.multiplex {
+                live.conn.client.close().await;
+            }
+        }
+        rec.status = "CLOSED".to_string();
+        rec.closed_at = Some(now_iso_utc());
+        store::save_supervisor_session(&self.data_dir, &mut rec)
+            .map_err(SupervisorError::internal)?;
+        if let Some(live) = live_opt {
+            let _ = live
+                .stream_tx
+                .send(json!({ "type": "status", "status": "CLOSED" }));
+            let _ = live.stream_tx.send(json!({ "type": "closed" }));
+        }
+        self.publish_global_status(&rec);
+        Ok(Self::serialize_session(&rec, None, None))
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> Result<Value, SupervisorError> {
+        if self.live.lock().await.contains_key(session_id) {
+            let _ = self.close_session(session_id).await;
+        }
+        let deleted = store::delete_supervisor_session_checked(&self.data_dir, session_id)
+            .map_err(SupervisorError::internal)?;
+        if !deleted {
+            return Err(SupervisorError::not_found(format!(
+                "Supervisor session not found: {}",
+                session_id
+            )));
+        }
+        let _ = self.global_events_tx.send(json!({
+            "type": "supervisor_session_deleted",
+            "session_id": session_id,
+            "source": "rust-native",
+        }));
+        Ok(json!({ "ok": true, "session_id": session_id, "_engine": "rust-native" }))
+    }
+
+    pub async fn subscribe_session(
+        &self,
+        session_id: &str,
+    ) -> Option<broadcast::Receiver<Value>> {
+        let live = self.live.lock().await.get(session_id).cloned()?;
+        Some(live.stream_tx.subscribe())
+    }
+
+    pub(super) fn extract_fenced_json_tag(markdown_text: &str, tag: &str) -> Option<Value> {
+        let pat = format!(r"(?s)```(?i:{})\s*\r?\n(.*?)\s*```", regex::escape(tag));
+        let re = Regex::new(&pat).ok()?;
+        let cap = re.captures(markdown_text)?;
+        serde_json::from_str::<Value>(cap[1].trim()).ok()
+    }
+
+    pub async fn run_one_shot_acp_prompt(
+        &self,
+        provider_id: Option<&str>,
+        prompt: &str,
+        cwd: &Path,
+        timeout_sec: u64,
+    ) -> Result<String, SupervisorError> {
+        let pid = self
+            .resolve_default_provider_id(provider_id)
+            .unwrap_or_else(|_| "mock-acp".to_string());
+        let providers = load_providers(&self.data_dir);
+        let p_opt = providers.into_iter().find(|p| p.provider_id == pid);
+        let use_mock = pid == "mock-acp"
+            || p_opt
+                .as_ref()
+                .map(|p| {
+                    !p.enabled
+                        || p.command
+                            .to_ascii_lowercase()
+                            .contains("python")
+                            && p.args.iter().any(|a| a.contains("acp_mock"))
+                })
+                .unwrap_or(true);
+
+        let reply_acc = Arc::new(Mutex::new(String::new()));
+        let reply_ref = Arc::clone(&reply_acc);
+        let on_notif: NotificationHandler = Arc::new(move |method: String, params: Value| {
+            let reply_inner = Arc::clone(&reply_ref);
+            Box::pin(async move {
+                if method == "session/update" {
+                    let upd = params.get("update").unwrap_or(&params);
+                    if upd.get("sessionUpdate").and_then(|v| v.as_str()) == Some("agent_message_chunk") {
+                        if let Some(txt) = upd
+                            .get("content")
+                            .and_then(|c| c.get("text"))
+                            .and_then(|v| v.as_str())
+                        {
+                            reply_inner.lock().await.push_str(txt);
+                        }
+                    }
+                }
+            })
+        });
+        let on_req: RequestHandler = Arc::new(|method: String, _params: Value| {
+            Box::pin(async move {
+                if method == "session/request_permission" {
+                    Ok(json!({ "outcome": { "outcome": "selected", "optionId": "reject_once" } }))
+                } else {
+                    Err(format!("denied in one-shot node runner: {}", method))
+                }
+            })
+        });
+        let on_exit: ExitHandler = Arc::new(|_rc: Option<i32>, _tail: String| {
+            Box::pin(async move {})
+        });
+
+        let mut init_timeout_sec = 15u64;
+        let client = if use_mock {
+            Ok(AcpClient::start_in_process_mock(
+                Some(on_notif),
+                Some(on_req),
+                Some(on_exit),
+            ))
+        } else {
+            let prov = p_opt.ok_or_else(|| {
+                SupervisorError::not_found(format!("provider not found: {}", pid))
+            })?;
+            init_timeout_sec = prov.startup_timeout_sec.clamp(10, 60);
+            AcpClient::start_for_provider(
+                &prov,
+                &self.data_dir,
+                cwd,
+                "dev",
+                Some(on_notif),
+                Some(on_req),
+                Some(on_exit),
+            )
+        }
+        .map_err(|e| SupervisorError::from_acp("one-shot ACP/CLI start failed", e))?;
+
+        let init_res = client.initialize(Duration::from_secs(init_timeout_sec)).await;
+        if let Err(e) = init_res {
+            client.force_kill_blocking();
+            return Err(SupervisorError::from_acp("one-shot initialize failed", e));
+        }
+        let cwd_s = norm_slash(cwd);
+        let sess_res = client
+            .request(
+                "session/new",
+                json!({ "cwd": cwd_s, "mcpServers": [] }),
+                Some(Duration::from_secs(20)),
+            )
+            .await;
+        let acp_sid = match sess_res {
+            Ok(v) => v
+                .get("sessionId")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            Err(e) => {
+                client.force_kill_blocking();
+                return Err(SupervisorError::from_acp("one-shot session/new failed", e));
+            }
+        };
+        let prompt_res = client
+            .request(
+                "session/prompt",
+                json!({
+                    "sessionId": acp_sid,
+                    "prompt": [{ "type": "text", "text": prompt }]
+                }),
+                Some(Duration::from_secs(timeout_sec.clamp(10, 300))),
+            )
+            .await;
+        let _ = client
+            .request(
+                "session/close",
+                json!({ "sessionId": acp_sid }),
+                Some(Duration::from_secs(5)),
+            )
+            .await;
+        client.force_kill_blocking();
+
+        if let Err(e) = prompt_res {
+            return Err(SupervisorError::from_acp("one-shot session/prompt failed", e));
+        }
+        // Give any final chunk task a tiny moment to flush
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let text = reply_acc.lock().await.clone();
+        Ok(text)
+    }
+
+    pub async fn list_sessions_for_run(&self, run_id: &str) -> Result<Vec<Value>, SupervisorError> {
+        let rows = store::list_supervisor_sessions_for_run(&self.data_dir, run_id, 50)
+            .map_err(SupervisorError::internal)?;
+        let live_guard = self.live.lock().await;
+        let mut out = Vec::new();
+        for r in rows {
+            let is_live = live_guard.contains_key(&r.session_id);
+            let mut val = Self::serialize_session(&r, None, None);
+            if let Some(m) = val.as_object_mut() {
+                m.insert("is_live".to_string(), json!(is_live));
+                m.insert("live".to_string(), json!(is_live));
+            }
+            out.push(val);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_run_session(
+        &self,
+        run_id: &str,
+        provider_id: Option<&str>,
+        step_id: Option<&str>,
+        supervision_mode: &str,
+        permission_policy: &str,
+        initial_prompt: Option<&str>,
+        ai_view: Option<&Value>,
+        title: Option<&str>,
+    ) -> Result<Value, SupervisorError> {
+        let extra = ai_view.map(|v| {
+            let safe = PrivacyGate::from_data_dir(&self.data_dir).sanitize_json(v);
+            format!(
+                "当前关联工作流运行上下文（已脱敏）：run_id={}\n{}",
+                run_id,
+                serde_json::to_string_pretty(&safe).unwrap_or_default()
+            )
+        });
+        let created = self
+            .create_thread_session(CreateThreadOpts {
+                session_id: None,
+                provider_id: provider_id.map(String::from),
+                title: Some(
+                    title
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("Run Supervisor · {}", run_id)),
+                ),
+                project_id: None,
+                cwd: Some(norm_slash(&self.data_dir)),
+                worktree_path: None,
+                permission_policy: Some(permission_policy.to_string()),
+                supervision_mode: Some(supervision_mode.to_string()),
+                scope_kind: Some("run_supervisor".to_string()),
+                initial_prompt: initial_prompt.map(String::from),
+                inject_memory: Some(true),
+                extra_preamble: extra,
+                disabled_mcp_servers: None,
+                attachments: Vec::new(),
+                auto_title: Some(false),
+            })
+            .await?;
+
+        let sid = created["session"]["session_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if !sid.is_empty() {
+            if let Ok(Some(mut row)) = store::get_supervisor_session(&self.data_dir, &sid) {
+                row.run_id = Some(run_id.to_string());
+                row.step_id = step_id.map(String::from);
+                row.scope_kind = "run_supervisor".to_string();
+                store::save_supervisor_session(&self.data_dir, &mut row)
+                    .map_err(SupervisorError::internal)?;
+            }
+            if let Some(live) = self.live.lock().await.get(&sid).cloned() {
+                let mut st = live.state.lock().await;
+                st.record.run_id = Some(run_id.to_string());
+                st.record.step_id = step_id.map(String::from);
+                st.record.scope_kind = "run_supervisor".to_string();
+            }
+            return self.get_session_detail(&sid).await;
+        }
+        Ok(created)
+    }
+
+    pub async fn record_param_patch_applied(
+        &self,
+        session_id: &str,
+        patch: &Value,
+        diagnosis: &str,
+        new_status: &str,
+    ) -> Result<Value, SupervisorError> {
+        let row = store::get_supervisor_session(&self.data_dir, session_id)
+            .map_err(SupervisorError::internal)?
+            .ok_or_else(|| SupervisorError::not_found(format!("session not found: {}", session_id)))?;
+        let payload = json!({
+            "patch": patch,
+            "diagnosis": diagnosis,
+            "run_status": new_status,
+        });
+        let ev = store::append_supervisor_event(
+            &self.data_dir,
+            session_id,
+            row.run_id.as_deref(),
+            row.step_id.as_deref(),
+            "param_patch_applied",
+            &payload,
+        )
+        .map_err(SupervisorError::internal)?;
+        if let Some(live) = self.live.lock().await.get(session_id).cloned() {
+            let _ = live.stream_tx.send(json!({
+                "type": "event",
+                "event": ev,
+            }));
+        }
+        Ok(serde_json::to_value(ev).unwrap_or_else(|_| json!({ "ok": true })))
+    }
+
+    pub async fn run_graph_node_task(
+        &self,
+        _run_id: &str,
+        _workflow_id: &str,
+        _step_id: &str,
+        prompt: &str,
+        provider_id: Option<&str>,
+        output_dir: &Path,
+    ) -> Result<(Value, String), SupervisorError> {
+        let _ = fs::create_dir_all(output_dir);
+        let reply = self
+            .run_one_shot_acp_prompt(provider_id, prompt, output_dir, 180)
+            .await?;
+        let outputs = Self::extract_fenced_json_tag(&reply, "wf_node_outputs")
+            .unwrap_or_else(|| json!({ "summary": reply.chars().take(200).collect::<String>() }));
+        Ok((outputs, reply))
+    }
+
+    pub async fn run_agent_router_task(
+        &self,
+        _run_id: &str,
+        _workflow_id: &str,
+        _step_id: &str,
+        prompt: &str,
+        provider_id: Option<&str>,
+        run_dir: &Path,
+    ) -> Result<Value, SupervisorError> {
+        let reply = self
+            .run_one_shot_acp_prompt(provider_id, prompt, run_dir, 60)
+            .await?;
+        Self::extract_fenced_json_tag(&reply, "wf_route_decision")
+            .ok_or_else(|| SupervisorError::internal("router did not emit wf_route_decision JSON"))
+    }
+
+    pub async fn run_self_heal_task(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        error_msg: &str,
+        ai_view: &Value,
+        provider_id: Option<&str>,
+    ) -> Result<Value, SupervisorError> {
+        let safe_view = PrivacyGate::from_data_dir(&self.data_dir).sanitize_json(ai_view);
+        let prompt = format!(
+            "确定性步骤 `{}` 在运行 `{}` 中失败：{}\n\n脱敏上下文：{}\n请返回 ```wf_heal_action JSON 代码块（action=patch_inputs|escalate, param_patch, diagnosis）。",
+            step_id,
+            run_id,
+            error_msg,
+            serde_json::to_string(&safe_view).unwrap_or_default()
+        );
+        let reply = self
+            .run_one_shot_acp_prompt(provider_id, &prompt, &self.data_dir, 60)
+            .await?;
+        Self::extract_fenced_json_tag(&reply, "wf_heal_action")
+            .ok_or_else(|| SupervisorError::internal("self_heal did not emit wf_heal_action JSON"))
+    }
+
+    pub async fn run_gate_prereview(
+        &self,
+        run_id: &str,
+        workflow_id: &str,
+        step_id: &str,
+        ai_view: &Value,
+        provider_id: Option<&str>,
+    ) -> Result<Value, SupervisorError> {
+        let safe_view = PrivacyGate::from_data_dir(&self.data_dir).sanitize_json(ai_view);
+        let prompt = format!(
+            "请为工作流 `{}` (run_id={}, gate={}) 生成只读人工门预审简报（不可代替人工审批）。\n\n脱敏视图：{}\n请返回 ```wf_gate_brief JSON 代码块。",
+            workflow_id,
+            run_id,
+            step_id,
+            serde_json::to_string(&safe_view).unwrap_or_default()
+        );
+        let reply = self
+            .run_one_shot_acp_prompt(provider_id, &prompt, &self.data_dir, 60)
+            .await?;
+        Ok(Self::extract_fenced_json_tag(&reply, "wf_gate_brief").unwrap_or_else(|| {
+            json!({
+                "summary": reply.chars().take(400).collect::<String>(),
+                "risk_assessment": "medium",
+                "recommended_decision": "review",
+            })
+        }))
+    }
+
+    pub fn set_run_auto_track(&self, run_id: &str, enabled: bool) -> Value {
+        let mut g = self.auto_track_runs.lock().unwrap_or_else(|e| e.into_inner());
+        if enabled {
+            if g.len() >= 64 {
+                g.clear();
+            }
+            g.insert(run_id.to_string());
+        } else {
+            g.remove(run_id);
+        }
+        json!({ "ok": true, "run_id": run_id, "auto_track": enabled })
+    }
+
+    pub fn is_run_auto_track(&self, run_id: &str) -> bool {
+        self.auto_track_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(run_id)
+    }
+
+    pub fn parent_session_id_from_trigger(trigger_source: &str) -> Option<&str> {
+        trigger_source
+            .trim()
+            .strip_prefix("thread:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub async fn get_parent_session_summary(&self, trigger_source: &str) -> Option<Value> {
+        let sid = Self::parent_session_id_from_trigger(trigger_source)?;
+        let rec = store::get_supervisor_session(&self.data_dir, sid).ok()??;
+        let is_live = self.live.lock().await.contains_key(&rec.session_id);
+        let mut val = Self::serialize_session(&rec, None, None);
+        if let Some(m) = val.as_object_mut() {
+            m.insert("is_live".to_string(), json!(is_live));
+            m.insert("live".to_string(), json!(is_live));
+            m.insert("takeover_mode".to_string(), json!("main_thread"));
+        }
+        Some(val)
+    }
+
+    pub async fn ensure_run_tracker_session(
+        &self,
+        run_id: &str,
+        workflow_id: &str,
+        provider_id: Option<&str>,
+        permission_policy: &str,
+        ai_view: Option<&Value>,
+    ) -> Result<Value, SupervisorError> {
+        self.ensure_run_tracker_session_with_options(
+            run_id,
+            workflow_id,
+            provider_id,
+            permission_policy,
+            ai_view,
+            false,
+        )
+        .await
+    }
+
+    pub async fn ensure_run_tracker_session_with_options(
+        &self,
+        run_id: &str,
+        workflow_id: &str,
+        provider_id: Option<&str>,
+        permission_policy: &str,
+        ai_view: Option<&Value>,
+        force_dedicated: bool,
+    ) -> Result<Value, SupervisorError> {
+        let run_opt = store::get_run(&self.data_dir, run_id).ok().flatten();
+        let parent_sid = run_opt
+            .as_ref()
+            .and_then(|r| Self::parent_session_id_from_trigger(&r.trigger_source))
+            .map(String::from);
+
+        let existing = store::list_supervisor_sessions_for_run(&self.data_dir, run_id, 50)
+            .map_err(SupervisorError::internal)?
+            .into_iter()
+            .find(|r| r.step_id.as_deref() == Some(RUN_TRACKER_STEP_ID));
+        if let Some(rec) = existing {
+            let is_live = self.live.lock().await.contains_key(&rec.session_id);
+            let mut s_val = Self::serialize_session(&rec, None, None);
+            if let Some(m) = s_val.as_object_mut() {
+                m.insert("is_live".to_string(), json!(is_live));
+                m.insert("live".to_string(), json!(is_live));
+            }
+            let events = store::list_latest_supervisor_events(&self.data_dir, &rec.session_id, 120)
+                .map(|(ev, _, _)| ev)
+                .unwrap_or_default();
+            return Ok(json!({
+                "session": s_val,
+                "events": events,
+                "reused": true,
+                "takeover_mode": "dedicated",
+                "parent_session_id": parent_sid,
+                "auto_track": self.is_run_auto_track(run_id),
+            }));
+        }
+
+        // If invoked from a main conversation thread (`trigger_source == "thread:<sid>"`) and no
+        // dedicated monitor AI has been explicitly dispatched, let the main thread take over directly.
+        if !force_dedicated {
+            if let Some(psid) = parent_sid.as_deref() {
+                if let Ok(Some(parent_rec)) = store::get_supervisor_session(&self.data_dir, psid) {
+                    let is_live = self.live.lock().await.contains_key(&parent_rec.session_id);
+                    let mut s_val = Self::serialize_session(&parent_rec, None, None);
+                    if let Some(m) = s_val.as_object_mut() {
+                        m.insert("is_live".to_string(), json!(is_live));
+                        m.insert("live".to_string(), json!(is_live));
+                        m.insert("shared_run_thread".to_string(), json!(true));
+                    }
+                    let events = store::list_latest_supervisor_events(&self.data_dir, &parent_rec.session_id, 120)
+                        .map(|(ev, _, _)| ev)
+                        .unwrap_or_default();
+                    return Ok(json!({
+                        "session": s_val,
+                        "events": events,
+                        "reused": true,
+                        "takeover_mode": "main_thread",
+                        "parent_session_id": psid,
+                        "auto_track": self.is_run_auto_track(run_id),
+                    }));
+                }
+            }
+        }
+
+        let inherited_pid = if provider_id.is_none() {
+            parent_sid
+                .as_deref()
+                .and_then(|psid| store::get_supervisor_session(&self.data_dir, psid).ok().flatten())
+                .map(|p| p.provider_id)
+        } else {
+            None
+        };
+        let eff_pid = provider_id.or(inherited_pid.as_deref());
+        let sys_prompt = if let Some(psid) = parent_sid.as_deref() {
+            format!(
+                "你是由主会话 `{}` 派发给运行 `{}`（工作流 `{}`）的独立只读监控 AI（wf_tracker_action）。保持只读分析，不污染主会话上下文，不可绕过 L2 人工门。",
+                psid, run_id, workflow_id
+            )
+        } else {
+            format!(
+                "你现在是运行 `{}`（工作流 `{}`）的全流程 AI 监工（wf_tracker_action）。保持只读分析，不可绕过 L2 人工门。",
+                run_id, workflow_id
+            )
+        };
+        let created = self
+            .create_run_session(
+                run_id,
+                eff_pid,
+                Some(RUN_TRACKER_STEP_ID),
+                "triage",
+                permission_policy,
+                Some(&sys_prompt),
+                ai_view,
+                Some(&format!("Run Tracker · {}", run_id)),
+            )
+            .await?;
+        let mut out = created;
+        if let Some(m) = out.as_object_mut() {
+            m.insert("reused".to_string(), json!(false));
+            m.insert("takeover_mode".to_string(), json!("dedicated"));
+            m.insert("parent_session_id".to_string(), json!(parent_sid));
+            m.insert("auto_track".to_string(), json!(self.is_run_auto_track(run_id)));
+        }
+        Ok(out)
+    }
+
+    pub async fn notify_run_milestone(
+        &self,
+        run_id: &str,
+        workflow_id: &str,
+        status: &str,
+        step_id: Option<&str>,
+        ai_view: Value,
+    ) {
+        let safe_view = PrivacyGate::from_data_dir(&self.data_dir).sanitize_json(&ai_view);
+
+        // Zero-token silent milestone sync back to the calling main thread (when not delegated to a dedicated tracker)
+        if let Ok(Some(run)) = store::get_run(&self.data_dir, run_id) {
+            if let Some(psid) = Self::parent_session_id_from_trigger(&run.trigger_source) {
+                let has_dedicated = store::list_supervisor_sessions_for_run(&self.data_dir, run_id, 50)
+                    .map(|rows| rows.iter().any(|r| r.step_id.as_deref() == Some(RUN_TRACKER_STEP_ID)))
+                    .unwrap_or(false);
+                if !has_dedicated {
+                    let payload = json!({
+                        "run_id": run_id,
+                        "workflow_id": workflow_id,
+                        "status": status,
+                        "step_id": step_id,
+                        "summary": safe_view.get("summary").and_then(|v| v.as_str()).unwrap_or(""),
+                    });
+                    if let Ok(ev) = store::append_supervisor_event(
+                        &self.data_dir,
+                        psid,
+                        Some(run_id),
+                        step_id,
+                        "workflow_milestone",
+                        &payload,
+                    ) {
+                        let live_opt = self.live.lock().await.get(psid).cloned();
+                        if let Some(live) = live_opt {
+                            let _ = live.stream_tx.send(json!({
+                                "type": "event",
+                                "event": ev,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.is_run_auto_track(run_id) {
+            return;
+        }
+        let msg = format!(
+            "[MILESTONE:{}] workflow={} run_id={} status={} current_step_id={}\n{}",
+            status,
+            workflow_id,
+            run_id,
+            status,
+            step_id.unwrap_or(""),
+            serde_json::to_string(&safe_view).unwrap_or_default()
+        );
+        if let Ok(ensured) = self
+            .ensure_run_tracker_session(run_id, workflow_id, None, "auto_wf_read", Some(&safe_view))
+            .await
+        {
+            if let Some(sid) = ensured
+                .get("session")
+                .and_then(|s| s.get("session_id"))
+                .and_then(|v| v.as_str())
+            {
+                let _ = self.send_prompt(sid, &msg, None, false).await;
+            }
+        }
+    }
+
+    pub async fn run_post_mortem(
+        &self,
+        run_id: &str,
+        workflow_id: &str,
+        ai_view: Value,
+        provider_id: Option<&str>,
+    ) -> Result<Value, SupervisorError> {
+        let safe_view = PrivacyGate::from_data_dir(&self.data_dir).sanitize_json(&ai_view);
+        let ensured = self
+            .ensure_run_tracker_session(run_id, workflow_id, provider_id, "auto_wf_read", Some(&safe_view))
+            .await?;
+        let sid = ensured
+            .get("session")
+            .and_then(|s| s.get("session_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let prompt = format!(
+            "请基于以下脱敏运行快照生成全流程复盘（post_mortem），列出关键观察与可固化的优化建议（wf_tracker_action）。\n{}",
+            serde_json::to_string(&safe_view).unwrap_or_default()
+        );
+        let reply = self
+            .run_one_shot_acp_prompt(provider_id, &prompt, &self.data_dir, 60)
+            .await?;
+        let _ = store::append_supervisor_event(
+            &self.data_dir,
+            &sid,
+            Some(run_id),
+            Some(RUN_TRACKER_STEP_ID),
+            "post_mortem",
+            &json!({ "text": reply }),
+        );
+        Ok(json!({
+            "ok": true,
+            "run_id": run_id,
+            "session_id": sid,
+            "review": reply,
+        }))
+    }
+}

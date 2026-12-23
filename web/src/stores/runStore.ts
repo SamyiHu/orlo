@@ -11,11 +11,19 @@ export interface FsPickerRequest {
   onPick: (path: string) => void;
 }
 
+export interface ToastOptions {
+  actionLabel?: string;
+  onAction?: () => void;
+  duration?: number;
+}
+
 export interface ToastItem {
   id: number;
   text: string;
   tone: "info" | "ok" | "error";
   duration: number;
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 interface RunState {
@@ -37,7 +45,7 @@ interface RunState {
   focusedBotId: string | null;
   liveNodeSessions: Record<string, string>; // key = `${run_id}:${step_id}` -> session_id
 
-  showToast: (text: string, tone?: "info" | "ok" | "error") => void;
+  showToast: (text: string, tone?: "info" | "ok" | "error", opts?: ToastOptions) => void;
   dismissToast: (id: number) => void;
   setViewMode: (mode: "local" | "ai") => void;
   setRunSearch: (q: string) => void;
@@ -51,7 +59,7 @@ interface RunState {
   refreshBots: () => Promise<void>;
   toggleBotEnabled: (botId: string, enabled: boolean) => Promise<boolean>;
   selectRun: (runId: string) => Promise<RunRecord | null>;
-  startRun: (workflowId: string, params: Record<string, unknown>) => Promise<RunRecord | null>;
+  startRun: (workflowId: string, params: Record<string, unknown>, triggerSource?: string) => Promise<RunRecord | null>;
   approveGate: (
     runId: string,
     decision: "approve" | "rework" | "reject",
@@ -89,10 +97,17 @@ export const useRunStore = create<RunState>((set, get) => ({
   focusedBotId: null,
   liveNodeSessions: {},
 
-  showToast: (text, tone = "info") => {
+  showToast: (text, tone = "info", opts) => {
     const id = nextToastId++;
-    const duration = tone === "error" ? 4800 : 3200;
-    const item: ToastItem = { id, text, tone, duration };
+    const duration = opts?.duration ?? (opts?.onAction ? 5200 : tone === "error" ? 4800 : 3200);
+    const item: ToastItem = {
+      id,
+      text,
+      tone,
+      duration,
+      actionLabel: opts?.actionLabel,
+      onAction: opts?.onAction,
+    };
     set((s) => {
       const filtered = s.toasts.filter((t) => t.text !== text);
       const next = [...filtered, item].slice(-4);
@@ -201,9 +216,9 @@ export const useRunStore = create<RunState>((set, get) => ({
     }
   },
 
-  startRun: async (workflowId, params) => {
+  startRun: async (workflowId, params, triggerSource) => {
     try {
-      const run = await api.startRun(workflowId, params, true);
+      const run = await api.startRun(workflowId, params, true, triggerSource);
       set({ activeRun: run, launchWorkflowId: null });
       void get().refreshRuns();
       get().showToast(`已启动运行 ${run.run_id}`, "ok");
@@ -338,8 +353,11 @@ export const useRunStore = create<RunState>((set, get) => ({
         if (type === "supervisor_updated") {
           const sid = typeof payload.session_id === "string" ? payload.session_id : "";
           const st = typeof payload.status === "string" ? payload.status : "";
+          const title = typeof payload.title === "string" ? payload.title : undefined;
           if (sid && st) {
-            useWorkbenchStore.getState().patchThreadStatus(sid, st);
+            useWorkbenchStore.getState().patchThreadStatus(sid, st, title);
+          } else if (sid && title) {
+            useWorkbenchStore.getState().patchThreadTitle(sid, title);
           }
           if (threadRefreshDebounce) clearTimeout(threadRefreshDebounce);
           threadRefreshDebounce = setTimeout(() => {

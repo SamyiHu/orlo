@@ -747,3 +747,50 @@ async fn contract_09_multi_project_program_isolation_board_consensus_p0_l2_gate_
     let _ = fs::remove_dir_all(&ext_base);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn contract_10_plugin_workbench_surface_and_schema_compatibility() {
+    let dir = make_isolated_repo();
+
+    // Primary workbench plugin (`ui.surface: ["workbench", "floating"]`) + future UI fields lossless round-trip
+    let upserted_pid = orlo_core::mcp::upsert_external_plugin(
+        &dir,
+        orlo_core::mcp::ExternalPluginUpsertInput {
+            tool_id: "compat-workbench-plugin".to_string(),
+            label: Some("兼容工作台插件".to_string()),
+            description: Some("Contract 10 workbench UI compatibility fixture".to_string()),
+            enabled: Some(true),
+            client_script: Some("plugins/project-mode/client.js".to_string()),
+            ui: Some(json!({
+                "surface": ["workbench", "floating"],
+                "nav_label": "项目模式",
+                "nav_after": "programs",
+                "nav_order": 10,
+                "x_future_slot": "v3"
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(upserted_pid, "compat-workbench-plugin");
+
+    let merged_tools = orlo_core::mcp::load_tools_merged(&dir);
+    let merged_plugin = merged_tools
+        .get("compat-workbench-plugin")
+        .expect("upserted workbench plugin must be present in merged tools");
+    let merged_ui = merged_plugin
+        .get("ui")
+        .expect("plugin ui config must be preserved losslessly");
+    assert_eq!(merged_ui["surface"], json!(["workbench", "floating"]));
+    assert_eq!(merged_ui["nav_label"], json!("项目模式"));
+    assert_eq!(merged_ui["nav_after"], json!("programs"));
+    assert_eq!(merged_ui["nav_order"], json!(10));
+    assert_eq!(merged_ui["x_future_slot"], json!("v3"));
+
+    // Custom workbench plugin MUST remain removable by users
+    orlo_core::mcp::delete_external_plugin(&dir, "compat-workbench-plugin").unwrap();
+    let after_delete = orlo_core::mcp::load_tools_merged(&dir);
+    assert!(after_delete.get("compat-workbench-plugin").is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -6,23 +6,30 @@ import {
   Bot,
   Brain,
   CornerDownLeft,
+  Focus,
   History,
   Inbox,
+  Keyboard,
+  LayoutGrid,
   Layers,
   MessageSquare,
   Moon,
   Play,
   RefreshCw,
   Search,
+  Sparkles,
   SquarePen,
   Sun,
   Workflow,
   X,
 } from "lucide-react";
-import { useGraphStore } from "../stores/graphStore";
+import { makePluginWorkbenchTab, useGraphStore } from "../stores/graphStore";
+import { resolveWorkbenchVisible } from "../stores/pluginUiStore";
 import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import { useWindowStore } from "../stores/windowStore";
+import type { PluginInfo } from "../types";
+import { loadUiPrefs, saveUiPrefs } from "../utils/uiPrefs";
 
 interface QuickSearchModalProps {
   open: boolean;
@@ -36,6 +43,7 @@ interface SearchItem {
   group: "actions" | "threads" | "workflows" | "bots";
   title: string;
   subtitle?: string;
+  keywords?: string;
   badge?: string;
   badgeTone?: "ok" | "muted" | "amber";
   icon: React.ReactNode;
@@ -77,8 +85,10 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
+  const activeTab = useGraphStore((s) => s.activeTab);
   const setActiveTab = useGraphStore((s) => s.setActiveTab);
   const loadGraph = useGraphStore((s) => s.loadGraph);
+  const setCommandBarOpen = useGraphStore((s) => s.setCommandBarOpen);
   const overview = useRunStore((s) => s.overview);
   const bots = useRunStore((s) => s.bots);
   const openLaunchModal = useRunStore((s) => s.openLaunchModal);
@@ -91,6 +101,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
   const archivedThreadIds = useWorkbenchStore((s) => s.archivedThreadIds);
   const selectThread = useWorkbenchStore((s) => s.selectThread);
   const startNewThreadDraft = useWorkbenchStore((s) => s.startNewThreadDraft);
+  const setGuideOpen = useWorkbenchStore((s) => s.setGuideOpen);
 
   useEffect(() => {
     if (!open) return;
@@ -110,12 +121,49 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
     const projMap = new Map(projects.map((p) => [p.id, p.name]));
     const archivedSet = new Set(archivedThreadIds);
 
+    const workbenchPluginActions: SearchItem[] = ((overview?.plugins || []) as PluginInfo[])
+      .filter((p) => resolveWorkbenchVisible(p))
+      .sort((a, b) => (a.ui?.nav_order ?? 0) - (b.ui?.nav_order ?? 0))
+      .map((p) => {
+        const pid = p.tool_id || p.id || "";
+        const navLabel = (p.ui?.nav_label || p.label || pid).trim();
+        return {
+          id: `act:wb-plugin:${pid}`,
+          group: "actions" as const,
+          title: `打开${navLabel}`,
+          subtitle: p.description || "一级工作台扩展插件",
+          keywords: pid,
+          badge: "工作台",
+          badgeTone: "muted" as const,
+          icon: <Blocks size={14} />,
+          onSelect: () => {
+            setActiveTab(makePluginWorkbenchTab(pid));
+            onClose();
+          },
+        };
+      });
+
     const actionDefs: SearchItem[] = [
+      ...(activeTab === "studio"
+        ? [
+            {
+              id: "act:studio-copilot",
+              group: "actions" as const,
+              title: "唤起画布 AI 编排副驾 (Ctrl+I)",
+              subtitle: "用自然语言新增、连线或重构当前工作流节点",
+              icon: <Sparkles size={14} />,
+              onSelect: () => {
+                setCommandBarOpen(true);
+                onClose();
+              },
+            },
+          ]
+        : []),
       {
         id: "act:new-thread",
         group: "actions",
         title: "新建日常会话",
-        subtitle: "在当前项目中启动 ACP 对话",
+        subtitle: "在当前项目中开始新的 AI 对话",
         icon: <SquarePen size={14} />,
         onSelect: () => {
           setActiveTab("threads");
@@ -124,10 +172,21 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         },
       },
       {
+        id: "act:shortcuts",
+        group: "actions",
+        title: "键盘快捷键速查 (Ctrl+/)",
+        subtitle: "查看画布撤回、删除、克隆与日常会话全部快捷键",
+        icon: <Keyboard size={14} />,
+        onSelect: () => {
+          setGuideOpen(true, "shortcuts");
+          onClose();
+        },
+      },
+      {
         id: "act:inbox",
         group: "actions",
         title: "打开待办审批",
-        subtitle: "处理待审门禁、操作授权与优化提案",
+        subtitle: "处理待确认节点、操作授权与优化提案",
         badge: (overview?.inbox_count || 0) > 0 ? String(overview?.inbox_count) : undefined,
         badgeTone: "amber",
         icon: <Inbox size={14} />,
@@ -151,7 +210,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         id: "act:programs",
         group: "actions",
         title: "打开多工程统筹",
-        subtitle: "跨工程专项总表、子项目隔离派工与多智能体联席评审",
+        subtitle: "跨多个项目统一跟踪进度、代码改动与方案评审",
         badge: (overview?.programs_count || 0) > 0 ? String(overview?.programs_count) : undefined,
         icon: <Layers size={14} />,
         onSelect: () => {
@@ -159,6 +218,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
           onClose();
         },
       },
+      ...workbenchPluginActions,
       {
         id: "act:history",
         group: "actions",
@@ -173,8 +233,8 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:bots",
         group: "actions",
-        title: "打开自动化监控",
-        subtitle: "管理定时巡检、目录监听与自动任务",
+        title: "打开自动化任务",
+        subtitle: "管理定时运行、文件监听与消息触发任务",
         icon: <Bot size={14} />,
         onSelect: () => {
           setActiveTab("bots");
@@ -196,7 +256,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         id: "act:plugins",
         group: "actions",
         title: "打开引擎与插件",
-        subtitle: "测试 ACP 连接与外部工具探活",
+        subtitle: "检查 AI 引擎登录状态与管理扩展工具",
         icon: <Blocks size={14} />,
         onSelect: () => {
           setActiveTab("plugins");
@@ -233,6 +293,18 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         },
       },
       {
+        id: "act:toggle-sidebar-mode",
+        group: "actions",
+        title: (loadUiPrefs().sidebarMode || "focus") === "focus" ? "侧边栏切换为完整控制台" : "侧边栏切换为专注编码模式",
+        subtitle: "在精简聚焦与完整工作台导航间一键切换",
+        icon: (loadUiPrefs().sidebarMode || "focus") === "focus" ? <LayoutGrid size={14} /> : <Focus size={14} />,
+        onSelect: () => {
+          const cur = loadUiPrefs().sidebarMode || "focus";
+          saveUiPrefs({ sidebarMode: cur === "focus" ? "full" : "focus" });
+          onClose();
+        },
+      },
+      {
         id: "act:toggle-theme",
         group: "actions",
         title: theme === "dark" ? "切换为浅色主题" : "切换为深色主题",
@@ -244,7 +316,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         },
       },
     ];
-    const actions = actionDefs.filter((it) => match(it.title, it.subtitle));
+    const actions = actionDefs.filter((it) => match(it.title, it.subtitle, it.keywords));
 
     const threadItems: SearchItem[] = threads
       .filter((t) => (q ? true : !archivedSet.has(t.session_id)))
@@ -309,10 +381,23 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         };
       });
 
-    return q
-      ? [...threadItems, ...workflowItems, ...botItems, ...actions]
-      : [...threadItems.slice(0, 3), ...workflowItems.slice(0, 4), ...botItems.slice(0, 2), ...actions.slice(0, 3)];
+    if (q) {
+      return [...threadItems, ...workflowItems, ...botItems, ...actions];
+    }
+    if (activeTab === "studio") {
+      const studioCopilot = actions.filter((a) => a.id === "act:studio-copilot");
+      const otherActions = actions.filter((a) => a.id !== "act:studio-copilot");
+      return [
+        ...studioCopilot,
+        ...threadItems.slice(0, 3),
+        ...workflowItems.slice(0, 4),
+        ...botItems.slice(0, 2),
+        ...otherActions.slice(0, 2),
+      ];
+    }
+    return [...threadItems.slice(0, 3), ...workflowItems.slice(0, 4), ...botItems.slice(0, 2), ...actions.slice(0, 3)];
   }, [
+    activeTab,
     archivedThreadIds,
     bots,
     focusBot,
@@ -326,6 +411,8 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
     reloadWorkflows,
     selectThread,
     setActiveTab,
+    setCommandBarOpen,
+    setGuideOpen,
     startNewThreadDraft,
     theme,
     threads,
@@ -462,7 +549,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
             </kbd>{" "}
             打开
           </span>
-          <span className="ade-qsearch-foot-right">画布内 Ctrl+K 唤起 AI 副驾</span>
+          <span className="ade-qsearch-foot-right">Ctrl+B 侧栏 · Ctrl+/ 快捷键 · 画布内 Ctrl+I 副驾</span>
         </div>
       </div>
     </div>,

@@ -331,7 +331,9 @@ impl RunEngine {
             "artifacts": artifacts_json,
             "recent_logs": &run.logs[start..],
         });
-        PrivacyGate::from_data_dir(&self.data_dir).sanitize_json(&raw)
+        PrivacyGate::from_data_dir(&self.data_dir)
+            .with_source("工作流视图")
+            .sanitize_json(&raw)
     }
 
     pub fn resolve_artifact_file(&self, run_id: &str, artifact_id: &str) -> Result<(PathBuf, ArtifactRecord), EngineError> {
@@ -3861,6 +3863,7 @@ mod tests {
             input_ports: Vec::new(),
             outputs: Vec::new(),
             config: Map::new(),
+            extra: Default::default(),
         };
         let scope = json!({ "input": { "mode": "test" }, "nodes": {} });
         let script_path = tmp.join("echo_test.mjs");
@@ -3918,6 +3921,7 @@ mod tests {
             input_ports: Vec::new(),
             outputs: Vec::new(),
             config: cfg,
+            extra: Default::default(),
         };
         let scope = json!({
             "inputs": {
@@ -3984,6 +3988,7 @@ mod tests {
             input_ports: Vec::new(),
             outputs: Vec::new(),
             config: cfg,
+            extra: Default::default(),
         };
         let scope = json!({
             "inputs": { "portal_url": "https://example.com/tool" }

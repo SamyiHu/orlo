@@ -99,6 +99,21 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
       meta: payload,
     };
   }
+  if (kind === "workflow_milestone") {
+    const wfId = String(payload.workflow_id || "workflow");
+    const rid = String(payload.run_id || "");
+    const st = String(payload.status || "");
+    const step = payload.step_id ? ` · ${String(payload.step_id)}` : "";
+    const sum = payload.summary ? ` — ${String(payload.summary)}` : "";
+    return {
+      id: ev.seq,
+      role: "system",
+      kind: "workflow_milestone",
+      content: `工作流进度 · ${wfId} (${rid}) → ${st}${step}${sum}`,
+      created_at: ev.created_at,
+      meta: payload,
+    };
+  }
   if (kind === "error") {
     return {
       id: ev.seq,

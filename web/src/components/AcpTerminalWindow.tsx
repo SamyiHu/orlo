@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
 import {
-  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -20,6 +19,7 @@ import { useWindowStore } from "../stores/windowStore";
 import type { SupervisorMessage, SupervisorPermission, SupervisorSessionDetail } from "../types";
 import { eventsToMessages, extractParamPatch, rawEventToMessage } from "../utils/supervisorEvents";
 import { ModelPickerPopover } from "./ModelPickerPopover";
+import { PermissionApprovalCard } from "./PermissionApprovalCard";
 
 interface AcpTerminalWindowProps {
   windowId: string;
@@ -566,47 +566,14 @@ export const AcpTerminalWindow: React.FC<AcpTerminalWindowProps> = ({
         )}
 
         {permissions.map((perm) => (
-          <div
+          <PermissionApprovalCard
             key={perm.request_id}
-            className={`perm-card ${perm.privacy_warning ? "privacy-danger" : ""}`}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 12.5 }}>
-              <AlertTriangle size={14} />
-              <span>权限请求：{perm.title || perm.kind || perm.request_id}</span>
-            </div>
-            {perm.privacy_warning && (
-              <div style={{ fontSize: 12, color: "var(--danger)", fontWeight: 500 }}>
-                {perm.privacy_warning}
-              </div>
-            )}
-            {perm.raw_input && Object.keys(perm.raw_input).length > 0 && (
-              <pre
-                className="mono"
-                style={{
-                  margin: 0,
-                  padding: 6,
-                  borderRadius: "var(--radius-control)",
-                  background: "var(--bg-code)",
-                  fontSize: 11,
-                  overflowX: "auto",
-                }}
-              >
-                {JSON.stringify(perm.raw_input, null, 2)}
-              </pre>
-            )}
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {perm.options.map((opt) => (
-                <button
-                  key={opt.optionId}
-                  type="button"
-                  className={`btn btn-xs ${opt.kind?.includes("reject") ? "btn-danger" : "btn-primary"}`}
-                  onClick={() => sessionId && void api.resolvePermission(sessionId, perm.request_id, opt.optionId)}
-                >
-                  {opt.name}
-                </button>
-              ))}
-            </div>
-          </div>
+            perm={perm}
+            compact
+            onSelectOption={(optionId) => {
+              if (sessionId) void api.resolvePermission(sessionId, perm.request_id, optionId);
+            }}
+          />
         ))}
       </div>
 

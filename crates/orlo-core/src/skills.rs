@@ -467,6 +467,7 @@ pub fn import_skill_to_graph_deterministic(
         input_ports: Vec::new(),
         outputs: input_outputs,
         config: input_cfg,
+        extra: Default::default(),
     });
 
     let mut prev_id = "input_setup".to_string();
@@ -550,6 +551,7 @@ pub fn import_skill_to_graph_deterministic(
                     },
                 ],
                 config: cfg,
+                extra: Default::default(),
             });
             edges.push(GraphEdge {
                 id: format!("e_{}_{}", prev_id, nid),
@@ -561,6 +563,7 @@ pub fn import_skill_to_graph_deterministic(
                 target_handle: None,
                 kind: EdgeKind::Control,
                 label: String::new(),
+                extra: Default::default(),
             });
             prev_id = nid;
         } else if is_gate_heading {
@@ -600,6 +603,7 @@ pub fn import_skill_to_graph_deterministic(
                     description: String::new(),
                 }],
                 config: cfg,
+                extra: Default::default(),
             });
             edges.push(GraphEdge {
                 id: format!("e_{}_{}", prev_id, nid),
@@ -611,6 +615,7 @@ pub fn import_skill_to_graph_deterministic(
                 target_handle: None,
                 kind: EdgeKind::Control,
                 label: String::new(),
+                extra: Default::default(),
             });
             if let Some(ref ai_id) = last_ai_id {
                 edges.push(GraphEdge {
@@ -623,6 +628,7 @@ pub fn import_skill_to_graph_deterministic(
                     target_handle: None,
                     kind: EdgeKind::Rework,
                     label: "打回修订".to_string(),
+                    extra: Default::default(),
                 });
             }
             prev_id = nid;
@@ -681,6 +687,7 @@ pub fn import_skill_to_graph_deterministic(
                     },
                 ],
                 config: cfg,
+                extra: Default::default(),
             });
             edges.push(GraphEdge {
                 id: format!("e_{}_{}", prev_id, nid),
@@ -692,6 +699,7 @@ pub fn import_skill_to_graph_deterministic(
                 target_handle: None,
                 kind: EdgeKind::Control,
                 label: String::new(),
+                extra: Default::default(),
             });
             prev_id = nid.clone();
             last_ai_id = Some(nid.clone());
@@ -731,6 +739,7 @@ pub fn import_skill_to_graph_deterministic(
                         description: String::new(),
                     }],
                     config: g_cfg,
+                    extra: Default::default(),
                 });
                 edges.push(GraphEdge {
                     id: format!("e_{}_{}", nid, gid),
@@ -742,6 +751,7 @@ pub fn import_skill_to_graph_deterministic(
                     target_handle: None,
                     kind: EdgeKind::Control,
                     label: String::new(),
+                    extra: Default::default(),
                 });
                 edges.push(GraphEdge {
                     id: format!("e_rework_{}_{}", gid, nid),
@@ -753,6 +763,7 @@ pub fn import_skill_to_graph_deterministic(
                     target_handle: None,
                     kind: EdgeKind::Rework,
                     label: "打回重做".to_string(),
+                    extra: Default::default(),
                 });
                 prev_id = gid;
             }
@@ -794,6 +805,7 @@ pub fn import_skill_to_graph_deterministic(
                     description: String::new(),
                 }],
                 config: g_cfg,
+                extra: Default::default(),
             });
             edges.push(GraphEdge {
                 id: format!("e_{}_{}", prev_id, gid),
@@ -805,6 +817,7 @@ pub fn import_skill_to_graph_deterministic(
                 target_handle: None,
                 kind: EdgeKind::Control,
                 label: String::new(),
+                extra: Default::default(),
             });
             edges.push(GraphEdge {
                 id: format!("e_rework_{}_{}", gid, ai_id),
@@ -816,6 +829,7 @@ pub fn import_skill_to_graph_deterministic(
                 target_handle: None,
                 kind: EdgeKind::Rework,
                 label: "打回修订".to_string(),
+                extra: Default::default(),
             });
         }
     }
@@ -872,7 +886,9 @@ pub fn import_skill_to_graph_deterministic(
         ui: GraphUI {
             positions,
             viewport,
+            extra: Default::default(),
         },
+        extra: Default::default(),
     })
 }
 

@@ -12,16 +12,18 @@ import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
-import type { InboxItem } from "../types";
+import type { InboxItem, ProposalRecord } from "../types";
 import { BotsMonitorView } from "./BotsMonitorView";
 import { DailyWorkbench } from "./DailyWorkbench";
+import { HarnessProbeCard } from "./HarnessProbeCard";
+import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
 
 const KIND_META: Record<string, { label: string; badge: string }> = {
-  waiting_human: { label: "L2 人工确认门", badge: "badge-amber" },
-  pending_board_decision: { label: "联席评审呈批", badge: "badge-amber" },
-  pending_permission: { label: "Agent 操作授权", badge: "badge-danger" },
-  pending_proposal: { label: "知识进化提案", badge: "badge-violet" },
-  bot_alert: { label: "Bot 异常告警", badge: "badge-rose" },
+  waiting_human: { label: "流程人工确认", badge: "badge-amber" },
+  pending_board_decision: { label: "方案评审确认", badge: "badge-amber" },
+  pending_permission: { label: "操作授权", badge: "badge-danger" },
+  pending_proposal: { label: "优化提案", badge: "badge-violet" },
+  bot_alert: { label: "自动化提醒", badge: "badge-rose" },
 };
 
 export const InboxView: React.FC = () => {
@@ -37,17 +39,64 @@ export const InboxView: React.FC = () => {
   const selectThread = useWorkbenchStore((s) => s.selectThread);
   const openWindow = useWindowStore((s) => s.openWindow);
 
+  type InboxFilterKind =
+    | "all"
+    | "waiting_human"
+    | "pending_board_decision"
+    | "pending_permission"
+    | "pending_proposal";
+
   const [items, setItems] = useState<InboxItem[]>([]);
+  const [proposalMap, setProposalMap] = useState<Record<string, ProposalRecord>>({});
   const [loading, setLoading] = useState(false);
-  const [kindFilter, setKindFilter] = useState<
-    "all" | "waiting_human" | "pending_board_decision" | "pending_permission" | "pending_proposal"
-  >("all");
+  const [kindFilter, setKindFilter] = useState<InboxFilterKind>(() => {
+    try {
+      const saved = window.sessionStorage.getItem("wf_inbox_filter") as InboxFilterKind | null;
+      if (
+        saved &&
+        ["all", "waiting_human", "pending_board_decision", "pending_permission", "pending_proposal"].includes(saved)
+      ) {
+        window.sessionStorage.removeItem("wf_inbox_filter");
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return "all";
+  });
+
+  useEffect(() => {
+    const onOpenFilter = (e: Event) => {
+      const next = (e as CustomEvent<InboxFilterKind>).detail;
+      if (
+        next &&
+        ["all", "waiting_human", "pending_board_decision", "pending_permission", "pending_proposal"].includes(next)
+      ) {
+        try {
+          window.sessionStorage.removeItem("wf_inbox_filter");
+        } catch {
+          // ignore
+        }
+        setKindFilter(next);
+      }
+    };
+    window.addEventListener("wf:open-inbox-filter", onOpenFilter);
+    return () => window.removeEventListener("wf:open-inbox-filter", onOpenFilter);
+  }, []);
 
   const load = async () => {
     setLoading(true);
     try {
-      const res = await api.getInbox();
+      const [res, proposals] = await Promise.all([
+        api.getInbox(),
+        api.listProposals().catch(() => [] as ProposalRecord[]),
+      ]);
       setItems(res.items || []);
+      const pMap: Record<string, ProposalRecord> = {};
+      for (const p of proposals) {
+        if (p?.proposal_id) pMap[p.proposal_id] = p;
+      }
+      setProposalMap(pMap);
       void refreshOverview();
     } finally {
       setLoading(false);
@@ -166,17 +215,17 @@ export const InboxView: React.FC = () => {
           <div>
             <h2 className="ade-clean-title">待办审批</h2>
             <p className="ade-clean-subtitle">
-              工作流人工确认门、操作授权、优化提案与自动化告警都会汇聚于此（当前 {items.length} 项）。
+              需要你拍板的流程节点、敏感操作授权、优化提案与异常提醒都会汇总在这里（当前 {items.length} 项）。
             </p>
           </div>
           <div className="ade-clean-actions">
-            <div className="ade-pill-tabs" role="tablist" aria-label="筛选待办类型">
+            <SlidingIndicatorTrack activeKey={kindFilter} className="ade-pill-tabs" role="tablist" ariaLabel="筛选待办类型">
               {([
                 ["all", "全部"],
-                ["waiting_human", "人工门禁"],
-                ["pending_board_decision", "联席呈批"],
+                ["waiting_human", "流程确认"],
+                ["pending_board_decision", "方案评审"],
                 ["pending_permission", "操作授权"],
-                ["pending_proposal", "进化提案"],
+                ["pending_proposal", "优化提案"],
               ] as const).map(([key, label]) => (
                 <button
                   key={key}
@@ -189,7 +238,7 @@ export const InboxView: React.FC = () => {
                   {label}
                 </button>
               ))}
-            </div>
+            </SlidingIndicatorTrack>
             <button type="button" className="btn btn-sm btn-secondary" disabled={loading} onClick={() => void load()}>
               <RefreshCw size={13} className={loading ? "spin" : ""} />
               <span>{loading ? "刷新中..." : "刷新"}</span>
@@ -204,7 +253,7 @@ export const InboxView: React.FC = () => {
             </div>
             <div className="bot-empty-title">{kindFilter === "all" ? "当前没有待处理事项" : "该分类下暂无待处理事项"}</div>
             <p className="bot-empty-desc">
-              当工作流触发人工确认门，或 Agent 请求写文件/执行命令权限时，审批项会自动出现在这里。
+              当工作流需要你确认，或 AI 请求修改文件、执行命令权限时，待办会自动出现在这里。
             </p>
           </div>
         ) : (
@@ -229,6 +278,54 @@ export const InboxView: React.FC = () => {
                   </div>
                 )}
 
+                {item.kind === "pending_permission" && item.target_preview && (
+                  <div className="ade-perm-dock-target-wrap" title={item.target_preview}>
+                    <code className="mono ade-perm-dock-target">{item.target_preview}</code>
+                  </div>
+                )}
+
+                {item.kind === "pending_permission" && item.privacy_warning && (
+                  <div className="ade-perm-dock-warn">
+                    <span>{item.privacy_warning}</span>
+                  </div>
+                )}
+
+                {item.kind === "pending_proposal" && item.proposal_id && (() => {
+                  const full = proposalMap[item.proposal_id];
+                  if (!full) return null;
+                  const comparison = full.payload?.comparison;
+                  const rawDiff =
+                    full.diff_preview ||
+                    (typeof full.payload?.diff_preview === "string" ? full.payload.diff_preview : "") ||
+                    (full.payload && !comparison ? JSON.stringify(full.payload, null, 2) : "");
+                  return (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      {full.target_file && (
+                        <div className="ade-perm-dock-target-wrap" title={full.target_file}>
+                          <code className="mono ade-perm-dock-target">{full.target_file}</code>
+                        </div>
+                      )}
+                      {comparison ? (
+                        <HarnessProbeCard comparison={comparison} keptBase={false} compact />
+                      ) : rawDiff ? (
+                        <pre
+                          className="mono"
+                          style={{
+                            margin: 0,
+                            padding: 9,
+                            borderRadius: "var(--radius-card)",
+                            background: "var(--bg-code)",
+                            fontSize: 11.5,
+                            overflowX: "auto",
+                          }}
+                        >
+                          {rawDiff}
+                        </pre>
+                      ) : null}
+                    </div>
+                  );
+                })()}
+
                 <div className="ade-card-actions">
                   {item.kind === "waiting_human" && item.run_id && (
                     <>
@@ -246,7 +343,7 @@ export const InboxView: React.FC = () => {
                         onClick={() => void handleGate(item.run_id!, true)}
                       >
                         <Check size={12} />
-                        <span>批准 L2 放行</span>
+                        <span>批准继续</span>
                       </button>
                       <button
                         type="button"
@@ -321,40 +418,60 @@ export const InboxView: React.FC = () => {
                       </button>
                     </>
                   )}
-                  {item.kind === "pending_permission" && item.session_id && item.request_id && (
-                    <>
-                      {(item.options || []).map((opt) => (
+                  {item.kind === "pending_permission" && item.session_id && item.request_id && (() => {
+                    const opts = item.options || [];
+                    const hasRejectOpt = opts.some((o) =>
+                      String(o.kind || "").toLowerCase().includes("reject")
+                    );
+                    return (
+                      <>
+                        {opts.map((opt) => {
+                          const optKind = String(opt.kind || "").toLowerCase();
+                          const isReject = optKind.includes("reject");
+                          const isAllowAlways = optKind === "allow_always";
+                          return (
+                            <button
+                              key={opt.optionId}
+                              type="button"
+                              className={`btn btn-xs ${
+                                isReject
+                                  ? "btn-danger-tinted"
+                                  : isAllowAlways
+                                    ? "btn-tinted"
+                                    : "btn-primary"
+                              }`}
+                              onClick={() =>
+                                void handlePerm(item.session_id!, item.request_id!, opt.optionId, false)
+                              }
+                            >
+                              {isReject && <X size={12} />}
+                              <span>{opt.name}</span>
+                            </button>
+                          );
+                        })}
+                        {!hasRejectOpt && (
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-danger-tinted"
+                            onClick={() =>
+                              void handlePerm(item.session_id!, item.request_id!, undefined, true)
+                            }
+                          >
+                            <X size={12} />
+                            <span>拒绝</span>
+                          </button>
+                        )}
                         <button
-                          key={opt.optionId}
                           type="button"
-                          className="btn btn-xs btn-primary"
-                          onClick={() =>
-                            void handlePerm(item.session_id!, item.request_id!, opt.optionId, false)
-                          }
+                          className="btn btn-xs"
+                          onClick={() => jumpToThread(item.session_id!)}
                         >
-                          {opt.name}
+                          <ArrowUpRight size={12} />
+                          <span>打开会话</span>
                         </button>
-                      ))}
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-danger-tinted"
-                        onClick={() =>
-                          void handlePerm(item.session_id!, item.request_id!, undefined, true)
-                        }
-                      >
-                        <X size={12} />
-                        <span>拒绝</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-xs"
-                        onClick={() => jumpToThread(item.session_id!)}
-                      >
-                        <ArrowUpRight size={12} />
-                        <span>打开会话</span>
-                      </button>
-                    </>
-                  )}
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             );
