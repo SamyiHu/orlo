@@ -254,7 +254,7 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
 
           <button
             type="button"
-            className="btn btn-xs btn-ghost"
+            className="btn btn-xs btn-ghost ade-split-close-btn"
             data-testid="code-preview-close-btn"
             title="关闭代码预览"
             onClick={onClose}

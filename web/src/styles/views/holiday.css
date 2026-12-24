@@ -1,0 +1,704 @@
+/* ==========================================================================
+   Holiday Festive Effects: Scoped Snowfall Canvas + Composer Corner Santa Hat
+   ========================================================================== */
+.ade-holiday-snow-canvas {
+  position: absolute;
+  top: 48px;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  height: calc(100% - 48px);
+  pointer-events: none;
+  z-index: 6;
+}
+
+/* Keep composer & header popovers cleanly above festive snow/drift canvas whenever open */
+.ade-main-column:has(.composer-plus-menu.is-open, .ade-mcp-popover, .ade-branch-popover) .ade-holiday-snow-canvas {
+  z-index: 0;
+}
+
+.ade-active-composer-wrap {
+  position: relative;
+  width: 100%;
+}
+
+.ade-holiday-santa-hat {
+  position: absolute;
+  top: -19px;
+  right: -11px;
+  z-index: 9;
+  pointer-events: none;
+  user-select: none;
+  display: inline-flex;
+  line-height: 0;
+  transform: rotate(7deg);
+  transform-origin: center bottom;
+}
+
+.ade-holiday-ornament {
+  position: absolute;
+  z-index: 9;
+  pointer-events: none;
+  user-select: none;
+  display: inline-flex;
+  line-height: 0;
+}
+
+.ade-holiday-ornament.is-new-year {
+  top: -18px;
+  right: -10px;
+}
+
+.ade-holiday-ornament.is-hanging {
+  top: -8px;
+  right: -12px;
+  transform-origin: 50% 4px;
+  animation: ade-ornament-sway 5.2s ease-in-out infinite;
+}
+
+.ade-holiday-ornament.is-lantern {
+  top: -8px;
+  right: -10px;
+}
+
+/* Frame-integrated holiday textures & motifs (inlaid cleanly onto .ade-home-console, never blocking text/clicks) */
+.ade-holiday-frame-pattern {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.ade-holiday-pattern-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.ade-holiday-corner-svg {
+  position: absolute;
+  display: block;
+}
+
+.ade-holiday-corner-svg.tl {
+  top: 0;
+  left: 0;
+}
+
+.ade-holiday-corner-svg.tr {
+  top: 0;
+  right: 0;
+}
+
+.ade-holiday-corner-svg.bl {
+  bottom: 0;
+  left: 0;
+}
+
+.ade-holiday-corner-svg.br {
+  bottom: 0;
+  right: 0;
+}
+
+/* New Year (元旦): First-Dawn ("旦") sunrise horizon sheen + rising-sun crest + sculpted year hallmark */
+.ade-holiday-frame-pattern.is-new-year {
+  color: rgba(251, 191, 36, 0.72);
+}
+
+[data-theme="light"] .ade-holiday-frame-pattern.is-new-year {
+  color: rgba(232, 96, 74, 0.65);
+}
+
+.ade-holiday-ny-dawn-rim {
+  position: absolute;
+  top: 0;
+  left: 12%;
+  right: 12%;
+  height: 1.5px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(251, 191, 36, 0.55) 28%,
+    rgba(251, 128, 108, 0.62) 54%,
+    rgba(251, 191, 36, 0.48) 78%,
+    transparent 100%
+  );
+  opacity: 0.85;
+}
+
+[data-theme="light"] .ade-holiday-ny-dawn-rim {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(245, 158, 11, 0.45) 28%,
+    rgba(232, 88, 74, 0.52) 54%,
+    rgba(245, 158, 11, 0.42) 78%,
+    transparent 100%
+  );
+}
+
+.ade-home-console[data-holiday-frame="new_year"],
+.composer-card[data-holiday-frame="new_year"] {
+  border-color: color-mix(in srgb, var(--border) 74%, rgba(249, 134, 96, 0.34));
+  box-shadow:
+    var(--composer-shadow, var(--shadow-sm)),
+    0 -6px 22px -12px rgba(249, 146, 86, 0.24);
+}
+
+[data-theme="light"] .ade-home-console[data-holiday-frame="new_year"],
+[data-theme="light"] .composer-card[data-holiday-frame="new_year"] {
+  border-color: color-mix(in srgb, var(--border) 70%, rgba(232, 98, 76, 0.32));
+  box-shadow:
+    var(--composer-shadow, var(--shadow-sm)),
+    0 -6px 20px -12px rgba(232, 110, 76, 0.16);
+}
+
+.ade-holiday-ny-sunrise {
+  position: absolute;
+  top: -15px;
+  left: 18px;
+  z-index: 9;
+  pointer-events: none;
+  user-select: none;
+  display: inline-flex;
+  line-height: 0;
+  color: rgba(251, 191, 36, 0.82);
+  filter: drop-shadow(0 1px 3px rgba(249, 115, 82, 0.28));
+}
+
+[data-theme="light"] .ade-holiday-ny-sunrise {
+  color: rgba(217, 119, 6, 0.78);
+  filter: drop-shadow(0 1px 2px rgba(232, 88, 74, 0.18));
+}
+
+.ade-holiday-ny-stamp {
+  position: absolute;
+  top: -9.5px;
+  right: 18px;
+  z-index: 9;
+  pointer-events: none;
+  user-select: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 19px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, color-mix(in srgb, #f59e0b 18%, var(--bg-panel)), color-mix(in srgb, #e8584a 14%, var(--bg-panel)));
+  border: 1px solid rgba(251, 191, 36, 0.36);
+  color: #fde68a;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  line-height: 1;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.22);
+}
+
+[data-theme="light"] .ade-holiday-ny-stamp {
+  background: linear-gradient(135deg, #fff8eb, #fff1ee);
+  border-color: rgba(232, 108, 78, 0.34);
+  color: #c2410c;
+  box-shadow: 0 1px 4px rgba(232, 88, 74, 0.12);
+}
+
+/* Lunar Eve (除夕): Inlaid Chinese 回字纹 window-lattice corners + cozy bottom hearth glow */
+.ade-holiday-frame-pattern.is-lunar-eve {
+  color: rgba(245, 162, 108, 0.68);
+}
+
+[data-theme="light"] .ade-holiday-frame-pattern.is-lunar-eve {
+  color: rgba(196, 62, 48, 0.56);
+}
+
+.ade-home-console[data-holiday-frame="lunar_eve"] {
+  border-color: color-mix(in srgb, var(--border) 78%, rgba(235, 118, 86, 0.34));
+  box-shadow:
+    var(--composer-shadow, var(--shadow-sm)),
+    0 8px 24px -10px rgba(234, 108, 62, 0.24),
+    inset 0 -1px 0 rgba(251, 186, 116, 0.26);
+}
+
+[data-theme="light"] .ade-home-console[data-holiday-frame="lunar_eve"] {
+  border-color: color-mix(in srgb, var(--border) 72%, rgba(208, 64, 48, 0.32));
+  box-shadow:
+    var(--composer-shadow, var(--shadow-sm)),
+    0 8px 22px -10px rgba(212, 82, 54, 0.18),
+    inset 0 -1px 0 rgba(212, 82, 54, 0.22);
+}
+
+/* Spring Festival (春节): Silk auspicious cloud brocade watermark + top-left ink plum branch + vermilion seal */
+.ade-holiday-frame-pattern.is-spring-festival {
+  color: rgba(244, 152, 138, 0.65);
+}
+
+[data-theme="light"] .ade-holiday-frame-pattern.is-spring-festival {
+  color: rgba(198, 56, 68, 0.56);
+}
+
+.ade-holiday-frame-pattern.is-spring-festival .ade-holiday-pattern-svg {
+  opacity: 0.13;
+  -webkit-mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.92) 0%, transparent 24%, transparent 76%, rgba(0, 0, 0, 0.92) 100%);
+  mask-image: linear-gradient(90deg, rgba(0, 0, 0, 0.92) 0%, transparent 24%, transparent 76%, rgba(0, 0, 0, 0.92) 100%);
+}
+
+[data-theme="light"] .ade-holiday-frame-pattern.is-spring-festival .ade-holiday-pattern-svg {
+  opacity: 0.16;
+}
+
+.ade-holiday-plum-branch {
+  position: absolute;
+  top: -11px;
+  left: -4px;
+  z-index: 9;
+  pointer-events: none;
+  user-select: none;
+  display: inline-flex;
+  line-height: 0;
+  color: rgba(214, 198, 190, 0.85);
+}
+
+[data-theme="light"] .ade-holiday-plum-branch {
+  color: rgba(92, 68, 64, 0.84);
+}
+
+.ade-holiday-fu-seal {
+  position: absolute;
+  top: -9px;
+  right: 12px;
+  z-index: 9;
+  pointer-events: none;
+  user-select: none;
+  display: inline-flex;
+  line-height: 0;
+  transform: rotate(-5deg);
+}
+
+/* Lantern Festival (元宵): Moonlit water-ripple lower texture + balanced left-moon / right-lantern */
+.ade-holiday-frame-pattern.is-lantern-festival {
+  color: rgba(253, 206, 132, 0.68);
+}
+
+[data-theme="light"] .ade-holiday-frame-pattern.is-lantern-festival {
+  color: rgba(202, 122, 28, 0.56);
+}
+
+.ade-holiday-frame-pattern.is-lantern-festival .ade-holiday-pattern-svg {
+  opacity: 0.16;
+  -webkit-mask-image: linear-gradient(180deg, transparent 48%, rgba(0, 0, 0, 0.9) 100%);
+  mask-image: linear-gradient(180deg, transparent 48%, rgba(0, 0, 0, 0.9) 100%);
+}
+
+[data-theme="light"] .ade-holiday-frame-pattern.is-lantern-festival .ade-holiday-pattern-svg {
+  opacity: 0.2;
+}
+
+.ade-holiday-moon-left {
+  position: absolute;
+  top: -14px;
+  left: 6px;
+  z-index: 9;
+  pointer-events: none;
+  user-select: none;
+  display: inline-flex;
+  line-height: 0;
+  color: rgba(236, 240, 248, 0.78);
+}
+
+[data-theme="light"] .ade-holiday-moon-left {
+  color: rgba(148, 124, 96, 0.74);
+}
+
+.ade-holiday-dev-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  margin-left: 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 500;
+  vertical-align: middle;
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+@keyframes ade-ornament-sway {
+  0%,
+  100% {
+    transform: rotate(-2.4deg);
+  }
+  50% {
+    transform: rotate(2.6deg);
+  }
+}
+
+html[data-perf-mode="lite"] .ade-holiday-snow-canvas,
+html[data-reduce-motion="1"] .ade-holiday-snow-canvas {
+  display: none;
+}
+
+html[data-perf-mode="lite"] .ade-holiday-ornament.is-hanging,
+html[data-reduce-motion="1"] .ade-holiday-ornament.is-hanging {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-holiday-snow-canvas {
+    display: none;
+  }
+  .ade-holiday-ornament.is-hanging {
+    animation: none;
+  }
+}
+
+html[data-perf-mode="lite"] .ade-ag-pill,
+html[data-perf-mode="lite"] .ade-ag-prompt-row,
+html[data-perf-mode="lite"] .ade-codex-row,
+html[data-perf-mode="lite"] .ade-codex-row-arrow,
+html[data-perf-mode="lite"] .ade-proj-chevron {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-home-stage-enter {
+    animation: none;
+  }
+
+  .ade-ag-pill,
+  .ade-ag-prompt-row,
+  .ade-codex-row,
+  .ade-codex-row-arrow,
+  .ade-proj-chevron {
+    transition: none;
+  }
+}
+
+/* Active Editorial Conversation Stream */
+.ade-chat-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 22px 36px 72px 24px;
+}
+
+.ade-chat-scroll.has-minimap {
+  padding-left: 44px;
+}
+
+.ade-chat-column {
+  width: min(var(--chat-max-width, 840px), 100%);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  font-size: var(--text-md, 14px);
+}
+
+.ade-offline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ade-chat-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 48px 16px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.ade-msg-user {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.ade-msg-user-bubble {
+  max-width: 82%;
+  padding: 10px 14px;
+  border-radius: 13px 13px 4px 13px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+  font-size: var(--text-md);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@keyframes ade-turn-flash-ring {
+  0% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 34%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 60%, var(--border-strong));
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    border-color: var(--border-strong);
+  }
+}
+
+.ade-msg-user.is-turn-flash .ade-msg-user-bubble {
+  animation: ade-turn-flash-ring 1.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ade-msg-user-images {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.ade-msg-user-img-btn {
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg-input);
+  cursor: zoom-in;
+  display: block;
+}
+
+.ade-msg-user-img {
+  display: block;
+  max-width: 148px;
+  max-height: 112px;
+  width: auto;
+  height: auto;
+  object-fit: cover;
+}
+
+.ade-msg-ai {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ade-msg-ai-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.ade-ai-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+}
+
+.ade-msg-ai-body {
+  padding-left: 27px;
+  font-size: var(--text-md);
+  line-height: 1.68;
+  color: var(--text);
+}
+
+.ade-msg-ai-foot {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 24px;
+  margin-top: 6px;
+  min-height: 26px;
+  color: var(--text-subtle);
+  opacity: 0.72;
+  transition: opacity 160ms ease;
+}
+
+.ade-msg-ai-foot.is-streaming-foot {
+  opacity: 0.65;
+}
+
+.ade-msg-ai-foot-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  animation: ade-foot-fade-in 180ms ease both;
+}
+
+.ade-msg-ai-live-elapsed {
+  font-size: 11px;
+  color: var(--text-subtle);
+  padding-left: 3px;
+  line-height: 1;
+}
+
+@keyframes ade-foot-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.ade-msg-ai:hover .ade-msg-ai-foot,
+.ade-msg-ai:focus-within .ade-msg-ai-foot,
+.ade-msg-ai:last-of-type .ade-msg-ai-foot {
+  opacity: 1;
+}
+
+.ade-msg-ai-time {
+  margin-left: 6px;
+  font-size: 11.5px;
+  color: var(--text-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.ade-thought-block {
+  padding-left: 27px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ade-live-turn {
+  padding-left: 27px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Collapsible Tool Call Card */
+.ade-tool-card {
+  margin-left: 27px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+.ade-tool-card.running {
+  border-color: rgba(76, 139, 245, 0.35);
+}
+
+.ade-tool-card.failed {
+  border-color: rgba(239, 68, 68, 0.38);
+}
+
+.ade-tool-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-align: left;
+}
+
+.ade-tool-head:hover {
+  background: var(--bg-card);
+}
+
+.ade-tool-status-ico {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.ade-tool-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.ade-tool-kind {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-card);
+  color: var(--text-subtle);
+}
+
+.ade-tool-state {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.ade-tool-body {
+  border-top: 1px solid var(--border);
+  padding: 8px 10px;
+  background: var(--bg-code);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ade-tool-sec-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-subtle);
+  margin-bottom: 3px;
+}
+
+.ade-tool-sec pre {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ade-perm-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--bg-code);
+  font-size: 11px;
+  max-height: 140px;
+  overflow: auto;
+  color: var(--text-secondary);
+}
+
+.ade-composer-dock {
+  flex-shrink: 0;
+  padding: 16px 24px 18px;
+  background: linear-gradient(
+    to bottom,
+    transparent 0px,
+    color-mix(in srgb, var(--shell-card-bg) 84%, transparent) 14px,
+    var(--shell-card-bg) 28px
+  );
+}
+
+.ade-composer-dock-inner {
+  width: min(var(--chat-max-width, 840px), 100%);
+  margin: 0 auto;
+}
+

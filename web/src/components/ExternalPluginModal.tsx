@@ -1,5 +1,4 @@
 import React, { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { FileJson, FolderOpen, Plus, Upload, X } from "lucide-react";
 import { api } from "../api/client";
 import { useRunStore } from "../stores/runStore";
@@ -10,6 +9,7 @@ import type {
   PluginSurfaceKind,
   PluginUiConfig,
 } from "../types";
+import { ModalDialog } from "./ModalDialog";
 import { SelectPopover } from "./SelectPopover";
 import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
 
@@ -122,18 +122,6 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
       setNavAfter("programs");
     }
   }, [open, initialTab, editing]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -248,16 +236,16 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
     }
   };
 
-  return createPortal(
-    <div className="modal-backdrop" onClick={onClose}>
+  return (
+    <ModalDialog
+      open={open}
+      onClose={onClose}
+      ariaLabel={editing ? "配置外部插件" : "导入或添加外部插件"}
+      testId="external-plugin-modal"
+    >
       <div
         className="modal-card ade-mcp-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={editing ? "配置外部插件" : "导入或添加外部插件"}
-        data-testid="external-plugin-modal"
         style={{ width: "min(620px, 94vw)" }}
-        onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
@@ -628,7 +616,6 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
           )}
         </div>
       </div>
-    </div>,
-    document.body
+    </ModalDialog>
   );
 };

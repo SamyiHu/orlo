@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Brain,
@@ -16,83 +16,14 @@ import {
 } from "lucide-react";
 import { LiveElapsedBadge } from "./LiveElapsedBadge";
 import { SmoothCollapse } from "./SmoothCollapse";
+import { useSmoothStreamText } from "../utils/useSmoothStreamText";
 import type { SupervisorMessage } from "../types";
-
-export interface TraceGroupBlock {
-  type: "trace";
-  id: string;
-  items: SupervisorMessage[];
-  startTs?: string;
-  endTs?: string;
-}
-
-export type ChatRenderBlock =
-  | { type: "user"; msg: SupervisorMessage; origIdx: number }
-  | { type: "assistant"; msg: SupervisorMessage; origIdx: number }
-  | { type: "error"; msg: SupervisorMessage; origIdx: number }
-  | { type: "system"; msg: SupervisorMessage; origIdx: number }
-  | TraceGroupBlock;
-
-export function groupMessagesForRender(messages: SupervisorMessage[]): ChatRenderBlock[] {
-  const blocks: ChatRenderBlock[] = [];
-  let currentTrace: TraceGroupBlock | null = null;
-
-  const flushTrace = (nextTs?: string) => {
-    if (!currentTrace) return;
-    if (nextTs && (!currentTrace.endTs || Date.parse(nextTs) > Date.parse(currentTrace.endTs))) {
-      currentTrace.endTs = nextTs;
-    }
-    blocks.push(currentTrace);
-    currentTrace = null;
-  };
-
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i];
-    const isTraceItem =
-      m.role === "thought" || m.kind === "thought" || m.role === "tool" || m.kind === "tool_call";
-
-    if (isTraceItem) {
-      if (!currentTrace) {
-        currentTrace = {
-          type: "trace",
-          id: `trace-${m.id ?? i}`,
-          items: [m],
-          startTs: m.created_at,
-          endTs: m.created_at,
-        };
-      } else {
-        currentTrace.items.push(m);
-        if (m.created_at) currentTrace.endTs = m.created_at;
-      }
-      continue;
-    }
-
-    if (m.role === "user") {
-      flushTrace();
-      blocks.push({ type: "user", msg: m, origIdx: i });
-      continue;
-    }
-
-    if (m.role === "system") {
-      flushTrace(m.created_at);
-      blocks.push({ type: "system", msg: m, origIdx: i });
-      continue;
-    }
-
-    if (m.kind === "error") {
-      flushTrace(m.created_at);
-      blocks.push({ type: "error", msg: m, origIdx: i });
-      continue;
-    }
-
-    // Assistant reply closes any preceding trace and supplies end timestamp for duration
-    flushTrace(m.created_at);
-    blocks.push({ type: "assistant", msg: m, origIdx: i });
-  }
-
-  flushTrace();
-  return blocks;
-}
+export {
+  groupMessagesForRender,
+  type ChatRenderBlock,
+  type SwitchGroupBlock,
+  type TraceGroupBlock,
+} from "../utils/messageGrouping";
 
 function formatDurationCn(sec: number | null): string {
   if (sec === null || !Number.isFinite(sec) || sec < 0) return "";
@@ -468,13 +399,46 @@ const TraceToolRow: React.FC<{
   );
 });
 
-const TraceThoughtRow: React.FC<{ content: string; defaultOpen?: boolean; live?: boolean }> = React.memo(({
+const TraceThoughtRow: React.FC<{
+  content: string;
+  defaultOpen?: boolean;
+  live?: boolean;
+  smoothReveal?: boolean;
+  initialRevealLen?: number;
+  onRevealProgress?: (text: string, revealedLen: number) => void;
+}> = React.memo(({
   content,
   defaultOpen = false,
   live = false,
+  smoothReveal = false,
+  initialRevealLen = 0,
+  onRevealProgress,
 }) => {
-  const [open, setOpen] = useState(defaultOpen);
-  const isOpen = live ? true : open;
+  const [open, setOpen] = useState(defaultOpen || live || smoothReveal);
+  const { displayText, revealedLen, isCatchingUp } = useSmoothStreamText(
+    content,
+    live || smoothReveal,
+    initialRevealLen
+  );
+  const textRef = useRef<HTMLDivElement | null>(null);
+  const isActivelyStreaming = live || isCatchingUp;
+  const isOpen = isActivelyStreaming ? true : open;
+
+  useEffect(() => {
+    if (live && onRevealProgress) {
+      onRevealProgress(content, revealedLen);
+    }
+  }, [live, content, revealedLen, onRevealProgress]);
+
+  useEffect(() => {
+    if (!isActivelyStreaming) return;
+    const el = textRef.current;
+    if (!el) return;
+    if (el.scrollHeight > el.clientHeight) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [displayText, isActivelyStreaming]);
+
   return (
     <div className={`trace-thought-item ${isOpen ? "is-open" : ""}`}>
       <button
@@ -487,11 +451,17 @@ const TraceThoughtRow: React.FC<{ content: string; defaultOpen?: boolean; live?:
           <ChevronRight size={12} />
         </span>
         <Brain size={12} />
-        <span>{live ? "正在思考…" : "思考"}</span>
-        <span className="trace-thought-chars">{content.length} 字</span>
+        <span>{isActivelyStreaming ? "正在思考…" : "思考"}</span>
+        <span className="trace-thought-chars">{displayText.length} 字</span>
       </button>
       <SmoothCollapse open={isOpen}>
-        <div className={`trace-thought-text ${live ? "live-stream" : ""}`}>{content}</div>
+        <div
+          ref={textRef}
+          className={`trace-thought-text ${isActivelyStreaming ? "live-stream" : ""}`}
+        >
+          {displayText}
+          {isActivelyStreaming && <span className="trace-thought-caret" aria-hidden="true" />}
+        </div>
       </SmoothCollapse>
     </div>
   );
@@ -518,6 +488,27 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
 }) => {
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
   const expanded = userToggled !== null ? userToggled : isLive;
+
+  // Snapshot initial thought keys so historical thoughts render instantly,
+  // while newly flushed live thoughts continue smoothly revealing character-by-character.
+  const initialThoughtKeysRef = useRef<Set<string> | null>(null);
+  if (initialThoughtKeysRef.current === null) {
+    initialThoughtKeysRef.current = new Set(
+      items
+        .map((m, idx) =>
+          m.role === "thought" || m.kind === "thought" ? String(m.id ?? `th-${idx}`) : ""
+        )
+        .filter(Boolean)
+    );
+  }
+  const lastLiveProgressRef = useRef<{ text: string; revealedLen: number }>({
+    text: "",
+    revealedLen: 0,
+  });
+  const thoughtSeedLenMapRef = useRef<Map<string, number>>(new Map());
+  const handleLiveRevealProgress = React.useCallback((text: string, revealedLen: number) => {
+    lastLiveProgressRef.current = { text, revealedLen };
+  }, []);
 
   const toolCount = useMemo(
     () => items.filter((m) => m.role === "tool" || m.kind === "tool_call").length,
@@ -616,11 +607,33 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
           <div className="trace-step-list">
             {collapsedEntries.map((entry) => {
               if (entry.kind === "thought") {
+                const isNewlyFlushedLive =
+                  isLive && !initialThoughtKeysRef.current?.has(entry.key);
+                let seedLen = thoughtSeedLenMapRef.current.get(entry.key);
+                if (seedLen === undefined) {
+                  if (isNewlyFlushedLive) {
+                    const prevLive = lastLiveProgressRef.current;
+                    if (
+                      prevLive.text &&
+                      (entry.msg.content.startsWith(prevLive.text) ||
+                        prevLive.text.startsWith(entry.msg.content))
+                    ) {
+                      seedLen = Math.min(prevLive.revealedLen, entry.msg.content.length);
+                    } else {
+                      seedLen = 0;
+                    }
+                  } else {
+                    seedLen = entry.msg.content.length;
+                  }
+                  thoughtSeedLenMapRef.current.set(entry.key, seedLen);
+                }
                 return (
                   <TraceThoughtRow
                     key={entry.key}
                     content={entry.msg.content}
-                    defaultOpen={items.length === 1}
+                    defaultOpen={items.length === 1 || isNewlyFlushedLive}
+                    smoothReveal={isNewlyFlushedLive}
+                    initialRevealLen={seedLen}
                   />
                 );
               }
@@ -635,7 +648,11 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
             })}
 
             {isLive && liveThought && (
-              <TraceThoughtRow content={liveThought} live />
+              <TraceThoughtRow
+                content={liveThought}
+                live
+                onRevealProgress={handleLiveRevealProgress}
+              />
             )}
           </div>
         </div>

@@ -1,0 +1,1004 @@
+/* =========================================================================
+ * Phase 3: Widescreen Diff Review & Right Drawer Changed-File Nav (Dual Theme)
+ * ========================================================================= */
+
+.ade-diff-nav-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+
+.ade-diff-nav-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-input, 8px);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.ade-diff-nav-search:focus-within {
+  border-color: var(--border-strong);
+  background: var(--bg-panel);
+  box-shadow: var(--focus-ring);
+}
+
+.ade-diff-nav-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+}
+
+.ade-diff-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ade-diff-nav-list.is-virtual {
+  max-height: min(56vh, 520px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+.ade-diff-fast-wrap {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+}
+
+.ade-diff-fast-banner {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.ade-diff-chunked {
+  display: flex;
+  flex-direction: column;
+  padding: 6px 0 14px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.ade-diff-chunked .ade-diff-line {
+  display: flex;
+  align-items: flex-start;
+  padding: 0 12px 0 0;
+  white-space: pre;
+}
+
+.ade-diff-chunked.is-wrap .ade-diff-line {
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.ade-diff-chunk-ln {
+  width: 48px;
+  flex-shrink: 0;
+  padding-right: 10px;
+  text-align: right;
+  color: var(--text-subtle);
+  user-select: none;
+  opacity: 0.72;
+}
+
+.ade-diff-chunk-txt {
+  flex: 1;
+  min-width: 0;
+}
+
+.ade-diff-chunk-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px;
+}
+
+.ade-diff-empty-nav {
+  padding: 16px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  color: var(--text-subtle);
+  font-size: 12px;
+  text-align: center;
+}
+
+.ade-diff-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: var(--surface-card);
+  cursor: pointer;
+  transition: background-color 110ms ease, border-color 110ms ease;
+}
+.ade-diff-nav-item:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+.ade-diff-nav-item.active {
+  background: color-mix(in srgb, var(--text) 7.5%, transparent);
+  border-color: var(--border-strong);
+}
+.ade-diff-nav-item.is-staged {
+  border-color: color-mix(in srgb, var(--emerald) 30%, transparent);
+}
+.ade-diff-stage-chk {
+  flex-shrink: 0;
+  margin: 0;
+}
+.ade-diff-comment-pill {
+  padding: 2px 6px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.diff-st-pill {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.diff-st-m {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.diff-st-a,
+.diff-st-u {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+.diff-st-d {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.diff-st-r {
+  background: var(--violet-soft);
+  color: var(--violet);
+}
+
+.ade-diff-nav-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ade-diff-nav-name {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ade-diff-nav-dir {
+  font-size: 10.5px;
+  color: var(--text-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-diff-nav-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.diff-add {
+  color: var(--emerald);
+}
+.diff-del {
+  color: var(--danger);
+}
+
+.ade-diff-revert-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-subtle);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity 110ms ease, background-color 110ms ease, color 110ms ease;
+}
+.ade-diff-nav-item:hover .ade-diff-revert-btn {
+  opacity: 1;
+}
+.ade-diff-revert-btn:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+/* Center Widescreen Diff Review Pane */
+.ade-workspace {
+  position: relative;
+}
+
+.ade-diff-review {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--surface-canvas);
+  overflow: hidden;
+}
+.ade-diff-review.split {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.ade-diff-review.full {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ade-split-close-btn {
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    transform 95ms var(--ease-swift, ease);
+}
+
+.ade-split-close-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.ade-split-close-btn:active {
+  transform: scale(0.9);
+}
+
+.ade-diff-toolbar {
+  height: 46px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 12px;
+  background: var(--surface-rail);
+  border-bottom: 1px solid var(--border);
+}
+
+.ade-diff-file-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.ade-diff-path {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ade-diff-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.ade-diff-file-bar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.ade-diff-annotate-tip {
+  font-size: 11px;
+  color: var(--text-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* E1: Diff inline comment queue bar & editor */
+.ade-diff-comment-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface-card));
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.ade-diff-comment-bar-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-diff-comment-bar-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ade-diff-comment-box {
+  margin: 6px 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-family: var(--font-sans);
+}
+
+.ade-diff-comment-box-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ade-diff-comment-range-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.ade-diff-range-inputs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.ade-diff-range-inputs input {
+  width: 48px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
+.ade-diff-comment-hint {
+  font-size: 11px;
+  color: var(--text-subtle);
+}
+
+.ade-diff-comment-textarea {
+  width: 100%;
+  min-height: 54px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+  font-family: var(--font-sans);
+}
+
+.ade-diff-comment-textarea:focus {
+  outline: none;
+  border-color: var(--border-focus);
+  box-shadow: var(--focus-ring);
+}
+
+.ade-diff-comment-box-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.ade-diff-comment-saved-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 10px 6px;
+  background: color-mix(in srgb, var(--surface-card) 82%, transparent);
+  font-family: var(--font-sans);
+}
+
+.ade-diff-comment-saved {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  background: var(--surface-elevated);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.ade-diff-comment-saved-txt {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.45;
+}
+
+.ade-diff-chunk-add-btn {
+  width: 16px;
+  height: 16px;
+  margin-right: 4px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  flex-shrink: 0;
+  transition: opacity 100ms ease, background-color 100ms ease;
+}
+
+.ade-diff-line:hover .ade-diff-chunk-add-btn,
+.ade-diff-chunk-add-btn:focus-visible {
+  opacity: 1;
+}
+
+.ade-diff-chunk-add-btn:hover {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+.ade-diff-chunk-add-spacer {
+  display: inline-block;
+  width: 20px;
+  flex-shrink: 0;
+}
+
+/* E1: Drawer comment summary, Git commit bar, and Worktree Merge modal */
+.ade-drawer-comment-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  background: var(--accent-soft);
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.ade-git-commit-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface-card);
+}
+
+.ade-git-commit-input-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ade-git-commit-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ade-git-commit-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-wt-active-merge-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 9px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 50%, var(--surface-card));
+}
+
+.ade-wt-active-merge-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.ade-wt-active-merge-meta span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-wt-row.is-current {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: var(--accent-soft);
+}
+
+.ade-wt-merge-inline-btn {
+  margin-left: auto;
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ade-wt-merge-modal {
+  width: min(540px, 94vw);
+}
+
+.ade-wt-merge-body {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ade-wt-merge-foot {
+  justify-content: space-between;
+}
+
+.ade-wt-merge-route {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-card);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.ade-wt-branch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 99px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ade-wt-branch-pill.is-target {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--accent);
+}
+
+.ade-wt-merge-arrow {
+  color: var(--text-subtle);
+  flex-shrink: 0;
+}
+
+.ade-wt-merge-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-card);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ade-wt-merge-kpis {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ade-wt-kpi {
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface-card);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ade-wt-kpi-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ade-wt-kpi strong {
+  font-size: 15px;
+  color: var(--text);
+}
+
+.ade-wt-kpi-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.ade-wt-kpi.is-ok .ade-wt-kpi-status {
+  color: var(--emerald);
+}
+
+.ade-wt-kpi.is-warn .ade-wt-kpi-status {
+  color: var(--amber);
+}
+
+.ade-wt-merge-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ade-wt-merge-label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-secondary);
+}
+
+.ade-wt-merge-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.ade-wt-merge-files {
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface-card);
+  overflow: hidden;
+}
+
+.ade-wt-merge-files-head {
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+}
+
+.ade-wt-merge-files-list {
+  max-height: 120px;
+  overflow-y: auto;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.ade-wt-merge-file-row {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-wt-merge-file-more {
+  color: var(--text-subtle);
+  font-size: 11px;
+}
+
+.ade-wt-merge-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border));
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ade-wt-merge-alert-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ade-wt-merge-conflicts {
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.ade-wt-merge-foot-note {
+  font-size: 11px;
+  color: var(--text-subtle);
+}
+
+/* E5: Lazy On-Demand ConPTY Terminal Drawer */
+.ade-term-drawer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 150px;
+  max-height: 60vh;
+  border-top: 1px solid var(--border);
+  background: var(--bg-code);
+  overflow: hidden;
+  position: relative;
+}
+
+.ade-term-resize-bar {
+  height: 5px;
+  width: 100%;
+  cursor: row-resize;
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 4;
+  transition: background-color 120ms ease;
+}
+
+.ade-term-resize-bar:hover {
+  background: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+.ade-term-header {
+  height: 34px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px;
+  background: var(--surface-rail);
+  border-bottom: 1px solid var(--border);
+}
+
+.ade-term-header-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ade-term-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ade-term-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--surface-card);
+  color: var(--text-muted);
+}
+
+.ade-term-status.is-online {
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  border-color: color-mix(in srgb, var(--emerald) 30%, transparent);
+}
+
+.ade-term-status.is-error {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+}
+
+.ade-term-cwd {
+  font-size: 11px;
+  color: var(--text-subtle);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-term-header-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ade-term-xterm-host {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  padding: 6px 8px;
+  box-sizing: border-box;
+  overflow: hidden;
+  background: var(--bg-code);
+}
+
+.ade-term-drawer .ade-term-xterm-host .xterm {
+  height: 100%;
+  background: var(--bg-code);
+}
+
+.ade-term-drawer .ade-term-xterm-host .xterm .xterm-viewport {
+  overflow-y: auto;
+  overflow-x: hidden;
+  background-color: var(--bg-code);
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.ade-term-drawer .ade-term-xterm-host .xterm .composition-view {
+  background: var(--surface-elevated);
+  color: var(--text);
+}
+
+.ade-term-error {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  color: var(--danger);
+  font-size: 12.5px;
+}
+
+.ade-diff-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ade-diff-canvas {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-code);
+}
+
+.ade-diff-placeholder {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 32px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.ade-diff-fallback {
+  margin: 0;
+  padding: 14px 16px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+}
+
+.ade-git-diff-host {
+  min-height: 100%;
+  font-family: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
+}
+.ade-git-diff-host.theme-dark .diff-tailwindcss-wrapper {
+  --diff-border--: rgba(255, 255, 255, 0.08);
+  --diff-add-content--: rgba(16, 185, 129, 0.12);
+  --diff-del-content--: rgba(239, 68, 68, 0.12);
+  --diff-add-lineNumber--: rgba(16, 185, 129, 0.20);
+  --diff-del-lineNumber--: rgba(239, 68, 68, 0.20);
+  --diff-add-content-highlight--: rgba(16, 185, 129, 0.30);
+  --diff-del-content-highlight--: rgba(239, 68, 68, 0.30);
+  --diff-plain-content--: var(--bg-code);
+  --diff-hunk-content--: var(--surface-card);
+  --diff-hunk-lineNumber--: var(--surface-rail);
+}
+.ade-git-diff-host.theme-light .diff-tailwindcss-wrapper {
+  --diff-border--: rgba(15, 23, 42, 0.09);
+  --diff-add-content--: rgba(5, 150, 105, 0.09);
+  --diff-del-content--: rgba(220, 38, 38, 0.09);
+  --diff-add-lineNumber--: rgba(5, 150, 105, 0.16);
+  --diff-del-lineNumber--: rgba(220, 38, 38, 0.16);
+  --diff-add-content-highlight--: rgba(5, 150, 105, 0.25);
+  --diff-del-content-highlight--: rgba(220, 38, 38, 0.25);
+  --diff-plain-content--: #ffffff;
+  --diff-hunk-content--: #f1f5f9;
+  --diff-hunk-lineNumber--: #e2e8f0;
+}
+

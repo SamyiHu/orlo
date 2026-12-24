@@ -88,6 +88,26 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
       meta: payload,
     };
   }
+  if (kind === "worktree_switched") {
+    const toWt = payload.to_worktree ? String(payload.to_worktree) : "";
+    const createdBr = payload.created_branch ? String(payload.created_branch) : "";
+    const wtTail = toWt.replace(/\\/g, "/").split("/").filter(Boolean).pop() || toWt;
+    const targetLabel = createdBr
+      ? `Worktree (${createdBr})`
+      : toWt
+        ? `Worktree (${wtTail})`
+        : "项目主目录";
+    const turns = Number(payload.handoff_turns || 0);
+    const ctxSummary = turns > 0 ? ` · 已保留 ${turns} 轮脱敏上下文` : "";
+    return {
+      id: ev.seq,
+      role: "system",
+      kind: "worktree_switched",
+      content: `工作区切换 → ${targetLabel}${ctxSummary}`,
+      created_at: ev.created_at,
+      meta: payload,
+    };
+  }
   if (kind === "permission_decision" && payload.actor === "storm_circuit_breaker") {
     const title = String(payload.tool_title || "工具调用");
     return {

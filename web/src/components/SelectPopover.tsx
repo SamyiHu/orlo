@@ -62,15 +62,23 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
     instant: true,
   });
   const [placement, setPlacement] = useState<"up" | "down">("down");
-  const [coords, setCoords] = useState<{ left: number; top?: number; bottom?: number; width: number }>({
+  const [coords, setCoords] = useState<{
+    left: number;
+    top?: number;
+    bottom?: number;
+    width: number;
+    maxListHeight: number;
+  }>({
     left: 12,
     top: 60,
     width: 200,
+    maxListHeight: 360,
   });
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const innerRef = useRef<HTMLDivElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const pillReadyRef = useRef(false);
 
@@ -90,16 +98,16 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
   }, []);
 
   const syncHoverPill = useCallback((idx: number, instant = false) => {
-    const listEl = listRef.current;
+    const innerEl = innerRef.current;
     const optEl = idx >= 0 ? optionRefs.current[idx] : null;
-    if (!listEl || !optEl) {
+    if (!innerEl || !optEl) {
       setHoverPill((prev) => (prev.visible ? { ...prev, visible: false } : prev));
       return;
     }
-    const listRect = listEl.getBoundingClientRect();
+    const innerRect = innerEl.getBoundingClientRect();
     const optRect = optEl.getBoundingClientRect();
-    const y = optRect.top - listRect.top + listEl.scrollTop;
-    const h = optEl.offsetHeight;
+    const y = Math.max(0, Math.round(optRect.top - innerRect.top));
+    const h = Math.round(optRect.height);
     setHoverPill({ y, h, visible: h > 0, instant });
   }, []);
 
@@ -126,7 +134,9 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
   const updatePosition = () => {
     const rect = triggerRef.current?.getBoundingClientRect();
     if (!rect) return;
-    const estHeight = Math.min(312, Math.max(88, options.length * 36 + 16));
+    const hasSubtitles = options.some((o) => Boolean(o.subtitle));
+    const rowEst = hasSubtitles ? 54 : 34;
+    const estHeight = Math.min(360, Math.max(88, options.length * rowEst + 18));
     const width = Math.min(maxMenuWidth, Math.max(minMenuWidth, rect.width));
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
     const spaceBelow = window.innerHeight - rect.bottom - 10;
@@ -141,13 +151,37 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
       dir = spaceBelow < estHeight && spaceAbove > spaceBelow ? "up" : "down";
     }
 
+    const availSpace = dir === "up" ? spaceAbove : spaceBelow;
+    const maxListHeight = Math.min(360, Math.max(140, Math.floor(availSpace - 16)));
+
     setPlacement(dir);
     if (dir === "up") {
-      setCoords({ left, bottom: Math.max(8, window.innerHeight - rect.top + 6), width });
+      setCoords({ left, bottom: Math.max(8, window.innerHeight - rect.top + 6), width, maxListHeight });
     } else {
-      setCoords({ left, top: Math.min(window.innerHeight - 60, rect.bottom + 6), width });
+      setCoords({ left, top: Math.min(window.innerHeight - 60, rect.bottom + 6), width, maxListHeight });
     }
   };
+
+  useLayoutEffect(() => {
+    const el = menuRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+    if (!open || !el) return;
+    if (typeof el.showPopover === "function") {
+      try {
+        if (!el.matches(":popover-open")) el.showPopover();
+      } catch {
+        // graceful fallback to fixed z-index when Popover API is unavailable
+      }
+    }
+    return () => {
+      if (typeof el.hidePopover === "function") {
+        try {
+          if (el.matches(":popover-open")) el.hidePopover();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [open]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -295,6 +329,11 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
     return `sp-dot sp-dot-${dot}`;
   };
 
+  const portalTarget =
+    typeof document === "undefined"
+      ? null
+      : (triggerRef.current?.closest("dialog[open]") as HTMLElement | null) ?? document.body;
+
   return (
     <>
       <button
@@ -329,11 +368,13 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
       </button>
 
       {open &&
+        portalTarget &&
         createPortal(
           <div
             ref={menuRef}
             role="listbox"
             tabIndex={-1}
+            {...({ popover: "manual" } as Record<string, string>)}
             className={`sp-popover sp-popover-${placement}`}
             style={{
               left: coords.left,
@@ -346,70 +387,73 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
             <div
               ref={listRef}
               className="sp-list"
+              style={{ maxHeight: coords.maxListHeight }}
               onScroll={updateScrollFade}
               onMouseLeave={() => setHoverPill((prev) => (prev.visible ? { ...prev, visible: false } : prev))}
             >
-              {options.length > 0 && (
-                <div
-                  aria-hidden="true"
-                  className={`sp-hover-pill ${hoverPill.instant ? "is-instant" : ""}`}
-                  style={{
-                    opacity: hoverPill.visible ? 1 : 0,
-                    height: hoverPill.h,
-                    transform: `translate3d(0, ${hoverPill.y}px, 0)`,
-                  }}
-                />
-              )}
-              {options.length === 0 ? (
-                <div className="sp-empty">暂无可选项</div>
-              ) : (
-                groupedSections.map((sec) => (
-                  <div key={sec.group || "__default__"} className="sp-section">
-                    {sec.group && <div className="sp-group-label">{sec.group}</div>}
-                    {sec.items.map(({ opt, flatIdx }) => {
-                      const isSelected = opt.value === value;
-                      const isHighlighted = flatIdx === highlightIdx;
-                      return (
-                        <button
-                          key={`${opt.value}-${flatIdx}`}
-                          ref={(el) => {
-                            optionRefs.current[flatIdx] = el;
-                          }}
-                          type="button"
-                          role="option"
-                          aria-selected={isSelected}
-                          disabled={opt.disabled}
-                          className={`sp-option ${isSelected ? "selected" : ""} ${isHighlighted ? "highlighted" : ""} ${opt.disabled ? "disabled" : ""}`}
-                          onMouseEnter={() => {
-                            if (!opt.disabled) {
-                              setHighlightIdx(flatIdx);
-                              syncHoverPill(flatIdx, false);
-                            }
-                          }}
-                          onClick={() => commitOption(opt)}
-                        >
-                          <div className={`sp-option-main ${opt.statusDot && opt.statusDot !== "none" ? "has-dot" : ""}`}>
-                            <div className="sp-option-title-row">
-                              {opt.statusDot && opt.statusDot !== "none" && (
-                                <span className={statusDotClass(opt.statusDot) || undefined} />
-                              )}
-                              <span className={`sp-option-label ${mono ? "mono" : ""}`}>{opt.label}</span>
-                              {opt.badge && <span className="sp-option-badge mono">{opt.badge}</span>}
+              <div ref={innerRef} className="sp-list-inner">
+                {options.length > 0 && (
+                  <div
+                    aria-hidden="true"
+                    className={`sp-hover-pill ${hoverPill.instant ? "is-instant" : ""}`}
+                    style={{
+                      opacity: hoverPill.visible ? 1 : 0,
+                      height: hoverPill.h,
+                      transform: `translate3d(0, ${hoverPill.y}px, 0)`,
+                    }}
+                  />
+                )}
+                {options.length === 0 ? (
+                  <div className="sp-empty">暂无可选项</div>
+                ) : (
+                  groupedSections.map((sec) => (
+                    <div key={sec.group || "__default__"} className="sp-section">
+                      {sec.group && <div className="sp-group-label">{sec.group}</div>}
+                      {sec.items.map(({ opt, flatIdx }) => {
+                        const isSelected = opt.value === value;
+                        const isHighlighted = flatIdx === highlightIdx;
+                        return (
+                          <button
+                            key={`${opt.value}-${flatIdx}`}
+                            ref={(el) => {
+                              optionRefs.current[flatIdx] = el;
+                            }}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            disabled={opt.disabled}
+                            className={`sp-option ${isSelected ? "selected" : ""} ${isHighlighted ? "highlighted" : ""} ${opt.disabled ? "disabled" : ""}`}
+                            onMouseEnter={() => {
+                              if (!opt.disabled) {
+                                setHighlightIdx(flatIdx);
+                                syncHoverPill(flatIdx, false);
+                              }
+                            }}
+                            onClick={() => commitOption(opt)}
+                          >
+                            <div className={`sp-option-main ${opt.statusDot && opt.statusDot !== "none" ? "has-dot" : ""}`}>
+                              <div className="sp-option-title-row">
+                                {opt.statusDot && opt.statusDot !== "none" && (
+                                  <span className={statusDotClass(opt.statusDot) || undefined} />
+                                )}
+                                <span className={`sp-option-label ${mono ? "mono" : ""}`}>{opt.label}</span>
+                                {opt.badge && <span className="sp-option-badge mono">{opt.badge}</span>}
+                              </div>
+                              {opt.subtitle && <div className="sp-option-sub">{opt.subtitle}</div>}
                             </div>
-                            {opt.subtitle && <div className="sp-option-sub">{opt.subtitle}</div>}
-                          </div>
-                          <span className="sp-check-slot" aria-hidden="true">
-                            {isSelected ? <Check size={13} className="sp-check" /> : null}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                ))
-              )}
+                            <span className="sp-check-slot" aria-hidden="true">
+                              {isSelected ? <Check size={13} className="sp-check" /> : null}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
           </div>,
-          document.body
+          portalTarget
         )}
     </>
   );

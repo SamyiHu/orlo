@@ -520,6 +520,39 @@ pub(super) fn compute_cache_hit_pct(input: u64, cache_read: u64, cache_write: u6
 /// Normalizes and merges ACP `usage_update` notifications and `session/prompt` `result.usage`
 /// payloads (supporting ACP v1 camelCase, snake_case, OpenAI/Gemini/DeepSeek/Anthropic shapes)
 /// and maintains cumulative + last-turn Prompt Cache hit rates.
+pub(crate) fn estimate_chunk_tokens(text: &str) -> f64 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let mut cjk: f64 = 0.0;
+    let mut other: f64 = 0.0;
+    for ch in text.chars() {
+        let code = ch as u32;
+        if (0x4E00..=0x9FFF).contains(&code)
+            || (0x3400..=0x4DBF).contains(&code)
+            || (0x3000..=0x303F).contains(&code)
+            || (0xFF00..=0xFFEF).contains(&code)
+        {
+            cjk += 1.0;
+        } else {
+            other += 1.0;
+        }
+    }
+    cjk * 1.45 + other / 4.0
+}
+
+pub(crate) fn compute_tokens_per_sec(output_tokens: u64, duration_secs: f64) -> Option<f64> {
+    if output_tokens == 0 || !duration_secs.is_finite() || duration_secs <= 0.05 {
+        return None;
+    }
+    let raw = (output_tokens as f64) / duration_secs.max(0.12);
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let clamped = raw.clamp(0.1, 2000.0);
+    Some((clamped * 10.0).round() / 10.0)
+}
+
 pub(crate) fn merge_acp_usage(
     next: &mut serde_json::Map<String, Value>,
     raw: &Value,
@@ -603,6 +636,7 @@ pub(crate) fn merge_acp_usage(
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0)
                 .saturating_add(v);
+            next.insert("last_turn_output_tokens".to_string(), json!(v));
             next.insert("cum_output_tokens".to_string(), json!(cum));
             next.insert("output_tokens".to_string(), json!(cum));
             changed = true;
@@ -1067,7 +1101,12 @@ impl SupervisorManager {
             "agent_thought_chunk" => {
                 let text = extract_chunk_text(update);
                 if !text.is_empty() {
-                    st.last_activity = Instant::now();
+                    let now = Instant::now();
+                    st.last_activity = now;
+                    if st.turn_first_output_at.is_none() {
+                        st.turn_first_output_at = Some(now);
+                    }
+                    st.turn_streamed_tokens_est += estimate_chunk_tokens(&text);
                     if !st.msg_buf.is_empty() {
                         self.flush_message_buf(&live, &mut st);
                     }
@@ -1082,7 +1121,12 @@ impl SupervisorManager {
             "agent_message_chunk" => {
                 let text = extract_chunk_text(update);
                 if !text.is_empty() {
-                    st.last_activity = Instant::now();
+                    let now = Instant::now();
+                    st.last_activity = now;
+                    if st.turn_first_output_at.is_none() {
+                        st.turn_first_output_at = Some(now);
+                    }
+                    st.turn_streamed_tokens_est += estimate_chunk_tokens(&text);
                     if !st.thought_buf.is_empty() {
                         self.flush_thought_buf(&live, &mut st);
                     }

@@ -1,18 +1,20 @@
 import React, { useEffect, useState } from "react";
-import { createPortal } from "react-dom";
 import { ArrowUp, Check, FileText, Folder, HardDrive, X } from "lucide-react";
 import { api } from "../api/client";
 import { useRunStore } from "../stores/runStore";
 import type { FsBrowseResult } from "../types";
+import { ModalDialog } from "./ModalDialog";
 
 export const FsPickerModal: React.FC = () => {
   const fsPicker = useRunStore((s) => s.fsPicker);
   const openFsPicker = useRunStore((s) => s.openFsPicker);
+  const showToast = useRunStore((s) => s.showToast);
 
   const [data, setData] = useState<FsBrowseResult | null>(null);
   const [pathInput, setPathInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState("");
+  const [showFallbackModal, setShowFallbackModal] = useState(false);
 
   const loadDir = async (targetPath?: string) => {
     if (!fsPicker) return;
@@ -34,74 +36,132 @@ export const FsPickerModal: React.FC = () => {
   };
 
   useEffect(() => {
-    if (!fsPicker) return;
-    const tauriInvoke = (window as any)?.__TAURI__?.core?.invoke;
-    const desktopApi = (window as any)?.pywebview?.api;
+    if (!fsPicker) {
+      setShowFallbackModal(false);
+      return;
+    }
 
-    if (typeof tauriInvoke === "function") {
+    let cancelled = false;
+    setShowFallbackModal(false);
+
+    const openWebFallback = () => {
+      if (cancelled) return;
+      setShowFallbackModal(true);
+      void loadDir(fsPicker.initialPath);
+    };
+
+    const canUseNativeDialog = fsPicker.mode === "file" || fsPicker.mode === "dir";
+    const w = window as any;
+    const tauriInvoke = w?.__TAURI__?.core?.invoke || w?.__TAURI_INTERNALS__?.invoke;
+    const desktopApi = w?.pywebview?.api;
+
+    if (typeof tauriInvoke === "function" && canUseNativeDialog) {
       const invokeTauri = async () => {
         try {
           const cmd = fsPicker.mode === "file" ? "pick_file" : "pick_directory";
-          const picked = await tauriInvoke(cmd, { initialDir: fsPicker.initialPath || null });
+          const picked = await tauriInvoke(cmd, {
+            initialDir: fsPicker.initialPath || null,
+            title: fsPicker.title || null,
+            ...(fsPicker.mode === "file" ? { accept: fsPicker.accept || null } : {}),
+          });
+          if (cancelled) return;
           if (picked && typeof picked === "string") {
             fsPicker.onPick(picked);
-            openFsPicker(null);
-            return;
           }
           openFsPicker(null);
           return;
         } catch {
-          // Fallback to Web directory browser below
+          // Fallback to backend/web picker below
         }
-        void loadDir(fsPicker.initialPath);
+        openWebFallback();
       };
       void invokeTauri();
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
 
-    if (desktopApi) {
+    if (desktopApi && canUseNativeDialog) {
       const invokeNative = async () => {
         try {
           const picked =
             fsPicker.mode === "file"
               ? await desktopApi.pick_file?.(fsPicker.initialPath)
               : await desktopApi.pick_directory?.(fsPicker.initialPath);
+          if (cancelled) return;
           if (picked && typeof picked === "string") {
             fsPicker.onPick(picked);
-            openFsPicker(null);
-            return;
           }
-          // User cancelled native dialog -> close picker cleanly
           openFsPicker(null);
           return;
         } catch {
           // Fallback to Web directory browser below
         }
-        void loadDir(fsPicker.initialPath);
+        openWebFallback();
       };
       void invokeNative();
-      return;
+      return () => {
+        cancelled = true;
+      };
     }
-    void loadDir(fsPicker.initialPath);
+
+    // Local browser mode: ask local wf server to open the OS native Explorer/Finder dialog directly
+    // (Skip in automated webdriver browsers or when ?fs_picker=web / localStorage override is set.)
+    const isAutomated = typeof navigator !== "undefined" && Boolean((navigator as any).webdriver);
+    let forceWebFallback = false;
+    try {
+      const qs = new URLSearchParams(window.location.search);
+      forceWebFallback =
+        qs.get("fs_picker") === "web" || window.localStorage.getItem("wf_fs_picker_mode") === "web";
+    } catch {
+      forceWebFallback = false;
+    }
+    if (canUseNativeDialog && !isAutomated && !forceWebFallback) {
+      const invokeLocalServerNative = async () => {
+        try {
+          const res = await api.pickFs({
+            mode: fsPicker.mode === "file" ? "file" : "dir",
+            initial_path: fsPicker.initialPath || undefined,
+            title: fsPicker.title || undefined,
+            accept: fsPicker.accept,
+          });
+          if (cancelled) return;
+          if (res?.supported) {
+            if (res.busy) {
+              showToast("系统文件选择窗口已打开，请先完成或关闭当前系统窗口", "info");
+            } else if (res.path) {
+              fsPicker.onPick(res.path);
+            }
+            openFsPicker(null);
+            return;
+          }
+        } catch {
+          // Fallback cleanly if remote or older server doesn't expose /api/fs/pick
+        }
+        openWebFallback();
+      };
+      void invokeLocalServerNative();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    openWebFallback();
+    return () => {
+      cancelled = true;
+    };
   }, [fsPicker]);
 
-  useEffect(() => {
-    if (!fsPicker) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
-        openFsPicker(null);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [fsPicker, openFsPicker]);
+  if (!fsPicker || !showFallbackModal) return null;
 
-  if (!fsPicker) return null;
-
-  return createPortal(
-    <div className="modal-backdrop" onClick={() => openFsPicker(null)}>
-      <div className="modal-card" role="dialog" aria-modal="true" aria-label={fsPicker.title} style={{ width: "min(720px, 94vw)" }} onClick={(e) => e.stopPropagation()}>
+  return (
+    <ModalDialog
+      open={Boolean(fsPicker)}
+      onClose={() => openFsPicker(null)}
+      ariaLabel={fsPicker.title}
+      testId="fs-picker-modal"
+    >
+      <div className="modal-card" style={{ width: "min(720px, 94vw)" }}>
         <div className="modal-header">
           <div className="modal-title">
             <Folder size={16} style={{ color: "var(--accent)" }} />
@@ -244,7 +304,6 @@ export const FsPickerModal: React.FC = () => {
           )}
         </div>
       </div>
-    </div>,
-    document.body
+    </ModalDialog>
   );
 };

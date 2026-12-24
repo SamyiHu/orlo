@@ -299,7 +299,7 @@ pub(crate) async fn build_inbox_items(state: &AppState) -> Vec<Value> {
     let (waiting_runs, proposals, failed_bots, pending_boards) = tokio::task::spawn_blocking(move || {
         let wr = store::list_runs(&dir, 50, Some("WAITING_HUMAN")).unwrap_or_default();
         let pr = store::list_proposals_typed(&dir, Some("PENDING")).unwrap_or_default();
-        let fb = store::list_bot_runs(&dir, None, Some("FAILED"), 15).unwrap_or_default();
+        let fb = store::list_active_failed_bot_runs(&dir, 15).unwrap_or_default();
         let pb = orlo_core::program::list_pending_board_reviews(&dir);
         (wr, pr, fb, pb)
     })
@@ -420,4 +420,46 @@ pub(crate) async fn api_get_inbox(State(state): State<AppState>) -> Response {
         "privacy_enabled": privacy_enabled,
     }))
     .into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct DismissInboxAlertBody {
+    #[serde(default)]
+    bot_run_id: Option<String>,
+    #[serde(default)]
+    all_alerts: bool,
+}
+
+pub(crate) async fn api_dismiss_inbox_alert(
+    State(state): State<AppState>,
+    body: Option<Json<DismissInboxAlertBody>>,
+) -> Response {
+    let payload = body.map(|Json(b)| b).unwrap_or_default();
+    let target = if payload.all_alerts {
+        None
+    } else {
+        payload.bot_run_id.filter(|s| !s.trim().is_empty())
+    };
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || store::dismiss_bot_run_alerts(&dir, target.as_deref()))
+        .await
+    {
+        Ok(Ok(dismissed)) => {
+            let _ = state.events_tx.send(json!({
+                "type": "inbox_updated",
+                "dismissed": dismissed,
+            }));
+            Json(json!({
+                "ok": true,
+                "dismissed": dismissed,
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "dismiss_failed", e),
+        Err(e) => structured_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            e.to_string(),
+        ),
+    }
 }

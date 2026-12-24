@@ -133,6 +133,27 @@ export const ToastHost: React.FC = () => {
   const dismissToast = useRunStore((s) => s.dismissToast);
   const [expanded, setExpanded] = useState(false);
   const [heights, setHeights] = useState<Record<number, number>>({});
+  const stackRef = useRef<(HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null>(null);
+  const latestToastId = toasts.length > 0 ? toasts[toasts.length - 1].id : 0;
+
+  useLayoutEffect(() => {
+    const el = stackRef.current;
+    if (!el || toasts.length === 0 || typeof el.showPopover !== "function") return;
+    try {
+      // Re-promote to top of Top Layer whenever a new toast arrives (stays above open <dialog>)
+      if (el.matches(":popover-open")) el.hidePopover();
+      el.showPopover();
+    } catch {
+      // fallback to fixed z-index
+    }
+    return () => {
+      try {
+        if (el.matches(":popover-open")) el.hidePopover();
+      } catch {
+        // ignore
+      }
+    };
+  }, [toasts.length > 0, latestToastId]);
 
   useEffect(() => {
     if (toasts.length <= 1 && expanded) {
@@ -161,6 +182,8 @@ export const ToastHost: React.FC = () => {
 
   return (
     <div
+      ref={stackRef}
+      {...({ popover: "manual" } as Record<string, string>)}
       className={`wf-toast-stack ${expanded ? "is-expanded" : ""} ${ordered.length > 1 ? "has-multiple" : ""}`}
       aria-label="系统通知"
       data-toast-count={ordered.length}

@@ -16,6 +16,7 @@ import { MorphActionButton, type MorphButtonStatus } from "../../components/Morp
 import { SlidingIndicatorTrack } from "../../components/SlidingIndicatorTrack";
 
 export interface SecurityPrivacyTabProps {
+  section: "privacy" | "notifications";
   tabPanelAnimClass: string;
   settings: AppSettingsPayload | null;
   saving: boolean;
@@ -40,9 +41,6 @@ export interface SecurityPrivacyTabProps {
   handleTestPrivacySample: () => Promise<void>;
   handleClearPrivacyAudit: () => Promise<void>;
   handleSaveSecurity: () => Promise<void>;
-  multiAgentApproval: boolean;
-  togglingMultiAgent: boolean;
-  handleToggleMultiAgentApproval: (next: boolean) => Promise<void>;
   desktopNotifyEnabled: boolean;
   setDesktopNotifyState: (v: boolean) => void;
   uiPrefs: UiPrefs;
@@ -64,6 +62,7 @@ export interface SecurityPrivacyTabProps {
 }
 
 export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
+  section,
   tabPanelAnimClass,
   settings,
   saving,
@@ -88,9 +87,6 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
   handleTestPrivacySample,
   handleClearPrivacyAudit,
   handleSaveSecurity,
-  multiAgentApproval,
-  togglingMultiAgent,
-  handleToggleMultiAgentApproval,
   desktopNotifyEnabled,
   setDesktopNotifyState,
   uiPrefs,
@@ -101,25 +97,180 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
   handleTestNotification,
   showToast,
 }) => {
+  if (section === "notifications") {
+    return (
+      <div key="panel-notifications" className={`ade-settings-grid ${tabPanelAnimClass}`.trim()}>
+        <div className="ade-settings-section">
+          <div className="ade-settings-section-bar">
+            <h3>
+              <Bell size={13.5} />
+              <span>系统与外部通知</span>
+            </h3>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-xs btn-secondary"
+                disabled={testingNotif}
+                onClick={() => void handleTestNotification()}
+              >
+                {testingNotif ? <Loader2 size={12} className="spin" /> : <Send size={12} />}
+                <span>发送测试通知</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                disabled={saving}
+                onClick={() => void handleSaveSecurity()}
+              >
+                <Save size={12} />
+                <span>保存</span>
+              </button>
+            </div>
+          </div>
+          <section className="info-card ade-settings-card is-padded">
+            <div className="ade-notif-list">
+              <div className="ade-notif-item">
+                <div className="ade-notif-top">
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <strong>Windows 原生系统通知</strong>
+                      <span className="badge mono">desktop</span>
+                    </div>
+                    <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                      后台任务完成、需要人工确认或出现异常时通过 Windows 通知中心弹窗提醒
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-secondary"
+                      onClick={async () => {
+                        const ok = await notifyDesktop(
+                          "Orlo · 系统通知测试",
+                          "Windows 原生通知已就绪，后台任务完成或等待审批时会在此提醒。",
+                          { force: true }
+                        );
+                        showToast(
+                          ok ? "已发送 Windows 原生测试通知" : "未能唤起系统通知，请检查 Windows 通知权限或勿扰模式",
+                          ok ? "ok" : "error"
+                        );
+                      }}
+                    >
+                      <Send size={11} />
+                      <span>测试弹窗</span>
+                    </button>
+                    <label className="ade-switch">
+                      <input
+                        type="checkbox"
+                        checked={desktopNotifyEnabled}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setDesktopNotifyState(next);
+                          setDesktopNotifyEnabled(next);
+                          showToast(next ? "已开启 Windows 原生系统通知" : "已关闭 Windows 原生系统通知", "info");
+                        }}
+                      />
+                      <span>{desktopNotifyEnabled ? "启用" : "停用"}</span>
+                    </label>
+                  </div>
+                </div>
+                {desktopNotifyEnabled && (
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 14, paddingTop: 6, borderTop: "1px solid var(--border)", fontSize: 12, color: "var(--text-secondary)" }}>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={uiPrefs.notifyOnlyWhenHidden}
+                        onChange={(e) => patchUiPrefs({ notifyOnlyWhenHidden: e.target.checked })}
+                      />
+                      <span>仅在窗口失焦或最小化时弹出</span>
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={uiPrefs.notifyEvents.replyDone}
+                        onChange={(e) => patchUiPrefs({ notifyEvents: { ...uiPrefs.notifyEvents, replyDone: e.target.checked } })}
+                      />
+                      <span>回复完成</span>
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={uiPrefs.notifyEvents.gateWait}
+                        onChange={(e) => patchUiPrefs({ notifyEvents: { ...uiPrefs.notifyEvents, gateWait: e.target.checked } })}
+                      />
+                      <span>待人工确认</span>
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={uiPrefs.notifyEvents.runError}
+                        onChange={(e) => patchUiPrefs({ notifyEvents: { ...uiPrefs.notifyEvents, runError: e.target.checked } })}
+                      />
+                      <span>运行异常</span>
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              {channels.length === 0 ? (
+                <div className="ade-empty-hint">暂无配置的外部通知渠道</div>
+              ) : (
+                channels.map((ch, idx) => (
+                  <div key={ch.id} className="ade-notif-item">
+                    <div className="ade-notif-top">
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <strong className="mono">{ch.id}</strong>
+                        <span className="badge mono">{ch.kind}</span>
+                      </div>
+                      <label className="ade-switch">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(ch.enabled)}
+                          onChange={(e) => updateChannel(idx, { enabled: e.target.checked })}
+                        />
+                        <span>{ch.enabled ? "启用" : "停用"}</span>
+                      </label>
+                    </div>
+                    {ch.kind !== "local_log" && ch.kind !== "log" && (
+                      <input
+                        type="text"
+                        className="input mono"
+                        placeholder={
+                          ch.kind === "feishu"
+                            ? "https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                            : "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+                        }
+                        value={ch.webhook_url || ""}
+                        onChange={(e) => updateChannel(idx, { webhook_url: e.target.value })}
+                      />
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        </div>
+      </div>
+    );
+  }
+
   return (
   <div key="panel-security" className={`ade-settings-grid ${tabPanelAnimClass}`.trim()}>
-    <section className="info-card ade-settings-card">
-      <div className="ade-settings-card-head">
-        <div>
-          <h3>隐私模式</h3>
-          <p>开启后自动隐藏密钥、令牌与自定义敏感词，防止私密信息外发给外部模型</p>
-        </div>
+    <div className="ade-settings-section">
+      <div className="ade-settings-section-bar">
+        <h3>隐私模式</h3>
         <MorphActionButton
           status={saveSecurityStatus}
           idleLabel="保存配置"
           loadingLabel="保存中…"
           doneLabel="已保存"
-          idleIcon={<Save size={13} />}
-          className="btn btn-sm btn-primary"
+          idleIcon={<Save size={12.5} />}
+          className="btn btn-xs btn-primary"
           disabled={saving}
           onClick={() => void handleSaveSecurity()}
         />
       </div>
+      <section className="info-card ade-settings-card is-grouped">
 
       <div className="ade-settings-row">
         <div className="ade-settings-label">
@@ -136,55 +287,38 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
         </label>
       </div>
 
-      <div className="ade-settings-row">
-        <div className="ade-settings-label">
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <strong>多 Agent 审批开关</strong>
-            <span className="ade-beta-badge">Beta</span>
+      <div className="ade-settings-pair">
+        <div className="ade-settings-pair-cell">
+          <div className="ade-settings-label">
+            <strong>单字段最大字符数</strong>
+            <span>超出后在 AI 视图截断（100 ~ 20000）</span>
           </div>
-          <span>控制主对话拆分多个子任务并发执行前是否先弹窗确认</span>
-        </div>
-        <label className="ade-switch">
           <input
-            type="checkbox"
-            checked={multiAgentApproval}
-            disabled={togglingMultiAgent}
-            onChange={(e) => void handleToggleMultiAgentApproval(e.target.checked)}
+            type="number"
+            className="input mono"
+            style={{ width: 96, flexShrink: 0 }}
+            min={100}
+            max={20000}
+            value={maxStringChars}
+            onChange={(e) => setMaxStringChars(Number(e.target.value))}
           />
-          <span>{multiAgentApproval ? "已开启" : "已关闭"}</span>
-        </label>
-      </div>
-
-      <div className="ade-settings-row">
-        <div className="ade-settings-label">
-          <strong>单字段最大字符数</strong>
-          <span>超过该长度的字段在 AI 视图中将被截断（100 ~ 20000）</span>
         </div>
-        <input
-          type="number"
-          className="input"
-          style={{ width: 120 }}
-          min={100}
-          max={20000}
-          value={maxStringChars}
-          onChange={(e) => setMaxStringChars(Number(e.target.value))}
-        />
-      </div>
 
-      <div className="ade-settings-row">
-        <div className="ade-settings-label">
-          <strong>列表最大条目数</strong>
-          <span>数组字段返回给 AI 视图的最大项数（5 ~ 500）</span>
+        <div className="ade-settings-pair-cell">
+          <div className="ade-settings-label">
+            <strong>列表最大条目数</strong>
+            <span>AI 视图数组最大项数（5 ~ 500）</span>
+          </div>
+          <input
+            type="number"
+            className="input mono"
+            style={{ width: 96, flexShrink: 0 }}
+            min={5}
+            max={500}
+            value={maxListItems}
+            onChange={(e) => setMaxListItems(Number(e.target.value))}
+          />
         </div>
-        <input
-          type="number"
-          className="input"
-          style={{ width: 120 }}
-          min={5}
-          max={500}
-          value={maxListItems}
-          onChange={(e) => setMaxListItems(Number(e.target.value))}
-        />
       </div>
 
       <div className="ade-settings-col">
@@ -200,18 +334,16 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
           placeholder="password, secret, token, api_key, cookie..."
         />
       </div>
-    </section>
+      </section>
+    </div>
 
     {/* Privacy Audit Log & Live Effect Self-Test */}
-    <section className="info-card ade-settings-card" data-testid="privacy-audit-card">
-      <div className="ade-settings-card-head">
-        <div>
-          <h3 style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <Shield size={14} />
-            <span>拦截与脱敏记录</span>
-          </h3>
-          <p>记录自动脱敏与路径拦截事件，不保存原始敏感内容</p>
-        </div>
+    <div className="ade-settings-section">
+      <div className="ade-settings-section-bar">
+        <h3>
+          <Shield size={13.5} />
+          <span>拦截与脱敏记录</span>
+        </h3>
         <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
           <button
             type="button"
@@ -233,6 +365,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
           </button>
         </div>
       </div>
+      <section className="info-card ade-settings-card is-padded" data-testid="privacy-audit-card">
 
       {/* 3-stat protection summary */}
       <div className="ade-privacy-kpi-row">
@@ -409,160 +542,8 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
           </div>
         );
       })()}
-    </section>
-
-    <section className="info-card ade-settings-card">
-      <div className="ade-settings-card-head">
-        <div>
-          <h3 style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <Bell size={14} />
-            <span>通知</span>
-          </h3>
-          <p>任务完成、待确认或出错时发送系统通知或 Webhook</p>
-        </div>
-        <div style={{ display: "flex", gap: 6 }}>
-          <button
-            type="button"
-            className="btn btn-xs btn-secondary"
-            disabled={testingNotif}
-            onClick={() => void handleTestNotification()}
-          >
-            {testingNotif ? <Loader2 size={12} className="spin" /> : <Send size={12} />}
-            <span>发送测试通知</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-xs btn-primary"
-            disabled={saving}
-            onClick={() => void handleSaveSecurity()}
-          >
-            <Save size={12} />
-            <span>保存</span>
-          </button>
-        </div>
-      </div>
-
-      <div className="ade-notif-list">
-        <div className="ade-notif-item">
-          <div className="ade-notif-top">
-            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <strong>Windows 原生系统通知</strong>
-                <span className="badge mono">desktop</span>
-              </div>
-              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                后台任务完成、需要人工确认或出现异常时通过 Windows 通知中心弹窗提醒
-              </span>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <button
-                type="button"
-                className="btn btn-xs btn-secondary"
-                onClick={async () => {
-                  const ok = await notifyDesktop(
-                    "Orlo · 系统通知测试",
-                    "Windows 原生通知已就绪，后台任务完成或等待审批时会在此提醒。",
-                    { force: true }
-                  );
-                  showToast(
-                    ok ? "已发送 Windows 原生测试通知" : "未能唤起系统通知，请检查 Windows 通知权限或勿扰模式",
-                    ok ? "ok" : "error"
-                  );
-                }}
-              >
-                <Send size={11} />
-                <span>测试弹窗</span>
-              </button>
-              <label className="ade-switch">
-                <input
-                  type="checkbox"
-                  checked={desktopNotifyEnabled}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setDesktopNotifyState(next);
-                    setDesktopNotifyEnabled(next);
-                    showToast(next ? "已开启 Windows 原生系统通知" : "已关闭 Windows 原生系统通知", "info");
-                  }}
-                />
-                <span>{desktopNotifyEnabled ? "启用" : "停用"}</span>
-              </label>
-            </div>
-          </div>
-          {desktopNotifyEnabled && (
-            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 14, paddingTop: 6, borderTop: "1px solid var(--border)", fontSize: 12, color: "var(--text-secondary)" }}>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={uiPrefs.notifyOnlyWhenHidden}
-                  onChange={(e) => patchUiPrefs({ notifyOnlyWhenHidden: e.target.checked })}
-                />
-                <span>仅在窗口失焦或最小化时弹出</span>
-              </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={uiPrefs.notifyEvents.replyDone}
-                  onChange={(e) => patchUiPrefs({ notifyEvents: { ...uiPrefs.notifyEvents, replyDone: e.target.checked } })}
-                />
-                <span>回复完成</span>
-              </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={uiPrefs.notifyEvents.gateWait}
-                  onChange={(e) => patchUiPrefs({ notifyEvents: { ...uiPrefs.notifyEvents, gateWait: e.target.checked } })}
-                />
-                <span>待人工确认</span>
-              </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                <input
-                  type="checkbox"
-                  checked={uiPrefs.notifyEvents.runError}
-                  onChange={(e) => patchUiPrefs({ notifyEvents: { ...uiPrefs.notifyEvents, runError: e.target.checked } })}
-                />
-                <span>运行异常</span>
-              </label>
-            </div>
-          )}
-        </div>
-
-        {channels.length === 0 ? (
-          <div className="ade-empty-hint">暂无配置的外部通知渠道</div>
-        ) : (
-          channels.map((ch, idx) => (
-            <div key={ch.id} className="ade-notif-item">
-              <div className="ade-notif-top">
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <strong className="mono">{ch.id}</strong>
-                  <span className="badge mono">{ch.kind}</span>
-                </div>
-                <label className="ade-switch">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(ch.enabled)}
-                    onChange={(e) => updateChannel(idx, { enabled: e.target.checked })}
-                  />
-                  <span>{ch.enabled ? "启用" : "停用"}</span>
-                </label>
-              </div>
-              {ch.kind !== "local_log" && ch.kind !== "log" && (
-                <input
-                  type="text"
-                  className="input mono"
-                  placeholder={
-                    ch.kind === "feishu"
-                      ? "https://open.feishu.cn/open-apis/bot/v2/hook/..."
-                      : "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
-                  }
-                  value={ch.webhook_url || ""}
-                  onChange={(e) => updateChannel(idx, { webhook_url: e.target.value })}
-                />
-              )}
-            </div>
-          ))
-        )}
-      </div>
-    </section>
+      </section>
+    </div>
   </div>
   );
 };

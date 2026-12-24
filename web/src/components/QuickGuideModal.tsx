@@ -1,13 +1,20 @@
 import React, { useEffect, useState } from "react";
-import { createPortal } from "react-dom";
 import { ArrowUpRight, RotateCcw, X } from "lucide-react";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore, type GuideModalTab } from "../stores/workbenchStore";
 import { loadUiPrefs, saveUiPrefs, subscribeUiPrefs } from "../utils/uiPrefs";
-import { EditorialPosterStage, type PosterMotif } from "./EditorialPosterStage";
+import {
+  SHORTCUT_CATALOG,
+  formatComboDisplay,
+  getEffectiveShortcut,
+  type ShortcutScope,
+} from "../utils/shortcuts";
+import { EditorialPosterStage, type PosterFlavor, type PosterMotif } from "./EditorialPosterStage";
+import { ModalDialog } from "./ModalDialog";
 import {
   getSectionGuide,
+  isShortcutCue,
   openSectionGuide,
   resetAllSectionGuides,
   SECTION_GUIDES,
@@ -102,53 +109,42 @@ const JUMP_LINKS: Array<{ id: BuiltinGuideTab; label: string }> = [
   { id: "settings", label: "设置" },
 ];
 
-const SHORTCUT_GROUPS: ShortcutGroup[] = [
-  {
-    title: "全局通用",
-    items: [
-      { keys: "Ctrl+K", label: "全局快捷搜索", detail: "搜索日常会话、工作流、自动化任务与快捷指令" },
-      { keys: "Ctrl+/ 或 ?", label: "快捷键速查", detail: "随时打开或收起当前快捷键参考表" },
-      { keys: "Ctrl+B", label: "折叠 / 展开侧栏", detail: "在专注编辑与完整侧栏间快速切换" },
-      { keys: "Ctrl+N", label: "新建日常会话", detail: "在当前项目中立即开启新对话" },
-      { keys: "Ctrl+`", label: "切换本地终端", detail: "任意页面一键唤起或收起底部 ConPTY 终端" },
-      { keys: "Ctrl++ / - / 0", label: "界面缩放", detail: "放大、缩小或恢复自动适配比例" },
-      { keys: "Ctrl+Shift+P", label: "性能调试面板", detail: "查看实时 FPS、内存占用与慢请求" },
-    ],
-  },
-  {
-    title: "工作流画布（撤回 / 删除 / 克隆）",
-    items: [
-      { keys: "Delete / Backspace", label: "删除选中节点或连线", detail: "删除后自动弹出「撤回」提示，可一键恢复" },
-      { keys: "Ctrl+Z", label: "撤回画布修改", detail: "撤回删除、连线、属性编辑与节点拖拽位移" },
-      { keys: "Ctrl+Y / Ctrl+Shift+Z", label: "重做画布修改", detail: "恢复刚刚撤回的画布操作" },
-      { keys: "Ctrl+D", label: "克隆选中节点", detail: "在偏移位置创建独立节点副本（支持撤回）" },
-      { keys: "Ctrl+C / X / V", label: "复制 / 剪切 / 粘贴节点", detail: "无选中文本时快速复用节点，连续粘贴自动错位" },
-      { keys: "Ctrl+S", label: "校验并保存工作流", detail: "立即校验并持久化当前画布与节点配置" },
-      { keys: "Ctrl+I", label: "唤起画布 AI 副驾", detail: "用自然语言增删节点、修改连线或重构流程" },
-      { keys: "Ctrl+Shift+L", label: "自动整理布局", detail: "重排节点层级并消除连线穿卡" },
-      { keys: "Ctrl+Shift+F", label: "自适应居中视图", detail: "缩放并居中展示整张工作流图" },
-      { keys: "Esc", label: "取消选中", detail: "清除当前节点或连线的选中状态" },
-    ],
-  },
-  {
-    title: "日常会话与审阅（撤回 / 删除 / 中止）",
-    items: [
-      { keys: "Alt+Z", label: "撤回最近一条消息", detail: "将最后一条用户消息退回输入框重新编辑" },
-      { keys: "Ctrl+Shift+Backspace", label: "删除当前会话", detail: "5 秒内可点击提示「撤回」或按 Ctrl+Z 恢复" },
-      { keys: "Delete / F2", label: "侧栏会话管理", detail: "聚焦左侧会话项后，Delete 软删除、F2 重命名" },
-      { keys: "Ctrl+Z", label: "撤回会话删除", detail: "在 5 秒撤回窗口内按 Ctrl+Z 立即恢复已删会话" },
-      { keys: "Esc", label: "中止 AI 生成", detail: "生成或连接过程中按 Esc 立即停止当前回复" },
-      { keys: "Ctrl+Shift+D", label: "切换 Git 变更抽屉", detail: "快速展开或收起右侧 Diff 与快捷脚本面板" },
-      { keys: "Enter / Ctrl+Enter", label: "发送对话消息", detail: "按设置偏好发送消息（另一组合用于换行）" },
-    ],
-  },
-];
+function buildShortcutGroups(keybindings: Record<string, string>): ShortcutGroup[] {
+  const fromScope = (scope: ShortcutScope): ShortcutItem[] =>
+    SHORTCUT_CATALOG.filter((d) => d.scope === scope).map((d) => {
+      const eff = getEffectiveShortcut(d.id, keybindings);
+      return {
+        keys: eff ? formatComboDisplay(eff, true) : "未绑定",
+        label: d.label,
+        detail: d.detail,
+      };
+    });
 
-function motifForTab(tab: string): PosterMotif {
-  if (tab === "threads" || tab === "memory") return "threads";
-  if (tab === "studio" || tab === "inbox" || tab === "history" || tab === "bots") return "graphs";
-  if (tab === "programs" || tab === "plugins" || tab.startsWith("plugin:")) return "workbench";
-  return "keys";
+  return [
+    {
+      title: "全局通用",
+      items: fromScope("global"),
+    },
+    {
+      title: "工作流画布（撤回 / 删除 / 克隆）",
+      items: [
+        { keys: "Delete / Backspace", label: "删除选中节点或连线", detail: "删除后自动弹出「撤回」提示，可一键恢复" },
+        ...fromScope("studio"),
+        { keys: "Ctrl+C / X / V", label: "复制 / 剪切 / 粘贴节点", detail: "无选中文本时快速复用节点，连续粘贴自动错位" },
+        { keys: "Esc", label: "取消选中", detail: "清除当前节点或连线的选中状态" },
+      ],
+    },
+    {
+      title: "日常会话与审阅（撤回 / 删除 / 中止）",
+      items: [
+        ...fromScope("daily"),
+        { keys: "Delete / F2", label: "侧栏会话管理", detail: "聚焦左侧会话项后，Delete 软删除、F2 重命名" },
+        { keys: "Ctrl+Z", label: "撤回会话删除", detail: "在 5 秒撤回窗口内按 Ctrl+Z 立即恢复已删会话" },
+        { keys: "Esc", label: "中止 AI 生成", detail: "生成或连接过程中按 Esc 立即停止当前回复" },
+        { keys: "Enter / Ctrl+Enter", label: "发送对话消息", detail: "按设置偏好发送消息（另一组合用于换行）" },
+      ],
+    },
+  ];
 }
 
 function buildCurrentBrief(activeTabStr: string): {
@@ -200,32 +196,44 @@ export const QuickGuideModal: React.FC = () => {
   const setView = (next: GuideModalTab) => setOpen(true, next);
   const [chapterIdx, setChapterIdx] = useState<number>(0);
   const [guidesEnabled, setGuidesEnabled] = useState<boolean>(() => loadUiPrefs().sectionGuidesEnabled !== false);
+  const [keybindings, setKeybindings] = useState<Record<string, string>>(() => loadUiPrefs().keybindings || {});
 
   useEffect(() => {
-    return subscribeUiPrefs((next) => setGuidesEnabled(next.sectionGuidesEnabled !== false));
+    return subscribeUiPrefs((next) => {
+      setGuidesEnabled(next.sectionGuidesEnabled !== false);
+      setKeybindings(next.keybindings || {});
+    });
   }, []);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
-        setOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, setOpen]);
-
   if (!open) return null;
+
+  const shortcutGroups = buildShortcutGroups(keybindings);
+  const openShortcutsSettings = () => {
+    try {
+      window.sessionStorage.setItem("wf_settings_subtab", "shortcuts");
+    } catch {
+      // ignore storage errors
+    }
+    setActiveTab("settings");
+    window.dispatchEvent(new CustomEvent("wf:open-settings-tab", { detail: "shortcuts" }));
+    setOpen(false);
+  };
 
   const activeTabStr = String(activeTab);
   const currentBrief = buildCurrentBrief(activeTabStr);
   const activeChapter = EDITORIAL_CHAPTERS[chapterIdx] || EDITORIAL_CHAPTERS[0];
 
-  const posterProps =
+  const posterProps: {
+    flavor: PosterFlavor;
+    motif: PosterMotif;
+    chapterNum: string;
+    chapterTag: string;
+    headline: string;
+    footerNote: string;
+  } =
     view === "all"
       ? {
+          flavor: "codex",
           motif: activeChapter.motif,
           chapterNum: activeChapter.num,
           chapterTag: activeChapter.tag,
@@ -234,18 +242,20 @@ export const QuickGuideModal: React.FC = () => {
         }
       : view === "current"
         ? {
-            motif: motifForTab(activeTabStr),
+            flavor: "zed",
+            motif: "current_view",
             chapterNum: currentBrief.chapterNum,
-            chapterTag: "ACTIVE VIEW",
+            chapterTag: "ACTIVE VIEW · BLUEPRINT",
             headline: currentBrief.title,
-            footerNote: currentBrief.builtinId ? "当前视图操作要点" : "一级扩展工作台插件",
+            footerNote: currentBrief.builtinId ? "当前视图布局与高频操作" : "一级扩展工作台插件",
           }
         : {
-            motif: "keys" as PosterMotif,
+            flavor: "field",
+            motif: "keymap",
             chapterNum: "KEY",
             chapterTag: "KEYMAP LEDGER",
-            headline: "全键盘流与可逆撤回",
-            footerNote: "Ctrl+/ 或 ? 随时唤起速查",
+            headline: "快捷键速查",
+            footerNote: "全局 · 画布 · 会话高频键位总览",
           };
 
   const jumpWithTour = (tab: BuiltinGuideTab) => {
@@ -255,20 +265,20 @@ export const QuickGuideModal: React.FC = () => {
     window.setTimeout(() => openSectionGuide(tab), 60);
   };
 
-  return createPortal(
-    <div className="modal-backdrop" onClick={() => setOpen(false)}>
-      <div
-        className="modal-card ade-guide-modal is-editorial-split"
-        role="dialog"
-        aria-modal="true"
-        aria-label="使用指南"
-        data-testid="quick-guide-modal"
-        onClick={(e) => e.stopPropagation()}
-      >
+  return (
+    <ModalDialog
+      open={open}
+      onClose={() => setOpen(false)}
+      ariaLabel="使用指南"
+      testId="quick-guide-modal"
+      className="ade-guide-dialog"
+    >
+      <div className="modal-card ade-guide-modal is-editorial-split">
         {/* Left 43%: Full-bleed atmospheric editorial poster */}
         <div className="ade-guide-split-left">
           <EditorialPosterStage
             variant="split"
+            flavor={posterProps.flavor}
             motif={posterProps.motif}
             chapterNum={posterProps.chapterNum}
             chapterTag={posterProps.chapterTag}
@@ -338,7 +348,11 @@ export const QuickGuideModal: React.FC = () => {
                 <div className="ade-guide-flat-list">
                   {activeChapter.cues.map((cue, idx) => (
                     <div key={idx} className="ade-guide-flat-row">
-                      <kbd className="ade-tour-kbd is-lg">{cue.key}</kbd>
+                      {isShortcutCue(cue) ? (
+                        <kbd className="ade-tour-kbd is-lg">{cue.key}</kbd>
+                      ) : (
+                        <span className="ade-guide-concept-tag">{cue.key}</span>
+                      )}
                       <div className="ade-guide-ref-body">
                         <strong className="ade-guide-ref-label">{cue.label}</strong>
                         <span className="ade-guide-ref-detail">{cue.detail}</span>
@@ -422,7 +436,11 @@ export const QuickGuideModal: React.FC = () => {
                 <div className="ade-guide-flat-list">
                   {currentBrief.cues.map((cue, idx) => (
                     <div key={idx} className="ade-guide-flat-row">
-                      <kbd className="ade-tour-kbd is-lg">{cue.key}</kbd>
+                      {isShortcutCue(cue) ? (
+                        <kbd className="ade-tour-kbd is-lg">{cue.key}</kbd>
+                      ) : (
+                        <span className="ade-guide-concept-tag">{cue.key}</span>
+                      )}
                       <div className="ade-guide-ref-body">
                         <strong className="ade-guide-ref-label">{cue.label}</strong>
                         <span className="ade-guide-ref-detail">{cue.detail}</span>
@@ -433,7 +451,19 @@ export const QuickGuideModal: React.FC = () => {
               </div>
             ) : (
               <div className="ade-guide-shortcut-groups" data-testid="quick-guide-shortcuts-panel">
-                {SHORTCUT_GROUPS.map((group) => (
+                <div className="ade-guide-shortcut-banner">
+                  <span>支持在设置中自由修改或禁用任意快捷键</span>
+                  <button
+                    type="button"
+                    className="ade-guide-ghost-action"
+                    data-testid="quick-guide-customize-shortcuts-btn"
+                    onClick={openShortcutsSettings}
+                  >
+                    <span>自定义快捷键</span>
+                    <ArrowUpRight size={12} />
+                  </button>
+                </div>
+                {shortcutGroups.map((group) => (
                   <section key={group.title} className="ade-guide-shortcut-group">
                     <h4 className="ade-guide-shortcut-group-title">{group.title}</h4>
                     <div className="ade-guide-flat-list">
@@ -496,7 +526,6 @@ export const QuickGuideModal: React.FC = () => {
           </footer>
         </div>
       </div>
-    </div>,
-    document.body
+    </ModalDialog>
   );
 };

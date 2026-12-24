@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { NO_PROJECT_ID } from "../stores/workbenchStore";
+import { useI18n } from "../i18n";
 import type { ProjectInfo } from "../types";
 
 export interface ProjectPickerPopoverProps {
@@ -40,9 +41,11 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
   preferDirection = "down",
   style,
   className = "",
-  ariaLabel = "选择工作目录或项目",
+  ariaLabel,
   title,
 }) => {
+  const { pick } = useI18n();
+  const resolvedAriaLabel = ariaLabel || pick("选择工作目录或项目", "Choose workspace or project");
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [highlightIdx, setHighlightIdx] = useState(0);
@@ -262,14 +265,14 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
   };
 
   const triggerLabel = isNoProject
-    ? "无项目"
-    : selectedProject?.name || "选择文件夹";
+    ? pick("无项目", "No Project")
+    : selectedProject?.name || pick("选择文件夹", "Select Folder");
 
   const triggerTitle =
     title ||
     (isNoProject
-      ? "无项目模式（仅对话，不绑定本地仓库）"
-      : selectedProject?.path || "选择工作目录或新文件夹");
+      ? pick("无项目模式（仅对话，不绑定本地仓库）", "General chat mode (no local repository bound)")
+      : selectedProject?.path || pick("选择工作目录或新文件夹", "Select workspace or folder"));
 
   const TriggerIcon = isNoProject
     ? FolderX
@@ -285,7 +288,7 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
         role="combobox"
         aria-expanded={open}
         aria-haspopup="listbox"
-        aria-label={ariaLabel}
+        aria-label={resolvedAriaLabel}
         title={triggerTitle}
         className={`sp-trigger ${size === "pill" ? "sp-trigger-pill" : "sp-trigger-xs"} ${open ? "open" : ""} ${className}`.trim()}
         style={style}
@@ -321,7 +324,7 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
                 ref={searchInputRef}
                 type="text"
                 className="pp-search-input"
-                placeholder="搜索项目或路径..."
+                placeholder={pick("搜索项目或路径...", "Search projects or paths…")}
                 value={query}
                 onChange={(e) => {
                   setQuery(e.target.value);
@@ -332,7 +335,7 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
                 <button
                   type="button"
                   className="pp-search-clear"
-                  aria-label="清空搜索"
+                  aria-label={pick("清空搜索", "Clear search")}
                   onClick={() => {
                     setQuery("");
                     searchInputRef.current?.focus();
@@ -363,7 +366,9 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
               )}
               {filteredProjects.length === 0 ? (
                 <div className="pp-empty">
-                  {projects.length === 0 ? "暂无已添加项目" : "未找到匹配项目，可在下方选择新文件夹"}
+                  {projects.length === 0
+                    ? pick("暂无已添加项目", "No projects added yet")
+                    : pick("未找到匹配项目，可在下方选择新文件夹", "No matching projects — pick a new folder below")}
                 </div>
               ) : (
                 filteredProjects.map((proj, idx) => {
@@ -430,7 +435,7 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
                 onClick={() => commitEntry({ kind: "pick-new" })}
               >
                 <FolderPlus size={13.5} className="pp-action-ico is-accent" />
-                <span className="sp-option-label">选择新文件夹...</span>
+                <span className="sp-option-label">{pick("选择新文件夹...", "Add Folder…")}</span>
               </button>
 
               <button
@@ -446,7 +451,7 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
                 onClick={() => commitEntry({ kind: "no-project" })}
               >
                 <FolderX size={13.5} className="pp-action-ico" />
-                <span className="sp-option-label">无项目（仅对话）</span>
+                <span className="sp-option-label">{pick("无项目（仅对话）", "No Project (Free Chat)")}</span>
                 <span className="sp-check-slot" aria-hidden="true">
                   {isNoProject ? <Check size={13} className="sp-check" /> : null}
                 </span>

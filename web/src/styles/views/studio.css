@@ -1166,13 +1166,21 @@
 /* ---- Secondary Full Views ---- */
 .secondary-view {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   overflow-anchor: none;
   scrollbar-gutter: stable;
   padding: 20px 24px;
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+@media (max-width: 720px) {
+  .secondary-view {
+    padding: 14px 12px;
+  }
 }
 
 .card-grid {
@@ -1224,6 +1232,13 @@
 
 .wf-toast-stack {
   position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
   top: calc(var(--titlebar-h, 38px) + 12px);
   left: 50%;
   transform: translateX(-50%);

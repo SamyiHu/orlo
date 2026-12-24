@@ -433,12 +433,13 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
           <label
             className="ade-switch"
             style={{
-              padding: "4px 10px",
+              padding: "4px 11px 4px 6px",
               borderRadius: 999,
               border: "1px solid var(--border)",
               background: "var(--surface-card, var(--bg-card))",
-              gap: 6,
+              gap: 7,
               whiteSpace: "nowrap",
+              flexShrink: 0,
             }}
             title="开启后（默认），主会话发起多子任务委派前会先征求确认；不影响隐私模式与关键节点确认"
           >
@@ -449,11 +450,8 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
               data-testid="orch-multi-agent-approval-toggle"
               onChange={(e) => void handleToggleMultiAgentApproval(e.target.checked)}
             />
-            <span style={{ fontSize: 12 }}>多 Agent 审批</span>
+            <span style={{ fontSize: "var(--text-xs)", color: "var(--text)" }}>多 Agent 审批</span>
             <span className="ade-beta-badge">Beta</span>
-            <span style={{ fontSize: 11, color: multiAgentApproval ? "var(--ok, #22c55e)" : "var(--text-muted)" }}>
-              {multiAgentApproval ? "已开启" : "已关闭"}
-            </span>
           </label>
           <button
             type="button"

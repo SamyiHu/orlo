@@ -7,6 +7,7 @@
 const TERMINAL_OR_EDITABLE_SELECTOR = ".ade-term-xterm-host, .xterm, [contenteditable='true']";
 
 const BLOCKING_OVERLAY_SELECTOR = [
+  "dialog[open]",
   ".modal-backdrop",
   ".ade-prog-modal-backdrop",
   ".ade-qsearch-backdrop",

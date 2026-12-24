@@ -123,93 +123,148 @@ fn scan_subfiles(base_dir: &Path, entry: &Path, limit: usize, max_depth: usize) 
     results
 }
 
-pub fn discover_skills(data_dir: &Path) -> Vec<Value> {
-    let home = PathBuf::from(user_home_dir());
-    let roots = [
-        ("repo:knowledge", data_dir.join("knowledge").join("skills")),
-        ("repo:agents", data_dir.join(".agents").join("skills")),
-        ("user:agents", home.join(".agents").join("skills")),
-        (
-            "user:agy",
-            home.join(".gemini").join("config").join("skills"),
-        ),
-        ("user:dsh", home.join(".dsh").join("skills")),
-    ];
+pub fn estimate_text_tokens(text: &str) -> usize {
+    let mut ascii_chars = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_chars += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    let est = (ascii_chars + 3) / 4 + (non_ascii_chars * 2 + 2) / 3;
+    est.max(usize::from(!text.trim().is_empty()))
+}
 
-    let mut found: HashMap<String, Value> = HashMap::new();
-    for (source_tag, base) in roots {
-        if !base.is_dir() {
+fn scan_skills_root(
+    source_tag: &str,
+    scope: &str,
+    base: &Path,
+    found: &mut HashMap<String, Value>,
+) {
+    if !base.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(base) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for entry in entries {
+        if !entry.is_dir() {
             continue;
         }
-        let Ok(rd) = fs::read_dir(&base) else {
+        let mut skill_file = entry.join("SKILL.md");
+        if !skill_file.is_file() {
+            skill_file = entry.join("skill.md");
+        }
+        if !skill_file.is_file() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&skill_file) else {
             continue;
         };
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for entry in entries {
-            if !entry.is_dir() {
-                continue;
-            }
-            let mut skill_file = entry.join("SKILL.md");
-            if !skill_file.is_file() {
-                skill_file = entry.join("skill.md");
-            }
-            if !skill_file.is_file() {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(&skill_file) else {
-                continue;
-            };
-            let (fm_name, fm_desc) = parse_frontmatter(&text);
-            let dir_name = entry
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let skill_name = if fm_name.is_empty() {
-                dir_name.clone()
-            } else {
-                fm_name
-            };
-            if found.contains_key(&skill_name) {
-                continue;
-            }
-            let refs_dir = entry.join("references");
-            let refs = if refs_dir.is_dir() {
-                scan_subfiles(&refs_dir, &entry, 25, 3)
-            } else {
-                Vec::new()
-            };
-            let scripts_dir = entry.join("scripts");
-            let scripts = if scripts_dir.is_dir() {
-                scan_subfiles(&scripts_dir, &entry, 25, 3)
-            } else {
-                Vec::new()
-            };
-            let abs_file = fs::canonicalize(&skill_file).unwrap_or(skill_file);
-            let abs_dir = fs::canonicalize(&entry).unwrap_or(entry);
-            found.insert(
-                skill_name.clone(),
-                json!({
-                    "name": skill_name,
-                    "dir_name": dir_name,
-                    "description": fm_desc,
-                    "source": source_tag,
-                    "skill_file": norm_slash(&abs_file),
-                    "skill_dir": norm_slash(&abs_dir),
-                    "references": refs,
-                    "scripts": scripts,
-                }),
-            );
+        let (fm_name, fm_desc) = parse_frontmatter(&text);
+        let dir_name = entry
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let skill_name = if fm_name.is_empty() {
+            dir_name.clone()
+        } else {
+            fm_name
+        };
+        if found.contains_key(&skill_name) {
+            continue;
         }
+        let refs_dir = entry.join("references");
+        let refs = if refs_dir.is_dir() {
+            scan_subfiles(&refs_dir, &entry, 25, 3)
+        } else {
+            Vec::new()
+        };
+        let scripts_dir = entry.join("scripts");
+        let scripts = if scripts_dir.is_dir() {
+            scan_subfiles(&scripts_dir, &entry, 25, 3)
+        } else {
+            Vec::new()
+        };
+        let abs_file = fs::canonicalize(&skill_file).unwrap_or(skill_file);
+        let abs_dir = fs::canonicalize(&entry).unwrap_or(entry);
+        let catalog_line = format!("{}: {}", skill_name, fm_desc);
+        let est_tokens = estimate_text_tokens(&catalog_line).max(24);
+        found.insert(
+            skill_name.clone(),
+            json!({
+                "name": skill_name,
+                "dir_name": dir_name,
+                "description": fm_desc,
+                "source": source_tag,
+                "scope": scope,
+                "skill_file": norm_slash(&abs_file),
+                "skill_dir": norm_slash(&abs_dir),
+                "references": refs,
+                "scripts": scripts,
+                "estimated_tokens": est_tokens,
+            }),
+        );
+    }
+}
+
+pub fn discover_skills(data_dir: &Path) -> Vec<Value> {
+    discover_skills_for_workspace(data_dir, &[])
+}
+
+pub fn discover_skills_for_workspace(data_dir: &Path, project_dirs: &[PathBuf]) -> Vec<Value> {
+    let home = PathBuf::from(user_home_dir());
+    let mut found: HashMap<String, Value> = HashMap::new();
+
+    for proj_dir in project_dirs {
+        for (tag, rel) in [
+            ("project:agents", proj_dir.join(".agents").join("skills")),
+            ("project:knowledge", proj_dir.join("knowledge").join("skills")),
+            ("project:claude", proj_dir.join(".claude").join("skills")),
+        ] {
+            scan_skills_root(tag, "project", &rel, &mut found);
+        }
+    }
+
+    let roots = [
+        ("repo:knowledge", "global", data_dir.join("knowledge").join("skills")),
+        ("repo:agents", "global", data_dir.join(".agents").join("skills")),
+        ("user:agents", "global", home.join(".agents").join("skills")),
+        (
+            "user:agy",
+            "global",
+            home.join(".gemini").join("config").join("skills"),
+        ),
+        ("user:dsh", "global", home.join(".dsh").join("skills")),
+    ];
+
+    for (source_tag, scope, base) in roots {
+        scan_skills_root(source_tag, scope, &base, &mut found);
     }
 
     let mut items: Vec<Value> = found.into_values().collect();
     items.sort_by(|a, b| {
         let sa = a.get("source").and_then(|v| v.as_str()).unwrap_or("");
         let sb = b.get("source").and_then(|v| v.as_str()).unwrap_or("");
-        let pa = if sa.starts_with("repo:") { 0 } else { 1 };
-        let pb = if sb.starts_with("repo:") { 0 } else { 1 };
+        let pa = if sa.starts_with("project:") {
+            0
+        } else if sa.starts_with("repo:") {
+            1
+        } else {
+            2
+        };
+        let pb = if sb.starts_with("project:") {
+            0
+        } else if sb.starts_with("repo:") {
+            1
+        } else {
+            2
+        };
         let na = a
             .get("name")
             .and_then(|v| v.as_str())

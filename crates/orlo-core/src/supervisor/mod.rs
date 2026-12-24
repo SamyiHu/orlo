@@ -39,9 +39,9 @@ use pool::PooledConnection;
 pub use stream::extract_param_patches;
 #[allow(unused_imports)]
 use stream::{
-    enrich_dsh_projcache_usage_from_path, extract_chunk_text, extract_tool_result_text,
-    flush_handoff_tools, is_dsh_provider, is_safe_session_filename, short_path_tail,
-    summarize_handoff_tool_event, ReadFileFingerprint,
+    compute_tokens_per_sec, enrich_dsh_projcache_usage_from_path, estimate_chunk_tokens,
+    extract_chunk_text, extract_tool_result_text, flush_handoff_tools, is_dsh_provider,
+    is_safe_session_filename, short_path_tail, summarize_handoff_tool_event, ReadFileFingerprint,
 };
 #[allow(unused_imports)]
 pub(crate) use stream::{build_workspace_snapshot, enrich_dsh_projcache_usage, merge_acp_usage};
@@ -204,6 +204,9 @@ struct LiveSessionState {
     pub(super) turn_index: u32,
     pub(super) read_file_cache: HashMap<(PathBuf, usize, Option<usize>), ReadFileFingerprint>,
     pub(super) active_turn: Option<tokio::task::JoinHandle<()>>,
+    pub(super) turn_started_at: Option<Instant>,
+    pub(super) turn_first_output_at: Option<Instant>,
+    pub(super) turn_streamed_tokens_est: f64,
     pub(super) cancel_requested_at: Option<Instant>,
     pub(super) suppress_autonomous_until: Option<Instant>,
     pub(super) last_activity: Instant,
@@ -497,6 +500,37 @@ impl SupervisorManager {
             }
         }
 
+        let project_cfg = record
+            .project_id
+            .as_deref()
+            .and_then(|pid| crate::git::get_project(&self.data_dir, pid).ok());
+
+        if let Some(ref pcfg) = project_cfg {
+            let rules_note = pcfg
+                .get("rules_note")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !rules_note.is_empty() {
+                let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("项目规则");
+                preamble.push_str("\n\n[Project Rules]\n");
+                preamble.push_str(&gate.sanitize_text(rules_note));
+            }
+            let disabled_skills: Vec<String> = pcfg
+                .get("disabled_skills")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !disabled_skills.is_empty() {
+                preamble.push_str("\n\n[Project Disabled Skills]\nDo not activate these skills for this project: ");
+                preamble.push_str(&disabled_skills.join(", "));
+            }
+        }
+
         let conn = match self.acquire_connection(&spec, &mode).await {
             Ok(c) => c,
             Err(e) => {
@@ -508,12 +542,30 @@ impl SupervisorManager {
             }
         };
 
-        let disabled_mcp_set: Option<HashSet<String>> = opts.disabled_mcp_servers.as_ref().map(|v| {
-            v.iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        });
+        let mut merged_disabled_mcp: HashSet<String> = opts
+            .disabled_mcp_servers
+            .as_ref()
+            .map(|v| {
+                v.iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(ref pcfg) = project_cfg {
+            if let Some(arr) = pcfg.get("disabled_mcp_servers").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        merged_disabled_mcp.insert(s.to_string());
+                    }
+                }
+            }
+        }
+        let disabled_mcp_set: Option<HashSet<String>> = if merged_disabled_mcp.is_empty() {
+            None
+        } else {
+            Some(merged_disabled_mcp)
+        };
         let mcp_servers = if spec.pass_mcp_servers && !spec.is_builtin_mock {
             self.build_mcp_servers(
                 Some(&effective_cwd),
@@ -586,6 +638,9 @@ impl SupervisorManager {
                 turn_index: 0,
                 read_file_cache: HashMap::new(),
                 active_turn: None,
+                turn_started_at: None,
+                turn_first_output_at: None,
+                turn_streamed_tokens_est: 0.0,
                 cancel_requested_at: None,
                 suppress_autonomous_until: None,
                 last_activity: Instant::now(),
@@ -659,8 +714,15 @@ impl SupervisorManager {
         project_id: Option<&str>,
         limit: usize,
     ) -> Result<Value, SupervisorError> {
-        let rows = store::list_supervisor_sessions(&self.data_dir, scope_kind, project_id, limit)
-            .map_err(SupervisorError::internal)?;
+        let dir = self.data_dir.clone();
+        let sc = scope_kind.map(String::from);
+        let pid = project_id.map(String::from);
+        let rows = tokio::task::spawn_blocking(move || {
+            store::list_supervisor_sessions(&dir, sc.as_deref(), pid.as_deref(), limit)
+        })
+        .await
+        .map_err(|e| SupervisorError::internal(format!("list_threads join error: {}", e)))?
+        .map_err(SupervisorError::internal)?;
         let live_map = self.live.lock().await.clone();
         let mut out = Vec::with_capacity(rows.len());
         for mut rec in rows {
@@ -1034,6 +1096,9 @@ impl SupervisorManager {
                 turn_index: 0,
                 read_file_cache: HashMap::new(),
                 active_turn: None,
+                turn_started_at: None,
+                turn_first_output_at: None,
+                turn_streamed_tokens_est: 0.0,
                 cancel_requested_at: None,
                 suppress_autonomous_until: None,
                 last_activity: Instant::now(),
@@ -1201,6 +1266,9 @@ impl SupervisorManager {
                 turn_index: 0,
                 read_file_cache: HashMap::new(),
                 active_turn: None,
+                turn_started_at: None,
+                turn_first_output_at: None,
+                turn_streamed_tokens_est: 0.0,
                 cancel_requested_at: None,
                 suppress_autonomous_until: None,
                 last_activity: Instant::now(),
@@ -1243,6 +1311,245 @@ impl SupervisorManager {
         );
         self.publish_global_status(&rec);
         self.get_session_detail(session_id).await
+    }
+
+    /// Switches an existing thread/session's active working tree (between main repo and
+    /// existing/newly created Git worktrees) IN PLACE while preserving `session_id` and history.
+    pub async fn switch_worktree(
+        &self,
+        session_id: &str,
+        worktree_path: Option<String>,
+        create_worktree_task: Option<String>,
+    ) -> Result<Value, SupervisorError> {
+        let existing_live_opt = self.live.lock().await.get(session_id).cloned();
+        let mut rec = if let Some(existing_live) = existing_live_opt.as_ref() {
+            existing_live.state.lock().await.record.clone()
+        } else {
+            store::get_supervisor_session(&self.data_dir, session_id)
+                .map_err(SupervisorError::internal)?
+                .ok_or_else(|| {
+                    SupervisorError::not_found(format!(
+                        "Supervisor session not found: {}",
+                        session_id
+                    ))
+                })?
+        };
+
+        let project_id = rec
+            .project_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| SupervisorError::bad_request("当前会话未绑定 Git 项目，无法切换 Worktree"))?;
+
+        let proj = crate::git::get_project(&self.data_dir, &project_id)
+            .map_err(|e| SupervisorError::bad_request(e.message))?;
+        let primary_path = proj
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let (next_wt_opt, created_branch): (Option<String>, Option<String>) =
+            if let Some(task) = create_worktree_task
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let created = crate::git::create_worktree(&self.data_dir, &project_id, task, None)
+                    .await
+                    .map_err(|e| SupervisorError::bad_request(e.message))?;
+                let p = created
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let b = created
+                    .get("branch")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                (p, b)
+            } else if let Some(wt_raw) = worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let resolved = crate::git::resolve_repo_cwd(&self.data_dir, &project_id, Some(wt_raw))
+                    .map_err(|e| SupervisorError::bad_request(e.message))?;
+                let norm = norm_slash(&resolved);
+                let norm_primary = norm_slash(Path::new(&primary_path));
+                if norm.eq_ignore_ascii_case(&norm_primary) {
+                    (None, None)
+                } else {
+                    (Some(norm), None)
+                }
+            } else {
+                (None, None)
+            };
+
+        let effective_cwd = match next_wt_opt.as_deref() {
+            Some(wt) => PathBuf::from(wt),
+            None => PathBuf::from(&primary_path),
+        };
+        let effective_cwd = fs::canonicalize(&effective_cwd).unwrap_or(effective_cwd);
+        let prev_wt = rec.worktree_path.clone();
+
+        // If session is currently offline/dormant, update record directly without spawning ACP
+        if existing_live_opt.is_none() {
+            rec.worktree_path = next_wt_opt.clone();
+            rec.cwd = Some(norm_slash(&effective_cwd));
+            store::save_supervisor_session(&self.data_dir, &mut rec)
+                .map_err(SupervisorError::internal)?;
+            self.publish_global_status(&rec);
+            let mut detail = self.get_session_detail(session_id).await?;
+            if let Some(obj) = detail.as_object_mut() {
+                if let Some(br) = created_branch {
+                    obj.insert("created_branch".to_string(), json!(br));
+                }
+            }
+            return Ok(detail);
+        }
+
+        // Session is live: spin up replacement ACP session bound to the new working directory
+        let spec = self.find_provider_spec(&rec.provider_id)?;
+        let conn = self.acquire_connection(&spec, &rec.supervision_mode).await?;
+        let project_disabled_mcp: Option<HashSet<String>> = proj
+            .get("disabled_mcp_servers")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                    .collect::<HashSet<String>>()
+            })
+            .filter(|s| !s.is_empty());
+        let mcp_servers = if spec.pass_mcp_servers && !spec.is_builtin_mock {
+            self.build_mcp_servers(
+                Some(&effective_cwd),
+                &rec.supervision_mode,
+                project_disabled_mcp.as_ref(),
+                Some(&rec.session_id),
+            )
+            .await
+        } else {
+            json!([])
+        };
+        let timeout = Duration::from_secs(spec.startup_timeout_sec.clamp(5, 60));
+        let acp_res = conn
+            .client
+            .new_session(&effective_cwd, mcp_servers, timeout)
+            .await
+            .map_err(|e| SupervisorError::from_acp("切换工作目录后重新连接会话失败", e))?;
+
+        let old_live_opt = self.live.lock().await.remove(session_id);
+        let stream_tx = if let Some(old_live) = old_live_opt {
+            let mut st = old_live.state.lock().await;
+            self.flush_buffers(&old_live, &mut st);
+            if let Some(handle) = st.active_turn.take() {
+                handle.abort();
+            }
+            for (_, mut perm) in st.pending_permissions.drain() {
+                if let Some(tx) = perm.tx.take() {
+                    let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
+                }
+            }
+            if let Some(old_acp_sid) = st.record.acp_session_id.as_deref() {
+                old_live.conn.acp_to_sup.lock().await.remove(old_acp_sid);
+            }
+            rec = st.record.clone();
+            old_live.stream_tx.clone()
+        } else {
+            broadcast::channel(512).0
+        };
+
+        let acp_sid = acp_res
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_default();
+        rec.worktree_path = next_wt_opt.clone();
+        rec.cwd = Some(norm_slash(&effective_cwd));
+        rec.acp_session_id = if acp_sid.is_empty() {
+            None
+        } else {
+            Some(acp_sid.clone())
+        };
+        rec.config_options = acp_res
+            .get("configOptions")
+            .filter(|v| v.is_array())
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        rec.status = "READY".to_string();
+        rec.error = None;
+        rec.closed_at = None;
+        store::save_supervisor_session(&self.data_dir, &mut rec)
+            .map_err(SupervisorError::internal)?;
+
+        let (preamble, handoff_turns, omitted_turns, handoff_chars) =
+            self.build_handoff_context_preamble(&rec, &effective_cwd, None);
+
+        let live = Arc::new(LiveSession {
+            conn: Arc::clone(&conn),
+            stream_tx,
+            state: Mutex::new(LiveSessionState {
+                record: rec.clone(),
+                context_preamble: preamble,
+                context_sent: false,
+                thought_buf: String::new(),
+                msg_buf: String::new(),
+                tool_calls: HashMap::new(),
+                pending_permissions: HashMap::new(),
+                session_allow_always: HashSet::new(),
+                session_reject_always: HashSet::new(),
+                rejection_streak: HashMap::new(),
+                turn_index: 0,
+                read_file_cache: HashMap::new(),
+                active_turn: None,
+                turn_started_at: None,
+                turn_first_output_at: None,
+                turn_streamed_tokens_est: 0.0,
+                cancel_requested_at: None,
+                suppress_autonomous_until: None,
+                last_activity: Instant::now(),
+                auto_title_enabled: false,
+                title_manually_set: false,
+                title_ai_generated: true,
+                title_auto_in_flight: false,
+                first_user_prompt: String::new(),
+                last_assistant_reply: String::new(),
+                last_turn_rationale: None,
+            }),
+        });
+        if !acp_sid.is_empty() {
+            conn.acp_to_sup
+                .lock()
+                .await
+                .insert(acp_sid.clone(), session_id.to_string());
+        }
+        self.live
+            .lock()
+            .await
+            .insert(session_id.to_string(), Arc::clone(&live));
+
+        self.persist_and_emit(
+            &live,
+            &rec,
+            "worktree_switched",
+            json!({
+                "from_worktree": prev_wt,
+                "to_worktree": rec.worktree_path,
+                "cwd": rec.cwd,
+                "created_branch": created_branch,
+                "handoff_turns": handoff_turns,
+                "omitted_turns": omitted_turns,
+                "handoff_chars": handoff_chars,
+            }),
+        );
+        self.publish_global_status(&rec);
+        let mut detail = self.get_session_detail(session_id).await?;
+        if let Some(obj) = detail.as_object_mut() {
+            if let Some(br) = created_branch {
+                obj.insert("created_branch".to_string(), json!(br));
+            }
+        }
+        Ok(detail)
     }
 
     pub(super) fn detect_image_mime(bytes: &[u8], content_type: Option<&str>, filename: &str) -> Option<(&'static str, &'static str)> {
@@ -1335,6 +1642,88 @@ impl SupervisorManager {
             url: format!("/api/attachments/{}", stored_name),
             size_bytes: bytes.len() as u64,
         })
+    }
+
+    /// Reads a validated local image file by path (used by native desktop drag-and-drop)
+    /// and stores it via `save_chat_attachment`. Rejects remote UNC share paths and oversized files.
+    pub fn save_chat_attachment_from_path(
+        &self,
+        raw_path: &str,
+    ) -> Result<PromptAttachment, SupervisorError> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err(SupervisorError::bad_request("文件路径不能为空"));
+        }
+        if cfg!(target_os = "windows") && (trimmed.starts_with("\\\\") || trimmed.starts_with("//")) {
+            return Err(SupervisorError::bad_request("不支持直接读取远程网络共享路径"));
+        }
+        let path = PathBuf::from(trimmed);
+        let meta = fs::metadata(&path)
+            .map_err(|_| SupervisorError::not_found(format!("找不到文件：{}", trimmed)))?;
+        if !meta.is_file() {
+            return Err(SupervisorError::bad_request("目标路径不是普通文件"));
+        }
+        const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+        if meta.len() > MAX_IMAGE_BYTES {
+            return Err(SupervisorError::bad_request("单张图片大小不能超过 20 MB"));
+        }
+        let bytes = fs::read(&path)
+            .map_err(|e| SupervisorError::internal(format!("读取本地图片失败：{}", e)))?;
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image.png");
+        self.save_chat_attachment(fname, None, &bytes)
+    }
+
+    /// Stores a browser-dropped general file safely under `runs/_attachments/files/`
+    /// so browser users dragging non-image files receive a real local path chip.
+    pub fn save_dropped_file(
+        &self,
+        raw_filename: &str,
+        bytes: &[u8],
+    ) -> Result<Value, SupervisorError> {
+        const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
+        if bytes.is_empty() {
+            return Err(SupervisorError::bad_request("上传文件为空"));
+        }
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(SupervisorError::bad_request("单个拖拽文件不能超过 20 MB"));
+        }
+        let base_name = raw_filename
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(raw_filename)
+            .trim();
+        let cleaned: String = base_name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let collapsed = cleaned.trim_start_matches('.').trim();
+        let sanitized_name = if collapsed.is_empty() {
+            "dropped_file.bin".to_string()
+        } else {
+            collapsed.chars().take(120).collect::<String>()
+        };
+        let dir = self.attachments_dir().join("files");
+        fs::create_dir_all(&dir).map_err(|e| SupervisorError::internal(e.to_string()))?;
+        let short_id = uuid::Uuid::new_v4().simple().to_string()[..10].to_string();
+        let stored_name = format!("{}_{}", short_id, sanitized_name);
+        let dest = dir.join(&stored_name);
+        fs::write(&dest, bytes).map_err(|e| SupervisorError::internal(e.to_string()))?;
+        let canon = fs::canonicalize(&dest).unwrap_or(dest);
+        Ok(json!({
+            "id": short_id,
+            "name": sanitized_name,
+            "path": norm_slash(&canon),
+            "size_bytes": bytes.len() as u64,
+        }))
     }
 
     /// Resolves a stored chat attachment strictly confined under `runs/_attachments/`.
@@ -1588,6 +1977,9 @@ impl SupervisorManager {
             } else {
                 format!("{}{}", focus_hint, body_with_refs)
             };
+            st.turn_started_at = Some(Instant::now());
+            st.turn_first_output_at = None;
+            st.turn_streamed_tokens_est = 0.0;
             st.record.status = "RUNNING".to_string();
             let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
             let _ = live
@@ -1639,9 +2031,20 @@ impl SupervisorManager {
             mgr.flush_buffers(&live_turn, &mut st);
             match res {
                 Ok(val) => {
+                    let turn_started_at = st.turn_started_at.take();
+                    let turn_first_output_at = st.turn_first_output_at.take();
+                    let turn_streamed_est = std::mem::take(&mut st.turn_streamed_tokens_est);
+
                     let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
                     let mut usage_changed = false;
+                    let mut upstream_had_tps = false;
                     if let Some(usage_obj) = val.get("usage").filter(|v| v.is_object()) {
+                        upstream_had_tps = usage_obj
+                            .get("tokens_per_sec")
+                            .or_else(|| usage_obj.get("tokensPerSec"))
+                            .and_then(|v| v.as_f64())
+                            .map(|v| v.is_finite() && v > 0.0)
+                            .unwrap_or(false);
                         usage_changed |= merge_acp_usage(&mut next, usage_obj, true);
                     }
                     usage_changed |= enrich_dsh_projcache_usage(
@@ -1649,6 +2052,23 @@ impl SupervisorManager {
                         &st.record.provider_id,
                         Some(acp_sid.as_str()),
                     );
+                    if !upstream_had_tps {
+                        let reported_out = next
+                            .get("last_turn_output_tokens")
+                            .and_then(|v| v.as_u64())
+                            .filter(|&n| n > 0);
+                        let est_out = turn_streamed_est.round().max(0.0) as u64;
+                        let out_for_speed = reported_out.unwrap_or(est_out);
+                        let gen_secs = turn_first_output_at
+                            .map(|t| t.elapsed().as_secs_f64())
+                            .filter(|&s| s >= 0.12)
+                            .or_else(|| turn_started_at.map(|t| t.elapsed().as_secs_f64()))
+                            .unwrap_or(0.0);
+                        if let Some(tps) = compute_tokens_per_sec(out_for_speed, gen_secs) {
+                            next.insert("tokens_per_sec".to_string(), json!(tps));
+                            usage_changed = true;
+                        }
+                    }
                     if usage_changed {
                         st.record.usage = Value::Object(next);
                         let _ = store::save_supervisor_session(&mgr.data_dir, &mut st.record);
@@ -1776,6 +2196,9 @@ impl SupervisorManager {
                     }
                 }
                 Err(err) => {
+                    st.turn_started_at = None;
+                    st.turn_first_output_at = None;
+                    st.turn_streamed_tokens_est = 0.0;
                     if !st.pending_permissions.is_empty() {
                         let orphaned: Vec<(String, PendingPermissionEntry)> =
                             st.pending_permissions.drain().collect();

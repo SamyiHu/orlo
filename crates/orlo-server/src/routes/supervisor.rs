@@ -412,6 +412,33 @@ pub(crate) async fn api_switch_supervisor_provider(
 }
 
 #[derive(Deserialize, Default)]
+pub(crate) struct SwitchWorktreeReq {
+    #[serde(default)]
+    worktree_path: Option<String>,
+    #[serde(default)]
+    create_worktree_task: Option<String>,
+}
+
+pub(crate) async fn api_switch_supervisor_worktree(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<String>,
+    Json(body): Json<SwitchWorktreeReq>,
+) -> Response {
+    match state
+        .supervisor
+        .switch_worktree(
+            &session_id,
+            body.worktree_path,
+            body.create_worktree_task,
+        )
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => supervisor_err_resp(e),
+    }
+}
+
+#[derive(Deserialize, Default)]
 pub(crate) struct EarlierEventsQuery {
     before_seq: Option<i64>,
     limit: Option<usize>,
@@ -488,6 +515,47 @@ pub(crate) async fn api_upload_chat_attachment(
     .await
     {
         Ok(Ok(att)) => Json(att).into_response(),
+        Ok(Err(e)) => supervisor_err_resp(e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AttachFromPathBody {
+    path: String,
+}
+
+pub(crate) async fn api_attach_chat_image_from_path(
+    State(state): State<AppState>,
+    Json(body): Json<AttachFromPathBody>,
+) -> Response {
+    let sup = Arc::clone(&state.supervisor);
+    let raw_path = body.path;
+    match tokio::task::spawn_blocking(move || sup.save_chat_attachment_from_path(&raw_path)).await {
+        Ok(Ok(att)) => Json(att).into_response(),
+        Ok(Err(e)) => supervisor_err_resp(e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+pub(crate) async fn api_upload_dropped_file(
+    State(state): State<AppState>,
+    Query(q): Query<UploadAttachmentQuery>,
+    bytes: Bytes,
+) -> Response {
+    if bytes.is_empty() {
+        return structured_error(StatusCode::BAD_REQUEST, "empty_upload", "上传文件不能为空");
+    }
+    let sup = Arc::clone(&state.supervisor);
+    let fname = q
+        .filename
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("dropped_file.bin")
+        .to_string();
+    let data = bytes.to_vec();
+    match tokio::task::spawn_blocking(move || sup.save_dropped_file(&fname, &data)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
         Ok(Err(e)) => supervisor_err_resp(e),
         Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
     }
@@ -1265,8 +1333,16 @@ pub(crate) async fn api_orchestrator_catalog(
     State(state): State<AppState>,
     Query(q): Query<OrchCatalogQuery>,
 ) -> Response {
-    let val = state.orchestrator.get_catalog(q.session_id.as_deref());
-    Json(val).into_response()
+    let orch = state.orchestrator.clone();
+    let sid = q.session_id;
+    match tokio::task::spawn_blocking(move || orch.get_catalog(sid.as_deref())).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => structured_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            format!("orchestrator catalog join error: {}", e),
+        ),
+    }
 }
 
 pub(crate) async fn api_orchestrator_profiles(State(state): State<AppState>) -> Response {

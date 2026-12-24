@@ -60,6 +60,14 @@ pub fn build_router(state: AppState) -> Router {
         // Projects, Git Worktrees, Diff & Quick Actions (Batch 6)
         .route("/api/projects", get(api_list_projects).post(api_add_project))
         .route(
+            "/api/projects/{project_id}",
+            put(api_update_project).delete(api_delete_project),
+        )
+        .route(
+            "/api/projects/{project_id}/capabilities",
+            get(api_get_project_capabilities),
+        )
+        .route(
             "/api/projects/{project_id}/worktrees",
             get(api_list_worktrees)
                 .post(api_create_worktree)
@@ -82,6 +90,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/projects/{project_id}/diff/revert",
             post(api_revert_project_diff_file),
         )
+        .route("/api/projects/{project_id}/git/branches", get(api_list_project_branches))
+        .route("/api/projects/{project_id}/git/checkout", post(api_git_checkout))
         .route("/api/projects/{project_id}/git/stage", post(api_git_stage))
         .route("/api/projects/{project_id}/git/commit", post(api_git_commit))
         .route(
@@ -191,6 +201,14 @@ pub fn build_router(state: AppState) -> Router {
             "/api/attachments",
             post(api_upload_chat_attachment).layer(DefaultBodyLimit::max(20 * 1024 * 1024)),
         )
+        .route(
+            "/api/attachments/from-path",
+            post(api_attach_chat_image_from_path),
+        )
+        .route(
+            "/api/attachments/file",
+            post(api_upload_dropped_file).layer(DefaultBodyLimit::max(20 * 1024 * 1024)),
+        )
         .route("/api/attachments/{stored_name}", get(api_get_chat_attachment))
         .route(
             "/api/threads/{session_id}",
@@ -224,6 +242,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/supervisor/sessions/{session_id}/switch-provider",
             post(api_switch_supervisor_provider),
+        )
+        .route(
+            "/api/supervisor/sessions/{session_id}/switch-worktree",
+            post(api_switch_supervisor_worktree),
         )
         .route(
             "/api/supervisor/sessions/{session_id}/events",
@@ -328,6 +350,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/programs/{program_id}/evolve", post(api_evolve_program))
         .route("/api/inbox", get(api_get_inbox))
+        .route("/api/inbox/dismiss", post(api_dismiss_inbox_alert))
         // Batch 8: Bots, Webhooks & Bot Swarm
         .route("/api/bots", get(api_list_bots).post(api_create_bot))
         .route("/api/bots/templates", get(api_list_bot_templates))
@@ -432,6 +455,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/diagnostics/trim", post(api_diagnostics_trim))
         .route("/api/diagnostics/cleanup", post(api_diagnostics_cleanup))
         .route("/api/fs/browse", get(api_fs_browse))
+        .route("/api/fs/pick", post(api_fs_pick))
         .route("/api/fs/preview", get(api_fs_preview))
         .route("/api/fs/reveal", post(api_fs_reveal))
         .route("/api/logs", get(api_get_logs).delete(api_clear_logs))

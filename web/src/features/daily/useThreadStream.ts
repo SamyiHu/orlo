@@ -7,6 +7,7 @@ import {
   mergeSupervisorMessage,
   rawEventToMessage,
 } from "../../utils/supervisorEvents";
+import { estimateStreamTokens } from "../../utils/usageBarLayout";
 import type { ConfigOptionItem } from "../../components/AgentComposer";
 import type {
   SupervisorMessage,
@@ -54,6 +55,8 @@ export interface UseThreadStreamOpts {
   setThoughtBuf: React.Dispatch<React.SetStateAction<string>>;
   setTurning: React.Dispatch<React.SetStateAction<boolean>>;
   setStopping: React.Dispatch<React.SetStateAction<boolean>>;
+  onSnapshotMessages?: (msgs: SupervisorMessage[]) => void;
+  onLiveSpeedUpdate?: (tps: number | null, streaming: boolean) => void;
   patchThreadTitle: (sessionId: string, title: string) => void;
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
@@ -79,6 +82,8 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
     setThoughtBuf,
     setTurning,
     setStopping,
+    onSnapshotMessages,
+    onLiveSpeedUpdate,
     patchThreadTitle,
     showToast,
   } = opts;
@@ -93,6 +98,7 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
       setThoughtBuf("");
       setTurning(false);
       setStopping(false);
+      onLiveSpeedUpdate?.(null, false);
       return;
     }
 
@@ -110,6 +116,22 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
     setPermissions((prev) => (samePermissionList(prev, initialPerms) ? prev : initialPerms));
 
     let disposed = false;
+    let firstDeltaAt = 0;
+    let streamedTokens = 0;
+    let lastSpeedEmitAt = 0;
+    onLiveSpeedUpdate?.(null, false);
+    const finalizeSpeed = () => {
+      if (firstDeltaAt > 0 && streamedTokens > 0) {
+        const elapsedSec = Math.max(0.15, (performance.now() - firstDeltaAt) / 1000);
+        const tps = Math.round(Math.min(2000, Math.max(0.1, streamedTokens / elapsedSec)) * 10) / 10;
+        onLiveSpeedUpdate?.(tps, false);
+      } else {
+        onLiveSpeedUpdate?.(null, false);
+      }
+      firstDeltaAt = 0;
+      streamedTokens = 0;
+      lastSpeedEmitAt = 0;
+    };
     const es = new EventSource(
       appendAuthToken(`/api/supervisor/sessions/${encodeURIComponent(activeThreadId)}/stream`)
     );
@@ -119,8 +141,12 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
         const msg = JSON.parse(ev.data);
         if (msg.type === "snapshot") {
           const s = msg.session || msg;
+          const initialMsgs: SupervisorMessage[] = msg.events
+            ? eventsToMessages(msg.events)
+            : msg.messages || [];
+          onSnapshotMessages?.(initialMsgs);
           setDetail({ ...s, live: Boolean(s.is_live ?? s.live) });
-          setMessages(msg.events ? eventsToMessages(msg.events) : msg.messages || []);
+          setMessages(initialMsgs);
           setHasMoreEarlier(Boolean(msg.has_more_earlier));
           const nextPerms: SupervisorPermission[] = s.pending_permissions || msg.pending_permissions || [];
           threadPermissionsCache.set(activeThreadId, nextPerms);
@@ -136,10 +162,25 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
           if (Date.now() - lastCancelAtRef.current > 3500) {
             setTurning(true);
           }
+          const deltaText = String(msg.text);
+          const nowPerf = performance.now();
+          if (firstDeltaAt === 0) {
+            firstDeltaAt = nowPerf;
+            streamedTokens = 0;
+            lastSpeedEmitAt = 0;
+          }
+          streamedTokens += estimateStreamTokens(deltaText);
+          const elapsedSec = (nowPerf - firstDeltaAt) / 1000;
+          if (elapsedSec >= 0.2 && nowPerf - lastSpeedEmitAt >= 180) {
+            lastSpeedEmitAt = nowPerf;
+            const liveTps =
+              Math.round(Math.min(2000, Math.max(0.1, streamedTokens / elapsedSec)) * 10) / 10;
+            onLiveSpeedUpdate?.(liveTps, true);
+          }
           if (msg.channel === "thought") {
-            thoughtPendingRef.current += String(msg.text);
+            thoughtPendingRef.current += deltaText;
           } else {
-            streamPendingRef.current += String(msg.text);
+            streamPendingRef.current += deltaText;
           }
           if (streamRafRef.current === null) {
             streamRafRef.current = requestAnimationFrame(flushPendingDeltas);
@@ -184,9 +225,27 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
             setDetail((d) => (d ? { ...d, provider_id: nextPid, live: true } : d));
             void refreshThreadsRef.current();
           }
+          if (msg.event.kind === "worktree_switched") {
+            const nextWt = msg.event.payload?.to_worktree
+              ? String(msg.event.payload.to_worktree)
+              : null;
+            const nextCwd = msg.event.payload?.cwd ? String(msg.event.payload.cwd) : undefined;
+            setDetail((d) =>
+              d
+                ? {
+                    ...d,
+                    worktree_path: nextWt,
+                    ...(nextCwd ? { cwd: nextCwd } : {}),
+                  }
+                : d
+            );
+            void refreshThreadsRef.current();
+            void refreshProjectContextRef.current();
+          }
           if (msg.event.kind === "turn_end") {
             setTurning(false);
             setStopping(false);
+            finalizeSpeed();
             void refreshProjectContextRef.current();
             if (typeof document !== "undefined" && document.hidden) {
               void notifyDesktop("Orlo · 回复已完成", "Agent 已完成当前任务，点击返回查看结果。");
@@ -244,7 +303,10 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
         if (msg.type === "status") {
           const nextRunning = msg.status === "RUNNING";
           setTurning(nextRunning);
-          if (!nextRunning) setStopping(false);
+          if (!nextRunning) {
+            setStopping(false);
+            if (firstDeltaAt > 0) finalizeSpeed();
+          }
           setDetail((d) =>
             d
               ? {

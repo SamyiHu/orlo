@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { createPortal } from "react-dom";
+import { ModalDialog } from "./ModalDialog";
 import {
   Activity,
   ArrowRight,
@@ -29,6 +29,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../api/client";
+import { useI18n } from "../i18n";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
@@ -137,6 +138,7 @@ function formatFriendlyCron(expr?: string | null): string {
 }
 
 export const BotsMonitorView: React.FC = () => {
+  const { t, pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const refreshOverview = useRunStore((s) => s.refreshOverview);
   const overview = useRunStore((s) => s.overview);
@@ -214,18 +216,6 @@ export const BotsMonitorView: React.FC = () => {
       setBots(storeBots);
     }
   }, [storeBots]);
-
-  useEffect(() => {
-    if (!editorOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
-        setEditorOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [editorOpen]);
 
   useEffect(() => {
     if (!focusedBotId) return;
@@ -453,27 +443,22 @@ export const BotsMonitorView: React.FC = () => {
         <div className="bot-monitor-header">
           <div className="bot-monitor-title-block">
             <div className="bot-monitor-title-row">
-              <span className="bot-monitor-icon-badge">
-                <Bot size={16} />
-              </span>
-              <h2>自动化任务</h2>
+              <h2>{t("bots.title")}</h2>
             </div>
-            <p className="bot-monitor-subtitle">
-              按定时计划、文件变动或外部消息自动运行任务，命中条件才启动 AI，省心又省额度。
-            </p>
+            <p className="bot-monitor-subtitle">{t("bots.subtitle")}</p>
           </div>
           <div className="bot-monitor-actions">
             <button type="button" className="btn btn-sm btn-secondary" disabled={loading} onClick={() => void loadAll()}>
               <RefreshCw size={13} className={loading ? "spin" : ""} />
-              <span>刷新</span>
+              <span>{t("common.refresh")}</span>
             </button>
             <button type="button" className="btn btn-sm btn-secondary" onClick={() => void handleTestNotify()}>
               <Bell size={13} />
-              <span>测试通知</span>
+              <span>{pick("测试通知", "Test Notify")}</span>
             </button>
             <button type="button" className="btn btn-sm btn-primary" onClick={() => openCreateModal()}>
               <Plus size={13} />
-              <span>新建任务</span>
+              <span>{t("bots.createBtn")}</span>
             </button>
           </div>
         </div>
@@ -481,32 +466,32 @@ export const BotsMonitorView: React.FC = () => {
         {/* Compact Telemetry KPI Strip */}
         <div className="bot-kpi-strip">
           <div className="bot-kpi-card" onClick={() => setActiveSection("bots")}>
-            <span className="bot-kpi-label">运行中任务</span>
+            <span className="bot-kpi-label">{pick("运行中任务", "Active Automations")}</span>
             <div className="bot-kpi-value mono">
               <span className={`dot ${activeCount > 0 ? "online" : ""}`} />
               <strong>{activeCount}</strong>
-              <span className="bot-kpi-sub">/ {bots.length} 个已配置</span>
+              <span className="bot-kpi-sub">/ {bots.length} {pick("个已配置", "configured")}</span>
             </div>
           </div>
           <div className="bot-kpi-card" onClick={() => setActiveSection("feed")}>
-            <span className="bot-kpi-label">今日触发次数</span>
+            <span className="bot-kpi-label">{pick("今日触发次数", "Hits Today")}</span>
             <div className="bot-kpi-value mono">
               <strong>{todayTotalHits}</strong>
-              <span className="bot-kpi-sub">次命中</span>
+              <span className="bot-kpi-sub">{pick("次命中", "triggers")}</span>
             </div>
           </div>
           <div className="bot-kpi-card" onClick={() => setActiveSection("feed")}>
-            <span className="bot-kpi-label">执行记录</span>
+            <span className="bot-kpi-label">{pick("执行记录", "Run Log")}</span>
             <div className="bot-kpi-value mono">
               <strong>{feed.length}</strong>
-              <span className="bot-kpi-sub">条记录</span>
+              <span className="bot-kpi-sub">{pick("条记录", "entries")}</span>
             </div>
           </div>
         </div>
 
         {/* Clean Section Switcher (matches Plugins & Settings tabs) */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-          <SlidingIndicatorTrack activeKey={activeSection} className="ade-pill-tabs" role="tablist" ariaLabel="自动化任务视图">
+          <SlidingIndicatorTrack activeKey={activeSection} className="ade-pill-tabs" role="tablist" ariaLabel={t("bots.title")}>
             <button
               type="button"
               role="tab"
@@ -515,7 +500,7 @@ export const BotsMonitorView: React.FC = () => {
               onClick={() => setActiveSection("bots")}
             >
               <Bot size={13} />
-              <span>自动任务</span>
+              <span>{pick("自动任务", "Automations")}</span>
               <span className="badge mono" style={{ height: 17, padding: "0 5px", fontSize: 10.5 }}>{bots.length}</span>
             </button>
             <button
@@ -526,7 +511,7 @@ export const BotsMonitorView: React.FC = () => {
               onClick={() => setActiveSection("feed")}
             >
               <Activity size={13} />
-              <span>触发记录</span>
+              <span>{pick("触发记录", "Trigger Feed")}</span>
               <span className="badge mono" style={{ height: 17, padding: "0 5px", fontSize: 10.5 }}>{feed.length}</span>
             </button>
           </SlidingIndicatorTrack>
@@ -889,9 +874,13 @@ export const BotsMonitorView: React.FC = () => {
       )}
 
       {/* Create / Edit Sentinel Modal */}
-      {editorOpen && createPortal(
-        <div className="modal-backdrop" onClick={() => setEditorOpen(false)}>
-          <div className="modal-card" role="dialog" aria-modal="true" aria-label={editingBotId ? `编辑哨兵：${editingBotId}` : "新建后台哨兵"} style={{ width: 680, maxWidth: "95vw", maxHeight: "90vh" }} onClick={(e) => e.stopPropagation()}>
+      <ModalDialog
+        open={editorOpen}
+        onClose={() => setEditorOpen(false)}
+        ariaLabel={editingBotId ? `编辑哨兵：${editingBotId}` : "新建后台哨兵"}
+        testId="bot-editor-modal"
+      >
+        <div className="modal-card" style={{ width: 680, maxWidth: "95vw", maxHeight: "90vh" }}>
             <div className="modal-header">
               <div className="modal-title">
                 <Bot size={16} style={{ color: "var(--emerald)", flexShrink: 0 }} />
@@ -1056,7 +1045,7 @@ export const BotsMonitorView: React.FC = () => {
                         <label>Git 仓库目录</label>
                         <input
                           className="input mono"
-                          value={draft.trigger?.git_repo_dir || "${ORLO_ROOT}"}
+                          value={draft.trigger?.git_repo_dir || "${WORKFLOW_ROOT}"}
                           onChange={(e) =>
                             updateDraft((p) => ({ ...p, trigger: { ...p.trigger, git_repo_dir: e.target.value } }))
                           }
@@ -1164,7 +1153,7 @@ export const BotsMonitorView: React.FC = () => {
                         onChange={(e) =>
                           updateDraft((p) => ({ ...p, target: { ...p.target, workflow_id: e.target.value } }))
                         }
-                        placeholder="工作流 ID，如 pr_code_audit"
+                        placeholder="工作流 ID，如 ft_defect_triage"
                       />
                     ) : (
                       <input
@@ -1253,10 +1242,8 @@ export const BotsMonitorView: React.FC = () => {
                 <span>{savingBot ? "保存中..." : editingBotId ? "保存修改" : "创建哨兵"}</span>
               </button>
             </div>
-          </div>
-        </div>,
-        document.body
-      )}
+        </div>
+      </ModalDialog>
     </div>
   );
 };

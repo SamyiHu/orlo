@@ -23,6 +23,7 @@ import { FloatingWindowHost } from "./components/FloatingWindowHost";
 import { ImageLightbox } from "./components/ImageLightbox";
 import { PluginFloatingOrbs } from "./components/PluginFloatingOrbs";
 import { LaunchRunModal } from "./components/LaunchRunModal";
+import { CreateProjectModal } from "./components/CreateProjectModal";
 import { FsPickerModal } from "./components/FsPickerModal";
 import { SkillImportModal } from "./components/SkillImportModal";
 import { QuickGuideModal } from "./components/QuickGuideModal";
@@ -30,8 +31,15 @@ import { SectionGuideFloat } from "./components/SectionGuideFloat";
 import { QuickSearchModal } from "./components/QuickSearchModal";
 import { ToastHost } from "./components/ToastHost";
 import { api } from "./api/client";
+import { resolveLocale, syncBackendLocale, useI18n } from "./i18n";
 import { notifyDesktopAppReady, persistDesktopTheme } from "./utils/desktopNotify";
 import { hasBlockingOverlay, isEditableOrTerminalTarget } from "./utils/keyboard";
+import {
+  formatComboDisplay,
+  getEffectiveShortcut,
+  isRecordingShortcut,
+  matchesShortcut,
+} from "./utils/shortcuts";
 import { perfMonitor } from "./utils/perfMonitor";
 import {
   applyActiveThemeFromBackend,
@@ -52,17 +60,23 @@ const HistoryView = lazy(() => import("./components/HistoryView").then((m) => ({
 const PluginsView = lazy(() => import("./components/SecondaryViews").then((m) => ({ default: m.PluginsView })));
 const MemoryView = lazy(() => import("./components/MemoryView").then((m) => ({ default: m.MemoryView })));
 const SettingsView = lazy(() => import("./components/SettingsView").then((m) => ({ default: m.SettingsView })));
+const ProjectSettingsView = lazy(() =>
+  import("./components/ProjectSettingsView").then((m) => ({ default: m.ProjectSettingsView }))
+);
 const BotsView = lazy(() => import("./components/WorkbenchViews").then((m) => ({ default: m.BotsView })));
 const InboxView = lazy(() => import("./components/WorkbenchViews").then((m) => ({ default: m.InboxView })));
 const PluginWorkbenchView = lazy(() =>
   import("./components/PluginWorkbenchView").then((m) => ({ default: m.PluginWorkbenchView }))
 );
 
-const ViewFallback: React.FC = () => (
-  <div className="wf-page" style={{ alignItems: "center", justifyContent: "center", minHeight: 240 }}>
-    <span className="wf-muted">正在加载视图...</span>
-  </div>
-);
+const ViewFallback: React.FC = () => {
+  const { t } = useI18n();
+  return (
+    <div className="wf-page" style={{ alignItems: "center", justifyContent: "center", minHeight: 240 }}>
+      <span className="wf-muted">{t("common.loading")}</span>
+    </div>
+  );
+};
 
 const DesktopApp: React.FC = () => {
   const [paletteOpen, setPaletteOpen] = useState<boolean>(() => {
@@ -93,6 +107,8 @@ const DesktopApp: React.FC = () => {
   }, [rightDockOpen]);
 
   const activeTab = useGraphStore((s) => s.activeTab);
+  const settingsModalOpen = useGraphStore((s) => s.settingsModalOpen);
+  const closeSettingsModal = useGraphStore((s) => s.closeSettingsModal);
   const mode = useGraphStore((s) => s.mode);
 
   // Measure live .studio-body width (via callback ref so it attaches cleanly after <Suspense> resolves)
@@ -218,22 +234,24 @@ const DesktopApp: React.FC = () => {
       if (!cur.uiScale || cur.uiScale <= 0) applyUiPrefsToDom(cur);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
-      if (e.key === "=" || e.key === "+" || e.code === "NumpadAdd") {
+      if (isRecordingShortcut()) return;
+      const cur = loadUiPrefs();
+      const kb = cur.keybindings;
+      const resetCombo = getEffectiveShortcut("global.zoomReset", kb);
+      const resetHint = resetCombo ? `（${formatComboDisplay(resetCombo, true)} 恢复自动）` : "";
+      if (matchesShortcut(e, "global.zoomIn", kb)) {
         e.preventDefault();
-        const cur = loadUiPrefs();
         const base = cur.uiScale > 0 ? cur.uiScale : resolveAutoUiScale();
         const next = Math.min(1.4, Math.round((base + 0.05) * 100) / 100);
         saveUiPrefs({ uiScale: next });
-        showToast(`界面缩放 ${Math.round(next * 100)}%（Ctrl+0 恢复自动）`, "info");
-      } else if (e.key === "-" || e.code === "NumpadSubtract") {
+        showToast(`界面缩放 ${Math.round(next * 100)}%${resetHint}`, "info");
+      } else if (matchesShortcut(e, "global.zoomOut", kb)) {
         e.preventDefault();
-        const cur = loadUiPrefs();
         const base = cur.uiScale > 0 ? cur.uiScale : resolveAutoUiScale();
         const next = Math.max(0.85, Math.round((base - 0.05) * 100) / 100);
         saveUiPrefs({ uiScale: next });
-        showToast(`界面缩放 ${Math.round(next * 100)}%（Ctrl+0 恢复自动）`, "info");
-      } else if (e.key === "0" || e.code === "Numpad0") {
+        showToast(`界面缩放 ${Math.round(next * 100)}%${resetHint}`, "info");
+      } else if (matchesShortcut(e, "global.zoomReset", kb)) {
         e.preventDefault();
         saveUiPrefs({ uiScale: 0 });
         const auto = resolveAutoUiScale();
@@ -349,17 +367,20 @@ const DesktopApp: React.FC = () => {
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "p") {
+      if (e.isComposing || isRecordingShortcut()) return;
+      const kb = loadUiPrefs().keybindings;
+      if (matchesShortcut(e, "global.perfHud", kb)) {
         e.preventDefault();
         const ws = useWindowStore.getState();
         const existing = ws.windows.find((w) => w.id === "perf-hud");
         if (existing && !existing.minimized) {
           ws.closeWindow("perf-hud");
         } else {
+          const comboText = formatComboDisplay(getEffectiveShortcut("global.perfHud", kb), true);
           ws.openWindow({
             id: "perf-hud",
             kind: "perf",
-            title: "性能调试面板 (Ctrl+Shift+P)",
+            title: comboText ? `性能调试面板 (${comboText})` : "性能调试面板",
             runId: "",
             w: 620,
             h: 470,
@@ -367,25 +388,25 @@ const DesktopApp: React.FC = () => {
         }
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+      if (matchesShortcut(e, "global.quickSearch", kb)) {
         e.preventDefault();
         setQuickSearchOpen((v) => !v);
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+      if (matchesShortcut(e, "global.toggleSidebar", kb)) {
         e.preventDefault();
         const wb = useWorkbenchStore.getState();
         wb.setSidebarCollapsed(!wb.sidebarCollapsed);
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") {
+      if (matchesShortcut(e, "global.newThread", kb)) {
         if (document.querySelector(".modal-backdrop, .ade-prog-modal-backdrop, .ade-qsearch-backdrop")) return;
         e.preventDefault();
         useGraphStore.getState().setActiveTab("threads");
         useWorkbenchStore.getState().startNewThreadDraft();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "`" || e.code === "Backquote")) {
+      if (matchesShortcut(e, "global.toggleTerminal", kb)) {
         e.preventDefault();
         const curTab = useGraphStore.getState().activeTab;
         if (curTab !== "threads") {
@@ -398,7 +419,7 @@ const DesktopApp: React.FC = () => {
         }
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "/" || e.code === "Slash")) {
+      if (matchesShortcut(e, "global.shortcutsGuide", kb)) {
         e.preventDefault();
         const wb = useWorkbenchStore.getState();
         if (wb.guideOpen && wb.guideTab === "shortcuts") {
@@ -446,6 +467,10 @@ const DesktopApp: React.FC = () => {
         if (cfg.general.default_provider_id) setPreferredProviderId(cfg.general.default_provider_id);
         if (cfg.general.default_permission_policy) setPreferredPermissionPolicy(cfg.general.default_permission_policy);
         setUseWorktreeForNew(Boolean(cfg.general.default_use_worktree));
+        const resolved = resolveLocale(prefs.locale);
+        if (cfg.general.ui_locale !== resolved) {
+          syncBackendLocale(resolved);
+        }
       }
     }).catch(() => {});
     void refreshOverview().then((ov) => {
@@ -655,12 +680,7 @@ const DesktopApp: React.FC = () => {
           {activeTab === "bots" && <BotsView />}
           {activeTab === "plugins" && <PluginsView />}
           {activeTab === "memory" && <MemoryView />}
-          {activeTab === "settings" && (
-            <SettingsView
-              theme={theme}
-              onToggleTheme={handleToggleTheme}
-            />
-          )}
+          {activeTab === "project-settings" && <ProjectSettingsView />}
           {isPluginWorkbenchTab(activeTab) && (
             <PluginWorkbenchView pluginId={extractPluginIdFromTab(activeTab)!} />
           )}
@@ -671,10 +691,20 @@ const DesktopApp: React.FC = () => {
       <ImageLightbox />
       <PluginFloatingOrbs />
       <LaunchRunModal />
+      <CreateProjectModal />
       <SkillImportModal />
       <FsPickerModal />
       <SectionGuideFloat />
       <QuickGuideModal />
+      {settingsModalOpen && (
+        <Suspense fallback={null}>
+          <SettingsView
+            theme={theme}
+            onToggleTheme={handleToggleTheme}
+            onClose={closeSettingsModal}
+          />
+        </Suspense>
+      )}
       <QuickSearchModal
         open={quickSearchOpen}
         onClose={() => setQuickSearchOpen(false)}
@@ -688,6 +718,6 @@ const DesktopApp: React.FC = () => {
   );
 };
 
-export const App: React.FC = DesktopApp;
+export const App: React.FC = () => <DesktopApp />;
 
 export default App;

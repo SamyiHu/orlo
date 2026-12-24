@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import {
   ArrowUpRight,
   Check,
+  CheckCheck,
   Eye,
   Inbox,
   RefreshCw,
@@ -17,16 +18,19 @@ import { BotsMonitorView } from "./BotsMonitorView";
 import { DailyWorkbench } from "./DailyWorkbench";
 import { HarnessProbeCard } from "./HarnessProbeCard";
 import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
+import { useI18n } from "../i18n";
 
-const KIND_META: Record<string, { label: string; badge: string }> = {
-  waiting_human: { label: "流程人工确认", badge: "badge-amber" },
-  pending_board_decision: { label: "方案评审确认", badge: "badge-amber" },
-  pending_permission: { label: "操作授权", badge: "badge-danger" },
-  pending_proposal: { label: "优化提案", badge: "badge-violet" },
-  bot_alert: { label: "自动化提醒", badge: "badge-rose" },
+const KIND_RISK: Record<string, { badge: string; risk: "critical" | "high" | "info" }> = {
+  waiting_human: { badge: "badge-amber", risk: "high" },
+  pending_board_decision: { badge: "badge-amber", risk: "high" },
+  pending_permission: { badge: "badge-danger", risk: "critical" },
+  pending_proposal: { badge: "badge-violet", risk: "info" },
+  bot_failed: { badge: "badge-danger", risk: "critical" },
+  bot_alert: { badge: "badge-rose", risk: "critical" },
 };
 
 export const InboxView: React.FC = () => {
+  const { t, pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const refreshOverview = useRunStore((s) => s.refreshOverview);
   const refreshRuns = useRunStore((s) => s.refreshRuns);
@@ -44,17 +48,19 @@ export const InboxView: React.FC = () => {
     | "waiting_human"
     | "pending_board_decision"
     | "pending_permission"
-    | "pending_proposal";
+    | "pending_proposal"
+    | "bot_failed";
 
   const [items, setItems] = useState<InboxItem[]>([]);
   const [proposalMap, setProposalMap] = useState<Record<string, ProposalRecord>>({});
   const [loading, setLoading] = useState(false);
+  const [dismissingId, setDismissingId] = useState<string | null>(null);
   const [kindFilter, setKindFilter] = useState<InboxFilterKind>(() => {
     try {
       const saved = window.sessionStorage.getItem("wf_inbox_filter") as InboxFilterKind | null;
       if (
         saved &&
-        ["all", "waiting_human", "pending_board_decision", "pending_permission", "pending_proposal"].includes(saved)
+        ["all", "waiting_human", "pending_board_decision", "pending_permission", "pending_proposal", "bot_failed"].includes(saved)
       ) {
         window.sessionStorage.removeItem("wf_inbox_filter");
         return saved;
@@ -70,7 +76,7 @@ export const InboxView: React.FC = () => {
       const next = (e as CustomEvent<InboxFilterKind>).detail;
       if (
         next &&
-        ["all", "waiting_human", "pending_board_decision", "pending_permission", "pending_proposal"].includes(next)
+        ["all", "waiting_human", "pending_board_decision", "pending_permission", "pending_proposal", "bot_failed"].includes(next)
       ) {
         try {
           window.sessionStorage.removeItem("wf_inbox_filter");
@@ -201,31 +207,54 @@ export const InboxView: React.FC = () => {
     });
   };
 
+  const handleDismissAlert = async (botRunId?: string | null) => {
+    const busyKey = botRunId || "__all__";
+    setDismissingId(busyKey);
+    try {
+      const res = await api.dismissInboxAlert(
+        botRunId ? { bot_run_id: botRunId } : { all_alerts: true }
+      );
+      showToast(
+        botRunId
+          ? "已确认并清除该异常提醒"
+          : `已清除 ${res.dismissed || 0} 条异常提醒`,
+        "ok"
+      );
+      await load();
+    } catch (err: any) {
+      showToast(err?.message || "清除提醒失败", "error");
+    } finally {
+      setDismissingId(null);
+    }
+  };
+
   const jumpToThread = (sessionId: string) => {
     selectThread(sessionId);
     setActiveTab("threads");
   };
 
+  const botAlertCount = items.filter((it) => it.kind === "bot_failed").length;
   const visibleItems = kindFilter === "all" ? items : items.filter((it) => it.kind === kindFilter);
 
   return (
     <div className="secondary-view">
-      <div className="ade-page-container">
+      <div className="ade-page-container ade-inbox-page">
         <div className="ade-clean-head">
           <div>
-            <h2 className="ade-clean-title">待办审批</h2>
+            <h2 className="ade-clean-title">{t("inbox.title")}</h2>
             <p className="ade-clean-subtitle">
-              需要你拍板的流程节点、敏感操作授权、优化提案与异常提醒都会汇总在这里（当前 {items.length} 项）。
+              {t("inbox.subtitle", { n: items.length })}
             </p>
           </div>
           <div className="ade-clean-actions">
-            <SlidingIndicatorTrack activeKey={kindFilter} className="ade-pill-tabs" role="tablist" ariaLabel="筛选待办类型">
+            <SlidingIndicatorTrack activeKey={kindFilter} className="ade-pill-tabs" role="tablist" ariaLabel={t("inbox.title")}>
               {([
-                ["all", "全部"],
-                ["waiting_human", "流程确认"],
-                ["pending_board_decision", "方案评审"],
-                ["pending_permission", "操作授权"],
-                ["pending_proposal", "优化提案"],
+                ["all", t("inbox.filterAll")],
+                ["waiting_human", t("inbox.filterGate")],
+                ["pending_board_decision", t("inbox.filterBoard")],
+                ["pending_permission", t("inbox.filterPerm")],
+                ["pending_proposal", t("inbox.filterProposal")],
+                ["bot_failed", t("inbox.filterAlert")],
               ] as const).map(([key, label]) => (
                 <button
                   key={key}
@@ -239,9 +268,21 @@ export const InboxView: React.FC = () => {
                 </button>
               ))}
             </SlidingIndicatorTrack>
+            {botAlertCount > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                data-testid="inbox-dismiss-all-alerts-btn"
+                disabled={dismissingId !== null}
+                onClick={() => void handleDismissAlert(null)}
+              >
+                <CheckCheck size={13} />
+                <span>{t("inbox.clearAllAlerts", { n: botAlertCount })}</span>
+              </button>
+            )}
             <button type="button" className="btn btn-sm btn-secondary" disabled={loading} onClick={() => void load()}>
               <RefreshCw size={13} className={loading ? "spin" : ""} />
-              <span>{loading ? "刷新中..." : "刷新"}</span>
+              <span>{loading ? t("common.loading") : t("common.refresh")}</span>
             </button>
           </div>
         </div>
@@ -251,31 +292,39 @@ export const InboxView: React.FC = () => {
             <div className="bot-empty-icon">
               <Inbox size={18} />
             </div>
-            <div className="bot-empty-title">{kindFilter === "all" ? "当前没有待处理事项" : "该分类下暂无待处理事项"}</div>
+            <div className="bot-empty-title">
+              {kindFilter === "all" ? t("inbox.emptyTitle") : pick("该分类下暂无待处理事项", "No items in this category")}
+            </div>
             <p className="bot-empty-desc">
-              当工作流需要你确认，或 AI 请求修改文件、执行命令权限时，待办会自动出现在这里。
+              {t("inbox.emptyDesc")}
             </p>
           </div>
         ) : (
         <div className="ade-list-stack">
           {visibleItems.map((item) => {
-            const meta = KIND_META[item.kind] || { label: item.kind, badge: "" };
+            const base = KIND_RISK[item.kind] || { badge: "", risk: "info" as const };
+            const kindKey = `inbox.kind.${item.kind}` as any;
+            const kindLabel = KIND_RISK[item.kind] ? t(kindKey) : item.kind;
             return (
-              <div key={item.id} className="info-card ade-inbox-card">
-                <div className="ade-card-top">
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                    <span className={`badge ${meta.badge}`}>{meta.label}</span>
-                    <span style={{ fontWeight: 600, fontSize: 13.5 }}>{item.title}</span>
+              <article
+                key={item.id}
+                className={`info-card ade-inbox-card is-risk-${base.risk}`}
+                data-inbox-kind={item.kind}
+              >
+                <div className="ade-card-top ade-inbox-card-top">
+                  <div className="ade-inbox-title-group">
+                    <span className={`badge ${base.badge}`}>{kindLabel}</span>
+                    <h3 className="ade-inbox-title">{item.title}</h3>
                   </div>
-                  <span className="mono" style={{ fontSize: 11, color: "var(--text-subtle)", flexShrink: 0 }}>
+                  <time className="mono ade-inbox-time">
                     {item.created_at ? item.created_at.replace("T", " ").slice(0, 19) : ""}
-                  </span>
+                  </time>
                 </div>
 
                 {item.summary && (
-                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+                  <p className="ade-inbox-summary">
                     {item.summary}
-                  </div>
+                  </p>
                 )}
 
                 {item.kind === "pending_permission" && item.target_preview && (
@@ -309,15 +358,10 @@ export const InboxView: React.FC = () => {
                         <HarnessProbeCard comparison={comparison} keptBase={false} compact />
                       ) : rawDiff ? (
                         <pre
-                          className="mono"
-                          style={{
-                            margin: 0,
-                            padding: 9,
-                            borderRadius: "var(--radius-card)",
-                            background: "var(--bg-code)",
-                            fontSize: 11.5,
-                            overflowX: "auto",
-                          }}
+                          className="mono ade-inbox-diff-pre"
+                          tabIndex={0}
+                          role="region"
+                          aria-label={pick("提案变更预览", "Proposal diff preview")}
                         >
                           {rawDiff}
                         </pre>
@@ -335,7 +379,7 @@ export const InboxView: React.FC = () => {
                         onClick={() => void reviewGate(item)}
                       >
                         <Eye size={12} />
-                        <span>审阅交付物</span>
+                        <span>{t("inbox.reviewDetails")}</span>
                       </button>
                       <button
                         type="button"
@@ -343,7 +387,7 @@ export const InboxView: React.FC = () => {
                         onClick={() => void handleGate(item.run_id!, true)}
                       >
                         <Check size={12} />
-                        <span>批准继续</span>
+                        <span>{t("inbox.approve")}</span>
                       </button>
                       <button
                         type="button"
@@ -351,7 +395,7 @@ export const InboxView: React.FC = () => {
                         onClick={() => void handleGate(item.run_id!, false)}
                       >
                         <X size={12} />
-                        <span>拒绝中止</span>
+                        <span>{t("inbox.reject")}</span>
                       </button>
                       <button
                         type="button"
@@ -359,7 +403,7 @@ export const InboxView: React.FC = () => {
                         onClick={() => void jumpToRun(item.run_id!)}
                       >
                         <ArrowUpRight size={12} />
-                        <span>查看运行画布</span>
+                        <span>{pick("查看运行画布", "Open Run")}</span>
                       </button>
                     </>
                   )}
@@ -371,7 +415,7 @@ export const InboxView: React.FC = () => {
                         onClick={() => void handleProposal(item.proposal_id!, true)}
                       >
                         <Check size={12} />
-                        <span>合并提案</span>
+                        <span>{t("inbox.acceptProposal")}</span>
                       </button>
                       <button
                         type="button"
@@ -379,23 +423,23 @@ export const InboxView: React.FC = () => {
                         onClick={() => void handleProposal(item.proposal_id!, false)}
                       >
                         <X size={12} />
-                        <span>驳回</span>
+                        <span>{t("inbox.rejectProposal")}</span>
                       </button>
                     </>
                   )}
                   {item.kind === "pending_board_decision" && item.program_id && item.review_id && (
                     <>
-                      {(item.options || []).slice(0, 2).map((opt) => (
+                      {(item.options || []).slice(0, 2).map((opt, idx) => (
                         <button
                           key={opt.optionId}
                           type="button"
-                          className="btn btn-xs btn-primary"
+                          className={`btn btn-xs ${idx === 0 ? "btn-primary" : "btn-secondary"}`}
                           onClick={() =>
                             void handleBoardDecision(item.program_id!, item.review_id!, true, opt.optionId)
                           }
                         >
                           <Check size={12} />
-                          <span>采纳 · {opt.name.slice(0, 18)}</span>
+                          <span>{pick("采纳", "Adopt")} · {opt.name.slice(0, 18)}</span>
                         </button>
                       ))}
                       <button
@@ -406,7 +450,7 @@ export const InboxView: React.FC = () => {
                         }
                       >
                         <X size={12} />
-                        <span>驳回</span>
+                        <span>{t("inbox.rejectProposal")}</span>
                       </button>
                       <button
                         type="button"
@@ -414,7 +458,7 @@ export const InboxView: React.FC = () => {
                         onClick={() => setActiveTab("programs")}
                       >
                         <ArrowUpRight size={12} />
-                        <span>打开统筹总表</span>
+                        <span>{pick("打开统筹总表", "Open Programs")}</span>
                       </button>
                     </>
                   )}
@@ -458,7 +502,7 @@ export const InboxView: React.FC = () => {
                             }
                           >
                             <X size={12} />
-                            <span>拒绝</span>
+                            <span>{t("inbox.reject")}</span>
                           </button>
                         )}
                         <button
@@ -467,13 +511,35 @@ export const InboxView: React.FC = () => {
                           onClick={() => jumpToThread(item.session_id!)}
                         >
                           <ArrowUpRight size={12} />
-                          <span>打开会话</span>
+                          <span>{t("inbox.openChat")}</span>
                         </button>
                       </>
                     );
                   })()}
+                  {item.kind === "bot_failed" && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-secondary"
+                        data-testid={`inbox-dismiss-bot-${item.bot_run_id || item.id}`}
+                        disabled={dismissingId !== null}
+                        onClick={() => void handleDismissAlert(item.bot_run_id)}
+                      >
+                        <Check size={12} />
+                        <span>{t("inbox.acknowledge")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => setActiveTab("bots")}
+                      >
+                        <ArrowUpRight size={12} />
+                        <span>{pick("前往自动化排查", "Inspect Automation")}</span>
+                      </button>
+                    </>
+                  )}
                 </div>
-              </div>
+              </article>
             );
           })}
         </div>

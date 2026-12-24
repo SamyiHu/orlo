@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Copy, Minus, Square, X } from "lucide-react";
+import { useI18n } from "../i18n";
 
 type TauriInvoke = (cmd: string, args?: Record<string, unknown>) => Promise<any>;
 
@@ -35,6 +36,7 @@ function isDesktopUrlHint(): boolean {
 }
 
 export const WindowTitlebar: React.FC = () => {
+  const { t } = useI18n();
   const [frameless, setFrameless] = useState<boolean>(() => isDesktopUrlHint());
   const [maximized, setMaximized] = useState(false);
 
@@ -202,8 +204,8 @@ export const WindowTitlebar: React.FC = () => {
         <button
           type="button"
           className="ade-win-btn"
-          title="最小化"
-          aria-label="最小化"
+          title={t("win.minimize")}
+          aria-label={t("win.minimize")}
           onClick={() => void handleMinimize()}
         >
           <Minus size={13} strokeWidth={1.8} />
@@ -211,8 +213,8 @@ export const WindowTitlebar: React.FC = () => {
         <button
           type="button"
           className="ade-win-btn"
-          title={maximized ? "还原" : "最大化"}
-          aria-label={maximized ? "还原" : "最大化"}
+          title={maximized ? t("win.restore") : t("win.maximize")}
+          aria-label={maximized ? t("win.restore") : t("win.maximize")}
           onClick={() => void handleToggleMaximize()}
         >
           {maximized ? <Copy size={11} strokeWidth={1.8} /> : <Square size={11} strokeWidth={1.8} />}
@@ -220,8 +222,8 @@ export const WindowTitlebar: React.FC = () => {
         <button
           type="button"
           className="ade-win-btn close"
-          title="收起到托盘"
-          aria-label="关闭"
+          title={t("win.hideToTray")}
+          aria-label={t("common.close")}
           onClick={() => void handleClose()}
         >
           <X size={14} strokeWidth={1.8} />

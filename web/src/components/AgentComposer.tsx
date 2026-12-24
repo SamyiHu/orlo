@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
 import {
   Activity,
@@ -12,6 +12,7 @@ import {
   Eraser,
   FileCode2,
   FileDiff,
+  FileText,
   FlaskConical,
   FolderOpen,
   HelpCircle,
@@ -39,6 +40,13 @@ import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
 import type { ChatAttachment } from "../types";
 import { loadUiPrefs, subscribeUiPrefs, type SendShortcutMode } from "../utils/uiPrefs";
+import {
+  FOOTER_PILL_FLOORS,
+  computePillMinWidth,
+  pickComposerFooterTier,
+  type ComposerFooterTier,
+  type FooterFitMetrics,
+} from "../utils/composerFooterLayout";
 import { ModelPickerPopover } from "./ModelPickerPopover";
 
 const ACCEPTED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
@@ -199,6 +207,12 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   const [menuQuery, setMenuQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const [plusHoverPill, setPlusHoverPill] = useState<{
+    y: number;
+    h: number;
+    visible: boolean;
+    instant: boolean;
+  }>({ y: 0, h: 0, visible: false, instant: true });
   const [sendShortcut, setSendShortcut] = useState<SendShortcutMode>(() => loadUiPrefs().sendShortcut || "enter");
   const [projectFiles, setProjectFiles] = useState<Array<{ path: string; name: string; dir: string; language: string }>>([]);
   const filesCacheRef = useRef<Map<string, Array<{ path: string; name: string; dir: string; language: string }>>>(new Map());
@@ -243,8 +257,13 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const plusWrapRef = useRef<HTMLDivElement>(null);
+  const footerRef = useRef<HTMLDivElement>(null);
+  const footerMetricsRef = useRef<FooterFitMetrics>({ fullWidth: 0, minRowWidth: 0 });
+  const footerTierRef = useRef<ComposerFooterTier>("full");
+  const [footerTier, setFooterTier] = useState<ComposerFooterTier>("full");
   const imgInputRef = useRef<HTMLInputElement>(null);
   const popoverListRef = useRef<HTMLDivElement>(null);
+  const composerCardRef = useRef<HTMLDivElement>(null);
   const blobUrlsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -311,6 +330,160 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     }
   };
 
+  const isImageFileName = (name: string) => /\.(png|jpe?g|webp|gif)$/i.test(name || "");
+
+  const attachDroppedFiles = async (rawFiles: FileList | File[]) => {
+    const all = Array.from(rawFiles || []);
+    if (all.length === 0) return;
+    const imageBatch: File[] = [];
+    const generalBatch: File[] = [];
+    for (const f of all) {
+      if (allowImages && (ACCEPTED_IMAGE_TYPES.has(f.type) || isImageFileName(f.name))) {
+        imageBatch.push(f);
+      } else {
+        generalBatch.push(f);
+      }
+    }
+    if (imageBatch.length > 0) {
+      await attachImageFiles(imageBatch);
+    }
+    let addedGeneral = 0;
+    for (const file of generalBatch) {
+      const nativePath = typeof (file as any)?.path === "string" ? String((file as any).path).trim() : "";
+      if (nativePath) {
+        addChip({
+          id: `file:${nativePath}`,
+          kind: "file",
+          label: nativePath.split(/[\\/]/).pop() || file.name || nativePath,
+          value: nativePath,
+        });
+        addedGeneral += 1;
+        continue;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        showToast(`文件 ${file.name} 超过 20 MB 限制`, "error");
+        continue;
+      }
+      if (file.size === 0) {
+        showToast(`无法读取空文件或目录「${file.name}」，请通过 + → 附加文件夹选择`, "info");
+        continue;
+      }
+      try {
+        const uploaded = await api.uploadDroppedFile(file);
+        addChip({
+          id: `file:${uploaded.path}`,
+          kind: "file",
+          label: uploaded.name || file.name,
+          value: uploaded.path,
+        });
+        addedGeneral += 1;
+      } catch (err: any) {
+        showToast(err?.message || `添加文件 ${file.name} 失败`, "error");
+      }
+    }
+    if (addedGeneral > 0) {
+      textareaRef.current?.focus();
+      showToast(`已附加 ${addedGeneral} 个文件到上下文`, "ok");
+    }
+  };
+
+  const attachDroppedPathsRef = useRef<(paths: string[]) => Promise<void>>(async () => {});
+  attachDroppedPathsRef.current = async (rawPaths: string[]) => {
+    const cleaned = rawPaths.map((p) => p.trim()).filter(Boolean);
+    if (cleaned.length === 0) return;
+    let addedChips = 0;
+    let addedImgs = 0;
+    for (const rawPath of cleaned) {
+      if (allowImages && isImageFileName(rawPath)) {
+        if (images.length + addedImgs >= MAX_ATTACHED_IMAGES) {
+          showToast(`单条消息最多附带 ${MAX_ATTACHED_IMAGES} 张图片`, "info");
+          continue;
+        }
+        try {
+          const uploaded = await api.attachImageFromPath(rawPath);
+          setImages((prev) => [...prev, { ...uploaded, uploading: false }]);
+          addedImgs += 1;
+          continue;
+        } catch {
+          // If reading as image fails (e.g. directory named .png), fall back to path chip
+        }
+      }
+      const norm = rawPath.replace(/\\/g, "/");
+      const label = norm.replace(/\/+$/, "").split("/").filter(Boolean).pop() || norm;
+      addChip({
+        id: `file:${norm}`,
+        kind: "file",
+        label,
+        value: norm,
+      });
+      addedChips += 1;
+    }
+    if (addedChips > 0 || addedImgs > 0) {
+      textareaRef.current?.focus();
+      const total = addedChips + addedImgs;
+      showToast(`已拖入 ${total} 项到输入框上下文`, "ok");
+    }
+  };
+
+  // Native Tauri v2 OS drag-and-drop bridge (WebView2 swallows HTML5 drop when dragDropEnabled=true)
+  useEffect(() => {
+    const isDropTarget = (x?: number, y?: number): boolean => {
+      const cardEl = composerCardRef.current;
+      if (!cardEl) return false;
+      // Ignore if an open Top-Layer modal dialog is blocking the workspace
+      if (document.querySelector("dialog[open]")) return false;
+      const cardRect = cardEl.getBoundingClientRect();
+      if (cardRect.width <= 0 || cardRect.height <= 0) return false;
+
+      if (typeof x === "number" && typeof y === "number") {
+        const dpr = window.devicePixelRatio || 1;
+        const cx = x / dpr;
+        const cy = y / dpr;
+        const hitEl =
+          (cardEl.closest(".ade-home-console") as HTMLElement | null) ||
+          (cardEl.closest(".ade-composer-dock") as HTMLElement | null) ||
+          cardEl;
+        const r = hitEl.getBoundingClientRect();
+        const pad = 28;
+        if (cx >= r.left - pad && cx <= r.right + pad && cy >= r.top - pad && cy <= r.bottom + pad) {
+          return true;
+        }
+        // If user drops anywhere inside the main chat column (outside floating/dock panels), accept on the main composer
+        const mainCol = cardEl.closest(".ade-main-column") as HTMLElement | null;
+        if (mainCol) {
+          const mr = mainCol.getBoundingClientRect();
+          if (cx >= mr.left && cx <= mr.right && cy >= mr.top && cy <= mr.bottom) {
+            return true;
+          }
+        }
+        return false;
+      }
+      return true;
+    };
+
+    const onNativeDrag = (e: Event) => {
+      const detail = (e as CustomEvent<{ kind?: string; paths?: string[]; x?: number; y?: number }>).detail;
+      if (!detail?.kind) return;
+      if (detail.kind === "leave") {
+        setDragOver(false);
+        return;
+      }
+      const hit = isDropTarget(detail.x, detail.y);
+      if (detail.kind === "enter" || detail.kind === "over") {
+        setDragOver(hit);
+        return;
+      }
+      if (detail.kind === "drop") {
+        setDragOver(false);
+        if (hit && Array.isArray(detail.paths) && detail.paths.length > 0) {
+          void attachDroppedPathsRef.current(detail.paths);
+        }
+      }
+    };
+    window.addEventListener("wf:native-drag", onNativeDrag);
+    return () => window.removeEventListener("wf:native-drag", onNativeDrag);
+  }, []);
+
   const removeImage = (id: string) => {
     setImages((prev) => {
       const target = prev.find((x) => x.id === id);
@@ -363,16 +536,229 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   }, [selectedNodeId]);
 
   const isDock = variant === "dock";
+  const isHero = variant === "hero";
 
-  // Auto-grow textarea cleanly (compact 30..96px in canvas dock, spacious 44..140px in main/hero)
+  const footerContentKey = useMemo(() => {
+    const optSig = configOptions
+      .slice(0, 4)
+      .map((o) => {
+        const cur = o.currentValue || "";
+        let curName = "";
+        for (const entry of o.options || []) {
+          if ("options" in entry && Array.isArray(entry.options)) {
+            const hit = entry.options.find((sub) => sub.value === cur);
+            if (hit) {
+              curName = hit.name || hit.value;
+              break;
+            }
+          } else if ("value" in entry && entry.value === cur) {
+            curName = entry.name || entry.value;
+            break;
+          }
+        }
+        return `${o.id}:${cur}:${curName}:${o.name || ""}`;
+      })
+      .join("|");
+    return `${variant}|${providerId}|${loadingModels ? 1 : 0}|${extraFooterLeft ? 1 : 0}|${optSig}`;
+  }, [variant, providerId, loadingModels, extraFooterLeft, configOptions]);
+
+  // Measure actual required full width vs. icon-only + 1.5-char readability floor dynamically:
+  // only compress when display space is genuinely insufficient to fit all options in full.
+  useLayoutEffect(() => {
+    const footerEl = footerRef.current;
+    if (!footerEl) return;
+
+    const measureAndApply = (remeasureContent: boolean) => {
+      const availWidth = Math.floor(footerEl.clientWidth);
+      if (availWidth <= 0) return;
+
+      if (remeasureContent || footerMetricsRef.current.fullWidth <= 0) {
+        const prevMeasure = footerEl.dataset.footerMeasure;
+        footerEl.dataset.footerMeasure = "full";
+
+        const style = window.getComputedStyle(footerEl);
+        const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+        const leftEl = footerEl.querySelector<HTMLElement>(".composer-footer-left");
+        const rightEl = footerEl.querySelector<HTMLElement>(".composer-footer-right");
+        const fullGap = isDock ? 6 : 10;
+        const fullLeftItemGap = isDock ? 3 : 6;
+        const fullRightItemGap = isDock ? 4 : 8;
+
+        const iconOnlyW = isDock ? FOOTER_PILL_FLOORS.dockIconOnly : FOOTER_PILL_FLOORS.iconOnly;
+        const plusW = isDock ? 24 : 26;
+        const sendW = isDock ? 26 : 28;
+        const compactPadX = isDock ? 14 : 20;
+        const itemGap = isDock ? 3 : 4;
+        const groupGap = isDock ? 4 : 6;
+        const chromeDelta = isDock ? 4 : 8;
+        const effortChromeDelta = isDock ? 3 : 5;
+
+        let leftChildrenFull = 0;
+        let leftMin = 0;
+        let leftCount = 0;
+        if (leftEl) {
+          for (const child of Array.from(leftEl.children) as HTMLElement[]) {
+            const rectW = Math.ceil(child.getBoundingClientRect().width);
+            if (rectW <= 0) continue;
+            leftCount += 1;
+            leftChildrenFull += rectW;
+            if (child.classList.contains("composer-plus-wrap")) {
+              leftMin += plusW;
+            } else if (child.querySelector(".sp-leading-icon")) {
+              leftMin += iconOnlyW;
+            } else {
+              const floor = child.classList.contains("composer-provider-pill")
+                ? isDock
+                  ? FOOTER_PILL_FLOORS.dockProvider
+                  : FOOTER_PILL_FLOORS.provider
+                : isDock
+                ? FOOTER_PILL_FLOORS.dockGeneric
+                : FOOTER_PILL_FLOORS.generic;
+              const pillMin = computePillMinWidth(rectW, floor, chromeDelta);
+              child.style.setProperty("--pill-min-w", `${pillMin}px`);
+              leftMin += pillMin;
+            }
+          }
+          if (leftCount > 1) {
+            leftChildrenFull += (leftCount - 1) * fullLeftItemGap;
+            leftMin += (leftCount - 1) * itemGap;
+          }
+          leftEl.style.setProperty("--group-min-w", `${Math.ceil(leftMin)}px`);
+        }
+
+        let rightChildrenFull = 0;
+        let rightMin = 0;
+        let rightCount = 0;
+        if (rightEl) {
+          for (const child of Array.from(rightEl.children) as HTMLElement[]) {
+            const rectW = Math.ceil(child.getBoundingClientRect().width);
+            if (rectW <= 0) continue;
+            rightCount += 1;
+            if (child.classList.contains("composer-send-btn")) {
+              rightChildrenFull += rectW;
+              rightMin += sendW;
+            } else if (child.classList.contains("composer-model-cluster")) {
+              let clusterFull = 0;
+              let clusterMin = 0;
+              let clusterCount = 0;
+              for (const item of Array.from(child.children) as HTMLElement[]) {
+                const itemW = Math.ceil(item.getBoundingClientRect().width);
+                if (itemW <= 0) continue;
+                clusterCount += 1;
+                clusterFull += itemW;
+                if (item.querySelector(".sp-leading-icon")) {
+                  clusterMin += iconOnlyW;
+                } else if (item.classList.contains("model-picker-trigger")) {
+                  const floor = isDock ? FOOTER_PILL_FLOORS.dockModel : FOOTER_PILL_FLOORS.model;
+                  const pillMin = computePillMinWidth(itemW, floor, chromeDelta);
+                  item.style.setProperty("--pill-min-w", `${pillMin}px`);
+                  clusterMin += pillMin;
+                } else {
+                  const floor = isDock ? FOOTER_PILL_FLOORS.dockEffort : FOOTER_PILL_FLOORS.effort;
+                  const pillMin = computePillMinWidth(itemW, floor, effortChromeDelta);
+                  item.style.setProperty("--pill-min-w", `${pillMin}px`);
+                  clusterMin += pillMin;
+                }
+              }
+              if (clusterCount > 1) {
+                clusterFull += (clusterCount - 1) * 2;
+                clusterMin += (clusterCount - 1) * 2;
+              }
+              child.style.setProperty("--group-min-w", `${Math.ceil(clusterMin)}px`);
+              rightChildrenFull += Math.max(rectW, clusterFull);
+              rightMin += clusterMin;
+            } else {
+              rightChildrenFull += rectW;
+              rightMin += rectW;
+            }
+          }
+          if (rightCount > 1) {
+            rightChildrenFull += (rightCount - 1) * fullRightItemGap;
+            rightMin += (rightCount - 1) * itemGap;
+          }
+          rightEl.style.setProperty("--group-min-w", `${Math.ceil(rightMin)}px`);
+        }
+
+        const leftFull = leftEl
+          ? Math.max(Math.ceil(leftEl.getBoundingClientRect().width), Math.ceil(leftChildrenFull))
+          : 0;
+        const rightFull = rightEl
+          ? Math.max(Math.ceil(rightEl.getBoundingClientRect().width), Math.ceil(rightChildrenFull))
+          : 0;
+        const fullWidth = Math.ceil(padX + leftFull + rightFull + fullGap);
+        const minRowWidth = Math.ceil(compactPadX + leftMin + rightMin + groupGap + 4);
+        footerMetricsRef.current = { fullWidth, minRowWidth };
+        footerEl.dataset.footerFullW = String(fullWidth);
+        footerEl.dataset.footerMinW = String(minRowWidth);
+
+        if (prevMeasure === undefined) {
+          delete footerEl.dataset.footerMeasure;
+        } else {
+          footerEl.dataset.footerMeasure = prevMeasure;
+        }
+      }
+
+      const nextTier = pickComposerFooterTier(
+        availWidth,
+        footerMetricsRef.current,
+        footerTierRef.current
+      );
+      if (nextTier !== footerTierRef.current) {
+        footerTierRef.current = nextTier;
+        setFooterTier(nextTier);
+      }
+    };
+
+    measureAndApply(true);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => measureAndApply(false));
+      ro.observe(footerEl);
+    }
+
+    let mo: MutationObserver | null = null;
+    if (typeof MutationObserver !== "undefined") {
+      mo = new MutationObserver((records) => {
+        const onlyPlusMenu = records.every((r) => {
+          const target = r.target instanceof Element ? r.target : r.target.parentElement;
+          if (target?.closest(".composer-plus-menu")) return true;
+          const nodes = [...Array.from(r.addedNodes), ...Array.from(r.removedNodes)];
+          return (
+            nodes.length > 0 &&
+            nodes.every((n) => n instanceof Element && n.classList.contains("composer-plus-menu"))
+          );
+        });
+        if (!onlyPlusMenu) {
+          measureAndApply(true);
+        }
+      });
+      mo.observe(footerEl, { childList: true, subtree: true, characterData: true });
+    }
+
+    let cancelled = false;
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) measureAndApply(true);
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      ro?.disconnect();
+      mo?.disconnect();
+    };
+  }, [footerContentKey, isDock]);
+
+  // Auto-grow textarea cleanly (compact 30..96px in canvas dock, sleek 40..140px in main, 60..148px in classic hero)
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    const minH = isDock ? 30 : 44;
-    const maxH = isDock ? 96 : 140;
+    const minH = isDock ? 30 : isHero ? 60 : 40;
+    const maxH = isDock ? 96 : isHero ? 148 : 140;
     el.style.height = "auto";
     el.style.height = `${Math.min(maxH, Math.max(minH, el.scrollHeight))}px`;
-  }, [text, isDock]);
+  }, [text, isDock, isHero]);
 
   const effectiveChips = useMemo(() => {
     const list = [...chips];
@@ -756,11 +1142,12 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
 
       {/* Unified Modern Composer Card */}
       <div
+        ref={composerCardRef}
         className={`composer-card ${turning ? "is-turning" : ""} ${dragOver ? "is-drag-over" : ""}`}
         onDragOver={(e) => {
-          if (!allowImages) return;
           if (Array.from(e.dataTransfer.types || []).includes("Files")) {
             e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
             if (!dragOver) setDragOver(true);
           }
         }}
@@ -770,12 +1157,11 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
           }
         }}
         onDrop={(e) => {
-          if (!allowImages) return;
           const files = e.dataTransfer.files;
           if (files && files.length > 0) {
             e.preventDefault();
             setDragOver(false);
-            void attachImageFiles(files);
+            void attachDroppedFiles(files);
           }
         }}
       >
@@ -871,7 +1257,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         <textarea
           ref={textareaRef}
           className="composer-textarea"
-          rows={isDock ? 1 : 2}
+          rows={1}
           placeholder={placeholder}
           value={text}
           onChange={(e) => handleInputChange(e.target.value)}
@@ -939,7 +1325,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         />
 
         {/* Integrated Bottom Bar: Left (+ / Engine / Permission) & Right (Model + Effort + Send) */}
-        <div className="composer-footer">
+        <div ref={footerRef} className="composer-footer" data-footer-tier={footerTier}>
           <div className="composer-footer-left">
             <div className="composer-plus-wrap" ref={plusWrapRef}>
               <button
@@ -947,18 +1333,47 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                 className={`composer-plus-btn ${plusMenuOpen ? "open" : ""}`}
                 title="添加上下文、文件或快捷指令"
                 aria-expanded={plusMenuOpen}
-                onClick={() => setPlusMenuOpen((v) => !v)}
+                onClick={() => {
+                  setPlusHoverPill((p) => (p.visible ? { ...p, visible: false, instant: true } : p));
+                  setPlusMenuOpen((v) => !v);
+                }}
               >
                 <Plus size={isDock ? 13 : 15} strokeWidth={2} />
               </button>
 
-              {plusMenuOpen && (
-                <div className="composer-plus-menu is-above" role="menu">
+              <div
+                className={`composer-plus-menu is-above ${plusMenuOpen ? "is-open" : ""}`}
+                role="menu"
+                aria-hidden={!plusMenuOpen}
+                onMouseLeave={() =>
+                  setPlusHoverPill((p) => (p.visible ? { ...p, visible: false } : p))
+                }
+              >
+                <div className="composer-plus-menu-list">
+                  <span
+                    aria-hidden="true"
+                    className={`sp-hover-pill ${plusHoverPill.instant ? "is-instant" : ""}`}
+                    style={{
+                      opacity: plusMenuOpen && plusHoverPill.visible ? 1 : 0,
+                      height: plusHoverPill.h,
+                      transform: `translate3d(0, ${plusHoverPill.y}px, 0)`,
+                    }}
+                  />
                   {allowImages && (
                     <button
                       type="button"
                       className="composer-plus-item"
                       role="menuitem"
+                      tabIndex={plusMenuOpen ? 0 : -1}
+                      onMouseEnter={(e) => {
+                        const el = e.currentTarget;
+                        setPlusHoverPill((prev) => ({
+                          y: el.offsetTop,
+                          h: el.offsetHeight,
+                          visible: true,
+                          instant: !prev.visible,
+                        }));
+                      }}
                       onClick={() => {
                         setPlusMenuOpen(false);
                         imgInputRef.current?.click();
@@ -974,6 +1389,16 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     type="button"
                     className="composer-plus-item"
                     role="menuitem"
+                    tabIndex={plusMenuOpen ? 0 : -1}
+                    onMouseEnter={(e) => {
+                      const el = e.currentTarget;
+                      setPlusHoverPill((prev) => ({
+                        y: el.offsetTop,
+                        h: el.offsetHeight,
+                        visible: true,
+                        instant: !prev.visible,
+                      }));
+                    }}
                     onClick={() => {
                       setPlusMenuOpen(false);
                       setMenuMode("mention");
@@ -992,6 +1417,16 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                       type="button"
                       className="composer-plus-item"
                       role="menuitem"
+                      tabIndex={plusMenuOpen ? 0 : -1}
+                      onMouseEnter={(e) => {
+                        const el = e.currentTarget;
+                        setPlusHoverPill((prev) => ({
+                          y: el.offsetTop,
+                          h: el.offsetHeight,
+                          visible: true,
+                          instant: !prev.visible,
+                        }));
+                      }}
                       onClick={() => {
                         setPlusMenuOpen(false);
                         setMenuMode("slash");
@@ -1010,26 +1445,71 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     type="button"
                     className="composer-plus-item"
                     role="menuitem"
+                    tabIndex={plusMenuOpen ? 0 : -1}
+                    onMouseEnter={(e) => {
+                      const el = e.currentTarget;
+                      setPlusHoverPill((prev) => ({
+                        y: el.offsetTop,
+                        h: el.offsetHeight,
+                        visible: true,
+                        instant: !prev.visible,
+                      }));
+                    }}
                     onClick={() => {
                       setPlusMenuOpen(false);
                       openFsPicker({
-                        title: "附加文件或目录作为 AI 上下文",
-                        mode: "any",
+                        title: "选择文件作为 AI 上下文",
+                        mode: "file",
+                        initialPath: worktreePath || undefined,
                         onPick: (picked) =>
                           addChip({
                             id: `file:${picked}`,
                             kind: "file",
-                            label: picked.split("/").pop() || picked,
+                            label: picked.split(/[\\/]/).pop() || picked,
+                            value: picked,
+                          }),
+                      });
+                    }}
+                  >
+                    <FileText size={13} />
+                    <span className="composer-plus-item-label">附加文件</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="composer-plus-item"
+                    role="menuitem"
+                    tabIndex={plusMenuOpen ? 0 : -1}
+                    onMouseEnter={(e) => {
+                      const el = e.currentTarget;
+                      setPlusHoverPill((prev) => ({
+                        y: el.offsetTop,
+                        h: el.offsetHeight,
+                        visible: true,
+                        instant: !prev.visible,
+                      }));
+                    }}
+                    onClick={() => {
+                      setPlusMenuOpen(false);
+                      openFsPicker({
+                        title: "选择文件夹作为 AI 上下文",
+                        mode: "dir",
+                        initialPath: worktreePath || undefined,
+                        onPick: (picked) =>
+                          addChip({
+                            id: `file:${picked}`,
+                            kind: "file",
+                            label: picked.split(/[\\/]/).pop() || picked,
                             value: picked,
                           }),
                       });
                     }}
                   >
                     <FolderOpen size={13} />
-                    <span className="composer-plus-item-label">附加文件或目录</span>
+                    <span className="composer-plus-item-label">附加文件夹</span>
                   </button>
                 </div>
-              )}
+              </div>
             </div>
 
             <SelectPopover
@@ -1037,7 +1517,12 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
               mono
               preferDirection="up"
               minMenuWidth={196}
-              title="切换当前会话引擎（自动保留界面历史）"
+              className="composer-provider-pill"
+              title={
+                providerId
+                  ? `会话引擎：${providerId}（切换自动保留界面历史）`
+                  : "切换当前会话引擎（自动保留界面历史）"
+              }
               value={providerId}
               options={providers.map((p): SelectOption => {
                 const pid = p.provider_id || p.id || "";
@@ -1096,6 +1581,10 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                       });
                     }
                   }
+                  const curOptLabel =
+                    flatOpts.find((o) => o.value === (opt.currentValue || ""))?.label ||
+                    opt.currentValue ||
+                    "";
                   return (
                     <SelectPopover
                       key={opt.id}
@@ -1105,7 +1594,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                       maxMenuWidth={310}
                       className="composer-effort-pill"
                       style={{ "--effort-max-w": `${isDock ? 64 : 112}px` } as React.CSSProperties}
-                      title={`引擎原生选项 · ${opt.name}`}
+                      title={curOptLabel ? `${opt.name}：${curOptLabel}` : `引擎原生选项 · ${opt.name}`}
                       value={opt.currentValue || ""}
                       options={flatOpts}
                       onChange={(val, chosen) => onChangeConfig?.(opt.id, val, chosen?.label || val)}

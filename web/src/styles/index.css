@@ -1,18 +1,32 @@
 /* Orlo Stylesheet Entry — Strict Cascade Order
- * 1. tokens.css               Single source of truth for Light/Dark design tokens
- * 2. primitives.css           Reusable .wf-* layout & control primitives for new UI
- * 3. base.css                 Global reset, scrollbars, topbar & form controls
- * 4. views/studio.css         Workflow Studio canvas, nodes, inspector & modals
- * 5. views/daily.css          Daily Agent Workbench, sidebar, composer & drawers
- * 6. views/controls.css       Motion effects, SelectPopover, artifact previewer
- * 7. views/shell-and-views.css Shell framing, bots monitor, memory, orchestrator & titlebar
- * 8. theme-presets.css         Authoritative [data-style] design systems (Apple / Google M3 / Soft / Pro)
+ * 1. tokens.css                Single source of truth for Light/Dark design tokens
+ * 2. primitives.css            Reusable .wf-* layout & control primitives for new UI
+ * 3. base.css                  Global reset, scrollbars, topbar & form controls
+ * 4. views/studio.css          Workflow Studio canvas, nodes, inspector & modals
+ * 5. views/sidebar.css         Left ADE sidebar, top controls & Ctrl+K quick search
+ * 6. views/daily.css           Daily Agent Workbench, editorial feed, composer, drawer & telemetry
+ * 7. views/holiday.css         Seasonal holiday atmosphere & composer ornaments
+ * 8. views/plugins-dock.css    Plugin dock bar, floating orbs, DSH host & code preview split
+ * 9. views/controls.css        Motion effects, SelectPopover, artifact previewer, sentinel & engine cards
+ * 10. views/diff-review.css    Widescreen diff review & changed-file drawer navigation
+ * 11. views/settings.css       Native settings modal, grouped cards, shortcuts & logs console
+ * 12. views/shell-and-views.css Shell framing, split panes, trace, perm dock, history, memory & orchestrator
+ * 13. views/programs.css       Multi-project program workbench, R1–R5 controls & theme wallpapers
+ * 14. views/inbox-and-modals.css Editorial poster stage, quick guide, approval inbox & project settings
+ * 15. theme-presets.css        Authoritative [data-style] design systems (Apple / Google M3 / Soft / Pro)
  */
 @import "./tokens.css";
 @import "./primitives.css";
 @import "./base.css";
 @import "./views/studio.css";
+@import "./views/sidebar.css";
 @import "./views/daily.css";
+@import "./views/holiday.css";
+@import "./views/plugins-dock.css";
 @import "./views/controls.css";
+@import "./views/diff-review.css";
+@import "./views/settings.css";
 @import "./views/shell-and-views.css";
+@import "./views/programs.css";
+@import "./views/inbox-and-modals.css";
 @import "./theme-presets.css";

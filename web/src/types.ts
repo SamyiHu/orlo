@@ -508,6 +508,7 @@ export interface OverviewData {
   bots_count?: number;
   projects_count?: number;
   programs_count?: number;
+  test_mode?: boolean;
 }
 
 export interface CopilotProposal {
@@ -946,10 +947,102 @@ export interface ProjectInfo {
   name: string;
   description: string;
   path: string;
+  extra_folders?: string[];
   exists: boolean;
   is_git: boolean;
   default_branch: string;
   quick_actions: Array<{ id: string; label: string; command: string; timeout_sec?: number }>;
+  disabled_mcp_servers?: string[];
+  disabled_skills?: string[];
+  disabled_plugins?: string[];
+  rules_note?: string;
+}
+
+export interface ProjectFolderEntry {
+  path: string;
+  is_primary: boolean;
+  exists: boolean;
+  is_git: boolean;
+}
+
+export interface ProjectCapabilityRule {
+  name: string;
+  path: string;
+  scope: "project" | "custom" | string;
+  chars: number;
+  estimated_tokens: number;
+}
+
+export interface ProjectCapabilitySkill {
+  name: string;
+  dir_name?: string;
+  description: string;
+  source: string;
+  scope: "project" | "global" | string;
+  skill_file?: string;
+  skill_dir?: string;
+  estimated_tokens: number;
+  enabled: boolean;
+  project_disabled: boolean;
+}
+
+export interface ProjectCapabilityMcp {
+  name: string;
+  label: string;
+  description: string;
+  command: string;
+  builtin: boolean;
+  global_enabled: boolean;
+  project_disabled: boolean;
+  enabled: boolean;
+  estimated_tokens: number;
+}
+
+export interface ProjectCapabilityPlugin {
+  id: string;
+  label: string;
+  description: string;
+  tier: "mcp" | "web" | "bridge" | "client" | string;
+  has_mcp: boolean;
+  global_enabled: boolean;
+  project_disabled: boolean;
+  enabled: boolean;
+  estimated_tokens: number;
+}
+
+export interface ProjectCapabilitiesResponse {
+  project: ProjectInfo;
+  folders: ProjectFolderEntry[];
+  rules: ProjectCapabilityRule[];
+  skills: ProjectCapabilitySkill[];
+  mcp_servers: ProjectCapabilityMcp[];
+  plugins: ProjectCapabilityPlugin[];
+  budget: {
+    rules_tokens: number;
+    rules_budget: number;
+    skills_tokens: number;
+    mcp_tokens: number;
+    plugins_tokens: number;
+    other_tokens: number;
+    other_budget: number;
+    counts: {
+      rules: number;
+      skills_enabled: number;
+      skills_total: number;
+      mcp_enabled: number;
+      mcp_total: number;
+      plugins_enabled: number;
+      plugins_total: number;
+    };
+  };
+}
+
+export interface FsPickResult {
+  supported: boolean;
+  cancelled: boolean;
+  path: string | null;
+  busy?: boolean;
+  reason?: string;
 }
 
 export interface BotPrefilterConfig {

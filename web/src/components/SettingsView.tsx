@@ -1,51 +1,34 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
-  ArrowUp,
-  ArrowUpRight,
   Bell,
-  Blocks,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  Download,
-  Eye,
-  EyeOff,
+  Bot,
   FileText,
-  FolderOpen,
-  ImagePlus,
+  Folder,
+  FolderPlus,
+  Keyboard,
   Loader2,
-  Moon,
+  Lock,
   Palette,
   RefreshCw,
-  Save,
   Search,
-  Send,
   Settings,
   Shield,
-  Sun,
+  SlidersHorizontal,
   Terminal,
-  Plus,
-  Trash2,
   X,
   XCircle,
 } from "lucide-react";
-import { api, appendAuthToken, type AppSettingsPayload, type LogEntry, type LogsResponse } from "../api/client";
-import { isDesktopNotifyEnabled, notifyDesktop, pickNativeDirectory, setDesktopNotifyEnabled } from "../utils/desktopNotify";
-import { invokeRustStorageCleanup } from "../utils/rustBridge";
+import { api, type AppSettingsPayload, type LogEntry, type LogsResponse } from "../api/client";
+import { isDesktopNotifyEnabled, notifyDesktop, pickNativeDirectory } from "../utils/desktopNotify";
 import {
   applyActiveThemeFromBackend,
   applyThemeWallpaperToDom,
-  DEFAULT_CUSTOM_COLORS,
   DEFAULT_THEME_WALLPAPER,
   getActiveCustomTokens,
   getActiveThemeWallpaper,
   loadUiPrefs,
   saveUiPrefs,
   subscribeUiPrefs,
-  type ChatWidthPreset,
-  type ThemeColorPalette,
   type UiPrefs,
 } from "../utils/uiPrefs";
 import type {
@@ -54,38 +37,71 @@ import type {
   PrivacyTestResult,
   ThemeWallpaperAsset,
   ThemeWallpaperConfig,
-  ThemeWallpaperFit,
-  ThemeWallpaperScope,
 } from "../types";
-import { SelectPopover, type SelectOption } from "./SelectPopover";
-import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
-import { MorphActionButton, type MorphButtonStatus } from "./MorphActionButton";
+import { ModalDialog } from "./ModalDialog";
+import type { SelectOption } from "./SelectPopover";
+import type { MorphButtonStatus } from "./MorphActionButton";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import { useWindowStore } from "../stores/windowStore";
-import { LocksView } from "./SecondaryViews";
+import { useI18n } from "../i18n";
 
 interface SettingsViewProps {
+  onClose?: () => void;
   theme: "dark" | "light";
   onToggleTheme: () => void;
 }
 
-import {
-  PERMISSION_OPTIONS,
-  type SettingsSubTab,
-} from "../features/settings/constants";
+import type { SettingsSubTab } from "../features/settings/constants";
 import { GeneralTab } from "../features/settings/GeneralTab";
 import { ThemeTab } from "../features/settings/ThemeTab";
+import { ShortcutsTab } from "../features/settings/ShortcutsTab";
 import { SecurityPrivacyTab } from "../features/settings/SecurityPrivacyTab";
 import { EnvRuntimeTab } from "../features/settings/EnvRuntimeTab";
 import { LogsTab } from "../features/settings/LogsTab";
-import { openSectionGuide, resetAllSectionGuides, SECTION_GUIDES } from "../features/guide/sectionGuides";
+import { ProjectSettingsTab } from "../features/settings/ProjectSettingsTab";
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ theme, onToggleTheme }) => {
+const SETTINGS_SEARCH_INDEX: Array<{
+  id: string;
+  labelZh: string;
+  labelEn: string;
+  keywords: string;
+  tab: SettingsSubTab;
+}> = [
+  { id: "language", labelZh: "界面语言（跟随系统 / 简体中文 / English）", labelEn: "Display Language (Auto / Chinese / English)", keywords: "language locale english chinese i18n 语言 英语 中文 多语言", tab: "general" },
+  { id: "layout", labelZh: "工作台布局（专注编码 / 完整控制台）", labelEn: "Workspace Layout (Focus Mode / Full Console)", keywords: "layout sidebar focus full 专注 完整 侧边栏 布局", tab: "general" },
+  { id: "startup", labelZh: "默认启动页与运行结果视图", labelEn: "Default Landing View & Result Mode", keywords: "startup default tab view 本地 脱敏 启动", tab: "general" },
+  { id: "send", labelZh: "发送快捷键（Enter / Ctrl+Enter）", labelEn: "Send Shortcut (Enter / Ctrl+Enter)", keywords: "enter ctrl send 发送 换行 快捷键", tab: "general" },
+  { id: "metric", labelZh: "底栏令牌指标与画布连线风格", labelEn: "Footer Token Metric & Canvas Edge Style", keywords: "token speed tps bezier ortho 令牌 速度 贝塞尔 连线", tab: "general" },
+  { id: "appearance", labelZh: "明暗模式、视觉风格与首页布局", labelEn: "Color Mode, Visual Preset & Home Layout", keywords: "light dark apple google soft graphite home classic antigravity codex 浅色 深色 风格 首页", tab: "appearance" },
+  { id: "font", labelZh: "对话宽度、字号密度与界面字体", labelEn: "Chat Width, UI Density & Font", keywords: "width density font inter noto serif mono 宽度 字号 字体", tab: "appearance" },
+  { id: "motion", labelZh: "界面微动效、节日特效与轻量性能模式", labelEn: "Micro-Animations, Seasonal Effects & Lite Mode", keywords: "motion holiday reduce lite 动效 节日 轻量 性能", tab: "appearance" },
+  { id: "themes", labelZh: "我的主题库与浅/深自定义配色", labelEn: "Saved Themes Library & Custom Palettes", keywords: "theme color palette custom save 主题 配色 保存 色板", tab: "theme" },
+  { id: "wallpaper", labelZh: "背景图上传、范围、模糊度与遮罩", labelEn: "Wallpaper Upload, Scope, Blur & Scrim", keywords: "wallpaper image blur scrim opacity 壁纸 背景 图片", tab: "theme" },
+  { id: "shortcuts", labelZh: "全局与对话快捷键自定义", labelEn: "Keyboard Shortcuts Customization", keywords: "shortcut keybinding hotkey 快捷键 热键 键位", tab: "shortcuts" },
+  { id: "notify", labelZh: "桌面通知与飞书/企微 Webhook", labelEn: "Desktop Notifications & Webhooks", keywords: "notify notification desktop webhook feishu wecom 通知 推送 弹窗", tab: "notifications" },
+  { id: "defaults", labelZh: "默认 AI 引擎、权限与 Worktree", labelEn: "Default AI Engine, Permissions & Worktree", keywords: "acp engine provider permission worktree multi agent 引擎 权限 审批 分支", tab: "agent" },
+  { id: "privacy", labelZh: "隐私模式、敏感词脱敏与拦截记录", labelEn: "Privacy Gate, Redaction Rules & Audit Log", keywords: "privacy redact secret key token audit 隐私 脱敏 密钥 拦截", tab: "security" },
+  { id: "cli", labelZh: "本地 CLI 工具与附加 PATH 目录", labelEn: "Local CLI Tools & Extra PATH Dirs", keywords: "cli path env node python git rust 环境 目录 探测", tab: "env" },
+  { id: "storage", labelZh: "性能监控、慢接口阈值与存储位置", labelEn: "Performance Monitor, Slow API Threshold & Storage", keywords: "perf hud slow api cleanup storage db path 性能 清理 路径 存储", tab: "env" },
+  { id: "locks", labelZh: "硬件与资源锁", labelEn: "Hardware & Resource Locks", keywords: "lock hardware mutex lease 资源锁 硬件 锁", tab: "locks" },
+  { id: "logs", labelZh: "日志策略与实时结构化日志", labelEn: "Logging Policy & Live Structured Logs", keywords: "log level filter export clear 日志 级别 排查 过滤", tab: "logs" },
+];
+
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  onClose,
+  theme,
+  onToggleTheme,
+}) => {
+  const { t, pick } = useI18n();
   const setActiveTab = useGraphStore((s) => s.setActiveTab);
+  const projects = useWorkbenchStore((s) => s.projects);
+  const setAddProjectOpen = useWorkbenchStore((s) => s.setAddProjectOpen);
   const overview = useRunStore((s) => s.overview);
   const viewMode = useRunStore((s) => s.viewMode);
+  const [modalProjectId, setModalProjectId] = useState<string | null>(null);
+  const [settingsSearch, setSettingsSearch] = useState("");
   const setViewMode = useRunStore((s) => s.setViewMode);
   const showToast = useRunStore((s) => s.showToast);
   const openWindow = useWindowStore((s) => s.openWindow);
@@ -93,57 +109,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ theme, onToggleTheme
   const [uiPrefs, setUiPrefs] = useState<UiPrefs>(() => loadUiPrefs());
   const [cleaningStorage, setCleaningStorage] = useState(false);
   const [customFontMode, setCustomFontMode] = useState(() => Boolean(loadUiPrefs().customFont));
-  const [fxPreviewOpen, setFxPreviewOpen] = useState(false);
-  const [fxReplayKey, setFxReplayKey] = useState(0);
-  const [fxInput, setFxInput] = useState("");
-  const [fxUserText, setFxUserText] = useState("帮我检查下最新提交的边界条件");
-  const [fxAiText, setFxAiText] = useState("正在流式输出分析结论，末尾呈现柔和呼吸光标");
-  const [fxTurning, setFxTurning] = useState(true);
-  const [fxStreaming, setFxStreaming] = useState(true);
-  const fxTimerRef = useRef<number | null>(null);
-
-  const clearFxTimer = useCallback(() => {
-    if (fxTimerRef.current !== null) {
-      window.clearInterval(fxTimerRef.current);
-      fxTimerRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => clearFxTimer, [clearFxTimer]);
-
-  const triggerFxPreviewSend = useCallback(() => {
-    const text = fxInput.trim();
-    if (!text) return;
-    clearFxTimer();
-    setFxInput("");
-    setFxUserText(text);
-    setFxReplayKey((k) => k + 1);
-    setFxTurning(true);
-    setFxStreaming(true);
-    setFxAiText("");
-    const fullReply = `已收到「${text}」——输入框已进入整圈绕边流光运行态，消息轻浮入场与流式呼吸光标同步生效。`;
-    let idx = 0;
-    fxTimerRef.current = window.setInterval(() => {
-      idx += 2;
-      if (idx >= fullReply.length) {
-        setFxAiText(fullReply);
-        setFxStreaming(false);
-        setFxTurning(false);
-        clearFxTimer();
-      } else {
-        setFxAiText(fullReply.slice(0, idx));
-      }
-    }, 36);
-  }, [fxInput, clearFxTimer]);
-
-  const replayFxShowcase = useCallback(() => {
-    clearFxTimer();
-    setFxUserText("帮我检查下最新提交的边界条件");
-    setFxAiText("正在流式输出分析结论，末尾呈现柔和呼吸光标");
-    setFxTurning(true);
-    setFxStreaming(true);
-    setFxReplayKey((k) => k + 1);
-  }, [clearFxTimer]);
 
   const patchUiPrefs = (patch: Partial<UiPrefs>) => {
     const next = saveUiPrefs(patch);
@@ -165,7 +130,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ theme, onToggleTheme
   const setPreferredPermissionPolicy = useWorkbenchStore((s) => s.setPreferredPermissionPolicy);
   const setUseWorktreeForNew = useWorkbenchStore((s) => s.setUseWorktreeForNew);
 
-  const TAB_ORDER: SettingsSubTab[] = ["general", "theme", "security", "env", "logs"];
+  const TAB_ORDER: SettingsSubTab[] = [
+    "general",
+    "appearance",
+    "theme",
+    "shortcuts",
+    "notifications",
+    "agent",
+    "security",
+    "env",
+    "locks",
+    "logs",
+  ];
   const [subTab, setSubTab] = useState<SettingsSubTab>(() => {
     try {
       const target = window.sessionStorage.getItem("wf_settings_subtab") as SettingsSubTab | null;
@@ -199,6 +175,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ theme, onToggleTheme
         } catch {
           // ignore
         }
+        setModalProjectId(null);
         switchSubTab(next);
       }
     };
@@ -786,76 +763,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ theme, onToggleTheme
   }, [settings?.cli_probe?.tools]);
 
   const entries: LogEntry[] = logsData?.entries || [];
+  const activeModalProject = modalProjectId
+    ? projects.find((p) => p.id === modalProjectId) || null
+    : null;
+  const searchNorm = settingsSearch.trim().toLowerCase();
+  const matchedSearchItems = useMemo(() => {
+    if (!searchNorm) return [];
+    return SETTINGS_SEARCH_INDEX.filter(
+      (item) =>
+        item.labelZh.toLowerCase().includes(searchNorm) ||
+        item.labelEn.toLowerCase().includes(searchNorm) ||
+        item.keywords.toLowerCase().includes(searchNorm)
+    );
+  }, [searchNorm]);
+  const matchedProjects = useMemo(() => {
+    if (!searchNorm) return projects;
+    return projects.filter(
+      (p) =>
+        p.name.toLowerCase().includes(searchNorm) ||
+        p.path.toLowerCase().includes(searchNorm)
+    );
+  }, [projects, searchNorm]);
 
-  return (
-    <div className="secondary-view">
-      <div className="ade-page-container">
-        <div className="ade-clean-head">
-          <div>
-            <h2 className="ade-clean-title">设置与日志</h2>
-            <p className="ade-clean-subtitle">
-              偏好、外观、隐私与运行日志
-            </p>
-          </div>
+  const handleSelectSection = (next: SettingsSubTab) => {
+    setModalProjectId(null);
+    switchSubTab(next);
+  };
 
-          <SlidingIndicatorTrack activeKey={subTab} className="ade-pill-tabs">
-            <button
-              type="button"
-              className={`ade-pill-tab ${subTab === "general" ? "active" : ""}`}
-              data-testid="settings-tab-general"
-              onClick={() => switchSubTab("general")}
-            >
-              <Settings size={13} />
-              <span>常规偏好</span>
-            </button>
-            <button
-              type="button"
-              className={`ade-pill-tab ${subTab === "theme" ? "active" : ""}`}
-              data-testid="settings-tab-theme"
-              onClick={() => switchSubTab("theme")}
-            >
-              <Palette size={13} />
-              <span>外观与主题</span>
-            </button>
-            <button
-              type="button"
-              className={`ade-pill-tab ${subTab === "security" ? "active" : ""}`}
-              data-testid="settings-tab-security"
-              onClick={() => switchSubTab("security")}
-            >
-              <Shield size={13} />
-              <span>隐私与通知</span>
-            </button>
-            <button
-              type="button"
-              className={`ade-pill-tab ${subTab === "env" ? "active" : ""}`}
-              data-testid="settings-tab-env"
-              onClick={() => switchSubTab("env")}
-            >
-              <Terminal size={13} />
-              <span>运行与环境</span>
-              {(overview?.locks?.length || 0) > 0 && (
-                <span className="ade-nav-count">{overview?.locks?.length}</span>
-              )}
-            </button>
-            <button
-              type="button"
-              className={`ade-pill-tab ${subTab === "logs" ? "active" : ""}`}
-              data-testid="settings-tab-logs"
-              onClick={() => switchSubTab("logs")}
-            >
-              <FileText size={13} />
-              <span>运行日志</span>
-            </button>
-          </SlidingIndicatorTrack>
-        </div>
-
-      {loading && !settings ? (
+  const renderTabBody = () => {
+    if (modalProjectId) {
+      return (
+        <ProjectSettingsTab
+          projectId={modalProjectId}
+          onDeleted={() => setModalProjectId(null)}
+        />
+      );
+    }
+    if (loading && !settings) {
+      return (
         <div className="info-card" style={{ flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 10, padding: 28 }}>
           <Loader2 size={16} className="spin" />
-          <span>正在加载配置...</span>
+          <span>{t("common.loading")}</span>
         </div>
-      ) : loadError && !settings ? (
+      );
+    }
+    if (loadError && !settings) {
+      return (
         <div className="info-card" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, padding: 20 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--danger)", fontSize: 13 }}>
             <XCircle size={16} />
@@ -863,180 +816,430 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ theme, onToggleTheme
           </div>
           <button type="button" className="btn btn-sm btn-primary" onClick={() => void fetchSettings()}>
             <RefreshCw size={13} />
-            <span>重试加载</span>
+            <span>{t("common.retry")}</span>
           </button>
         </div>
-      ) : (
-        <>
-          {subTab === "general" && (
-            <GeneralTab
-              tabPanelAnimClass={tabPanelAnimClass}
+      );
+    }
+    return (
+      <>
+        {(subTab === "general" || subTab === "agent") && (
+          <GeneralTab
+            section={subTab}
+            tabPanelAnimClass={tabPanelAnimClass}
+            settings={settings}
+            overview={overview}
+            viewMode={viewMode}
+            setViewMode={setViewMode}
+            uiPrefs={uiPrefs}
+            patchUiPrefs={patchUiPrefs}
+            switchSubTab={handleSelectSection}
+            setActiveTab={setActiveTab}
+            saving={saving}
+            saveGeneralStatus={saveGeneralStatus}
+            defaultProviderId={defaultProviderId}
+            setDefaultProviderId={setDefaultProviderId}
+            providerOptions={providerOptions}
+            defaultPermissionPolicy={defaultPermissionPolicy}
+            setDefaultPermissionPolicy={setDefaultPermissionPolicy}
+            defaultUseWorktree={defaultUseWorktree}
+            setDefaultUseWorktree={setDefaultUseWorktree}
+            multiAgentApproval={multiAgentApproval}
+            togglingMultiAgent={togglingMultiAgent}
+            handleToggleMultiAgentApproval={handleToggleMultiAgentApproval}
+            handleSaveGeneral={handleSaveGeneral}
+            showToast={showToast}
+          />
+        )}
+
+        {(subTab === "appearance" || subTab === "theme") && (
+          <ThemeTab
+            section={subTab}
+            tabPanelAnimClass={tabPanelAnimClass}
+            theme={theme}
+            onToggleTheme={onToggleTheme}
+            uiPrefs={uiPrefs}
+            patchUiPrefs={patchUiPrefs}
+            customFontMode={customFontMode}
+            setCustomFontMode={setCustomFontMode}
+            savedThemes={savedThemes}
+            activeCustomThemeId={activeCustomThemeId}
+            setActiveCustomThemeId={setActiveCustomThemeId}
+            wallpaper={wallpaper}
+            setWallpaper={setWallpaper}
+            wallpaperAssets={wallpaperAssets}
+            newThemeName={newThemeName}
+            setNewThemeName={setNewThemeName}
+            newThemeDesc={newThemeDesc}
+            setNewThemeDesc={setNewThemeDesc}
+            savingTheme={savingTheme}
+            saveThemeStatus={saveThemeStatus}
+            uploadingWallpaper={uploadingWallpaper}
+            wallpaperInputRef={wallpaperInputRef}
+            updateWallpaperLive={updateWallpaperLive}
+            handleUploadWallpaperFile={handleUploadWallpaperFile}
+            handleSaveCurrentTheme={handleSaveCurrentTheme}
+            handleApplySavedTheme={handleApplySavedTheme}
+            handleDeleteSavedTheme={handleDeleteSavedTheme}
+            showToast={showToast}
+          />
+        )}
+
+        {subTab === "shortcuts" && (
+          <ShortcutsTab
+            tabPanelAnimClass={tabPanelAnimClass}
+            uiPrefs={uiPrefs}
+            patchUiPrefs={patchUiPrefs}
+            showToast={showToast}
+          />
+        )}
+
+        {(subTab === "security" || subTab === "notifications") && (
+          <SecurityPrivacyTab
+            section={subTab === "notifications" ? "notifications" : "privacy"}
+            tabPanelAnimClass={tabPanelAnimClass}
+            settings={settings}
+            saving={saving}
+            saveSecurityStatus={saveSecurityStatus}
+            privacyEnabled={privacyEnabled}
+            setPrivacyEnabled={setPrivacyEnabled}
+            maxStringChars={maxStringChars}
+            setMaxStringChars={setMaxStringChars}
+            maxListItems={maxListItems}
+            setMaxListItems={setMaxListItems}
+            redactKeywordsText={redactKeywordsText}
+            setRedactKeywordsText={setRedactKeywordsText}
+            privacyAudit={privacyAudit}
+            privacyAuditLoading={privacyAuditLoading}
+            privacyAuditFilter={privacyAuditFilter}
+            setPrivacyAuditFilter={setPrivacyAuditFilter}
+            privacyTestText={privacyTestText}
+            setPrivacyTestText={setPrivacyTestText}
+            privacyTesting={privacyTesting}
+            privacyTestResult={privacyTestResult}
+            loadPrivacyAudit={loadPrivacyAudit}
+            handleTestPrivacySample={handleTestPrivacySample}
+            handleClearPrivacyAudit={handleClearPrivacyAudit}
+            handleSaveSecurity={handleSaveSecurity}
+            desktopNotifyEnabled={desktopNotifyEnabled}
+            setDesktopNotifyState={setDesktopNotifyState}
+            uiPrefs={uiPrefs}
+            patchUiPrefs={patchUiPrefs}
+            channels={channels}
+            updateChannel={updateChannel}
+            testingNotif={testingNotif}
+            handleTestNotification={handleTestNotification}
+            showToast={showToast}
+          />
+        )}
+
+        {(subTab === "env" || subTab === "locks") && (
+          <EnvRuntimeTab
+            section={subTab}
+            tabPanelAnimClass={tabPanelAnimClass}
+            settings={settings}
+            uiPrefs={uiPrefs}
+            patchUiPrefs={patchUiPrefs}
+            loading={loading}
+            saving={saving}
+            saveEnvStatus={saveEnvStatus}
+            cliToolEntries={cliToolEntries}
+            extraPathList={extraPathList}
+            newPathInput={newPathInput}
+            setNewPathInput={setNewPathInput}
+            cleaningStorage={cleaningStorage}
+            setCleaningStorage={setCleaningStorage}
+            handleAddPath={handleAddPath}
+            handleRemovePath={handleRemovePath}
+            handleBrowsePath={handleBrowsePath}
+            handleSaveEnv={handleSaveEnv}
+            handleOpenDir={handleOpenDir}
+            openWindow={openWindow}
+            fetchSettings={fetchSettings}
+            showToast={showToast}
+          />
+        )}
+
+        {subTab === "logs" && (
+          <div key="panel-logs" className={tabPanelAnimClass || undefined}>
+            <LogsTab
               settings={settings}
-              overview={overview}
-              viewMode={viewMode}
-              setViewMode={setViewMode}
-              uiPrefs={uiPrefs}
-              patchUiPrefs={patchUiPrefs}
-              switchSubTab={switchSubTab}
+              logsData={logsData}
+              logsLoading={logsLoading}
               saving={saving}
-              saveGeneralStatus={saveGeneralStatus}
-              defaultProviderId={defaultProviderId}
-              setDefaultProviderId={setDefaultProviderId}
-              providerOptions={providerOptions}
-              defaultPermissionPolicy={defaultPermissionPolicy}
-              setDefaultPermissionPolicy={setDefaultPermissionPolicy}
-              defaultUseWorktree={defaultUseWorktree}
-              setDefaultUseWorktree={setDefaultUseWorktree}
-              multiAgentApproval={multiAgentApproval}
-              togglingMultiAgent={togglingMultiAgent}
-              handleToggleMultiAgentApproval={handleToggleMultiAgentApproval}
-              cleaningStorage={cleaningStorage}
-              setCleaningStorage={setCleaningStorage}
-              handleSaveGeneral={handleSaveGeneral}
-              handleOpenDir={handleOpenDir}
-              openWindow={openWindow}
-              showToast={showToast}
+              logLevel={logLevel}
+              httpAccessLog={httpAccessLog}
+              logMaxMb={logMaxMb}
+              logBackupCount={logBackupCount}
+              filterLevel={filterLevel}
+              filterSource={filterSource}
+              filterSearch={filterSearch}
+              autoRefresh={autoRefresh}
+              logEndRef={logEndRef}
+              onChangeLogLevel={setLogLevel}
+              onChangeHttpAccessLog={setHttpAccessLog}
+              onChangeLogMaxMb={setLogMaxMb}
+              onChangeLogBackupCount={setLogBackupCount}
+              onChangeFilterLevel={setFilterLevel}
+              onChangeFilterSource={setFilterSource}
+              onChangeFilterSearch={setFilterSearch}
+              onChangeAutoRefresh={setAutoRefresh}
+              onSaveLoggingConfig={() => void handleSaveLoggingConfig()}
+              onRefreshLogs={() => void fetchLogs(false)}
+              onOpenLogsDir={() => void handleOpenDir("logs")}
+              onClearLogs={() => void handleClearLogs()}
             />
-          )}
+          </div>
+        )}
+      </>
+    );
+  };
 
-          {subTab === "theme" && (
-            <ThemeTab
-              tabPanelAnimClass={tabPanelAnimClass}
-              theme={theme}
-              onToggleTheme={onToggleTheme}
-              uiPrefs={uiPrefs}
-              patchUiPrefs={patchUiPrefs}
-              customFontMode={customFontMode}
-              setCustomFontMode={setCustomFontMode}
-              fxPreviewOpen={fxPreviewOpen}
-              setFxPreviewOpen={setFxPreviewOpen}
-              fxReplayKey={fxReplayKey}
-              fxInput={fxInput}
-              setFxInput={setFxInput}
-              fxUserText={fxUserText}
-              fxAiText={fxAiText}
-              fxTurning={fxTurning}
-              setFxTurning={setFxTurning}
-              fxStreaming={fxStreaming}
-              triggerFxPreviewSend={triggerFxPreviewSend}
-              replayFxShowcase={replayFxShowcase}
-              savedThemes={savedThemes}
-              activeCustomThemeId={activeCustomThemeId}
-              setActiveCustomThemeId={setActiveCustomThemeId}
-              wallpaper={wallpaper}
-              setWallpaper={setWallpaper}
-              wallpaperAssets={wallpaperAssets}
-              newThemeName={newThemeName}
-              setNewThemeName={setNewThemeName}
-              newThemeDesc={newThemeDesc}
-              setNewThemeDesc={setNewThemeDesc}
-              savingTheme={savingTheme}
-              saveThemeStatus={saveThemeStatus}
-              uploadingWallpaper={uploadingWallpaper}
-              wallpaperInputRef={wallpaperInputRef}
-              updateWallpaperLive={updateWallpaperLive}
-              handleUploadWallpaperFile={handleUploadWallpaperFile}
-              handleSaveCurrentTheme={handleSaveCurrentTheme}
-              handleApplySavedTheme={handleApplySavedTheme}
-              handleDeleteSavedTheme={handleDeleteSavedTheme}
-              showToast={showToast}
+  const activeTitle = t(`settings.tab.${subTab}` as any);
+  const activeSubtitle = t(`settings.tab.${subTab}.sub` as any);
+  return (
+    <ModalDialog
+      open
+      onClose={() => onClose?.()}
+      className="ade-settings-modal-dialog"
+      ariaLabel={t("nav.settingsAndLogs")}
+      testId="settings-modal-dialog"
+    >
+      <div className="ade-settings-modal-shell">
+        <aside className="ade-settings-modal-rail" aria-label={t("settings.title")}>
+          <div className="ade-settings-modal-search">
+            <Search size={13} className="ade-settings-modal-search-ico" />
+            <input
+              type="text"
+              value={settingsSearch}
+              data-testid="settings-search-input"
+              placeholder={t("settings.searchPlaceholder")}
+              onChange={(e) => setSettingsSearch(e.target.value)}
             />
-          )}
+            {settingsSearch && (
+              <button
+                type="button"
+                className="ade-settings-modal-search-clear"
+                aria-label={t("common.clear")}
+                onClick={() => setSettingsSearch("")}
+              >
+                <X size={11} />
+              </button>
+            )}
+          </div>
 
-          {subTab === "security" && (
-            <SecurityPrivacyTab
-              tabPanelAnimClass={tabPanelAnimClass}
-              settings={settings}
-              saving={saving}
-              saveSecurityStatus={saveSecurityStatus}
-              privacyEnabled={privacyEnabled}
-              setPrivacyEnabled={setPrivacyEnabled}
-              maxStringChars={maxStringChars}
-              setMaxStringChars={setMaxStringChars}
-              maxListItems={maxListItems}
-              setMaxListItems={setMaxListItems}
-              redactKeywordsText={redactKeywordsText}
-              setRedactKeywordsText={setRedactKeywordsText}
-              privacyAudit={privacyAudit}
-              privacyAuditLoading={privacyAuditLoading}
-              privacyAuditFilter={privacyAuditFilter}
-              setPrivacyAuditFilter={setPrivacyAuditFilter}
-              privacyTestText={privacyTestText}
-              setPrivacyTestText={setPrivacyTestText}
-              privacyTesting={privacyTesting}
-              privacyTestResult={privacyTestResult}
-              loadPrivacyAudit={loadPrivacyAudit}
-              handleTestPrivacySample={handleTestPrivacySample}
-              handleClearPrivacyAudit={handleClearPrivacyAudit}
-              handleSaveSecurity={handleSaveSecurity}
-              multiAgentApproval={multiAgentApproval}
-              togglingMultiAgent={togglingMultiAgent}
-              handleToggleMultiAgentApproval={handleToggleMultiAgentApproval}
-              desktopNotifyEnabled={desktopNotifyEnabled}
-              setDesktopNotifyState={setDesktopNotifyState}
-              uiPrefs={uiPrefs}
-              patchUiPrefs={patchUiPrefs}
-              channels={channels}
-              updateChannel={updateChannel}
-              testingNotif={testingNotif}
-              handleTestNotification={handleTestNotification}
-              showToast={showToast}
-            />
-          )}
+          <nav className="ade-settings-modal-nav">
+            {searchNorm ? (
+              <div className="ade-settings-modal-group">
+                <div className="ade-settings-modal-group-label">{pick("匹配项", "Matches")}</div>
+                {matchedSearchItems.length === 0 && matchedProjects.length === 0 ? (
+                  <div className="ade-settings-modal-empty">{t("settings.searchNoMatch")}</div>
+                ) : (
+                  <>
+                    {matchedSearchItems.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`ade-settings-modal-item ${!modalProjectId && subTab === item.tab ? "active" : ""}`}
+                        onClick={() => {
+                          handleSelectSection(item.tab);
+                          setSettingsSearch("");
+                        }}
+                      >
+                        <span className="ade-settings-modal-item-text">{pick(item.labelZh, item.labelEn)}</span>
+                      </button>
+                    ))}
+                    {matchedProjects.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`ade-settings-modal-item ${modalProjectId === p.id ? "active" : ""}`}
+                        onClick={() => {
+                          setModalProjectId(p.id);
+                          setSettingsSearch("");
+                        }}
+                      >
+                        <Folder size={13.5} />
+                        <span className="ade-settings-modal-item-text">{p.name}</span>
+                      </button>
+                    ))}
+                  </>
+                )}
+              </div>
+            ) : (
+              <>
+                <div className="ade-settings-modal-group">
+                  <div className="ade-settings-modal-group-label">{t("settings.groupPrefs")}</div>
+                  <button
+                    type="button"
+                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "general" ? "active" : ""}`}
+                    data-testid="settings-tab-general"
+                    onClick={() => handleSelectSection("general")}
+                  >
+                    <Settings size={14} />
+                    <span>{t("settings.tab.general")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "appearance" ? "active" : ""}`}
+                    data-testid="settings-tab-appearance"
+                    onClick={() => handleSelectSection("appearance")}
+                  >
+                    <SlidersHorizontal size={14} />
+                    <span>{t("settings.tab.appearance")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "theme" ? "active" : ""}`}
+                    data-testid="settings-tab-theme"
+                    onClick={() => handleSelectSection("theme")}
+                  >
+                    <Palette size={14} />
+                    <span>{t("settings.tab.theme")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "shortcuts" ? "active" : ""}`}
+                    data-testid="settings-tab-shortcuts"
+                    onClick={() => handleSelectSection("shortcuts")}
+                  >
+                    <Keyboard size={14} />
+                    <span>{t("settings.tab.shortcuts")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "notifications" ? "active" : ""}`}
+                    data-testid="settings-tab-notifications"
+                    onClick={() => handleSelectSection("notifications")}
+                  >
+                    <Bell size={14} />
+                    <span>{t("settings.tab.notifications")}</span>
+                  </button>
+                </div>
 
-          {subTab === "env" && (
-            <EnvRuntimeTab
-              tabPanelAnimClass={tabPanelAnimClass}
-              loading={loading}
-              saving={saving}
-              saveEnvStatus={saveEnvStatus}
-              cliToolEntries={cliToolEntries}
-              extraPathList={extraPathList}
-              newPathInput={newPathInput}
-              setNewPathInput={setNewPathInput}
-              handleAddPath={handleAddPath}
-              handleRemovePath={handleRemovePath}
-              handleBrowsePath={handleBrowsePath}
-              handleSaveEnv={handleSaveEnv}
-              fetchSettings={fetchSettings}
-              setActiveTab={setActiveTab}
-            />
-          )}
+                <div className="ade-settings-modal-group">
+                  <div className="ade-settings-modal-group-label">{t("settings.groupAgent")}</div>
+                  <button
+                    type="button"
+                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "agent" ? "active" : ""}`}
+                    data-testid="settings-tab-agent"
+                    onClick={() => handleSelectSection("agent")}
+                  >
+                    <Bot size={14} />
+                    <span>{t("settings.tab.agent")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "security" ? "active" : ""}`}
+                    data-testid="settings-tab-security"
+                    onClick={() => handleSelectSection("security")}
+                  >
+                    <Shield size={14} />
+                    <span>{t("settings.tab.security")}</span>
+                  </button>
+                </div>
 
-          {subTab === "logs" && (
-            <div key="panel-logs" className={tabPanelAnimClass || undefined}>
-              <LogsTab
-                settings={settings}
-                logsData={logsData}
-                logsLoading={logsLoading}
-                saving={saving}
-                logLevel={logLevel}
-                httpAccessLog={httpAccessLog}
-                logMaxMb={logMaxMb}
-                logBackupCount={logBackupCount}
-                filterLevel={filterLevel}
-                filterSource={filterSource}
-                filterSearch={filterSearch}
-                autoRefresh={autoRefresh}
-                logEndRef={logEndRef}
-                onChangeLogLevel={setLogLevel}
-                onChangeHttpAccessLog={setHttpAccessLog}
-                onChangeLogMaxMb={setLogMaxMb}
-                onChangeLogBackupCount={setLogBackupCount}
-                onChangeFilterLevel={setFilterLevel}
-                onChangeFilterSource={setFilterSource}
-                onChangeFilterSearch={setFilterSearch}
-                onChangeAutoRefresh={setAutoRefresh}
-                onSaveLoggingConfig={() => void handleSaveLoggingConfig()}
-                onRefreshLogs={() => void fetchLogs(false)}
-                onOpenLogsDir={() => void handleOpenDir("logs")}
-                onClearLogs={() => void handleClearLogs()}
-              />
+                <div className="ade-settings-modal-group">
+                  <div className="ade-settings-modal-group-label">{t("settings.groupSystem")}</div>
+                  <button
+                    type="button"
+                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "env" ? "active" : ""}`}
+                    data-testid="settings-tab-env"
+                    onClick={() => handleSelectSection("env")}
+                  >
+                    <Terminal size={14} />
+                    <span>{t("settings.tab.env")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "locks" ? "active" : ""}`}
+                    data-testid="settings-tab-locks"
+                    onClick={() => handleSelectSection("locks")}
+                  >
+                    <Lock size={14} />
+                    <span>{t("settings.tab.locks")}</span>
+                    {(overview?.locks?.length || 0) > 0 && (
+                      <span className="ade-nav-count mono">{overview?.locks?.length}</span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "logs" ? "active" : ""}`}
+                    data-testid="settings-tab-logs"
+                    onClick={() => handleSelectSection("logs")}
+                  >
+                    <FileText size={14} />
+                    <span>{t("settings.tab.logs")}</span>
+                  </button>
+                </div>
+
+                <div className="ade-settings-modal-group">
+                  <div className="ade-settings-modal-group-head">
+                    <span className="ade-settings-modal-group-label">{t("settings.groupProjects")}</span>
+                    <button
+                      type="button"
+                      className="ade-settings-modal-add-proj"
+                      title={t("settings.addProjectTip")}
+                      onClick={() => {
+                        onClose?.();
+                        setAddProjectOpen(true);
+                      }}
+                    >
+                      <FolderPlus size={12.5} />
+                    </button>
+                  </div>
+                  {projects.length === 0 ? (
+                    <div className="ade-settings-modal-empty">{t("settings.noProjects")}</div>
+                  ) : (
+                    projects.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`ade-settings-modal-item ${modalProjectId === p.id ? "active" : ""}`}
+                        title={p.path}
+                        onClick={() => setModalProjectId(p.id)}
+                      >
+                        <Folder size={13.5} />
+                        <span className="ade-settings-modal-item-text">{p.name}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </>
+            )}
+          </nav>
+        </aside>
+
+        <div className="ade-settings-modal-main">
+          <div className="ade-settings-modal-head">
+            <div className="ade-settings-modal-head-text">
+              <h2>{activeModalProject ? t("settings.groupProjects") : activeTitle}</h2>
+              <p>
+                {activeModalProject
+                  ? pick(
+                      "独立管理该项目的源目录、规则、技能、MCP 服务与插件",
+                      "Manage folders, rules, skills, MCP servers, and plugins for this project"
+                    )
+                  : activeSubtitle}
+              </p>
             </div>
-          )}
-        </>
-      )}
+            <button
+              type="button"
+              className="ade-icon-btn sm ade-settings-modal-close"
+              data-testid="settings-modal-close-btn"
+              aria-label={t("common.close")}
+              title={`${t("common.close")} (Esc)`}
+              onClick={() => onClose?.()}
+            >
+              <X size={16} />
+            </button>
+          </div>
+
+          <div className="ade-settings-modal-body">
+            {renderTabBody()}
+          </div>
+        </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 };

@@ -465,14 +465,245 @@ pub(super) fn extract_permission_target_preview(tool_title: &str, raw_input: &Va
                 return Some(paths.join("、"));
             }
         }
+        if let Some(cmds_arr) = obj.get("commands").and_then(|v| v.as_array()) {
+            let cmds: Vec<String> = cmds_arr
+                .iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("command").and_then(|c| c.as_str()))
+                        .or_else(|| v.get("name").and_then(|c| c.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| truncate_clean(s, 36))
+                })
+                .take(2)
+                .collect();
+            if !cmds.is_empty() {
+                let extra = if cmds_arr.len() > cmds.len() {
+                    format!(" 等 {} 条命令", cmds_arr.len())
+                } else {
+                    String::new()
+                };
+                return Some(format!("{}{}", cmds.join("；"), extra));
+            }
+        }
         if let Some(q) = extract_raw_input_str(obj, &["pattern", "query", "Query", "Pattern"]) {
             return Some(q.to_string());
         }
     }
     let trimmed = tool_title.trim();
-    if trimmed.contains(' ') {
+    let low = trimmed.to_ascii_lowercase();
+    if trimmed.contains(' ')
+        && !low.starts_with("run ")
+        && !low.starts_with("call ")
+        && !low.starts_with("invoke ")
+        && !low.starts_with("use ")
+    {
         return Some(trimmed.to_string());
     }
+    None
+}
+
+fn strip_tool_invocation_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for prefix in ["Run ", "run ", "Call ", "call ", "Invoke ", "invoke ", "Use ", "use "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let r = rest.trim();
+            if !r.is_empty() {
+                return r;
+            }
+        }
+    }
+    trimmed
+}
+
+fn human_tool_display_name(tool_title: &str) -> String {
+    let bare = strip_tool_invocation_prefix(tool_title);
+    if let Some(rest) = bare.strip_prefix("mcp_") {
+        let rest_trim = rest.trim();
+        if !rest_trim.is_empty() {
+            return rest_trim.to_string();
+        }
+    }
+    bare.to_string()
+}
+
+fn infer_mcp_or_tool_purpose_zh(
+    tool_title: &str,
+    raw_input: &Value,
+    target_preview: Option<&str>,
+) -> Option<(Option<String>, String)> {
+    let bare = strip_tool_invocation_prefix(tool_title);
+    let low = bare.to_ascii_lowercase();
+    let is_mcp = low.starts_with("mcp_") || low.contains("mcp");
+    let obj = raw_input.as_object();
+    let short_target = target_preview
+        .map(short_path_tail)
+        .unwrap_or_default();
+
+    // 1. Batch search / code search / glob / directory listing
+    if low.contains("batch_search")
+        || low.contains("grep_search")
+        || low.contains("find_by_name")
+        || low.contains("search_files")
+        || low.contains("search_code")
+        || low.contains("list_dir")
+        || low.contains("list_files")
+        || low.ends_with("_glob")
+        || low == "glob"
+        || low == "grep"
+    {
+        let cat = Some(if is_mcp { "MCP · 只读".to_string() } else { "只读检查".to_string() });
+        if let Some(queries) = obj.and_then(|m| m.get("queries")).and_then(|v| v.as_array()) {
+            if !queries.is_empty() {
+                let all_glob = queries
+                    .iter()
+                    .all(|q| q.get("type").and_then(|v| v.as_str()) == Some("glob"));
+                let all_git = queries
+                    .iter()
+                    .all(|q| q.get("type").and_then(|v| v.as_str()) == Some("git"));
+                let first_path = queries
+                    .iter()
+                    .filter_map(|q| q.get("path").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+                    .map(short_path_tail);
+                let first_pattern = queries
+                    .iter()
+                    .filter_map(|q| q.get("pattern").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .find(|s| !s.is_empty() && *s != "*" && *s != "**/*");
+                let desc = if all_glob {
+                    match first_path {
+                        Some(p) if queries.len() == 1 => {
+                            format!("列出 {} 目录下的文件结构（只读）", p)
+                        }
+                        _ => "列出工作区目录和文件结构（只读）".to_string(),
+                    }
+                } else if all_git {
+                    "查询 Git 仓库状态或变更记录（只读）".to_string()
+                } else if queries.len() == 1 {
+                    if let Some(pat) = first_pattern {
+                        format!("搜索代码中的「{}」（只读）", truncate_clean(pat, 32))
+                    } else {
+                        "检索工作区文件与代码内容（只读）".to_string()
+                    }
+                } else {
+                    format!("批量检索工作区文件与代码（共 {} 项只读查询）", queries.len())
+                };
+                return Some((cat, desc));
+            }
+        }
+        let desc = if low.contains("list_dir") || low.contains("list_files") || low.ends_with("glob") {
+            if short_target.is_empty() {
+                "查看工作区目录与文件列表（只读）".to_string()
+            } else {
+                format!("查看 {} 下的目录与文件列表（只读）", short_target)
+            }
+        } else if !short_target.is_empty() {
+            format!("搜索与「{}」相关的代码或文件（只读）", truncate_clean(&short_target, 36))
+        } else {
+            "检索工作区文件与代码内容（只读）".to_string()
+        };
+        return Some((cat, desc));
+    }
+
+    // 2. Outline / read slices / read file / docs
+    if low.contains("quick_outline")
+        || low.contains("file_outline")
+        || low.contains("read_slices")
+        || low.contains("read_file")
+        || low.contains("view_file")
+        || low.contains("read_resource")
+        || low.contains("get_doc")
+    {
+        let cat = Some(if is_mcp { "MCP · 只读".to_string() } else { "读取文件".to_string() });
+        let desc = if low.contains("outline") {
+            if short_target.is_empty() {
+                "查看文件符号与代码结构大纲（只读）".to_string()
+            } else {
+                format!("查看 {} 的代码结构大纲（只读）", short_target)
+            }
+        } else if low.contains("get_doc") || low.contains("read_resource") {
+            "查阅外部文档或工具资源内容（只读）".to_string()
+        } else if short_target.is_empty() {
+            "读取工作区文件内容或代码片段（只读）".to_string()
+        } else {
+            format!("读取 {} 的内容或代码片段（只读）", short_target)
+        };
+        return Some((cat, desc));
+    }
+
+    // 3. Batch edit / file edit / write
+    if low.contains("apply_edits")
+        || low.contains("edit_file")
+        || low.contains("write_file")
+        || low.contains("replace_file")
+        || low.contains("multi_replace")
+        || low.contains("patch_file")
+    {
+        let cat = Some(if low.contains("write_file") {
+            "写入文件".to_string()
+        } else {
+            "修改文件".to_string()
+        });
+        let edit_count = obj
+            .and_then(|m| m.get("edits"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let desc = if !short_target.is_empty() {
+            format!("修改或更新 {}", short_target)
+        } else if edit_count > 1 {
+            format!("批量修改工作区中的 {} 个文件", edit_count)
+        } else {
+            "修改或写入工作区文件".to_string()
+        };
+        return Some((cat, desc));
+    }
+
+    // 4. Batch checks / commands
+    if low.contains("run_checks") {
+        let count = obj
+            .and_then(|m| m.get("commands"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let desc = if !short_target.is_empty() {
+            format!("运行项目检查命令：{}", truncate_clean(&short_target, 56))
+        } else if count > 0 {
+            format!("并行运行 {} 项项目检查或测试命令", count)
+        } else {
+            "运行项目检查或自动化测试命令".to_string()
+        };
+        return Some((Some("执行命令".to_string()), desc));
+    }
+
+    // 5. Web / docs search & fetch
+    if low.contains("search_web") || low.contains("web_search") || low.contains("search_docs") {
+        let cat = Some(if is_mcp { "MCP · 只读".to_string() } else { "网络请求".to_string() });
+        let desc = if !short_target.is_empty() {
+            format!("检索「{}」相关文档与资料（只读）", truncate_clean(&short_target, 40))
+        } else {
+            "检索在线文档或参考资料（只读）".to_string()
+        };
+        return Some((cat, desc));
+    }
+
+    // 6. Local knowledge / memory / workflow runtime tools
+    if low.contains("knowledge") {
+        return Some((
+            Some(if is_mcp { "MCP · 只读".to_string() } else { "只读检查".to_string() }),
+            "检索本地知识库文档（只读）".to_string(),
+        ));
+    }
+    if low.contains("memory") {
+        return Some((
+            Some("MCP 工具".to_string()),
+            "查询或更新本地记忆库条目".to_string(),
+        ));
+    }
+
     None
 }
 
@@ -716,12 +947,239 @@ pub(super) fn infer_command_purpose_zh(cmd: &str) -> Option<(String, String)> {
     None
 }
 
+fn infer_command_purpose_en(cmd: &str) -> Option<(String, String)> {
+    let tokens = split_shell_tokens(cmd);
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let t = tokens[idx].as_str();
+        if t == "&" || (t.contains('=') && !t.starts_with('-')) {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if idx >= tokens.len() {
+        return None;
+    }
+    let bin_raw = tokens[idx].rsplit(['/', '\\']).next().unwrap_or(&tokens[idx]);
+    let bin = bin_raw
+        .trim_end_matches(".exe")
+        .trim_end_matches(".cmd")
+        .trim_end_matches(".bat")
+        .to_ascii_lowercase();
+    let rest = &tokens[idx + 1..];
+
+    if bin == "git" {
+        let mut gi = 0usize;
+        while gi < rest.len() {
+            let f = rest[gi].as_str();
+            if matches!(f, "-C" | "-c" | "--git-dir" | "--work-tree") {
+                gi += 2;
+            } else if f.starts_with('-') {
+                gi += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(sub) = rest.get(gi).map(|s| s.to_ascii_lowercase()) {
+            let sub_args = &rest[gi + 1..];
+            let has_stat = sub_args
+                .iter()
+                .any(|a| a == "--stat" || a == "--shortstat" || a == "--name-status");
+            let desc = match sub.as_str() {
+                "diff" if has_stat => "Inspect Git diff summary (read-only)".to_string(),
+                "diff" => "Inspect Git code changes (read-only)".to_string(),
+                "status" => "Check Git repository status (read-only)".to_string(),
+                "log" | "show" => "Inspect Git commit history (read-only)".to_string(),
+                "add" => "Stage modified files for Git commit".to_string(),
+                "commit" => "Create a local Git commit".to_string(),
+                "push" => "Push local Git commits to remote repository".to_string(),
+                "pull" | "fetch" => "Fetch or pull latest changes from remote Git".to_string(),
+                "checkout" | "switch" | "branch" => "Inspect or switch Git branch".to_string(),
+                "reset" | "clean" | "revert" => "Reset or clean Git working tree changes".to_string(),
+                "stash" => "Stash or restore working tree changes".to_string(),
+                _ => format!("Run Git `{}` command", sub),
+            };
+            let cat = if matches!(sub.as_str(), "diff" | "status" | "log" | "show") {
+                "Read-only Check"
+            } else {
+                "Run Command"
+            };
+            return Some((cat.to_string(), desc));
+        }
+    }
+    if bin == "cargo" {
+        if let Some(sub) = rest.first().map(|s| s.to_ascii_lowercase()) {
+            let desc = match sub.as_str() {
+                "test" => "Run Rust unit and integration tests".to_string(),
+                "check" | "clippy" => "Run Rust type check and linter".to_string(),
+                "build" => "Compile Rust workspace binaries".to_string(),
+                "run" => "Build and run Rust target".to_string(),
+                _ => format!("Run Cargo `{}` task", sub),
+            };
+            return Some(("Run Command".to_string(), desc));
+        }
+    }
+    if matches!(bin.as_str(), "npm" | "pnpm" | "yarn" | "bun") {
+        let joined = rest.join(" ").to_ascii_lowercase();
+        let desc = if joined.contains("test") || joined.contains("vitest") || joined.contains("jest") {
+            "Run frontend automated tests".to_string()
+        } else if joined.contains("build") {
+            "Build frontend production bundle".to_string()
+        } else if joined.contains("install") || joined.starts_with("i ") || joined == "i" {
+            "Install or update frontend dependencies".to_string()
+        } else {
+            format!("Run project script via {}", bin)
+        };
+        return Some(("Run Command".to_string(), desc));
+    }
+    if matches!(bin.as_str(), "rm" | "del" | "rmdir" | "remove-item") {
+        return Some((
+            "Delete File".to_string(),
+            "Delete specified files or directories (irreversible)".to_string(),
+        ));
+    }
+    if matches!(
+        bin.as_str(),
+        "rg" | "grep" | "findstr" | "select-string" | "find" | "ls" | "dir" | "get-childitem" | "tree"
+    ) {
+        return Some((
+            "Read-only Check".to_string(),
+            "Search directory structure or file contents (read-only)".to_string(),
+        ));
+    }
+    if matches!(bin.as_str(), "curl" | "wget" | "invoke-webrequest" | "invoke-restmethod") {
+        return Some((
+            "Network".to_string(),
+            "Send an HTTP request to an endpoint".to_string(),
+        ));
+    }
+    None
+}
+
+fn infer_mcp_or_tool_purpose_en(
+    tool_title: &str,
+    raw_input: &Value,
+    target_preview: Option<&str>,
+) -> Option<(Option<String>, String)> {
+    let bare = strip_tool_invocation_prefix(tool_title);
+    let low = bare.to_ascii_lowercase();
+    let is_mcp = low.starts_with("mcp_") || low.contains("mcp");
+    let obj = raw_input.as_object();
+    let short_target = target_preview.map(short_path_tail).unwrap_or_default();
+
+    if low.contains("batch_search")
+        || low.contains("grep_search")
+        || low.contains("find_by_name")
+        || low.contains("search_files")
+        || low.contains("search_code")
+        || low.contains("list_dir")
+        || low.contains("list_files")
+        || low.ends_with("_glob")
+        || low == "glob"
+        || low == "grep"
+    {
+        let cat = Some(if is_mcp {
+            "MCP · Read-only".to_string()
+        } else {
+            "Read-only Check".to_string()
+        });
+        if let Some(queries) = obj.and_then(|m| m.get("queries")).and_then(|v| v.as_array()) {
+            if !queries.is_empty() {
+                let all_glob = queries
+                    .iter()
+                    .all(|q| q.get("type").and_then(|v| v.as_str()) == Some("glob"));
+                let all_git = queries
+                    .iter()
+                    .all(|q| q.get("type").and_then(|v| v.as_str()) == Some("git"));
+                let desc = if all_glob {
+                    "List workspace files and directories (read-only)".to_string()
+                } else if all_git {
+                    "Inspect Git status or history (read-only)".to_string()
+                } else {
+                    format!("Search workspace code & files ({} read-only queries)", queries.len())
+                };
+                return Some((cat, desc));
+            }
+        }
+        return Some((cat, "Search workspace files and code (read-only)".to_string()));
+    }
+    if low.contains("quick_outline")
+        || low.contains("file_outline")
+        || low.contains("read_slices")
+        || low.contains("read_file")
+        || low.contains("view_file")
+        || low.contains("read_resource")
+        || low.contains("get_doc")
+    {
+        let cat = Some(if is_mcp {
+            "MCP · Read-only".to_string()
+        } else {
+            "Read File".to_string()
+        });
+        let desc = if short_target.is_empty() {
+            "Read file outline or code snippets (read-only)".to_string()
+        } else {
+            format!("Read {} (read-only)", short_target)
+        };
+        return Some((cat, desc));
+    }
+    if low.contains("apply_edits")
+        || low.contains("edit_file")
+        || low.contains("write_file")
+        || low.contains("replace_file")
+        || low.contains("multi_replace")
+    {
+        let cat = Some(if low.contains("write_file") {
+            "Write File".to_string()
+        } else {
+            "Edit File".to_string()
+        });
+        let desc = if !short_target.is_empty() {
+            format!("Edit {}", short_target)
+        } else {
+            "Modify workspace files".to_string()
+        };
+        return Some((cat, desc));
+    }
+    if low.contains("run_checks") {
+        return Some((
+            Some("Run Command".to_string()),
+            "Run project checks and verification commands".to_string(),
+        ));
+    }
+    if low.contains("search_web") || low.contains("web_search") || low.contains("search_docs") {
+        let cat = Some(if is_mcp {
+            "MCP · Read-only".to_string()
+        } else {
+            "Network".to_string()
+        });
+        return Some((cat, "Search online documentation and references (read-only)".to_string()));
+    }
+    None
+}
+
+#[allow(dead_code)]
 pub(crate) fn build_permission_purpose(
     tool_title: &str,
     tool_kind: &str,
     raw_input: &Value,
     tc_content: Option<&str>,
     agent_rationale: Option<&str>,
+) -> PermissionPurposeInfo {
+    build_permission_purpose_for_locale(tool_title, tool_kind, raw_input, tc_content, agent_rationale, false)
+}
+
+pub(crate) fn build_permission_purpose_for_locale(
+    tool_title: &str,
+    tool_kind: &str,
+    raw_input: &Value,
+    tc_content: Option<&str>,
+    agent_rationale: Option<&str>,
+    is_en: bool,
 ) -> PermissionPurposeInfo {
     let target_preview = extract_permission_target_preview(tool_title, raw_input);
     let obj = raw_input.as_object();
@@ -768,13 +1226,98 @@ pub(crate) fn build_permission_purpose(
             }
         });
 
+    if is_en {
+        let (cmd_cat, cmd_en) = cmd_str
+            .and_then(infer_command_purpose_en)
+            .map(|(c, d)| (Some(c), Some(d)))
+            .unwrap_or((None, None));
+        let (tool_cat, tool_en) = if cmd_en.is_none() {
+            infer_mcp_or_tool_purpose_en(tool_title, raw_input, target_preview.as_deref())
+                .map(|(c, d)| (c, Some(d)))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        let low_title = tool_title.trim().to_ascii_lowercase();
+        let default_cat = if let Some(c) = cmd_cat.or(tool_cat) {
+            c
+        } else if low_title.starts_with("mcp_") || low_title.contains("mcp") {
+            "MCP Tool".to_string()
+        } else {
+            match tool_kind {
+                "execute" => "Run Command".to_string(),
+                "edit" => {
+                    if low_title.contains("write") || low_title.contains("create") {
+                        "Write File".to_string()
+                    } else {
+                        "Edit File".to_string()
+                    }
+                }
+                "delete" => "Delete File".to_string(),
+                "read" => "Read File".to_string(),
+                "search" => "Search Code".to_string(),
+                "fetch" => "Network".to_string(),
+                _ => "Sensitive Action".to_string(),
+            }
+        };
+        let inferred_en = if let Some(d) = cmd_en.or(tool_en) {
+            d
+        } else {
+            let short_target = target_preview.as_deref().map(short_path_tail).unwrap_or_default();
+            let clean_tool = human_tool_display_name(tool_title);
+            let low_target = short_target.to_ascii_lowercase();
+            let same_as_tool = short_target.is_empty()
+                || short_target.eq_ignore_ascii_case(tool_title.trim())
+                || short_target.eq_ignore_ascii_case(&clean_tool)
+                || low_title.contains(&low_target);
+            match tool_kind {
+                "read" => if short_target.is_empty() { "Read local file contents".to_string() } else { format!("Read {}", short_target) },
+                "search" => if short_target.is_empty() { "Search workspace files and code".to_string() } else { format!("Search for \"{}\"", truncate_clean(&short_target, 40)) },
+                "edit" => if short_target.is_empty() { "Modify workspace file".to_string() } else { format!("Modify {}", short_target) },
+                "delete" => if short_target.is_empty() { "Delete workspace file (irreversible)".to_string() } else { format!("Delete {} (irreversible)", short_target) },
+                "fetch" => if short_target.is_empty() { "Fetch external network resource".to_string() } else { format!("Request {}", truncate_clean(&short_target, 60)) },
+                "execute" => if short_target.is_empty() { format!("Run command `{}`", truncate_clean(&clean_tool, 48)) } else { format!("Run command: {}", truncate_clean(&short_target, 64)) },
+                _ => if same_as_tool { format!("Invoke tool `{}`", truncate_clean(&clean_tool, 48)) } else { format!("Run `{}` on {}", truncate_clean(&clean_tool, 32), truncate_clean(&short_target, 48)) },
+            }
+        };
+        let clean_rationale = agent_rationale
+            .map(str::trim)
+            .filter(|s| s.chars().count() >= 6)
+            .map(|s| truncate_clean(s, 140));
+        let (purpose, purpose_source) = if let Some(ref exp) = explicit_summary {
+            (truncate_clean(exp, 140), "tool_summary".to_string())
+        } else if let Some(ref rat) = clean_rationale {
+            (rat.clone(), "agent_intent".to_string())
+        } else {
+            (inferred_en, "inferred".to_string())
+        };
+        let secondary_rationale = clean_rationale.filter(|rat| {
+            !purpose.contains(rat.as_str()) && !rat.contains(purpose.as_str())
+        });
+        return PermissionPurposeInfo {
+            purpose,
+            purpose_source,
+            action_category: default_cat,
+            target_preview,
+            agent_rationale: secondary_rationale,
+        };
+    }
+
     let (cmd_cat, cmd_zh) = cmd_str
         .and_then(infer_command_purpose_zh)
         .map(|(c, d)| (Some(c), Some(d)))
         .unwrap_or((None, None));
 
+    let (tool_cat, tool_zh) = if cmd_zh.is_none() {
+        infer_mcp_or_tool_purpose_zh(tool_title, raw_input, target_preview.as_deref())
+            .map(|(c, d)| (c, Some(d)))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+
     let low_title = tool_title.trim().to_ascii_lowercase();
-    let default_cat = if let Some(c) = cmd_cat {
+    let default_cat = if let Some(c) = cmd_cat.or(tool_cat) {
         c
     } else if low_title.starts_with("mcp_") || low_title.contains("mcp") {
         "MCP 工具".to_string()
@@ -796,7 +1339,7 @@ pub(crate) fn build_permission_purpose(
         }
     };
 
-    let inferred_zh = if let Some(d) = cmd_zh {
+    let inferred_zh = if let Some(d) = cmd_zh.or(tool_zh) {
         d
     } else {
         let short_target = target_preview
@@ -851,10 +1394,20 @@ pub(crate) fn build_permission_purpose(
                 }
             }
             _ => {
-                if short_target.is_empty() {
-                    format!("调用工具「{}」执行操作", truncate_clean(tool_title, 48))
+                let clean_tool = human_tool_display_name(tool_title);
+                let low_target = short_target.to_ascii_lowercase();
+                let same_as_tool = short_target.is_empty()
+                    || short_target.eq_ignore_ascii_case(tool_title.trim())
+                    || short_target.eq_ignore_ascii_case(&clean_tool)
+                    || low_title.contains(&low_target);
+                if same_as_tool {
+                    format!("调用「{}」执行操作", truncate_clean(&clean_tool, 48))
                 } else {
-                    format!("对 {} 执行「{}」操作", truncate_clean(&short_target, 48), truncate_clean(tool_title, 32))
+                    format!(
+                        "通过「{}」处理 {}",
+                        truncate_clean(&clean_tool, 32),
+                        truncate_clean(&short_target, 48)
+                    )
                 }
             }
         }
@@ -870,21 +1423,34 @@ pub(crate) fn build_permission_purpose(
         if has_cjk(&exp_clean) {
             (exp_clean, "tool_summary".to_string())
         } else if !inferred_zh.is_empty() && !inferred_zh.contains(&exp_clean) {
-            (
-                format!("{}（{}）", inferred_zh, exp_clean),
-                "tool_summary".to_string(),
-            )
+            if inferred_zh.contains('（') {
+                (
+                    format!("{} · {}", inferred_zh, exp_clean),
+                    "tool_summary".to_string(),
+                )
+            } else {
+                (
+                    format!("{}（{}）", inferred_zh, exp_clean),
+                    "tool_summary".to_string(),
+                )
+            }
         } else {
             (exp_clean, "tool_summary".to_string())
         }
     } else if let Some(ref rat) = clean_rationale {
-        (rat.clone(), "agent_intent".to_string())
+        if has_cjk(rat) || inferred_zh.is_empty() {
+            (rat.clone(), "agent_intent".to_string())
+        } else {
+            (inferred_zh.clone(), "inferred".to_string())
+        }
     } else {
         (inferred_zh.clone(), "inferred".to_string())
     };
 
+    // Only surface secondary context when it is human-readable Chinese and adds info beyond purpose
+    // (suppress noisy raw English internal chain-of-thought fragments).
     let secondary_rationale = clean_rationale.filter(|rat| {
-        !purpose.contains(rat.as_str()) && !rat.contains(purpose.as_str())
+        has_cjk(rat) && !purpose.contains(rat.as_str()) && !rat.contains(purpose.as_str())
     });
 
     PermissionPurposeInfo {
@@ -957,12 +1523,14 @@ impl SupervisorManager {
         {
             let mut st = live.state.lock().await;
             self.flush_buffers(live, &mut st);
-            let purpose_info = build_permission_purpose(
+            let is_en = crate::settings::is_english_locale(&self.data_dir);
+            let purpose_info = build_permission_purpose_for_locale(
                 &tool_title,
                 &tool_kind,
                 &raw_input,
                 tc_content.as_deref(),
                 st.last_turn_rationale.as_deref(),
+                is_en,
             );
             let pub_info = PendingPermissionPublic {
                 request_id: req_id.clone(),

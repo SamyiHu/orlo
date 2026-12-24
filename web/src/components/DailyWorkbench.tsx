@@ -3,8 +3,7 @@ import { SelectPopover } from "./SelectPopover";
 import { MorphActionButton, type MorphButtonStatus } from "./MorphActionButton";
 import { ProjectPickerPopover } from "./ProjectPickerPopover";
 import { ContextUsageBar } from "./ContextUsagePopover";
-import { HarnessAvatar } from "./HarnessAvatar";
-import { LiveElapsedBadge } from "./LiveElapsedBadge";
+import { AssistantMessageItem } from "./AssistantMessageItem";
 import { VirtualizedDiffNavList } from "./VirtualizedDiffNavList";
 import type { DiffFileDetail } from "./DiffReviewPane";
 import { formatDiffCommentsMarkdown, type DiffInlineComment } from "../utils/diffComments";
@@ -63,13 +62,20 @@ import {
 import { api, appendAuthToken } from "../api/client";
 import { notifyDesktop } from "../utils/desktopNotify";
 import { hasBlockingOverlay, isEditableOrTerminalTarget } from "../utils/keyboard";
+import { isRecordingShortcut, matchesShortcut } from "../utils/shortcuts";
 import {
   applyActiveThemeFromBackend,
   loadUiPrefs,
+  resolveActiveHoliday,
   saveUiPrefs,
+  setHolidayTestMode,
   subscribeUiPrefs,
   type ChatWidthPreset,
+  type HolidayThemeId,
+  type HomeLayoutPreset,
+  type SendShortcutMode,
 } from "../utils/uiPrefs";
+import { HolidayComposerDecor, HolidayEffectLayer } from "./HolidaySnowLayer";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { NO_PROJECT_ID, useWorkbenchStore } from "../stores/workbenchStore";
@@ -86,14 +92,13 @@ import {
   mergeSupervisorMessage,
   rawEventToMessage,
 } from "../utils/supervisorEvents";
+import { computeLiveHandoffSeed, type LiveProgressSnapshot } from "../utils/markdownStream";
 import {
   AgentComposer,
   type ConfigOptionItem,
   type ContextChip,
   type SlashCommandDef,
 } from "./AgentComposer";
-import { AgentMarkdown } from "./AgentMarkdown";
-import { ArtifactPreviewPane, extractInlineArtifacts } from "./ArtifactPreviewPane";
 import { PermissionApprovalCard } from "./PermissionApprovalCard";
 import { PluginDockBar, openPluginFloatingWindow } from "./PluginDockBar";
 import { PluginWidgetCard } from "./PluginMiniWidget";
@@ -104,15 +109,17 @@ import {
   usePluginUiStore,
 } from "../stores/pluginUiStore";
 import { useWindowStore } from "../stores/windowStore";
+import { useI18n } from "../i18n";
 
 import {
-  HERO_STARTERS,
-  POLICY_OPTIONS,
+  getPolicyOptions,
   THREAD_SLASH_COMMANDS,
   deriveTitle,
 } from "../features/daily/constants";
+import { DailyHomeStage } from "../features/daily/DailyHomeStage";
 import { DiffColorized, ToolCallCard } from "../features/daily/DailyMessageParts";
 import { GitContextDrawer } from "../features/daily/GitContextDrawer";
+import { SystemSwitchDivider } from "../features/daily/SystemSwitchDivider";
 import { WorkbenchHeader } from "../features/daily/WorkbenchHeader";
 import { useSlashCommands } from "../features/daily/useSlashCommands";
 import { samePermissionList, threadPermissionsCache, useThreadStream } from "../features/daily/useThreadStream";
@@ -146,9 +153,10 @@ export const DailyWorkbench: React.FC = () => {
   const setMode = useGraphStore((s) => s.setMode);
 
   const projects = useWorkbenchStore((s) => s.projects);
+  const threads = useWorkbenchStore((s) => s.threads);
   const selectedProjectId = useWorkbenchStore((s) => s.selectedProjectId);
   const setSelectedProjectId = useWorkbenchStore((s) => s.setSelectedProjectId);
-  const addProject = useWorkbenchStore((s) => s.addProject);
+  const setAddProjectOpen = useWorkbenchStore((s) => s.setAddProjectOpen);
   const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
   const selectThread = useWorkbenchStore((s) => s.selectThread);
   const startNewThreadDraft = useWorkbenchStore((s) => s.startNewThreadDraft);
@@ -223,7 +231,10 @@ export const DailyWorkbench: React.FC = () => {
     thoughtPendingRef.current = "";
   }, []);
 
-  const groupedBlocks = useMemo(() => groupMessagesForRender(messages), [messages]);
+  const groupedBlocks = useMemo(
+    () => groupMessagesForRender(messages, detail?.provider_id || defaultPid),
+    [messages, detail?.provider_id, defaultPid]
+  );
   const [configOptions, setConfigOptions] = useState<ConfigOptionItem[]>([]);
   const [connecting, setConnecting] = useState(false);
   const [turning, setTurning] = useState(false);
@@ -233,6 +244,54 @@ export const DailyWorkbench: React.FC = () => {
   const [connectError, setConnectError] = useState("");
   const [lastUserPrompt, setLastUserPrompt] = useState("");
   const [openThoughts, setOpenThoughts] = useState<Record<number, boolean>>({});
+  const [liveSpeedState, setLiveSpeedState] = useState<{
+    tps: number | null;
+    streaming: boolean;
+  }>({ tps: null, streaming: false });
+  const handleLiveSpeedUpdate = useCallback((tps: number | null, streaming: boolean) => {
+    setLiveSpeedState((prev) =>
+      prev.tps === tps && prev.streaming === streaming ? prev : { tps, streaming }
+    );
+  }, []);
+
+  // Seamless live-to-finalized assistant output handoff:
+  // historical messages loaded via snapshot/pagination render immediately, while live replies
+  // stream character-by-character and hand off seamlessly at the exact revealed offset without flash.
+  const historicalAssistantKeysRef = useRef<Set<string>>(new Set());
+  const lastLiveMsgProgressRef = useRef<LiveProgressSnapshot>({ text: "", revealedLen: 0 });
+  const msgHandoffMapRef = useRef<Map<string, { seedLen: number; fromLive: boolean }>>(new Map());
+
+  const handleSnapshotMessages = useCallback((initialMsgs: SupervisorMessage[]) => {
+    const nextSet = new Set<string>();
+    for (let i = 0; i < initialMsgs.length; i += 1) {
+      const m = initialMsgs[i];
+      if (m.role === "assistant" && m.id !== undefined && m.id !== null) {
+        nextSet.add(String(m.id));
+      }
+    }
+    historicalAssistantKeysRef.current = nextSet;
+    lastLiveMsgProgressRef.current = { text: "", revealedLen: 0 };
+    msgHandoffMapRef.current.clear();
+  }, []);
+
+  const handleLiveMsgRevealProgress = useCallback((text: string, revealedLen: number) => {
+    lastLiveMsgProgressRef.current = { text, revealedLen };
+  }, []);
+
+  const handleLiveRevealScrollTick = useCallback(() => {
+    const el = scrollRef.current;
+    if (el && stickyRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const handleCopyAssistantContent = useCallback(
+    (content: string) => {
+      void navigator.clipboard?.writeText(content);
+      showToast("已复制回复内容", "ok");
+    },
+    [showToast]
+  );
 
 
   // Drawer & widescreen Diff review state
@@ -282,6 +341,11 @@ export const DailyWorkbench: React.FC = () => {
   const prevTermRef = useRef<{ open: boolean; height: number }>({ open: false, height: terminalHeight });
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const drawerRef = useRef<HTMLElement | null>(null);
+  const splitHostRef = useRef<HTMLDivElement | null>(null);
+  const splitCloseTimerRef = useRef<number | null>(null);
+  const prevSplitActiveRef = useRef<boolean>(false);
+  const [splitAnimPhase, setSplitAnimPhase] = useState<"entering" | "open" | "closing">("open");
+  const [frozenSplitWidth, setFrozenSplitWidth] = useState<number | null>(null);
   const [splitPaneWidth, setSplitPaneWidth] = useState<number | null>(() => {
     try {
       const raw = window.localStorage.getItem("wf_split_pane_width");
@@ -310,7 +374,7 @@ export const DailyWorkbench: React.FC = () => {
       const startX = e.clientX;
       const currentDrawerEl = drawerRef.current;
       const curDrawerW = drawerOpen ? currentDrawerEl?.getBoundingClientRect().width || drawerWidth || 320 : 0;
-      const splitEl = workspaceRef.current?.querySelector(".ade-canvas-split.split, .ade-diff-review.split, .ade-code-preview.split") as HTMLElement | null;
+      const splitEl = workspaceRef.current?.querySelector(".ade-split-host.split, .ade-canvas-split.split, .ade-diff-review.split, .ade-code-preview.split") as HTMLElement | null;
       const startW = target === "drawer" ? curDrawerW : splitEl?.getBoundingClientRect().width || splitPaneWidth || 460;
       let latestW = startW;
 
@@ -622,8 +686,14 @@ export const DailyWorkbench: React.FC = () => {
     }
   }, [activeThreadId, detail?.project_id, extractingMemory, showToast]);
 
-  // R2: MainChat reading width preset synced with UiPrefs
+  // R2: MainChat reading width & home layout presets synced with UiPrefs
   const [chatWidth, setChatWidth] = useState<ChatWidthPreset>(() => loadUiPrefs().chatWidth || "standard");
+  const [homeLayout, setHomeLayout] = useState<HomeLayoutPreset>(() => loadUiPrefs().homeLayout || "classic");
+  const [sendShortcut, setSendShortcut] = useState<SendShortcutMode>(() => loadUiPrefs().sendShortcut || "enter");
+  const [holidayTheme, setHolidayTheme] = useState<HolidayThemeId | null>(() =>
+    resolveActiveHoliday(loadUiPrefs())
+  );
+  const mainColRef = useRef<HTMLDivElement | null>(null);
   const [mcpHoverPill, setMcpHoverPill] = useState<{ y: number; h: number; visible: boolean; instant: boolean }>({
     y: 0,
     h: 36,
@@ -631,7 +701,31 @@ export const DailyWorkbench: React.FC = () => {
     instant: true,
   });
   useEffect(() => {
-    return subscribeUiPrefs((next) => setChatWidth(next.chatWidth || "standard"));
+    if (typeof overview?.test_mode === "boolean") {
+      setHolidayTestMode(overview.test_mode);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .listAuthProviders()
+      .then((res) => {
+        if (!cancelled && typeof res?.test_mode === "boolean") {
+          setHolidayTestMode(res.test_mode);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [overview?.test_mode]);
+
+  useEffect(() => {
+    return subscribeUiPrefs((next) => {
+      setChatWidth(next.chatWidth || "standard");
+      setHomeLayout(next.homeLayout || "classic");
+      setSendShortcut(next.sendShortcut || "enter");
+      setHolidayTheme(resolveActiveHoliday(next));
+    });
   }, []);
 
   // R5: Auto-apply fenced ```orlo_theme_spec``` JSON returned by Agent after /theme prompt
@@ -708,35 +802,24 @@ export const DailyWorkbench: React.FC = () => {
   };
 
   const activeProject = useMemo(() => {
-    if (activeThreadId && detail) {
-      if (!detail.project_id) return null;
-      return projects.find((p) => p.id === detail.project_id) || null;
+    if (activeThreadId) {
+      if (detail && detail.session_id === activeThreadId) {
+        if (!detail.project_id) return null;
+        return projects.find((p) => p.id === detail.project_id) || null;
+      }
+      const threadSummary = threads.find((t) => t.session_id === activeThreadId);
+      if (threadSummary) {
+        if (!threadSummary.project_id) return null;
+        return projects.find((p) => p.id === threadSummary.project_id) || null;
+      }
     }
     if (selectedProjectId === NO_PROJECT_ID) return null;
     return projects.find((p) => p.id === selectedProjectId) || projects[0] || null;
-  }, [activeThreadId, detail, projects, selectedProjectId]);
+  }, [activeThreadId, detail, projects, selectedProjectId, threads]);
 
   const handlePickNewProjectFolder = useCallback(() => {
-    openFsPicker({
-      title: "选择新文件夹作为会话工作目录",
-      mode: "dir",
-      initialPath: activeProject?.path,
-      onPick: async (pickedPath) => {
-        const norm = pickedPath.replace(/\\/g, "/");
-        const name = norm.split("/").filter(Boolean).pop() || "Local Project";
-        const created = await addProject({ path: pickedPath, name });
-        if (created) {
-          setSelectedProjectId(created.id);
-          if (!created.is_git) {
-            setUseWorktreeForNew(false);
-          }
-          showToast(`已切换工作目录：${created.name}`, "ok");
-        } else {
-          showToast("添加目录失败，请确认文件夹存在", "error");
-        }
-      },
-    });
-  }, [activeProject?.path, addProject, openFsPicker, setSelectedProjectId, setUseWorktreeForNew, showToast]);
+    setAddProjectOpen(true);
+  }, [setAddProjectOpen]);
 
   const effectiveWorktreePath = detail?.worktree_path || undefined;
 
@@ -788,7 +871,12 @@ export const DailyWorkbench: React.FC = () => {
   }, []);
 
   const refreshProjectContext = useCallback(async () => {
-    if (!activeProject?.id) return;
+    if (!activeProject?.id || !activeProject.is_git) {
+      setWorktrees([]);
+      setDiffFiles([]);
+      setDiffCurrentBranch("");
+      return;
+    }
     setLoadingDiff(true);
     try {
       const [wtRes, fRes] = await Promise.all([
@@ -805,7 +893,7 @@ export const DailyWorkbench: React.FC = () => {
     } finally {
       setLoadingDiff(false);
     }
-  }, [activeProject?.id, effectiveWorktreePath]);
+  }, [activeProject?.id, activeProject?.is_git, effectiveWorktreePath]);
 
   const diffCommentCountsByPath = useMemo(() => {
     const map: Record<string, number> = {};
@@ -1080,10 +1168,56 @@ export const DailyWorkbench: React.FC = () => {
     if (selectedDiffPath) void openDiffFile(selectedDiffPath);
   }, [selectedDiffPath, openDiffFile]);
 
-  const handleCloseDiffPane = useCallback(() => {
-    setSelectedDiffPath(null);
-    setActiveDiffDetail(null);
+  const cancelPendingSplitClose = useCallback(() => {
+    if (splitCloseTimerRef.current !== null) {
+      window.clearTimeout(splitCloseTimerRef.current);
+      splitCloseTimerRef.current = null;
+    }
+    setFrozenSplitWidth(null);
   }, []);
+
+  const requestCloseSplitPane = useCallback(
+    (clearFn: () => void, isFullMode = false) => {
+      cancelPendingSplitClose();
+      const instant =
+        typeof document !== "undefined" &&
+        (document.documentElement.getAttribute("data-perf-mode") === "lite" ||
+          window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+      if (instant || !splitHostRef.current) {
+        clearFn();
+        setSplitAnimPhase("open");
+        return;
+      }
+      if (!isFullMode) {
+        const curW = Math.round(splitHostRef.current.getBoundingClientRect().width || splitPaneWidth || 440);
+        setFrozenSplitWidth(curW);
+      }
+      setSplitAnimPhase("closing");
+      splitCloseTimerRef.current = window.setTimeout(() => {
+        splitCloseTimerRef.current = null;
+        clearFn();
+        setFrozenSplitWidth(null);
+        setSplitAnimPhase("open");
+      }, isFullMode ? 145 : 175);
+    },
+    [cancelPendingSplitClose, splitPaneWidth]
+  );
+
+  useEffect(
+    () => () => {
+      if (splitCloseTimerRef.current !== null) {
+        window.clearTimeout(splitCloseTimerRef.current);
+      }
+    },
+    []
+  );
+
+  const handleCloseDiffPane = useCallback(() => {
+    requestCloseSplitPane(() => {
+      setSelectedDiffPath(null);
+      setActiveDiffDetail(null);
+    }, diffLayoutMode === "full");
+  }, [requestCloseSplitPane, diffLayoutMode]);
 
   const handleSelectDiffNav = useCallback(
     (relPath: string) => {
@@ -1193,6 +1327,8 @@ export const DailyWorkbench: React.FC = () => {
     setThoughtBuf,
     setTurning,
     setStopping,
+    onSnapshotMessages: handleSnapshotMessages,
+    onLiveSpeedUpdate: handleLiveSpeedUpdate,
     patchThreadTitle,
     showToast,
   });
@@ -1244,7 +1380,7 @@ export const DailyWorkbench: React.FC = () => {
   const handleCreateAndSend = async (
     composed: string,
     rawText: string,
-    _chips: ContextChip[],
+    chips: ContextChip[],
     overridePid?: string,
     attachments: ChatAttachment[] = []
   ) => {
@@ -1258,6 +1394,8 @@ export const DailyWorkbench: React.FC = () => {
     try {
       const title = rawText.trim()
         ? deriveTitle(rawText)
+        : chips.length > 0
+        ? `文件对话 · ${chips[0].label}`.slice(0, 38)
         : attachments.length > 0
         ? `图片对话 · ${attachments[0].name}`.slice(0, 38)
         : "日常会话";
@@ -1518,6 +1656,60 @@ export const DailyWorkbench: React.FC = () => {
     await handleSwitchProvider(nextPid, retryText || lastUserPrompt || undefined);
   };
 
+  const handleSwitchWorktree = async (opts: {
+    worktree_path?: string | null;
+    create_worktree_task?: string;
+  }) => {
+    if (!activeThreadId) return;
+    connectAbortRef.current?.abort();
+    const ac = new AbortController();
+    connectAbortRef.current = ac;
+    setConnecting(true);
+    setConnectError("");
+    try {
+      const res: any = await api.switchSessionWorktree(activeThreadId, opts, {
+        signal: ac.signal,
+      });
+      if (ac.signal.aborted) return;
+      const s = res.session || res;
+      const liveNow = Boolean(s.is_live ?? s.live ?? false);
+      setDetail({ ...s, live: liveNow });
+      if (Array.isArray(s.config_options)) {
+        setConfigOptions(s.config_options);
+      }
+      if (Array.isArray(res.events)) {
+        setMessages(eventsToMessages(res.events));
+      }
+      setHasMoreEarlier(Boolean(res.has_more_earlier));
+      setStreamBuf("");
+      setThoughtBuf("");
+      setTurning(false);
+      if (liveNow) {
+        setStreamNonce((n) => n + 1);
+      }
+      await refreshThreads();
+      const createdBr = res.created_branch || s.created_branch;
+      if (createdBr) {
+        showToast(`已切出并切换至 Worktree：${createdBr}`, "ok");
+      } else if (s.worktree_path) {
+        const tail = String(s.worktree_path).replace(/\\/g, "/").split("/").filter(Boolean).pop();
+        showToast(`已切换工作区至 Worktree：${tail || s.worktree_path}`, "ok");
+      } else {
+        showToast("已切换工作区回项目主目录", "ok");
+      }
+    } catch (err: any) {
+      if (err?.name === "AbortError" || ac.signal.aborted) return;
+      const msg = err?.message || "切换 Worktree 失败";
+      showToast(msg, "error");
+      throw err;
+    } finally {
+      if (connectAbortRef.current === ac) {
+        connectAbortRef.current = null;
+      }
+      setConnecting(false);
+    }
+  };
+
   const handleLoadEarlierFromServer = async () => {
     if (!activeThreadId || loadingEarlier || !hasMoreEarlier) return;
     const seqs = messages
@@ -1529,6 +1721,11 @@ export const DailyWorkbench: React.FC = () => {
       const res = await api.listSessionEarlierEvents(activeThreadId, earliestSeq, 400);
       const earlierMsgs = eventsToMessages(res?.events || []);
       if (earlierMsgs.length > 0) {
+        for (const em of earlierMsgs) {
+          if (em.role === "assistant" && em.id !== undefined && em.id !== null) {
+            historicalAssistantKeysRef.current.add(String(em.id));
+          }
+        }
         setMessages((prev) => [...earlierMsgs, ...prev]);
         setVisibleBlockCount((c) => c + earlierMsgs.length);
       }
@@ -1565,27 +1762,30 @@ export const DailyWorkbench: React.FC = () => {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (e.isComposing || isRecordingShortcut()) return;
       if (useGraphStore.getState().activeTab !== "threads") return;
 
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
+      const kb = loadUiPrefs().keybindings;
 
-      // Ctrl+Shift+D: toggle Git diff / actions drawer
-      if (mod && e.shiftKey && !e.altKey && key === "d") {
+      // Toggle Git diff / actions drawer (default Ctrl+Shift+D)
+      if (matchesShortcut(e, "daily.toggleDiff", kb)) {
         if (hasBlockingOverlay()) return;
+        e.preventDefault();
         if (activeProject?.is_git || diffFiles.length > 0 || Boolean(qaOutput)) {
-          e.preventDefault();
           React.startTransition(() => {
             if (!drawerOpen && drawerTab === "actions" && !qaOutput) setDrawerTab("diff");
             setDrawerOpen(!drawerOpen);
           });
+        } else {
+          showToast("当前目录非 Git 仓库，暂无代码变更抽屉", "info");
         }
         return;
       }
 
-      // Alt+Z: rewind last user message back to composer
-      if (e.altKey && !mod && !e.shiftKey && key === "z") {
+      // Rewind last user message back to composer (default Alt+Z)
+      if (matchesShortcut(e, "daily.rewindMessage", kb)) {
         if (hasBlockingOverlay()) return;
         const target = e.target as HTMLElement | null;
         const inTerminal = Boolean(target?.closest(".ade-term-xterm-host, .xterm"));
@@ -1612,8 +1812,8 @@ export const DailyWorkbench: React.FC = () => {
         return;
       }
 
-      // Ctrl+Shift+Backspace / Ctrl+Shift+Delete: soft-delete active thread with 5s undo
-      if (mod && e.shiftKey && !e.altKey && (e.key === "Backspace" || e.key === "Delete")) {
+      // Soft-delete active thread with 5s undo (default Ctrl+Shift+Backspace)
+      if (matchesShortcut(e, "daily.deleteThread", kb)) {
         if (hasBlockingOverlay() || isEditableOrTerminalTarget(e.target)) return;
         if (activeThreadId) {
           e.preventDefault();
@@ -1732,18 +1932,22 @@ export const DailyWorkbench: React.FC = () => {
   const unpinWidgetInThread = usePluginUiStore((s) => s.unpinWidgetInThread);
   const setBubbleEnabled = usePluginUiStore((s) => s.setBubbleEnabled);
   const setOpenDockPopoverId = usePluginUiStore((s) => s.setOpenDockPopoverId);
+  const { locale, t, pick } = useI18n();
+  const policyOptions = getPolicyOptions(locale);
 
+  const currentPermissionPolicy = detail?.permission_policy || preferredPermissionPolicy;
+  const currentPolicyMeta = policyOptions.find((p) => p.value === currentPermissionPolicy);
   const permissionControl = (
     <SelectPopover
       size="pill"
       preferDirection="up"
-      minMenuWidth={244}
-      maxMenuWidth={276}
+      minMenuWidth={260}
+      maxMenuWidth={296}
       leadingIcon={<Shield size={13} />}
-      style={{ maxWidth: 132 }}
-      title="Workflow 工作台权限闸门（兜底拦截所有 ACP 引擎的敏感路径与越界操作）"
-      value={detail?.permission_policy || preferredPermissionPolicy}
-      options={POLICY_OPTIONS.map((p) => ({
+      className="composer-perm-pill"
+      title={`${currentPolicyMeta?.label || pick("权限闸门", "Permission Gate")} · ${pick("Workflow 工作台权限闸门（兜底拦截所有 ACP 引擎的敏感路径与越界操作）", "Orlo permission guard for all ACP tool calls")}`}
+      value={currentPermissionPolicy}
+      options={policyOptions.map((p) => ({
         value: p.value,
         label: p.label,
         subtitle: p.description,
@@ -1764,22 +1968,66 @@ export const DailyWorkbench: React.FC = () => {
               setDetail((d) => (d ? { ...d, permission_policy: nextPol } : d));
               showToast(
                 nextPol === "auto_all"
-                  ? "已切换为完全放行（仍保留隐私模式与关键流程人工确认）"
-                  : "已更新操作审批策略",
+                  ? pick("已切换为完全放行（仍保留隐私模式与关键流程人工确认）", "Switched to Allow All (privacy & L2 gates remain active)")
+                  : pick("已更新操作审批策略", "Permission policy updated"),
                 nextPol === "auto_all" ? "info" : "ok"
               );
             })
-            .catch((err: any) => showToast(err?.message || "更新失败", "error"));
+            .catch((err: any) => showToast(err?.message || t("common.opFailed"), "error"));
         }
       }}
     />
   );
 
-  const hasSplitPane =
-    (Boolean(selectedDiffPath) && diffLayoutMode === "split") ||
-    (Boolean(selectedCanvasWfId) && canvasLayoutMode === "split") ||
-    (Boolean(activeSplitDocId) && splitDocs.length > 0 && mdLayoutMode === "split") ||
-    (Boolean(previewFileTarget) && codePreviewLayoutMode === "split");
+  const activeSplitKey = selectedDiffPath
+    ? `diff:${selectedDiffPath}`
+    : selectedCanvasWfId
+    ? `canvas:${selectedCanvasWfId}`
+    : activeSplitDocId && splitDocs.length > 0
+    ? `md:${activeSplitDocId}`
+    : previewFileTarget
+    ? `code:${previewFileTarget.path}:${previewFileTarget.lineTag || ""}`
+    : "";
+
+  const activeSplitIsFull =
+    (Boolean(selectedDiffPath) && diffLayoutMode === "full") ||
+    (Boolean(selectedCanvasWfId) && canvasLayoutMode === "full") ||
+    (Boolean(activeSplitDocId) && splitDocs.length > 0 && mdLayoutMode === "full") ||
+    (Boolean(previewFileTarget) && codePreviewLayoutMode === "full");
+
+  const hasAnySplitMounted = Boolean(activeSplitKey);
+  const hasSplitPane = hasAnySplitMounted && !activeSplitIsFull && splitAnimPhase !== "closing";
+
+  useEffect(() => {
+    const isNowActive = Boolean(activeSplitKey);
+    const wasActive = prevSplitActiveRef.current;
+    prevSplitActiveRef.current = isNowActive;
+    if (!isNowActive) {
+      cancelPendingSplitClose();
+      setSplitAnimPhase("open");
+      return;
+    }
+    cancelPendingSplitClose();
+    const instant =
+      typeof document !== "undefined" &&
+      (document.documentElement.getAttribute("data-perf-mode") === "lite" ||
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+    if (!wasActive && !instant) {
+      setSplitAnimPhase("entering");
+      let raf2 = 0;
+      const raf1 = window.requestAnimationFrame(() => {
+        raf2 = window.requestAnimationFrame(() => {
+          setSplitAnimPhase("open");
+        });
+      });
+      return () => {
+        window.cancelAnimationFrame(raf1);
+        if (raf2) window.cancelAnimationFrame(raf2);
+      };
+    }
+    setSplitAnimPhase("open");
+  }, [activeSplitKey, cancelPendingSplitClose]);
+
   const splitPaneStyle: React.CSSProperties | undefined = splitPaneWidth
     ? { flex: `0 0 ${splitPaneWidth}px`, width: splitPaneWidth }
     : undefined;
@@ -1825,7 +2073,12 @@ export const DailyWorkbench: React.FC = () => {
 
   return (
     <div ref={workspaceRef} className="ade-workspace">
-      <div className="ade-main-column">
+      <div ref={mainColRef} className="ade-main-column">
+        <HolidayEffectLayer
+          containerRef={mainColRef}
+          enabled={Boolean(holidayTheme)}
+          theme={holidayTheme || "christmas"}
+        />
         <WorkbenchHeader
           activeThreadId={activeThreadId}
           detail={detail}
@@ -1835,6 +2088,11 @@ export const DailyWorkbench: React.FC = () => {
           connecting={connecting}
           projects={projects}
           activeProject={activeProject}
+          currentBranch={diffCurrentBranch}
+          useWorktreeForNew={useWorktreeForNew}
+          setUseWorktreeForNew={setUseWorktreeForNew}
+          onBranchChanged={() => void refreshProjectContext()}
+          onSwitchWorktree={handleSwitchWorktree}
           setSelectedProjectId={setSelectedProjectId}
           onPickNewProjectFolder={handlePickNewProjectFolder}
           onRenameThread={renameThread}
@@ -1850,6 +2108,8 @@ export const DailyWorkbench: React.FC = () => {
           onExtractMemory={() => void handleExtractMemory()}
           chatWidth={chatWidth}
           setChatWidth={setChatWidth}
+          homeLayout={homeLayout}
+          setHomeLayout={setHomeLayout}
           diffFilesCount={diffFiles.length}
           hasQaOutput={Boolean(qaOutput)}
           drawerOpen={drawerOpen}
@@ -1861,294 +2121,64 @@ export const DailyWorkbench: React.FC = () => {
           showToast={showToast}
         />
 
-        {/* Main Center: Hero New-Thread OR Active Editorial Conversation */}
+        {/* Main Center: Hero New-Thread (4 Selectable Layouts) OR Active Editorial Conversation */}
         {!activeThreadId ? (
-          <div className="ade-hero-stage">
-            <div className="ade-hero-inner">
-              <div className="ade-hero-badge">
-                <Sparkles size={12} />
-                <span>Orlo</span>
-              </div>
-              <h1 className="ade-hero-title">今天要处理什么？</h1>
-              <p className="ade-hero-sub">
-                {activeProject ? (
-                  <>
-                    直接描述任务，协作读写项目文件、
-                    {activeProject.is_git ? "按需切出独立分支修改、" : ""}
-                    调用本地工具与工作流。
-                  </>
-                ) : (
-                  <>
-                    直接开始自由对话，无需绑定目录；可随时调用本地记忆、工具与工作流，或关联项目目录。
-                  </>
-                )}
-              </p>
-
-              {/* Workspace Scope Controls */}
-              <div className="ade-hero-options">
-                <div className="ade-opt-chip" style={{ padding: "0 4px" }} title="选择会话绑定的工作目录、新建文件夹或无项目模式">
-                  <ProjectPickerPopover
-                    size="pill"
-                    preferDirection="down"
-                    style={{ border: "none", background: "transparent", boxShadow: "none", height: 22, padding: "0 4px" }}
-                    projects={projects}
-                    selectedProjectId={activeProject?.id || NO_PROJECT_ID}
-                    onSelectProject={(val) => setSelectedProjectId(val)}
-                    onPickNewFolder={handlePickNewProjectFolder}
-                  />
-                </div>
-
-                {activeProject?.is_git && (
-                  <button
-                    type="button"
-                    className={`ade-opt-chip toggle ${useWorktreeForNew ? "active" : ""}`}
-                    title="开启后切出独立 Git Worktree 分支修改，不改动主工作区"
-                    onClick={() => setUseWorktreeForNew(!useWorktreeForNew)}
-                  >
-                    <GitBranch size={12} />
-                    <span>{useWorktreeForNew ? "独立 Worktree 分支" : "当前目录工作"}</span>
-                  </button>
-                )}
-
-                {orchProfiles.length > 0 && (
-                  <div className="ade-opt-chip" style={{ padding: "0 4px 0 8px" }} title="选择多 ACP 模型编排模式">
-                    <GitFork size={12} style={{ color: orchProfileId !== "single" ? "var(--accent)" : undefined }} />
-                    <SelectPopover
-                      size="pill"
-                      preferDirection="down"
-                      minMenuWidth={280}
-                      maxMenuWidth={380}
-                      ariaLabel="选择模型编排模式"
-                      style={{ border: "none", background: "transparent", boxShadow: "none", height: 22, padding: "0 4px" }}
-                      value={orchProfileId}
-                      options={orchProfiles.map((p) => ({
-                        value: p.id,
-                        label: p.name,
-                        shortLabel: p.name.replace(/[（(][^）)]*[）)]/g, "").trim() || p.name,
-                        subtitle: p.description,
-                      }))}
-                      onChange={(val) => setOrchProfileId(val)}
-                    />
-                  </div>
-                )}
-
-                {mcpServers.length > 0 && (
-                  <div ref={mcpPopoverRef} style={{ position: "relative" }}>
-                    <button
-                      type="button"
-                      className={`ade-opt-chip toggle ${mcpPopoverOpen ? "is-open" : ""}`}
-                      data-testid="daily-mcp-toggle-chip"
-                      aria-expanded={mcpPopoverOpen}
-                      aria-haspopup="menu"
-                      title="按需开关挂载给 Agent 的 MCP 服务"
-                      onClick={() => {
-                        setMcpHoverPill((p) => ({ ...p, visible: false, instant: true }));
-                        setMcpPopoverOpen((v) => !v);
-                      }}
-                    >
-                      <Server size={12} />
-                      <span>
-                        MCP {mcpServers.filter((s) => s.enabled).length}/{mcpServers.length}
-                      </span>
-                      <ChevronDown size={11} className="sp-chevron" />
-                    </button>
-                    {mcpPopoverOpen && (
-                      <div className="ade-mcp-popover" data-testid="daily-mcp-popover" role="menu">
-                        <div className="ade-mcp-popover-head">
-                          <strong>MCP 工具挂载开关</strong>
-                          <span>新会话与重连时生效</span>
-                        </div>
-                        <div
-                          className="ade-mcp-popover-list"
-                          onMouseLeave={() => setMcpHoverPill((p) => (p.visible ? { ...p, visible: false } : p))}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className={`sp-hover-pill ${mcpHoverPill.instant ? "is-instant" : ""}`}
-                            style={{
-                              opacity: mcpHoverPill.visible ? 1 : 0,
-                              height: mcpHoverPill.h,
-                              transform: `translate3d(0, ${mcpHoverPill.y}px, 0)`,
-                            }}
-                          />
-                          {mcpServers.map((srv) => (
-                            <div
-                              key={srv.name}
-                              className="ade-mcp-popover-row"
-                              onMouseEnter={(e) => {
-                                const el = e.currentTarget;
-                                setMcpHoverPill((prev) => ({
-                                  y: el.offsetTop,
-                                  h: el.offsetHeight,
-                                  visible: true,
-                                  instant: !prev.visible,
-                                }));
-                              }}
-                            >
-                              <div style={{ minWidth: 0 }}>
-                                <div className="ade-mcp-popover-name" title={srv.label || srv.name}>
-                                  {srv.label || srv.name}
-                                </div>
-                                <div className="ade-mcp-popover-cmd mono">{srv.name}</div>
-                              </div>
-                              {srv.builtin ? (
-                                <span className="ade-dir-tag accent">内置</span>
-                              ) : (
-                                <label className="ade-switch" title={srv.enabled ? "已启用" : "已停用"}>
-                                  <input
-                                    type="checkbox"
-                                    data-testid={`daily-mcp-switch-${srv.name}`}
-                                    checked={srv.enabled}
-                                    onChange={() => void handleQuickToggleMcp(srv)}
-                                  />
-                                </label>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {connectError && (
-                <div className="agent-error-card" style={{ width: "100%", textAlign: "left" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, color: "var(--danger)" }}>
-                    <AlertCircle size={14} />
-                    <span>连接 {defaultPid} 失败</span>
-                  </div>
-                  <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", wordBreak: "break-all" }}>
-                    {connectError}
-                  </div>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {isAuthErrorText(connectError) && (
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-primary"
-                        onClick={() => void handleQuickAuthLogin(defaultPid)}
-                      >
-                        <LogIn size={11} />
-                        <span>检查登录 / 一键登录</span>
-                      </button>
-                    )}
-                    {fallbackProviders.slice(0, 2).map((alt) => (
-                      <button
-                        key={alt}
-                        type="button"
-                        className="btn btn-xs btn-tinted"
-                        onClick={() => {
-                          setPreferredProviderId(alt);
-                          setConnectError("");
-                        }}
-                      >
-                        <RefreshCw size={11} />
-                        <span>切换至 {alt}</span>
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => setActiveTab("plugins")}
-                    >
-                      <span>前往引擎诊断</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Hero Centered Composer */}
-              <div className="ade-hero-composer">
-                <AgentComposer
-                  variant="hero"
-                  contextMode="thread"
-                  projectId={activeProject?.id}
-                  worktreePath={effectiveWorktreePath}
-                  autoAttachSelectedNode={false}
-                  placeholder="发消息或创建任务，/ 调用指令，@ 引用上下文"
-                  providerId={defaultPid}
-                  onChangeProvider={(pid) => {
-                    setPreferredProviderId(pid);
-                    setConnectError("");
-                  }}
-                  extraFooterLeft={permissionControl}
-                  turning={connecting}
-                  disabled={connecting}
-                  draftText={composerDraft}
-                  onDraftTextChange={setComposerDraft}
-                  slashCommands={enrichedSlashCommands}
-                  onSlashCommand={handleSlashCommand}
-                  onSend={(composed, raw, chips, attachments) => {
-                    setComposerDraft("");
-                    void handleCreateAndSend(composed, raw, chips, undefined, attachments);
-                  }}
-                  onStop={handleStop}
-                />
-                {uiPlugins.length > 0 && (
-                  <div className="ade-home-dock-row">
-                    <PluginDockBar threadKey={threadKey} onShowToast={showToast} />
-                  </div>
-                )}
-                {pinnedPlugins.length > 0 && (
-                  <div className="ade-pinned-widgets-stack is-home">
-                    {pinnedPlugins.map((p) => {
-                      const pid = p.tool_id || p.id || "";
-                      const isBubbleOn = resolveBubbleEnabled(p, bubbleEnabledMap);
-                      return (
-                        <PluginWidgetCard
-                          key={pid}
-                          plugin={p}
-                          mode="inline"
-                          isPinned
-                          isBubbleOn={isBubbleOn}
-                          onTogglePin={() => unpinWidgetInThread(threadKey, pid)}
-                          onToggleBubble={() => setBubbleEnabled(pid, !isBubbleOn)}
-                          onOpenFloating={() => openPluginFloatingWindow(p)}
-                          onClose={() => unpinWidgetInThread(threadKey, pid)}
-                          onShowToast={showToast}
-                        />
-                      );
-                    })}
-                  </div>
-                )}
-                {connecting && (
-                  <div className="agent-thinking-bar" style={{ marginTop: 10 }}>
-                    <Loader2 size={13} className="spin" style={{ color: "var(--accent)", flexShrink: 0 }} />
-                    <span>正在连接本机 {defaultPid} 并初始化工作区会话…</span>
-                    <LiveElapsedBadge
-                      active={connecting}
-                      className="mono"
-                      style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-subtle)" }}
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-ghost"
-                      style={{ marginLeft: 8, color: "var(--danger)" }}
-                      onClick={handleStop}
-                    >
-                      取消连接
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {/* Actionable Starter Cards */}
-              <div className="ade-starter-grid">
-                {HERO_STARTERS.map((card) => (
-                  <button
-                    key={card.title}
-                    type="button"
-                    className="ade-starter-card"
-                    disabled={connecting}
-                    onClick={() => void handleCreateAndSend(card.prompt, card.prompt, [])}
-                  >
-                    <div className="ade-starter-title">{card.title}</div>
-                    <div className="ade-starter-desc">{card.desc}</div>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
+          <DailyHomeStage
+            homeLayout={homeLayout}
+            holidayTheme={holidayTheme}
+            sendShortcut={sendShortcut}
+            activeProject={activeProject}
+            projects={projects}
+            setSelectedProjectId={setSelectedProjectId}
+            onPickNewProjectFolder={handlePickNewProjectFolder}
+            useWorktreeForNew={useWorktreeForNew}
+            setUseWorktreeForNew={setUseWorktreeForNew}
+            orchProfiles={orchProfiles}
+            orchProfileId={orchProfileId}
+            setOrchProfileId={setOrchProfileId}
+            mcpServers={mcpServers}
+            mcpPopoverOpen={mcpPopoverOpen}
+            setMcpPopoverOpen={setMcpPopoverOpen}
+            mcpPopoverRef={mcpPopoverRef}
+            mcpHoverPill={mcpHoverPill}
+            setMcpHoverPill={setMcpHoverPill}
+            onQuickToggleMcp={handleQuickToggleMcp}
+            connectError={connectError}
+            setConnectError={setConnectError}
+            defaultPid={defaultPid}
+            setPreferredProviderId={setPreferredProviderId}
+            fallbackProviders={fallbackProviders}
+            isAuthErrorText={isAuthErrorText}
+            onQuickAuthLogin={handleQuickAuthLogin}
+            setActiveTab={setActiveTab}
+            effectiveWorktreePath={effectiveWorktreePath}
+            permissionControl={permissionControl}
+            connecting={connecting}
+            composerDraft={composerDraft}
+            setComposerDraft={setComposerDraft}
+            enrichedSlashCommands={enrichedSlashCommands}
+            onSlashCommand={handleSlashCommand}
+            onCreateAndSend={handleCreateAndSend}
+            onStop={handleStop}
+            uiPlugins={uiPlugins}
+            threadKey={threadKey}
+            pinnedPlugins={pinnedPlugins}
+            bubbleEnabledMap={bubbleEnabledMap}
+            unpinWidgetInThread={unpinWidgetInThread}
+            setBubbleEnabled={setBubbleEnabled}
+            showToast={showToast}
+            threads={threads}
+            workflows={workflows}
+            selectThread={selectThread}
+            openLaunchModal={openLaunchModal}
+            diffFilesCount={diffFiles.length}
+            diffCurrentBranch={diffCurrentBranch}
+            onOpenDiffDrawer={() => {
+              setDrawerTab("diff");
+              setDrawerOpen(true);
+            }}
+            onToggleTerminal={() => setTerminalOpen((v) => !v)}
+          />
         ) : (
           <>
             {/* Active Conversation Stream + Left Turn Minimap */}
@@ -2351,7 +2381,7 @@ export const DailyWorkbench: React.FC = () => {
                                 endTs={block.endTs}
                                 isLive={isActiveTail}
                                 liveThought={isActiveTail ? thoughtBuf : ""}
-                                providerLabel={currentProviderId}
+                                providerLabel={block.providerId || currentProviderId}
                               />
                               {matchedToolPlugins.length > 0 && (
                                 <div className="ade-trace-plugin-widgets">
@@ -2382,6 +2412,10 @@ export const DailyWorkbench: React.FC = () => {
                               )}
                             </React.Fragment>
                           );
+                        }
+
+                        if (block.type === "switch_group") {
+                          return <SystemSwitchDivider key={block.id} block={block} />;
                         }
 
                         if (block.type === "system") {
@@ -2478,11 +2512,12 @@ export const DailyWorkbench: React.FC = () => {
 
                         if (block.type === "error") {
                           const m = block.msg;
+                          const errProviderId = block.providerId || currentProviderId;
                           return (
                             <div key={m.id ?? block.origIdx} className="agent-error-card">
                               <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, color: "var(--danger)" }}>
                                 <AlertCircle size={14} />
-                                <span>{currentProviderId} 执行异常</span>
+                                <span>{errProviderId} 执行异常</span>
                               </div>
                               <div className="mono" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
                                 {m.content}
@@ -2492,7 +2527,7 @@ export const DailyWorkbench: React.FC = () => {
                                   <button
                                     type="button"
                                     className="btn btn-xs btn-primary"
-                                    onClick={() => void handleQuickAuthLogin(currentProviderId)}
+                                    onClick={() => void handleQuickAuthLogin(errProviderId)}
                                   >
                                     <KeyRound size={11} />
                                     <span>检查登录 / 去登录</span>
@@ -2525,105 +2560,75 @@ export const DailyWorkbench: React.FC = () => {
                         }
 
                         const m = block.msg;
-                        const inlineArtifacts = extractInlineArtifacts(m.content);
+                        const msgKey = String(m.id ?? block.origIdx);
                         const relTime = formatCompactAgo(m.created_at);
+                        const isHistorical =
+                          m.id !== undefined &&
+                          m.id !== null &&
+                          historicalAssistantKeysRef.current.has(String(m.id));
+                        let handoff = msgHandoffMapRef.current.get(msgKey);
+                        if (!handoff) {
+                          if (isHistorical) {
+                            handoff = { seedLen: m.content.length, fromLive: false };
+                          } else {
+                            handoff = computeLiveHandoffSeed(m.content, lastLiveMsgProgressRef.current);
+                            if (handoff.fromLive) {
+                              lastLiveMsgProgressRef.current = { text: "", revealedLen: 0 };
+                            }
+                          }
+                          msgHandoffMapRef.current.set(msgKey, handoff);
+                        }
                         return (
-                          <div key={m.id ?? block.origIdx} className="ade-msg-ai">
-                            <div className="ade-msg-ai-head">
-                              <span className="ade-ai-avatar">
-                                <HarnessAvatar providerId={currentProviderId} size={14} />
-                              </span>
-                              <span className="mono">{currentProviderId}</span>
-                            </div>
-                            <div className="ade-msg-ai-body">
-                              <AgentMarkdown content={m.content} />
-                            </div>
-                            {inlineArtifacts.length > 0 && (
-                              <div className="ade-inline-artifacts">
-                                {inlineArtifacts.map((art) => (
-                                  <ArtifactPreviewPane
-                                    key={`${m.id ?? block.origIdx}-${art.id}`}
-                                    artifact={art}
-                                    compact
-                                    onExpandWindow={() =>
-                                      openWindow({
-                                        id: `artifact-${m.id ?? block.origIdx}-${art.id}`,
-                                        kind: "artifact_preview",
-                                        title: art.title,
-                                        runId: activeThreadId || "",
-                                        artifact: art,
-                                        w: 880,
-                                        h: 600,
-                                      })
-                                    }
-                                  />
-                                ))}
-                              </div>
-                            )}
-                            <div className="ade-msg-ai-foot">
-                              <button
-                                type="button"
-                                className="ade-msg-action-btn"
-                                title="复制回复内容"
-                                aria-label="复制回复内容"
-                                onClick={() => {
-                                  void navigator.clipboard?.writeText(m.content);
-                                  showToast("已复制回复内容", "ok");
-                                }}
-                              >
-                                <Copy size={13} />
-                              </button>
-                              <button
-                                type="button"
-                                className="ade-msg-action-btn"
-                                title="在右侧分屏常驻阅读"
-                                aria-label="在右侧分屏常驻阅读"
-                                onClick={() =>
-                                  openMarkdownInSplit(
-                                    `${activeThreadId || "msg"}-${m.id ?? block.origIdx}`,
-                                    m.content,
-                                    currentProviderId
-                                  )
-                                }
-                              >
-                                <PanelRightOpen size={13} />
-                              </button>
-                              {relTime && <span className="ade-msg-ai-time">{relTime}</span>}
-                            </div>
-                          </div>
+                          <AssistantMessageItem
+                            key={msgKey}
+                            msgKey={`${activeThreadId || "msg"}-${msgKey}`}
+                            providerId={block.providerId || currentProviderId}
+                            content={m.content}
+                            relTime={relTime}
+                            smoothReveal={!isHistorical}
+                            initialRevealLen={handoff.seedLen}
+                            skipEnterAnim={handoff.fromLive}
+                            onRevealTick={handleLiveRevealScrollTick}
+                            onCopy={handleCopyAssistantContent}
+                            onOpenSplit={openMarkdownInSplit}
+                            onExpandArtifact={(art) =>
+                              openWindow({
+                                id: `artifact-${msgKey}-${art.id}`,
+                                kind: "artifact_preview",
+                                title: art.title,
+                                runId: activeThreadId || "",
+                                artifact: art,
+                                w: 880,
+                                h: 600,
+                              })
+                            }
+                          />
                         );
                       })}
 
-                      {/* Live Streaming Output */}
-                      {(connecting || turning) && (!attachLiveToLastTrace || streamBuf) && (
+                      {/* Live Thinking Trace (keeps trace indent when not attached to last trace) */}
+                      {(connecting || turning) && !attachLiveToLastTrace && !streamBuf && (
                         <div className="ade-live-turn">
-                          {!attachLiveToLastTrace && !streamBuf && (
-                            <TurnTraceGroup
-                              items={[]}
-                              isLive
-                              liveThought={thoughtBuf}
-                              providerLabel={currentProviderId}
-                            />
-                          )}
-                          {streamBuf && (
-                            <div className="ade-msg-ai is-streaming">
-                              <div className="ade-msg-ai-head">
-                                <span className="ade-ai-avatar">
-                                  <HarnessAvatar providerId={currentProviderId} size={14} />
-                                </span>
-                                <span className="mono">{currentProviderId}</span>
-                                <LiveElapsedBadge
-                                  active={connecting || turning}
-                                  className="mono"
-                                  style={{ fontSize: 11, color: "var(--text-subtle)", marginLeft: 4 }}
-                                />
-                              </div>
-                              <div className="ade-msg-ai-body">
-                                <AgentMarkdown content={streamBuf} />
-                              </div>
-                            </div>
-                          )}
+                          <TurnTraceGroup
+                            items={[]}
+                            isLive
+                            liveThought={thoughtBuf}
+                            providerLabel={currentProviderId}
+                          />
                         </div>
+                      )}
+
+                      {/* Live Streaming Assistant Reply (direct sibling of finalized AssistantMessageItem -> 0px shift on handoff) */}
+                      {(connecting || turning) && streamBuf && (
+                        <AssistantMessageItem
+                          key="live-assistant-stream"
+                          msgKey="live-assistant-stream"
+                          providerId={currentProviderId}
+                          content={streamBuf}
+                          isLive
+                          onRevealProgress={handleLiveMsgRevealProgress}
+                          onRevealTick={handleLiveRevealScrollTick}
+                        />
                       )}
                     </>
                   );
@@ -2640,12 +2645,12 @@ export const DailyWorkbench: React.FC = () => {
                   <div
                     className={`ade-perm-dock ${permissions.length > 1 ? "is-multi" : ""}`}
                     role="region"
-                    aria-label="待审批操作"
+                    aria-label={t("nav.inbox")}
                   >
                     {permissions.length > 1 && (
                       <div className="ade-perm-dock-summary">
                         <Shield size={12} className="ade-perm-dock-ico" />
-                        <span>当前有 {permissions.length} 项待审批请求</span>
+                        <span>{t("daily.pendingPermsCount", { n: permissions.length })}</span>
                         <button
                           type="button"
                           className="btn btn-xs btn-danger-tinted"
@@ -2668,10 +2673,13 @@ export const DailyWorkbench: React.FC = () => {
                                 .catch(() => {});
                             }
                             void refreshThreads();
-                            showToast(`已批量拒绝 ${batch.length} 项权限请求`, "info");
+                            showToast(
+                              pick(`已批量拒绝 ${batch.length} 项权限请求`, `Rejected ${batch.length} permission requests`),
+                              "info"
+                            );
                           }}
                         >
-                          全部拒绝
+                          {t("daily.batchRejectAll")}
                         </button>
                       </div>
                     )}
@@ -2707,13 +2715,19 @@ export const DailyWorkbench: React.FC = () => {
                     })}
                   </div>
                 )}
-                <AgentComposer
-                  variant="main"
+                <div
+                  className="ade-home-console is-active-chat"
+                  data-holiday-frame={holidayTheme || undefined}
+                >
+                  {holidayTheme && <HolidayComposerDecor theme={holidayTheme} />}
+                  <div className="ade-home-console-composer">
+                    <AgentComposer
+                      variant="main"
                   contextMode="thread"
                   projectId={activeProject?.id}
                   worktreePath={effectiveWorktreePath}
                   autoAttachSelectedNode={false}
-                  placeholder="发消息或指派任务，/ 调用指令，@ 引用上下文"
+                  placeholder={t("daily.composerPlaceholder")}
                   providerId={currentProviderId}
                   onChangeProvider={(nextPid) => {
                     if (nextPid !== currentProviderId) {
@@ -2748,12 +2762,14 @@ export const DailyWorkbench: React.FC = () => {
                   onDraftTextChange={setComposerDraft}
                   slashCommands={enrichedSlashCommands}
                   onSlashCommand={handleSlashCommand}
-                  onSend={(composed, raw, chips, attachments) => {
-                    setComposerDraft("");
-                    void handleSendInThread(composed, raw, chips, attachments);
-                  }}
-                  onStop={handleStop}
-                />
+                    onSend={(composed, raw, chips, attachments) => {
+                      setComposerDraft("");
+                      void handleSendInThread(composed, raw, chips, attachments);
+                    }}
+                    onStop={handleStop}
+                  />
+                  </div>
+                </div>
                 <ContextUsageBar
                   providerId={currentProviderId}
                   modelName={
@@ -2765,6 +2781,8 @@ export const DailyWorkbench: React.FC = () => {
                   messages={messages}
                   toolCallCount={(detail?.tool_calls || []).length}
                   isLive={isLive}
+                  liveTokPerSec={liveSpeedState.tps}
+                  isStreaming={turning || liveSpeedState.streaming}
                   centerSlot={<PluginDockBar threadKey={threadKey} onShowToast={showToast} />}
                   onShowToast={showToast}
                 />
@@ -2813,110 +2831,141 @@ export const DailyWorkbench: React.FC = () => {
         />
       )}
 
-      {selectedDiffPath && (
-        <Suspense
-          fallback={
-            <section className="ade-canvas-split split" style={{ ...splitPaneStyle, alignItems: "center", justifyContent: "center" }}>
-              <span className="wf-muted">正在加载代码对比视图...</span>
-            </section>
-          }
+      {hasAnySplitMounted && (
+        <div
+          ref={splitHostRef}
+          className={`ade-split-host ${activeSplitIsFull ? "full" : "split"} is-${splitAnimPhase} ${
+            resizingTarget === "split" ? "is-resizing" : ""
+          }`}
+          style={!activeSplitIsFull && splitAnimPhase === "open" ? splitPaneStyle : undefined}
+          data-testid="workspace-split-host"
+          data-split-phase={splitAnimPhase}
         >
-          <DiffReviewPane
-            fileDetail={activeDiffDetail}
-            loading={loadingFileDiff}
-            layoutMode={diffLayoutMode}
-            style={splitPaneStyle}
-            comments={diffComments}
-            onAddComment={handleAddDiffComment}
-            onRemoveComment={handleRemoveDiffComment}
-            onClearComments={handleClearDiffComments}
-            onSendCommentsToChat={handleSendDiffCommentsToChat}
-            onToggleLayout={handleToggleDiffLayout}
-            onRefresh={handleRefreshActiveDiff}
-            onRevert={handleRevertDiffNav}
-            onQuoteToChat={handleQuoteDiffToChat}
-            onClose={handleCloseDiffPane}
-          />
-        </Suspense>
-      )}
+          <div
+            className="ade-split-host-inner"
+            style={
+              !activeSplitIsFull && frozenSplitWidth
+                ? { width: frozenSplitWidth, minWidth: frozenSplitWidth }
+                : undefined
+            }
+          >
+            {selectedDiffPath && (
+              <Suspense
+                fallback={
+                  <section className="ade-canvas-split split" style={{ alignItems: "center", justifyContent: "center" }}>
+                    <span className="wf-muted">正在加载代码对比视图...</span>
+                  </section>
+                }
+              >
+                <DiffReviewPane
+                  fileDetail={activeDiffDetail}
+                  loading={loadingFileDiff}
+                  layoutMode={diffLayoutMode}
+                  comments={diffComments}
+                  onAddComment={handleAddDiffComment}
+                  onRemoveComment={handleRemoveDiffComment}
+                  onClearComments={handleClearDiffComments}
+                  onSendCommentsToChat={handleSendDiffCommentsToChat}
+                  onToggleLayout={handleToggleDiffLayout}
+                  onRefresh={handleRefreshActiveDiff}
+                  onRevert={handleRevertDiffNav}
+                  onQuoteToChat={handleQuoteDiffToChat}
+                  onClose={handleCloseDiffPane}
+                />
+              </Suspense>
+            )}
 
-      {selectedCanvasWfId && (
-        <Suspense
-          fallback={
-            <section className="ade-canvas-split split" style={{ ...splitPaneStyle, alignItems: "center", justifyContent: "center" }}>
-              <span className="wf-muted">正在加载分屏画布...</span>
-            </section>
-          }
-        >
-          <CanvasSplitPane
-            workflowId={selectedCanvasWfId}
-            workflowName={workflows.find((w) => w.id === selectedCanvasWfId)?.name}
-            layoutMode={canvasLayoutMode}
-            style={splitPaneStyle}
-            onToggleLayout={() => setCanvasLayoutMode((m) => (m === "split" ? "full" : "split"))}
-            onOpenFullStudio={() => {
-              const targetId = selectedCanvasWfId;
-              setSelectedCanvasWfId(null);
-              void loadGraph(targetId);
-              setActiveTab("studio");
-            }}
-            onRun={() => {
-              void loadGraph(selectedCanvasWfId);
-              openLaunchModal(selectedCanvasWfId);
-            }}
-            onClose={() => setSelectedCanvasWfId(null)}
-          />
-        </Suspense>
-      )}
+            {selectedCanvasWfId && (
+              <Suspense
+                fallback={
+                  <section className="ade-canvas-split split" style={{ alignItems: "center", justifyContent: "center" }}>
+                    <span className="wf-muted">正在加载分屏画布...</span>
+                  </section>
+                }
+              >
+                <CanvasSplitPane
+                  workflowId={selectedCanvasWfId}
+                  workflowName={workflows.find((w) => w.id === selectedCanvasWfId)?.name}
+                  layoutMode={canvasLayoutMode}
+                  onToggleLayout={() => setCanvasLayoutMode((m) => (m === "split" ? "full" : "split"))}
+                  onOpenFullStudio={() => {
+                    const targetId = selectedCanvasWfId;
+                    setSelectedCanvasWfId(null);
+                    void loadGraph(targetId);
+                    setActiveTab("studio");
+                  }}
+                  onRun={() => {
+                    void loadGraph(selectedCanvasWfId);
+                    openLaunchModal(selectedCanvasWfId);
+                  }}
+                  onClose={() =>
+                    requestCloseSplitPane(() => setSelectedCanvasWfId(null), canvasLayoutMode === "full")
+                  }
+                />
+              </Suspense>
+            )}
 
-      {activeSplitDocId && splitDocs.length > 0 && (
-        <MarkdownSplitPane
-          docs={splitDocs}
-          activeDocId={activeSplitDocId}
-          layoutMode={mdLayoutMode}
-          style={splitPaneStyle}
-          onSelectDoc={(id) => setActiveSplitDocId(id)}
-          onCloseDoc={(id) => {
-            setSplitDocs((prev) => {
-              const next = prev.filter((d) => d.id !== id);
-              if (activeSplitDocId === id) {
-                setActiveSplitDocId(next[next.length - 1]?.id || null);
-              }
-              return next;
-            });
-          }}
-          onCopyDoc={(doc) => {
-            void navigator.clipboard?.writeText(doc.content);
-            showToast(`已复制「${doc.title}」Markdown`, "ok");
-          }}
-          onToggleLayout={() => setMdLayoutMode((m) => (m === "split" ? "full" : "split"))}
-          onCloseAll={() => {
-            setSplitDocs([]);
-            setActiveSplitDocId(null);
-          }}
-        />
-      )}
+            {activeSplitDocId && splitDocs.length > 0 && (
+              <MarkdownSplitPane
+                docs={splitDocs}
+                activeDocId={activeSplitDocId}
+                layoutMode={mdLayoutMode}
+                onSelectDoc={(id) => setActiveSplitDocId(id)}
+                onCloseDoc={(id) => {
+                  const remaining = splitDocs.filter((d) => d.id !== id);
+                  if (remaining.length === 0) {
+                    requestCloseSplitPane(() => {
+                      setSplitDocs([]);
+                      setActiveSplitDocId(null);
+                    }, mdLayoutMode === "full");
+                    return;
+                  }
+                  setSplitDocs(remaining);
+                  if (activeSplitDocId === id) {
+                    setActiveSplitDocId(remaining[remaining.length - 1]?.id || null);
+                  }
+                }}
+                onCopyDoc={(doc) => {
+                  void navigator.clipboard?.writeText(doc.content);
+                  showToast(`已复制「${doc.title}」Markdown`, "ok");
+                }}
+                onToggleLayout={() => setMdLayoutMode((m) => (m === "split" ? "full" : "split"))}
+                onCloseAll={() =>
+                  requestCloseSplitPane(() => {
+                    setSplitDocs([]);
+                    setActiveSplitDocId(null);
+                  }, mdLayoutMode === "full")
+                }
+              />
+            )}
 
-      {previewFileTarget && (
-        <Suspense
-          fallback={
-            <section className="ade-canvas-split split" style={{ ...splitPaneStyle, alignItems: "center", justifyContent: "center" }}>
-              <span className="wf-muted">正在加载代码预览…</span>
-            </section>
-          }
-        >
-          <CodePreviewSplitPane
-            target={previewFileTarget}
-            layoutMode={codePreviewLayoutMode}
-            style={splitPaneStyle}
-            onToggleLayout={() => setCodePreviewLayoutMode((m) => (m === "split" ? "full" : "split"))}
-            onQuoteToChat={(block) => {
-              setComposerDraft((prev) => (prev ? `${prev}\n\n${block}` : block));
-              if (codePreviewLayoutMode === "full") setCodePreviewLayoutMode("split");
-            }}
-            onClose={() => setPreviewFileTarget(null)}
-          />
-        </Suspense>
+            {previewFileTarget && (
+              <Suspense
+                fallback={
+                  <section className="ade-canvas-split split" style={{ alignItems: "center", justifyContent: "center" }}>
+                    <span className="wf-muted">正在加载代码预览…</span>
+                  </section>
+                }
+              >
+                <CodePreviewSplitPane
+                  target={previewFileTarget}
+                  layoutMode={codePreviewLayoutMode}
+                  onToggleLayout={() => setCodePreviewLayoutMode((m) => (m === "split" ? "full" : "split"))}
+                  onQuoteToChat={(block) => {
+                    setComposerDraft((prev) => (prev ? `${prev}\n\n${block}` : block));
+                    if (codePreviewLayoutMode === "full") setCodePreviewLayoutMode("split");
+                  }}
+                  onClose={() =>
+                    requestCloseSplitPane(
+                      () => setPreviewFileTarget(null),
+                      codePreviewLayoutMode === "full"
+                    )
+                  }
+                />
+              </Suspense>
+            )}
+          </div>
+        </div>
       )}
 
       {drawerOpen && (

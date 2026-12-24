@@ -2,7 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Orlo</title>
     <link
       rel="icon"
@@ -14,7 +14,7 @@
         try {
           var params = new URLSearchParams(window.location.search);
           var urlTheme = params.get("theme");
-          var saved = window.localStorage.getItem("orlo_theme");
+          var saved = window.localStorage.getItem("wf_studio_theme");
           var sysLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
           var theme =
             urlTheme === "light" || urlTheme === "dark"
@@ -26,6 +26,25 @@
               : "dark";
           document.documentElement.setAttribute("data-theme", theme);
           document.documentElement.style.backgroundColor = theme === "light" ? "#f7f8fa" : "#0c0e13";
+          var rawPrefs = window.localStorage.getItem("wf_ui_prefs_v1");
+          var savedLocale = "auto";
+          if (rawPrefs) {
+            try {
+              var parsedPrefs = JSON.parse(rawPrefs);
+              if (parsedPrefs && typeof parsedPrefs.locale === "string") savedLocale = parsedPrefs.locale;
+            } catch (e2) {}
+          }
+          var navLang = (navigator.language || "zh-CN").toLowerCase();
+          var resolvedLang =
+            savedLocale === "en-US" || savedLocale === "en"
+              ? "en-US"
+              : savedLocale === "zh-CN" || savedLocale === "zh"
+              ? "zh-CN"
+              : navLang.indexOf("zh") === 0
+              ? "zh-CN"
+              : "en-US";
+          document.documentElement.setAttribute("lang", resolvedLang);
+          window.__wfBootLocale = resolvedLang;
         } catch (e) {
           document.documentElement.setAttribute("data-theme", "dark");
         }
@@ -45,7 +64,7 @@
         color: #eef2ff;
         font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
         opacity: 1;
-        transition: opacity 180ms ease;
+        transition: opacity 100ms ease;
         user-select: none;
       }
       html[data-theme="light"] #wf-boot-mask {
@@ -85,10 +104,14 @@
         <circle cx="46.7" cy="32" r="4.65" fill="#111317" />
       </svg>
       <div class="bm-title">Orlo</div>
-      <div class="bm-sub">正在渲染工作台...</div>
+      <div class="bm-sub" id="wf-boot-sub">正在渲染工作台...</div>
     </div>
     <div id="root"></div>
     <script>
+      if (window.__wfBootLocale === "en-US") {
+        var bootSub = document.getElementById("wf-boot-sub");
+        if (bootSub) bootSub.textContent = "Rendering workspace...";
+      }
       window.__hideBootMask = function () {
         var mask = document.getElementById("wf-boot-mask");
         if (!mask || mask.dataset.hiding) return;
@@ -96,7 +119,7 @@
         mask.classList.add("fade-out");
         setTimeout(function () {
           if (mask && mask.parentNode) mask.parentNode.removeChild(mask);
-        }, 200);
+        }, 120);
       };
     </script>
     <script type="module" src="/src/main.tsx"></script>

@@ -20,6 +20,7 @@ import { EMPTY_COPILOT_THREAD, useCopilotStore } from "../stores/copilotStore";
 import type { CopilotMessage, CopilotProposal, CopilotSessionState } from "../types";
 import { AgentComposer, type ContextChip, type SlashCommandDef } from "./AgentComposer";
 import { AgentMarkdown } from "./AgentMarkdown";
+import { useSmoothStreamText } from "../utils/useSmoothStreamText";
 
 const BUILD_SLASH_COMMANDS: SlashCommandDef[] = [
   { cmd: "swarm", label: "并行扇出", desc: "加入多 Agent 并行扇出节点", template: "帮我加一个 AI 并行扇出节点处理多个子单元" },
@@ -59,6 +60,7 @@ export const CopilotPanel: React.FC = () => {
   const [session, setSession] = useState<CopilotSessionState | null>(null);
   const [streamBuf, setStreamBuf] = useState("");
   const [thoughtBuf, setThoughtBuf] = useState("");
+  const smoothStream = useSmoothStreamText(streamBuf, Boolean(streamBuf));
   const [liveTool, setLiveTool] = useState("");
   const [turning, setTurning] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -633,7 +635,7 @@ export const CopilotPanel: React.FC = () => {
             {thoughtBuf && <div className="agent-thought-body">{thoughtBuf.slice(-320)}</div>}
             {streamBuf && (
               <div className="agent-turn-ai">
-                <AgentMarkdown content={streamBuf} />
+                <AgentMarkdown content={smoothStream.displayText} />
               </div>
             )}
           </div>

@@ -12,6 +12,7 @@ function getTauriInvoke(): ((cmd: string, args?: Record<string, unknown>) => Pro
   return null;
 }
 
+import { api } from "../api/client";
 import { loadUiPrefs, type NotifyEventPrefs } from "./uiPrefs";
 
 const DESKTOP_NOTIFY_KEY = "wf_desktop_notify_enabled";
@@ -82,15 +83,32 @@ export async function persistDesktopTheme(theme: "light" | "dark"): Promise<void
   }
 }
 
-export async function pickNativeDirectory(initialDir?: string): Promise<string | null> {
+export async function pickNativeDirectory(initialDir?: string, title?: string): Promise<string | null> {
   const invoke = getTauriInvoke();
-  if (!invoke) return null;
-  try {
-    const res = await invoke("pick_directory", { initialDir: initialDir || null });
-    return typeof res === "string" && res.trim() ? res.trim() : null;
-  } catch {
-    return null;
+  if (invoke) {
+    try {
+      const res = await invoke("pick_directory", {
+        initialDir: initialDir || null,
+        title: title || null,
+      });
+      return typeof res === "string" && res.trim() ? res.trim() : null;
+    } catch {
+      // fall through to local server native picker
+    }
   }
+  const isAutomated = typeof navigator !== "undefined" && Boolean((navigator as any).webdriver);
+  if (isAutomated) return null;
+  try {
+    const res = await api.pickFs({
+      mode: "dir",
+      initial_path: initialDir || undefined,
+      title: title || "选择文件夹",
+    });
+    if (res.supported && res.path) return res.path;
+  } catch {
+    // ignore if backend unavailable
+  }
+  return null;
 }
 
 export async function notifyDesktopAppReady(): Promise<void> {

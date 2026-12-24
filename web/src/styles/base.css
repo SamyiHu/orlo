@@ -24,6 +24,94 @@ body,
 
 .mono {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Modern Web Guidance typography legibility baseline */
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+p,
+blockquote,
+li {
+  text-wrap: pretty;
+}
+
+/* P0: Native Top-Layer <dialog> Modal Primitive (Modern Web Guidance) */
+dialog.wf-modal-dialog {
+  padding: 0;
+  margin: auto;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  max-width: min(96vw, 100vw - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow: visible;
+  overscroll-behavior: contain;
+  opacity: 0;
+  transform: translateY(6px) scale(0.99);
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 110ms;
+  transition-timing-function: var(--ease-swift, cubic-bezier(0.32, 0.72, 0, 1));
+  transition-behavior: allow-discrete;
+}
+
+dialog.wf-modal-dialog[open] {
+  opacity: 1;
+  transform: none;
+}
+
+/* Prevent double fade-in translucency from legacy .modal-card animation inside <dialog> */
+dialog.wf-modal-dialog .modal-card,
+dialog.wf-modal-dialog .ade-prog-modal {
+  animation: none;
+  background: var(--bg-panel);
+  opacity: 1;
+}
+
+@starting-style {
+  dialog.wf-modal-dialog[open] {
+    opacity: 0;
+    transform: translateY(6px) scale(0.99);
+  }
+}
+
+dialog.wf-modal-dialog::backdrop {
+  background: rgba(8, 12, 22, 0.62);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  opacity: 0;
+  transition-property: opacity, display, overlay;
+  transition-duration: 110ms;
+  transition-timing-function: ease;
+  transition-behavior: allow-discrete;
+}
+
+dialog.wf-modal-dialog[open]::backdrop {
+  opacity: 1;
+}
+
+@starting-style {
+  dialog.wf-modal-dialog[open]::backdrop {
+    opacity: 0;
+  }
+}
+
+html[data-perf-mode="lite"] dialog.wf-modal-dialog,
+html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
+  transition-duration: 0.01ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.wf-modal-dialog,
+  dialog.wf-modal-dialog::backdrop {
+    transition-duration: 0.01ms;
+  }
 }
 
 /* Sleek always-subtly-visible overlay-feel scrollbars (no native Windows arrows;
@@ -266,6 +354,10 @@ body,
   cursor: not-allowed;
 }
 
+.btn-primary:disabled {
+  opacity: 0.58;
+}
+
 .btn-sm {
   height: 26px;
   padding: 0 8px;
@@ -354,6 +446,7 @@ body,
 .select:focus,
 .textarea:focus {
   border-color: var(--border-focus);
+  box-shadow: var(--focus-ring);
 }
 
 .textarea {

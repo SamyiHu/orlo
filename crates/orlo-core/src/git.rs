@@ -6,7 +6,7 @@ use crate::paths::{norm_slash, user_home_dir};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -69,6 +69,38 @@ pub struct AddProjectOpts {
     pub default_branch: Option<String>,
     #[serde(default)]
     pub quick_actions: Option<Vec<Value>>,
+    #[serde(default)]
+    pub extra_folders: Option<Vec<String>>,
+    #[serde(default)]
+    pub disabled_mcp_servers: Option<Vec<String>>,
+    #[serde(default)]
+    pub disabled_skills: Option<Vec<String>>,
+    #[serde(default)]
+    pub disabled_plugins: Option<Vec<String>>,
+    #[serde(default)]
+    pub rules_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdateProjectOpts {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub default_branch: Option<String>,
+    #[serde(default)]
+    pub extra_folders: Option<Vec<String>>,
+    #[serde(default)]
+    pub disabled_mcp_servers: Option<Vec<String>>,
+    #[serde(default)]
+    pub disabled_skills: Option<Vec<String>>,
+    #[serde(default)]
+    pub disabled_plugins: Option<Vec<String>>,
+    #[serde(default)]
+    pub rules_note: Option<String>,
 }
 
 const LOCKFILES: &[&str] = &[
@@ -336,10 +368,69 @@ async fn run_git(cwd: &Path, args: &[&str], timeout_secs: u64) -> (i32, String, 
     }
 }
 
+fn clean_string_list(items: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn json_string_array(raw: Option<&Value>) -> Vec<String> {
+    raw.and_then(|v| v.as_array())
+        .map(|arr| {
+            let strs: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
+            clean_string_list(&strs)
+        })
+        .unwrap_or_default()
+}
+
+fn normalize_extra_folders(
+    data_dir: &Path,
+    primary_norm: &str,
+    raw_folders: &[String],
+    require_exists: bool,
+) -> Result<Vec<String>, GitError> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in raw_folders {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let expanded = expand_path(trimmed, data_dir);
+        if require_exists && !expanded.is_dir() {
+            return Err(GitError::bad_request(format!(
+                "附加文件夹不存在: {}",
+                norm_slash(&expanded)
+            )));
+        }
+        let resolved = fs::canonicalize(&expanded).unwrap_or(expanded);
+        let norm = norm_slash(&resolved);
+        if same_project_path(&norm, primary_norm)
+            || out.iter().any(|existing| same_project_path(existing, &norm))
+        {
+            continue;
+        }
+        out.push(norm);
+    }
+    Ok(out)
+}
+
 pub fn load_projects_registry(data_dir: &Path) -> Vec<Value> {
     let reg_dir = data_dir.join("registry");
     let mut projects_order: Vec<String> = Vec::new();
     let mut projects_map: HashMap<String, Map<String, Value>> = HashMap::new();
+    let mut deleted_ids: HashSet<String> = HashSet::new();
 
     for filename in ["projects.json", "local.overrides.json"] {
         let p = reg_dir.join(filename);
@@ -349,6 +440,15 @@ pub fn load_projects_registry(data_dir: &Path) -> Vec<Value> {
         let Ok(val) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
+        if filename == "local.overrides.json" {
+            if let Some(dels) = val.get("deleted_projects").and_then(|v| v.as_array()) {
+                for item in dels {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        deleted_ids.insert(s.to_string());
+                    }
+                }
+            }
+        }
         if let Some(items) = val.get("projects").and_then(|v| v.as_array()) {
             for item in items {
                 let Some(obj) = item.as_object() else {
@@ -374,9 +474,11 @@ pub fn load_projects_registry(data_dir: &Path) -> Vec<Value> {
         }
     }
 
-    if projects_order.is_empty() {
+    projects_order.retain(|pid| !deleted_ids.contains(pid));
+
+    if projects_order.is_empty() && deleted_ids.is_empty() {
         let fallback = json!({
-            "id": "workflow-self",
+            "id": "orlo-self",
             "name": "Workflow Runtime",
             "path": "${ORLO_ROOT}",
             "description": "Current workflow runtime repository",
@@ -386,8 +488,8 @@ pub fn load_projects_registry(data_dir: &Path) -> Vec<Value> {
             ]
         });
         if let Some(obj) = fallback.as_object() {
-            projects_order.push("workflow-self".to_string());
-            projects_map.insert("workflow-self".to_string(), obj.clone());
+            projects_order.push("orlo-self".to_string());
+            projects_map.insert("orlo-self".to_string(), obj.clone());
         }
     }
 
@@ -403,15 +505,24 @@ pub fn load_projects_registry(data_dir: &Path) -> Vec<Value> {
         let resolved = expand_path(raw_path, data_dir);
         let exists = resolved.is_dir();
         let is_git = exists && resolved.join(".git").exists();
+        let norm_primary = norm_slash(&resolved);
+        let extra_raw = json_string_array(raw.get("extra_folders"));
+        let extra_folders =
+            normalize_extra_folders(data_dir, &norm_primary, &extra_raw, false).unwrap_or_default();
         out.push(json!({
             "id": pid,
             "name": raw.get("name").and_then(|v| v.as_str()).unwrap_or(&pid),
             "description": raw.get("description").and_then(|v| v.as_str()).unwrap_or(""),
-            "path": norm_slash(&resolved),
+            "path": norm_primary,
+            "extra_folders": extra_folders,
             "exists": exists,
             "is_git": is_git,
             "default_branch": raw.get("default_branch").and_then(|v| v.as_str()).unwrap_or("main"),
             "quick_actions": raw.get("quick_actions").cloned().unwrap_or_else(|| json!([])),
+            "disabled_mcp_servers": json_string_array(raw.get("disabled_mcp_servers")),
+            "disabled_skills": json_string_array(raw.get("disabled_skills")),
+            "disabled_plugins": json_string_array(raw.get("disabled_plugins")),
+            "rules_note": raw.get("rules_note").and_then(|v| v.as_str()).unwrap_or(""),
         }));
     }
     out
@@ -460,7 +571,32 @@ pub fn add_project(data_dir: &Path, opts: AddProjectOpts) -> Result<Value, GitEr
                 .and_then(|v| v.as_str())
                 .is_some_and(|ep| same_project_path(ep, &norm_target))
         }) {
-            return Ok(matched.clone());
+            let has_custom_patch = opts.name.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+                || opts.extra_folders.is_some()
+                || opts.disabled_mcp_servers.is_some()
+                || opts.disabled_skills.is_some()
+                || opts.disabled_plugins.is_some()
+                || opts.rules_note.is_some();
+            if !has_custom_patch {
+                return Ok(matched.clone());
+            }
+            if let Some(existing_id) = matched.get("id").and_then(|v| v.as_str()) {
+                return update_project(
+                    data_dir,
+                    existing_id,
+                    UpdateProjectOpts {
+                        name: opts.name,
+                        description: opts.description,
+                        path: None,
+                        default_branch: opts.default_branch,
+                        extra_folders: opts.extra_folders,
+                        disabled_mcp_servers: opts.disabled_mcp_servers,
+                        disabled_skills: opts.disabled_skills,
+                        disabled_plugins: opts.disabled_plugins,
+                        rules_note: opts.rules_note,
+                    },
+                );
+            }
         }
     }
 
@@ -540,15 +676,54 @@ pub fn add_project(data_dir: &Path, opts: AddProjectOpts) -> Result<Value, GitEr
         .filter(|s| !s.is_empty())
         .unwrap_or("main");
 
-    next_projects.push(json!({
-        "id": pid,
-        "name": clean_name,
-        "description": opts.description.unwrap_or_default().trim().to_string(),
-        "path": norm_target,
-        "default_branch": default_branch,
-        "quick_actions": opts.quick_actions.unwrap_or_default(),
-    }));
+    let extra_folders = match opts.extra_folders.as_deref() {
+        Some(list) => normalize_extra_folders(data_dir, &norm_target, list, true)?,
+        None => Vec::new(),
+    };
+
+    let mut entry = Map::new();
+    entry.insert("id".to_string(), json!(pid));
+    entry.insert("name".to_string(), json!(clean_name));
+    entry.insert(
+        "description".to_string(),
+        json!(opts.description.unwrap_or_default().trim().to_string()),
+    );
+    entry.insert("path".to_string(), json!(norm_target));
+    entry.insert("default_branch".to_string(), json!(default_branch));
+    entry.insert(
+        "quick_actions".to_string(),
+        json!(opts.quick_actions.unwrap_or_default()),
+    );
+    if !extra_folders.is_empty() {
+        entry.insert("extra_folders".to_string(), json!(extra_folders));
+    }
+    if let Some(v) = opts.disabled_mcp_servers {
+        let cleaned = clean_string_list(&v);
+        if !cleaned.is_empty() {
+            entry.insert("disabled_mcp_servers".to_string(), json!(cleaned));
+        }
+    }
+    if let Some(v) = opts.disabled_skills {
+        let cleaned = clean_string_list(&v);
+        if !cleaned.is_empty() {
+            entry.insert("disabled_skills".to_string(), json!(cleaned));
+        }
+    }
+    if let Some(v) = opts.disabled_plugins {
+        let cleaned = clean_string_list(&v);
+        if !cleaned.is_empty() {
+            entry.insert("disabled_plugins".to_string(), json!(cleaned));
+        }
+    }
+    if let Some(note) = opts.rules_note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        entry.insert("rules_note".to_string(), json!(note));
+    }
+
+    next_projects.push(Value::Object(entry));
     ov_obj.insert("projects".to_string(), Value::Array(next_projects));
+    if let Some(dels) = ov_obj.get_mut("deleted_projects").and_then(|v| v.as_array_mut()) {
+        dels.retain(|item| item.as_str() != Some(pid.as_str()));
+    }
     let serialized = serde_json::to_string_pretty(&Value::Object(ov_obj))
         .map_err(|e| GitError::bad_request(e.to_string()))?;
     fs::write(&ov_path, format!("{}\n", serialized)).map_err(|e| {
@@ -556,6 +731,454 @@ pub fn add_project(data_dir: &Path, opts: AddProjectOpts) -> Result<Value, GitEr
     })?;
 
     get_project(data_dir, &pid)
+}
+
+pub fn update_project(
+    data_dir: &Path,
+    project_id: &str,
+    opts: UpdateProjectOpts,
+) -> Result<Value, GitError> {
+    validate_project_id_segment(project_id)?;
+    let current = get_project(data_dir, project_id)?;
+
+    let reg_dir = data_dir.join("registry");
+    fs::create_dir_all(&reg_dir)
+        .map_err(|e| GitError::bad_request(format!("Cannot create registry dir: {}", e)))?;
+    let ov_path = reg_dir.join("local.overrides.json");
+    let mut ov_obj: Map<String, Value> = fs::read_to_string(&ov_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    // Preserve any existing override entry (including unknown forward-compatible fields!)
+    let mut existing_ov_entry: Map<String, Value> = ov_obj
+        .get("projects")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(project_id))
+                .and_then(|v| v.as_object().cloned())
+        })
+        .unwrap_or_default();
+    existing_ov_entry.insert("id".to_string(), json!(project_id));
+
+    let mut primary_norm = current
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if let Some(new_path) = opts.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = expand_path(new_path, data_dir);
+        if !expanded.is_dir() {
+            return Err(GitError::bad_request(format!(
+                "项目目录不存在: {}",
+                norm_slash(&expanded)
+            )));
+        }
+        let resolved = fs::canonicalize(&expanded).unwrap_or(expanded);
+        primary_norm = norm_slash(&resolved);
+        existing_ov_entry.insert("path".to_string(), json!(primary_norm));
+    }
+
+    if let Some(new_name) = opts.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        existing_ov_entry.insert("name".to_string(), json!(new_name));
+    }
+    if let Some(new_desc) = opts.description {
+        existing_ov_entry.insert("description".to_string(), json!(new_desc.trim()));
+    }
+    if let Some(new_branch) = opts
+        .default_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        existing_ov_entry.insert("default_branch".to_string(), json!(new_branch));
+    }
+    if let Some(extra) = opts.extra_folders {
+        let normalized = normalize_extra_folders(data_dir, &primary_norm, &extra, true)?;
+        existing_ov_entry.insert("extra_folders".to_string(), json!(normalized));
+    }
+    if let Some(mcps) = opts.disabled_mcp_servers {
+        existing_ov_entry.insert(
+            "disabled_mcp_servers".to_string(),
+            json!(clean_string_list(&mcps)),
+        );
+    }
+    if let Some(skills) = opts.disabled_skills {
+        existing_ov_entry.insert("disabled_skills".to_string(), json!(clean_string_list(&skills)));
+    }
+    if let Some(plugins) = opts.disabled_plugins {
+        existing_ov_entry.insert(
+            "disabled_plugins".to_string(),
+            json!(clean_string_list(&plugins)),
+        );
+    }
+    if let Some(note) = opts.rules_note {
+        existing_ov_entry.insert("rules_note".to_string(), json!(note.trim()));
+    }
+
+    let mut next_projects: Vec<Value> = ov_obj
+        .get("projects")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| item.get("id").and_then(|v| v.as_str()) != Some(project_id))
+        .collect();
+    next_projects.push(Value::Object(existing_ov_entry));
+    ov_obj.insert("projects".to_string(), Value::Array(next_projects));
+
+    let serialized = serde_json::to_string_pretty(&Value::Object(ov_obj))
+        .map_err(|e| GitError::bad_request(e.to_string()))?;
+    fs::write(&ov_path, format!("{}\n", serialized)).map_err(|e| {
+        GitError::bad_request(format!("Failed to write local.overrides.json: {}", e))
+    })?;
+
+    get_project(data_dir, project_id)
+}
+
+pub fn remove_project(data_dir: &Path, project_id: &str) -> Result<Value, GitError> {
+    validate_project_id_segment(project_id)?;
+    let _ = get_project(data_dir, project_id)?;
+
+    let reg_dir = data_dir.join("registry");
+    fs::create_dir_all(&reg_dir)
+        .map_err(|e| GitError::bad_request(format!("Cannot create registry dir: {}", e)))?;
+    let ov_path = reg_dir.join("local.overrides.json");
+    let mut ov_obj: Map<String, Value> = fs::read_to_string(&ov_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    let next_projects: Vec<Value> = ov_obj
+        .get("projects")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|item| item.get("id").and_then(|v| v.as_str()) != Some(project_id))
+        .collect();
+    ov_obj.insert("projects".to_string(), Value::Array(next_projects));
+
+    // Check if project exists in base projects.json; if so record a tombstone so it stays hidden
+    let base_has_id = fs::read_to_string(reg_dir.join("projects.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("projects").and_then(|a| a.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .any(|item| item.get("id").and_then(|v| v.as_str()) == Some(project_id));
+
+    if base_has_id {
+        let mut dels = json_string_array(ov_obj.get("deleted_projects"));
+        if !dels.iter().any(|s| s == project_id) {
+            dels.push(project_id.to_string());
+        }
+        ov_obj.insert("deleted_projects".to_string(), json!(dels));
+    }
+
+    let serialized = serde_json::to_string_pretty(&Value::Object(ov_obj))
+        .map_err(|e| GitError::bad_request(e.to_string()))?;
+    fs::write(&ov_path, format!("{}\n", serialized)).map_err(|e| {
+        GitError::bad_request(format!("Failed to write local.overrides.json: {}", e))
+    })?;
+
+    Ok(json!({ "ok": true, "deleted_id": project_id }))
+}
+
+fn discover_project_rules(project_dirs: &[PathBuf], rules_note: &str) -> Vec<Value> {
+    let mut rules: Vec<Value> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    for dir in project_dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        for filename in ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".cursorrules"] {
+            let cand = dir.join(filename);
+            if cand.is_file() {
+                let canon = fs::canonicalize(&cand).unwrap_or(cand);
+                let norm = norm_slash(&canon);
+                if seen_paths.insert(norm.clone()) {
+                    let content = fs::read_to_string(&canon).unwrap_or_default();
+                    let tokens = crate::skills::estimate_text_tokens(&content);
+                    rules.push(json!({
+                        "name": filename,
+                        "path": norm,
+                        "scope": "project",
+                        "chars": content.chars().count(),
+                        "estimated_tokens": tokens,
+                    }));
+                }
+            }
+        }
+        for rel in [".agents/rules", ".gemini/rules", ".claude/rules"] {
+            let rdir = dir.join(rel);
+            if !rdir.is_dir() {
+                continue;
+            }
+            if let Ok(rd) = fs::read_dir(&rdir) {
+                let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                entries.sort();
+                for p in entries {
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                    if !ext.eq_ignore_ascii_case("md") && !ext.eq_ignore_ascii_case("txt") {
+                        continue;
+                    }
+                    let canon = fs::canonicalize(&p).unwrap_or(p);
+                    let norm = norm_slash(&canon);
+                    if seen_paths.insert(norm.clone()) {
+                        let content = fs::read_to_string(&canon).unwrap_or_default();
+                        let fname = canon
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("rule.md")
+                            .to_string();
+                        let tokens = crate::skills::estimate_text_tokens(&content);
+                        rules.push(json!({
+                            "name": format!("{}/{}", rel, fname),
+                            "path": norm,
+                            "scope": "project",
+                            "chars": content.chars().count(),
+                            "estimated_tokens": tokens,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    if !rules_note.trim().is_empty() {
+        let tokens = crate::skills::estimate_text_tokens(rules_note);
+        rules.push(json!({
+            "name": "项目自定义指令",
+            "path": "",
+            "scope": "custom",
+            "chars": rules_note.chars().count(),
+            "estimated_tokens": tokens,
+        }));
+    }
+    rules
+}
+
+pub fn get_project_capabilities(data_dir: &Path, project_id: &str) -> Result<Value, GitError> {
+    validate_project_id_segment(project_id)?;
+    let proj = get_project(data_dir, project_id)?;
+
+    let primary_path = proj
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let extra_folders = json_string_array(proj.get("extra_folders"));
+    let disabled_mcps: HashSet<String> = json_string_array(proj.get("disabled_mcp_servers"))
+        .into_iter()
+        .collect();
+    let disabled_skills: HashSet<String> = json_string_array(proj.get("disabled_skills"))
+        .into_iter()
+        .collect();
+    let disabled_plugins: HashSet<String> = json_string_array(proj.get("disabled_plugins"))
+        .into_iter()
+        .collect();
+    let rules_note = proj
+        .get("rules_note")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let mut folder_paths: Vec<PathBuf> = Vec::new();
+    let mut folders_meta: Vec<Value> = Vec::new();
+    if !primary_path.is_empty() {
+        let p = PathBuf::from(&primary_path);
+        let exists = p.is_dir();
+        let is_git = exists && p.join(".git").exists();
+        folders_meta.push(json!({
+            "path": primary_path,
+            "is_primary": true,
+            "exists": exists,
+            "is_git": is_git,
+        }));
+        folder_paths.push(p);
+    }
+    for ef in &extra_folders {
+        let p = PathBuf::from(ef);
+        let exists = p.is_dir();
+        let is_git = exists && p.join(".git").exists();
+        folders_meta.push(json!({
+            "path": ef,
+            "is_primary": false,
+            "exists": exists,
+            "is_git": is_git,
+        }));
+        folder_paths.push(p);
+    }
+
+    // 1. Rules
+    let rules = discover_project_rules(&folder_paths, rules_note);
+    let rules_tokens: usize = rules
+        .iter()
+        .filter_map(|r| r.get("estimated_tokens").and_then(|v| v.as_u64()))
+        .map(|v| v as usize)
+        .sum();
+
+    // 2. Skills (project-local + global)
+    let raw_skills = crate::skills::discover_skills_for_workspace(data_dir, &folder_paths);
+    let mut skills_out: Vec<Value> = Vec::with_capacity(raw_skills.len());
+    let mut skills_tokens: usize = 0;
+    let mut skills_enabled_count: usize = 0;
+    for sk in raw_skills {
+        let name = sk
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let disabled = disabled_skills.contains(&name);
+        let enabled = !disabled;
+        let est = sk
+            .get("estimated_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(28) as usize;
+        if enabled {
+            skills_tokens += est;
+            skills_enabled_count += 1;
+        }
+        let mut obj = sk.as_object().cloned().unwrap_or_default();
+        obj.insert("enabled".to_string(), json!(enabled));
+        obj.insert("project_disabled".to_string(), json!(disabled));
+        skills_out.push(Value::Object(obj));
+    }
+
+    // 3. MCP Servers
+    let raw_mcps = crate::mcp::load_mcp_servers(data_dir);
+    let mut mcps_out: Vec<Value> = Vec::new();
+    let mut mcp_tokens: usize = 0;
+    let mut mcp_enabled_count: usize = 0;
+    for srv in raw_mcps {
+        let name = srv
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let builtin = srv.get("builtin").and_then(|v| v.as_bool()).unwrap_or(false);
+        let global_enabled = srv.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let project_disabled = !builtin && disabled_mcps.contains(&name);
+        let effective_enabled = global_enabled && !project_disabled;
+        let desc = srv
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let est = if builtin {
+            420
+        } else {
+            280 + crate::skills::estimate_text_tokens(desc).min(400)
+        };
+        if effective_enabled {
+            mcp_tokens += est;
+            mcp_enabled_count += 1;
+        }
+        mcps_out.push(json!({
+            "name": name,
+            "label": srv.get("label").and_then(|v| v.as_str()).unwrap_or(&name),
+            "description": desc,
+            "command": srv.get("command").and_then(|v| v.as_str()).unwrap_or(""),
+            "builtin": builtin,
+            "global_enabled": global_enabled,
+            "project_disabled": project_disabled,
+            "enabled": effective_enabled,
+            "estimated_tokens": est,
+        }));
+    }
+
+    // 4. Plugins (tools.json + local.overrides.json)
+    let raw_tools = crate::mcp::load_tools_merged(data_dir);
+    let mut plugins_out: Vec<Value> = Vec::new();
+    let mut plugins_tokens: usize = 0;
+    let mut plugins_enabled_count: usize = 0;
+    let mut tool_keys: Vec<String> = raw_tools.keys().cloned().collect();
+    tool_keys.sort();
+    for tid in tool_keys {
+        let Some(cfg) = raw_tools.get(&tid).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let global_enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        let project_disabled = disabled_plugins.contains(&tid);
+        let effective_enabled = global_enabled && !project_disabled;
+        let label = cfg
+            .get("label")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&tid);
+        let desc = cfg
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let tier = if cfg.get("client_script").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+            || cfg.get("ui").and_then(|u| u.get("client_script")).and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+        {
+            "client"
+        } else if cfg.get("bridge_script").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()) {
+            "bridge"
+        } else if cfg.get("web_url").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+            || cfg.get("api_url").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+        {
+            "web"
+        } else {
+            "mcp"
+        };
+        let has_mcp = cfg.get("mcp").is_some();
+        let est = if has_mcp { 180 } else { 40 };
+        if effective_enabled {
+            plugins_tokens += est;
+            plugins_enabled_count += 1;
+        }
+        plugins_out.push(json!({
+            "id": tid,
+            "label": label,
+            "description": desc,
+            "tier": tier,
+            "has_mcp": has_mcp,
+            "global_enabled": global_enabled,
+            "project_disabled": project_disabled,
+            "enabled": effective_enabled,
+            "estimated_tokens": est,
+        }));
+    }
+
+    Ok(json!({
+        "project": proj,
+        "folders": folders_meta,
+        "rules": rules,
+        "skills": skills_out,
+        "mcp_servers": mcps_out,
+        "plugins": plugins_out,
+        "budget": {
+            "rules_tokens": rules_tokens,
+            "rules_budget": 20_000,
+            "skills_tokens": skills_tokens,
+            "mcp_tokens": mcp_tokens,
+            "plugins_tokens": plugins_tokens,
+            "other_tokens": skills_tokens + mcp_tokens + plugins_tokens,
+            "other_budget": 20_000,
+            "counts": {
+                "rules": rules.len(),
+                "skills_enabled": skills_enabled_count,
+                "skills_total": skills_out.len(),
+                "mcp_enabled": mcp_enabled_count,
+                "mcp_total": mcps_out.len(),
+                "plugins_enabled": plugins_enabled_count,
+                "plugins_total": plugins_out.len(),
+            }
+        }
+    }))
 }
 
 fn validate_project_id_segment(project_id: &str) -> Result<(), GitError> {
@@ -607,11 +1230,238 @@ pub(crate) fn resolve_repo_cwd(
     Ok(cwd)
 }
 
+fn has_linked_worktrees(git_dir: &Path) -> bool {
+    let wt_dir = git_dir.join("worktrees");
+    let Ok(rd) = fs::read_dir(&wt_dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        if entry.path().is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_git_ref_sha(git_dir: &Path, ref_name: &str) -> Option<String> {
+    let loose = git_dir.join(ref_name);
+    if let Ok(text) = fs::read_to_string(&loose) {
+        let sha = text.trim();
+        if !sha.is_empty() {
+            return Some(sha.to_string());
+        }
+    }
+    let packed = git_dir.join("packed-refs");
+    if let Ok(text) = fs::read_to_string(&packed) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+                continue;
+            }
+            if let Some((sha, name)) = trimmed.split_once(' ') {
+                if name.trim() == ref_name && !sha.trim().is_empty() {
+                    return Some(sha.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Zero-subprocess fast path for repositories with no linked worktrees under `.git/worktrees/`.
+fn fast_read_primary_worktree(repo: &Path) -> Option<Value> {
+    let git_dir = repo.join(".git");
+    if !git_dir.is_dir() || has_linked_worktrees(&git_dir) {
+        return None;
+    }
+    let head_raw = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head_line = head_raw.trim();
+    if head_line.is_empty() {
+        return None;
+    }
+    let canon = canonical_for_compare(repo);
+    let mut obj = Map::new();
+    obj.insert("path".to_string(), json!(norm_slash(&canon)));
+    if let Some(ref_name) = head_line.strip_prefix("ref:").map(str::trim) {
+        if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
+            obj.insert("branch".to_string(), json!(branch));
+        }
+        if let Some(sha) = resolve_git_ref_sha(&git_dir, ref_name) {
+            obj.insert("head".to_string(), json!(sha));
+        }
+        return Some(Value::Object(obj));
+    }
+    if head_line.len() >= 40 && head_line.chars().all(|c| c.is_ascii_hexdigit()) {
+        obj.insert("head".to_string(), json!(head_line));
+        obj.insert("detached".to_string(), json!(true));
+        return Some(Value::Object(obj));
+    }
+    None
+}
+
+fn parse_porcelain_branch(first_line: &str) -> String {
+    let Some(rest) = first_line.trim().strip_prefix("## ") else {
+        return String::new();
+    };
+    let rest = rest.trim();
+    if rest.starts_with("HEAD (") || rest == "HEAD" {
+        return "HEAD".to_string();
+    }
+    if let Some(after) = rest
+        .strip_prefix("No commits yet on ")
+        .or_else(|| rest.strip_prefix("Initial commit on "))
+    {
+        return after.split("...").next().unwrap_or("").trim().to_string();
+    }
+    rest.split("...").next().unwrap_or("").trim().to_string()
+}
+
+pub async fn list_branches(
+    data_dir: &Path,
+    project_id: &str,
+    worktree_path: Option<&str>,
+) -> Result<Value, GitError> {
+    let proj = get_project(data_dir, project_id)?;
+    let primary_raw = proj.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    let primary = canonical_for_compare(Path::new(primary_raw));
+    if !primary.is_dir() || !primary.join(".git").exists() {
+        return Ok(json!({
+            "project_id": project_id,
+            "current_branch": "",
+            "active_path": norm_slash(&primary),
+            "primary_path": norm_slash(&primary),
+            "branches": [],
+            "worktrees": [],
+        }));
+    }
+    let cwd = resolve_repo_cwd(data_dir, project_id, worktree_path)?;
+    let worktrees = list_worktrees(data_dir, project_id).await?;
+    let primary_norm = norm_slash(&primary);
+    let mut branch_to_wt: HashMap<String, String> = HashMap::new();
+    let mut worktrees_out: Vec<Value> = Vec::with_capacity(worktrees.len());
+    for wt in &worktrees {
+        let wt_p = wt.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let wt_b = wt.get("branch").and_then(|v| v.as_str()).unwrap_or("");
+        let is_primary = same_project_path(wt_p, &primary_norm);
+        if !wt_b.is_empty() && !wt_p.is_empty() {
+            branch_to_wt.insert(wt_b.to_string(), wt_p.to_string());
+        }
+        let mut obj = wt.as_object().cloned().unwrap_or_default();
+        obj.insert("is_primary".to_string(), json!(is_primary));
+        worktrees_out.push(Value::Object(obj));
+    }
+
+    let (rc, stdout, _stderr) = run_git(
+        &cwd,
+        &["branch", "--format=%(HEAD)|%(refname:short)|%(objectname:short)"],
+        8,
+    )
+    .await;
+
+    let mut current_branch = String::new();
+    let mut branches: Vec<Value> = Vec::new();
+    if rc == 0 {
+        for raw in stdout.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.splitn(3, '|');
+            let head_mark = parts.next().unwrap_or("").trim();
+            let name = parts.next().unwrap_or("").trim();
+            let sha = parts.next().unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            let is_current = head_mark == "*";
+            if is_current {
+                current_branch = name.to_string();
+            }
+            let wt_owner = branch_to_wt.get(name).cloned();
+            branches.push(json!({
+                "name": name,
+                "current": is_current,
+                "short_sha": sha,
+                "worktree_path": wt_owner,
+            }));
+        }
+    }
+    if current_branch.is_empty() {
+        let (hrc, hout, _) = run_git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"], 5).await;
+        if hrc == 0 {
+            let b = hout.trim();
+            if !b.is_empty() && b != "HEAD" {
+                current_branch = b.to_string();
+            }
+        }
+    }
+
+    Ok(json!({
+        "project_id": project_id,
+        "current_branch": current_branch,
+        "active_path": norm_slash(&cwd),
+        "primary_path": primary_norm,
+        "branches": branches,
+        "worktrees": worktrees_out,
+    }))
+}
+
+pub async fn checkout_branch(
+    data_dir: &Path,
+    project_id: &str,
+    branch: &str,
+    create: bool,
+    worktree_path: Option<&str>,
+) -> Result<Value, GitError> {
+    let clean_branch = branch.trim();
+    if clean_branch.is_empty()
+        || clean_branch.starts_with('-')
+        || clean_branch.contains("..")
+        || clean_branch.contains("@{")
+        || clean_branch.ends_with('/')
+        || clean_branch.ends_with(".lock")
+        || !safe_branch_re().is_match(clean_branch)
+    {
+        return Err(GitError::bad_request(format!(
+            "不合法的分支名称：{}",
+            clean_branch
+        )));
+    }
+    let cwd = resolve_repo_cwd(data_dir, project_id, worktree_path)?;
+    let args: Vec<&str> = if create {
+        vec!["checkout", "-b", clean_branch]
+    } else {
+        vec!["checkout", clean_branch]
+    };
+    let (rc, stdout, stderr) = run_git(&cwd, &args, 15).await;
+    if rc != 0 {
+        let msg = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(GitError::bad_request(format!(
+            "切换分支「{}」失败：{}",
+            clean_branch, msg
+        )));
+    }
+    Ok(json!({
+        "ok": true,
+        "project_id": project_id,
+        "branch": clean_branch,
+        "path": norm_slash(&cwd),
+        "created": create,
+    }))
+}
+
 pub async fn list_worktrees(data_dir: &Path, project_id: &str) -> Result<Vec<Value>, GitError> {
     let proj = get_project(data_dir, project_id)?;
     let repo = PathBuf::from(proj.get("path").and_then(|v| v.as_str()).unwrap_or(""));
-    if !repo.is_dir() {
+    if !repo.is_dir() || !repo.join(".git").exists() {
         return Ok(Vec::new());
+    }
+    if let Some(primary) = fast_read_primary_worktree(&repo) {
+        return Ok(vec![primary]);
     }
     let (rc, stdout, _stderr) = run_git(&repo, &["worktree", "list", "--porcelain"], 8).await;
     if rc != 0 {
@@ -792,10 +1642,30 @@ pub async fn list_diff_files(
     worktree_path: Option<&str>,
 ) -> Result<Value, GitError> {
     let cwd = resolve_repo_cwd(data_dir, project_id, worktree_path)?;
-    let (_, st_out, _) = run_git(&cwd, &["status", "--porcelain=v1", "-uall"], 8).await;
-    let (_, branch_out, _) = run_git(&cwd, &["rev-parse", "--abbrev-ref", "HEAD"], 5).await;
-    let current_branch = branch_out.trim().to_string();
-    let (ns_rc, mut ns_out, _) = run_git(&cwd, &["diff", "--numstat", "HEAD"], 8).await;
+    if !cwd.join(".git").exists() {
+        return Ok(json!({
+            "project_id": project_id,
+            "cwd": norm_slash(&cwd),
+            "branch": "",
+            "staged_count": 0,
+            "files": [],
+            "total_additions": 0,
+            "total_deletions": 0,
+        }));
+    }
+
+    // Run `status --branch -unormal` and `diff --numstat HEAD` concurrently, eliminating
+    // the separate `git rev-parse` subprocess and preventing `-uall` from walking huge
+    // untracked build trees (e.g. Keil Objects/Listings) in large MCU repositories.
+    let ((_, st_out, _), (ns_rc, mut ns_out, _)) = tokio::join!(
+        run_git(&cwd, &["status", "--porcelain=v1", "--branch", "-unormal"], 8),
+        run_git(&cwd, &["diff", "--numstat", "HEAD"], 8),
+    );
+    let current_branch = st_out
+        .lines()
+        .next()
+        .map(parse_porcelain_branch)
+        .unwrap_or_default();
     if ns_rc != 0 {
         let (_, fallback_out, _) = run_git(&cwd, &["diff", "--numstat"], 8).await;
         ns_out = fallback_out;
@@ -835,7 +1705,7 @@ pub async fn list_diff_files(
         let mut total_read_bytes: u64 = 0;
 
         for raw_line in st_out.lines() {
-            if raw_line.len() < 4 {
+            if raw_line.starts_with("## ") || raw_line.len() < 4 {
                 continue;
             }
             let xy = &raw_line[..2];
@@ -873,8 +1743,9 @@ pub async fn list_diff_files(
             };
 
             let full_path = cwd_owned.join(&rel);
-            let ext_bin = is_binary_ext(&rel);
-            let (file_size, file_bin) = if full_path.is_file() {
+            let is_dir_entry = rel.ends_with('/') || full_path.is_dir();
+            let ext_bin = !is_dir_entry && is_binary_ext(&rel);
+            let (file_size, file_bin) = if !is_dir_entry && full_path.is_file() {
                 let sz = fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
                 let probed_bin = if ext_bin {
                     true
@@ -2352,6 +3223,7 @@ mod tests {
                     "label": "Echo",
                     "command": "echo hello-quick"
                 })]),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2761,6 +3633,70 @@ mod tests {
         let out_err = preview_local_file(&data_dir, &norm_slash(&outside), 65536).unwrap_err();
         assert_eq!(out_err.status_code, 403);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_porcelain_branch_handles_tracking_unborn_and_detached() {
+        assert_eq!(parse_porcelain_branch("## main...origin/main [ahead 1]"), "main");
+        assert_eq!(
+            parse_porcelain_branch("## feat/private-ui-modernization...origin/feat/private-ui-modernization"),
+            "feat/private-ui-modernization"
+        );
+        assert_eq!(parse_porcelain_branch("## No commits yet on master"), "master");
+        assert_eq!(parse_porcelain_branch("## HEAD (no branch)"), "HEAD");
+        assert_eq!(parse_porcelain_branch(" M src/main.rs"), "");
+    }
+
+    #[tokio::test]
+    async fn list_worktrees_fast_path_reads_head_without_git_and_switches_after_add() {
+        let base = std::env::temp_dir().join(format!(
+            "ade_wt_fast_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_dir = base.join("data");
+        let repo = base.join("repo");
+        fs::create_dir_all(data_dir.join("registry")).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        let (rc, _, err) = run_git(&repo, &["init"], 10).await;
+        assert_eq!(rc, 0, "git init failed: {}", err);
+        let _ = run_git(&repo, &["config", "user.email", "t@example.com"], 10).await;
+        let _ = run_git(&repo, &["config", "user.name", "Tester"], 10).await;
+        fs::write(repo.join("README.md"), "hi\n").unwrap();
+        let _ = run_git(&repo, &["add", "."], 10).await;
+        let _ = run_git(&repo, &["commit", "-m", "init"], 10).await;
+
+        add_project(
+            &data_dir,
+            AddProjectOpts {
+                path: repo.to_string_lossy().to_string(),
+                id: Some("fast-demo".to_string()),
+                name: Some("Fast Demo".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Single worktree hits fast path directly
+        let wts1 = list_worktrees(&data_dir, "fast-demo").await.unwrap();
+        assert_eq!(wts1.len(), 1);
+        assert!(!wts1[0]["branch"].as_str().unwrap_or("").is_empty());
+        assert!(!wts1[0]["head"].as_str().unwrap_or("").is_empty());
+
+        // Creating a linked worktree switches to full git worktree listing
+        let created = create_worktree(&data_dir, "fast-demo", "wt-check", None)
+            .await
+            .unwrap();
+        let wts2 = list_worktrees(&data_dir, "fast-demo").await.unwrap();
+        assert_eq!(wts2.len(), 2);
+        let _ = remove_worktree(
+            &data_dir,
+            "fast-demo",
+            created["path"].as_str().unwrap(),
+            true,
+        )
+        .await;
         let _ = fs::remove_dir_all(&base);
     }
 }

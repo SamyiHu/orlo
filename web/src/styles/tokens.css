@@ -16,17 +16,17 @@
   --font-sans: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
 
-  --text-xs: 11px;
-  --text-sm: 12px;
-  --text-base: 13px;
-  --text-md: 14px;
-  --text-lg: 16px;
-  --text-xl: 20px;
-  --text-2xl: 22px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 14.5px;
+  --text-lg: 16.5px;
+  --text-xl: 21px;
+  --text-2xl: 26px;
 
-  --leading-tight: 1.25;
-  --leading-normal: 1.45;
-  --leading-relaxed: 1.6;
+  --leading-tight: 1.28;
+  --leading-normal: 1.5;
+  --leading-relaxed: 1.65;
 
   /* ---- Spacing Scale (4px base) ---- */
   --space-1: 4px;
@@ -112,29 +112,50 @@
   --chat-hero-max-width: 920px;
 }
 
-/* Automatic comfortable scale on 2K / 4K / wide monitors (overridable via Ctrl +/-) */
+/* Global UI Density Typography Presets (wired to --text-* semantic scale) */
+:root[data-density="compact"] {
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 13.5px;
+  --text-lg: 15.5px;
+  --text-xl: 19px;
+  --text-2xl: 23px;
+}
+
+:root[data-density="comfortable"] {
+  --text-xs: 12.5px;
+  --text-sm: 14px;
+  --text-base: 15px;
+  --text-md: 15.5px;
+  --text-lg: 17.5px;
+  --text-xl: 23px;
+  --text-2xl: 28px;
+}
+
+/* Automatic comfortable scale on 2K / 4K / wide monitors (overridable via density or Ctrl +/-) */
 @media (min-width: 1920px) {
-  :root {
-    --text-xs: 12px;
-    --text-sm: 13px;
-    --text-base: 14px;
+  :root:not([data-density="compact"]) {
+    --text-xs: 12.5px;
+    --text-sm: 13.5px;
+    --text-base: 14.5px;
     --text-md: 15px;
-    --text-lg: 17px;
+    --text-lg: 17.5px;
     --text-xl: 22px;
-    --text-2xl: 24px;
+    --text-2xl: 27px;
     --titlebar-h: 40px;
   }
 }
 
 @media (min-width: 2400px) {
-  :root {
-    --text-xs: 12.5px;
-    --text-sm: 13.5px;
-    --text-base: 15px;
+  :root:not([data-density="compact"]) {
+    --text-xs: 13px;
+    --text-sm: 14px;
+    --text-base: 15.5px;
     --text-md: 16px;
-    --text-lg: 18px;
-    --text-xl: 23px;
-    --text-2xl: 26px;
+    --text-lg: 18.5px;
+    --text-xl: 24px;
+    --text-2xl: 29px;
     --titlebar-h: 42px;
   }
 }
@@ -178,7 +199,7 @@
   --border: rgba(255, 255, 255, 0.08);
   --border-elevated: rgba(255, 255, 255, 0.13);
   --border-strong: rgba(255, 255, 255, 0.14);
-  --border-focus: #5b9cf6;
+  --border-focus: rgba(255, 255, 255, 0.24);
 
   /* Text */
   --text: #eff2f7;
@@ -220,7 +241,7 @@
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.48);
   --shadow-lg: 0 20px 56px rgba(0, 0, 0, 0.64);
   --inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --focus-ring: 0 0 0 3px rgba(var(--accent-rgb), 0.16);
+  --focus-ring: 0 0 0 3px rgba(255, 255, 255, 0.10);
   --grid-dot: rgba(255, 255, 255, 0.09);
 
   /* Scrollbars */
@@ -269,7 +290,7 @@
   --border: rgba(15, 23, 42, 0.075);
   --border-elevated: rgba(15, 23, 42, 0.12);
   --border-strong: rgba(15, 23, 42, 0.12);
-  --border-focus: #2563eb;
+  --border-focus: rgba(15, 23, 42, 0.24);
 
   /* Text */
   --text: #0f172a;
@@ -311,7 +332,7 @@
   --shadow-md: 0 8px 28px rgba(15, 23, 42, 0.07), 0 2px 6px rgba(15, 23, 42, 0.03);
   --shadow-lg: 0 18px 48px rgba(15, 23, 42, 0.095), 0 4px 12px rgba(15, 23, 42, 0.04);
   --inset-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  --focus-ring: 0 0 0 3px rgba(var(--accent-rgb), 0.13);
+  --focus-ring: 0 0 0 3px rgba(15, 23, 42, 0.08);
   --grid-dot: rgba(100, 116, 139, 0.18);
 
   /* Scrollbars */
@@ -352,7 +373,7 @@
   --accent-hover: #0066d6;
   --accent-soft: rgba(0, 122, 255, 0.11);
   --accent-rgb: 0, 122, 255;
-  --border-focus: #007aff;
+  --border-focus: rgba(0, 0, 0, 0.24);
 }
 
 :root[data-style="apple"][data-theme="dark"] {
@@ -368,7 +389,7 @@
   --accent-hover: #409cff;
   --accent-soft: rgba(10, 132, 255, 0.16);
   --accent-rgb: 10, 132, 255;
-  --border-focus: #0a84ff;
+  --border-focus: rgba(255, 255, 255, 0.24);
 }
 
 /* 2. Warm Airy (Soft Concentric Curves & Warm Alabaster) */
@@ -394,7 +415,7 @@
   --accent-hover: #1d4ed8;
   --accent-soft: rgba(37, 99, 235, 0.10);
   --accent-rgb: 37, 99, 235;
-  --border-focus: #2563eb;
+  --border-focus: rgba(28, 25, 23, 0.24);
 }
 
 :root[data-style="soft"][data-theme="dark"] {
@@ -410,7 +431,7 @@
   --accent-hover: #3b82f6;
   --accent-soft: rgba(96, 165, 250, 0.15);
   --accent-rgb: 96, 165, 250;
-  --border-focus: #60a5fa;
+  --border-focus: rgba(255, 255, 255, 0.24);
 }
 
 /* 3. Sharp Pro (Linear / Raycast Precision) */
@@ -436,7 +457,7 @@
   --accent-hover: #1d4ed8;
   --accent-soft: rgba(37, 99, 235, 0.11);
   --accent-rgb: 37, 99, 235;
-  --border-focus: #2563eb;
+  --border-focus: rgba(15, 23, 42, 0.28);
 }
 
 :root[data-style="graphite"][data-theme="dark"] {
@@ -452,7 +473,7 @@
   --accent-hover: #3a7ae8;
   --accent-soft: rgba(76, 139, 245, 0.15);
   --accent-rgb: 76, 139, 245;
-  --border-focus: #5b9cf6;
+  --border-focus: rgba(255, 255, 255, 0.26);
 }
 
 /* Generic Native DSH Plugin Host Surface (--dsw-alias-* Theme Token Bridge) */

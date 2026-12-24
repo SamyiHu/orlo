@@ -69,17 +69,14 @@ export const LogsTab: React.FC<LogsTabProps> = ({
   return (
     <div className="ade-logs-layout">
       {/* Logging Policy Card */}
-      <section className="info-card ade-settings-card">
-        <div className="ade-settings-card-head">
-          <div>
-            <h3>日志记录策略（实时生效）</h3>
-            <p>
-              结构化 JSONL 轮转日志写入{" "}
-              <code className="mono">
-                {logsData?.log_file || settings?.runtime.log_file || "runs/logs/workflow-ade.log"}
-              </code>
-            </p>
-          </div>
+      <div className="ade-settings-section">
+        <div className="ade-settings-section-bar">
+          <h3>
+            <span>日志记录策略</span>
+            <span className="ade-settings-section-note mono">
+              {logsData?.log_file || settings?.runtime.log_file || "runs/logs/workflow-ade.log"}
+            </span>
+          </h3>
           <button
             type="button"
             className="btn btn-xs btn-primary"
@@ -90,6 +87,7 @@ export const LogsTab: React.FC<LogsTabProps> = ({
             <span>应用策略</span>
           </button>
         </div>
+        <section className="info-card ade-settings-card is-padded">
 
         <div className="ade-log-policy-bar">
           <div className="ade-log-policy-item">
@@ -140,6 +138,7 @@ export const LogsTab: React.FC<LogsTabProps> = ({
           </div>
         </div>
       </section>
+      </div>
 
       {/* Live Log Console */}
       <section className="info-card ade-log-console-card">

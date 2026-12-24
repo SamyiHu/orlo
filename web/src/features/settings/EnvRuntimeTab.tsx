@@ -1,21 +1,29 @@
 import React from "react";
 import {
-  ArrowUpRight,
-  Blocks,
+  Activity,
   CheckCircle2,
+  FileText,
   FolderOpen,
+  Loader2,
   Plus,
   RefreshCw,
   Save,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
+import { api, type AppSettingsPayload } from "../../api/client";
+import { invokeRustStorageCleanup } from "../../utils/rustBridge";
+import type { UiPrefs } from "../../utils/uiPrefs";
 import { MorphActionButton, type MorphButtonStatus } from "../../components/MorphActionButton";
-import { LocksView } from "../../components/SecondaryViews";
-import type { StudioTab } from "../../stores/graphStore";
+import { LocksView } from "./LocksView";
 
 export interface EnvRuntimeTabProps {
+  section: "env" | "locks";
   tabPanelAnimClass: string;
+  settings: AppSettingsPayload | null;
+  uiPrefs: UiPrefs;
+  patchUiPrefs: (patch: Partial<UiPrefs>) => void;
   loading: boolean;
   saving: boolean;
   saveEnvStatus: MorphButtonStatus;
@@ -23,16 +31,24 @@ export interface EnvRuntimeTabProps {
   extraPathList: string[];
   newPathInput: string;
   setNewPathInput: (v: string) => void;
+  cleaningStorage: boolean;
+  setCleaningStorage: (v: boolean) => void;
   handleAddPath: (dir: string) => void;
   handleRemovePath: (dir: string) => void;
   handleBrowsePath: () => Promise<void>;
   handleSaveEnv: () => Promise<void>;
+  handleOpenDir: (target: "data" | "logs") => Promise<void>;
+  openWindow: (w: any) => void;
   fetchSettings: () => Promise<void>;
-  setActiveTab: (tab: StudioTab) => void;
+  showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
 
 export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
+  section,
   tabPanelAnimClass,
+  settings,
+  uiPrefs,
+  patchUiPrefs,
   loading,
   saving,
   saveEnvStatus,
@@ -40,41 +56,30 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
   extraPathList,
   newPathInput,
   setNewPathInput,
+  cleaningStorage,
+  setCleaningStorage,
   handleAddPath,
   handleRemovePath,
   handleBrowsePath,
   handleSaveEnv,
+  handleOpenDir,
+  openWindow,
   fetchSettings,
-  setActiveTab,
+  showToast,
 }) => {
+  if (section === "locks") {
+    return (
+      <div key="panel-locks" className={`ade-settings-grid ${tabPanelAnimClass}`.trim()}>
+        <LocksView embedded />
+      </div>
+    );
+  }
+
   return (
   <div key="panel-env" className={`ade-settings-grid ${tabPanelAnimClass}`.trim()}>
-    <section className="info-card ade-env-link-bar" data-testid="settings-env-auth-redirect">
-      <div className="ade-env-link-bar-left">
-        <Blocks size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
-        <strong>AI 引擎与登录管理</strong>
-        <span className="ade-env-link-bar-desc">登录检查与多引擎分工在「引擎与插件」中配置</span>
-      </div>
-      <button
-        type="button"
-        className="btn btn-xs btn-secondary"
-        data-testid="settings-goto-plugins-btn"
-        style={{ flexShrink: 0 }}
-        onClick={() => setActiveTab("plugins")}
-      >
-        <span>前往设置</span>
-        <ArrowUpRight size={12} />
-      </button>
-    </section>
-
-    <LocksView embedded />
-
-    <section className="info-card ade-settings-card">
-      <div className="ade-settings-card-head">
-        <div>
-          <h3>本地 CLI 工具</h3>
-          <p>检查当前进程 PATH 中的命令行工具</p>
-        </div>
+    <div className="ade-settings-section">
+      <div className="ade-settings-section-bar">
+        <h3>本地 CLI 工具</h3>
         <button
           type="button"
           className="btn btn-xs btn-secondary"
@@ -85,6 +90,7 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
           <span>重新探测</span>
         </button>
       </div>
+      <section className="info-card ade-settings-card is-padded">
 
       <div className="ade-cli-grid">
         {cliToolEntries.map((item) => (
@@ -109,25 +115,24 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
           </div>
         ))}
       </div>
-    </section>
+      </section>
+    </div>
 
-    <section className="info-card ade-settings-card">
-      <div className="ade-settings-card-head">
-        <div>
-          <h3>附加 PATH 目录</h3>
-          <p>补充未加入系统环境变量的工具目录</p>
-        </div>
+    <div className="ade-settings-section">
+      <div className="ade-settings-section-bar">
+        <h3>附加 PATH 目录</h3>
         <MorphActionButton
           status={saveEnvStatus}
           idleLabel="保存并重探"
           loadingLabel="探测中…"
           doneLabel="已生效"
-          idleIcon={<Save size={13} />}
-          className="btn btn-sm btn-primary"
+          idleIcon={<Save size={12.5} />}
+          className="btn btn-xs btn-primary"
           disabled={saving}
           onClick={() => void handleSaveEnv()}
         />
       </div>
+      <section className="info-card ade-settings-card is-padded">
 
       <div className="ade-path-manager">
         <div className="ade-path-add-bar">
@@ -186,7 +191,140 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
           </div>
         )}
       </div>
-    </section>
+      </section>
+    </div>
+
+    <div className="ade-settings-section">
+      <div className="ade-settings-section-bar">
+        <h3>性能与存储</h3>
+        <button
+          type="button"
+          className="btn btn-xs btn-secondary"
+          onClick={() =>
+            openWindow({
+              id: "perf-hud",
+              kind: "perf",
+              title: "性能调试面板 (Ctrl+Shift+P)",
+              runId: "",
+              w: 620,
+              h: 470,
+            })
+          }
+        >
+          <Activity size={12} />
+          <span>打开性能面板</span>
+        </button>
+      </div>
+      <section className="info-card ade-settings-card is-grouped">
+        <div className="ade-settings-row" data-testid="sidebar-perf-hud-row">
+          <div className="ade-settings-label">
+            <strong>侧边栏性能监控入口</strong>
+            <span>左下角显示快捷图标（随时可按 Ctrl+Shift+P 打开）</span>
+          </div>
+          <label className="ade-switch">
+            <input
+              type="checkbox"
+              checked={Boolean(uiPrefs.showSidebarPerfHud)}
+              data-testid="sidebar-perf-hud-toggle"
+              onChange={(e) => {
+                patchUiPrefs({ showSidebarPerfHud: e.target.checked });
+                showToast(
+                  e.target.checked ? "已在侧边栏底栏显示性能监控入口" : "已关闭侧边栏底栏性能监控入口",
+                  "info"
+                );
+              }}
+            />
+            <span>{uiPrefs.showSidebarPerfHud ? "已显示" : "已隐藏"}</span>
+          </label>
+        </div>
+
+        <div className="ade-settings-row">
+          <div className="ade-settings-label">
+            <strong>慢接口告警阈值 (ms)</strong>
+            <span>性能面板中标红超过该耗时的 /api/* 请求</span>
+          </div>
+          <input
+            type="number"
+            className="input mono"
+            style={{ width: 104, flexShrink: 0 }}
+            min={50}
+            max={5000}
+            step={50}
+            value={uiPrefs.slowApiThresholdMs}
+            onChange={(e) => patchUiPrefs({ slowApiThresholdMs: Math.max(50, Number(e.target.value) || 200) })}
+          />
+        </div>
+
+        <div className="ade-settings-row">
+          <div className="ade-settings-label">
+            <strong>清理过期运行产物与旧日志</strong>
+            <span>删除 14 天前历史运行与轮转日志，不影响活跃会话与记忆库</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-xs btn-secondary"
+            disabled={cleaningStorage}
+            onClick={async () => {
+              setCleaningStorage(true);
+              try {
+                const nativeRes = await invokeRustStorageCleanup(14);
+                const res = nativeRes ?? (await api.cleanupStorage(14));
+                const mb = (res.freed_bytes / (1024 * 1024)).toFixed(2);
+                const via = nativeRes ? "（Rust 原生）" : "";
+                showToast(`已清理 ${res.removed_items} 项历史产物，释放 ${mb} MB${via}`, "ok");
+              } catch (err: any) {
+                showToast(err?.message || "清理失败", "error");
+              } finally {
+                setCleaningStorage(false);
+              }
+            }}
+          >
+            {cleaningStorage ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
+            <span>一键清理</span>
+          </button>
+        </div>
+      </section>
+    </div>
+
+    <div className="ade-settings-section">
+      <div className="ade-settings-section-bar">
+        <h3>存储位置</h3>
+        <div style={{ display: "flex", gap: 6 }}>
+          <button
+            type="button"
+            className="btn btn-xs btn-secondary"
+            onClick={() => void handleOpenDir("data")}
+          >
+            <FolderOpen size={12} />
+            <span>打开数据目录</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs btn-secondary"
+            onClick={() => void handleOpenDir("logs")}
+          >
+            <FileText size={12} />
+            <span>打开日志目录</span>
+          </button>
+        </div>
+      </div>
+      <section className="info-card ade-settings-card is-padded">
+        <div className="ade-kv-list">
+          <div className="ade-kv-row">
+            <span className="ade-kv-key">数据目录</span>
+            <code className="ade-kv-val mono">{settings?.runtime.data_dir || settings?.runtime.root_dir || "-"}</code>
+          </div>
+          <div className="ade-kv-row">
+            <span className="ade-kv-key">状态数据库</span>
+            <code className="ade-kv-val mono">{settings?.runtime.db_path || "-"}</code>
+          </div>
+          <div className="ade-kv-row">
+            <span className="ade-kv-key">日志目录</span>
+            <code className="ade-kv-val mono">{settings?.runtime.log_dir || "-"}</code>
+          </div>
+        </div>
+      </section>
+    </div>
   </div>
   );
 };

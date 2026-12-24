@@ -792,5 +792,14 @@ async fn contract_10_plugin_workbench_surface_and_schema_compatibility() {
     let after_delete = orlo_core::mcp::load_tools_merged(&dir);
     assert!(after_delete.get("compat-workbench-plugin").is_none());
 
+    // UI locale compatibility (additive default "auto", explicit "en-US" round-trip, future BCP-47 tag preserved)
+    assert_eq!(orlo_core::settings::get_ui_locale(&dir), "auto");
+    assert!(!orlo_core::settings::is_english_locale(&dir));
+    let _ = orlo_core::settings::save_app_settings(&dir, &json!({ "general": { "ui_locale": "en-US" } }));
+    assert_eq!(orlo_core::settings::get_ui_locale(&dir), "en-US");
+    assert!(orlo_core::settings::is_english_locale(&dir));
+    let _ = orlo_core::settings::save_app_settings(&dir, &json!({ "general": { "ui_locale": "ja-JP" } }));
+    assert_eq!(orlo_core::settings::get_ui_locale(&dir), "ja-JP");
+
     let _ = fs::remove_dir_all(&dir);
 }

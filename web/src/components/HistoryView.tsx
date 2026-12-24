@@ -6,7 +6,6 @@ import {
   Clock,
   Eye,
   FolderOpen,
-  History,
   Play,
   RefreshCw,
   ScrollText,
@@ -16,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { useI18n } from "../i18n";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
@@ -107,6 +107,7 @@ function formatExactTime(iso?: string): string {
 }
 
 export const HistoryView: React.FC = () => {
+  const { t, pick } = useI18n();
   const overview = useRunStore((s) => s.overview);
   const storeRuns = useRunStore((s) => s.runs);
   const storeBotFeed = useRunStore((s) => s.botFeed);
@@ -133,6 +134,8 @@ export const HistoryView: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [targetFilter, setTargetFilter] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const [hoveredBucketIdx, setHoveredBucketIdx] = useState<number | null>(null);
+  const [pinnedBucketIdx, setPinnedBucketIdx] = useState<number | null>(null);
 
   const fetchAll = useCallback(async () => {
     setLoading(true);
@@ -354,25 +357,23 @@ export const HistoryView: React.FC = () => {
     setRunsData((prev) => prev.filter((r) => r.run_id !== runId));
   };
 
+  const activeBucketIdx = hoveredBucketIdx ?? pinnedBucketIdx;
+  const activeBucket = activeBucketIdx != null ? stats.buckets[activeBucketIdx] || null : null;
+
   return (
     <div className="secondary-view">
-      <div className="ade-page-container">
+      <div className="ade-page-container ade-hist-page">
         <div className="ade-clean-head">
           <div>
-            <h2 className="ade-clean-title" style={{ display: "flex", alignItems: "center", gap: 9 }}>
-              <History size={20} style={{ color: "var(--accent)" }} />
-              <span>运行历史与统计</span>
-            </h2>
-            <p className="ade-clean-subtitle">
-              查看工作流与自动化任务的执行趋势、成功率、耗时与历史记录。
-            </p>
+            <h2 className="ade-clean-title">{t("history.title")}</h2>
+            <p className="ade-clean-subtitle">{t("history.subtitle")}</p>
           </div>
           <div className="ade-clean-actions">
-            <SlidingIndicatorTrack activeKey={sourceFilter} className="ade-pill-tabs" role="tablist" ariaLabel="按来源筛选运行记录">
+            <SlidingIndicatorTrack activeKey={sourceFilter} className="ade-pill-tabs" role="tablist" ariaLabel={t("history.title")}>
               {([
-                ["all", "全部"],
-                ["workflow", "工作流"],
-                ["bot", "自动化"],
+                ["all", t("common.all")],
+                ["workflow", t("nav.studio")],
+                ["bot", t("nav.bots")],
               ] as const).map(([key, label]) => (
                 <button
                   key={key}
@@ -391,31 +392,31 @@ export const HistoryView: React.FC = () => {
             </SlidingIndicatorTrack>
             <button type="button" className="btn btn-sm btn-secondary" disabled={loading} aria-busy={loading} onClick={() => void fetchAll()}>
               <RefreshCw size={13} className={loading ? "spin" : ""} />
-              <span>刷新</span>
+              <span>{t("common.refresh")}</span>
             </button>
           </div>
         </div>
 
-        {/* Row 1: 4-Column KPI Telemetry Cards */}
-        <div className="hist-kpi-grid">
+        {/* Row 1: Unified Hairline-Divided Telemetry Strip */}
+        <div className="hist-kpi-grid" role="region" aria-label={pick("运行核心指标", "Core run telemetry")}>
           <div className="hist-kpi-card">
-            <span className="hist-kpi-label">累计运行</span>
+            <span className="hist-kpi-label">{pick("累计运行", "Total Runs")}</span>
             <div className="hist-kpi-val mono">
               <strong>{stats.total}</strong>
-              <span className="hist-kpi-unit">次</span>
+              <span className="hist-kpi-unit">{pick("次", "")}</span>
             </div>
-            <span className="hist-kpi-sub">近 24 小时 {stats.count24h} 次</span>
+            <span className="hist-kpi-sub">{pick(`近 24 小时 ${stats.count24h} 次`, `Last 24h: ${stats.count24h}`)}</span>
           </div>
 
           <div className="hist-kpi-card">
-            <span className="hist-kpi-label">成功率</span>
+            <span className="hist-kpi-label">{pick("成功率", "Success Rate")}</span>
             <div className="hist-kpi-val mono">
               <strong style={{ color: stats.successRate == null ? undefined : stats.successRate >= 80 ? "var(--emerald)" : "var(--amber)" }}>
                 {stats.successRate == null ? "--" : `${stats.successRate}%`}
               </strong>
             </div>
             <span className="hist-kpi-sub">
-              成功 {stats.okCount} · 失败 {stats.failCount}
+              {pick(`成功 ${stats.okCount} · 失败 ${stats.failCount}`, `Passed ${stats.okCount} · Failed ${stats.failCount}`)}
             </span>
           </div>
 
@@ -447,34 +448,59 @@ export const HistoryView: React.FC = () => {
                 <Activity size={14} style={{ color: "var(--emerald)" }} />
                 <span>最近 24 小时运行分布</span>
               </div>
-              <div className="hist-legend">
-                <span className="hist-legend-item">
-                  <i className="is-ok" />
-                  正常
-                </span>
-                <span className="hist-legend-item">
-                  <i className="is-warn" />
-                  待处理
-                </span>
-                <span className="hist-legend-item">
-                  <i className="is-fail" />
-                  失败
-                </span>
-              </div>
+              {activeBucket ? (
+                <div className="hist-spark-readout mono" role="status" aria-live="polite">
+                  <strong>{activeBucket.label}:00</strong>
+                  <span>共 {activeBucket.total} 次</span>
+                  <span className="is-ok">正常 {activeBucket.ok}</span>
+                  {activeBucket.warn > 0 && <span className="is-warn">待处理 {activeBucket.warn}</span>}
+                  {activeBucket.fail > 0 && <span className="is-fail">失败 {activeBucket.fail}</span>}
+                </div>
+              ) : (
+                <div className="hist-legend">
+                  <span className="hist-legend-item">
+                    <i className="is-ok" />
+                    正常
+                  </span>
+                  <span className="hist-legend-item">
+                    <i className="is-warn" />
+                    待处理
+                  </span>
+                  <span className="hist-legend-item">
+                    <i className="is-fail" />
+                    失败
+                  </span>
+                </div>
+              )}
             </div>
 
-            <div className="hist-spark-bars" aria-label="最近 24 小时运行柱状图">
+            <div
+              className="hist-spark-bars"
+              role="group"
+              aria-label="最近 24 小时运行柱状图"
+              onMouseLeave={() => setHoveredBucketIdx(null)}
+            >
               {stats.buckets.map((b, idx) => {
                 const pct = b.total > 0 ? Math.max(16, Math.round((b.total / stats.maxBucket) * 100)) : 8;
                 const cls = b.fail > 0 ? "is-fail" : b.warn > 0 ? "is-warn" : b.total > 0 ? "is-ok" : "is-empty";
+                const isSelected = activeBucketIdx === idx;
+                const isPinned = pinnedBucketIdx === idx;
+                const labelText = `${b.label}:00 · 共 ${b.total} 次（成功 ${b.ok} / 待处理 ${b.warn} / 失败 ${b.fail}）`;
                 return (
-                  <div
+                  <button
                     key={`${b.label}-${idx}`}
-                    className="hist-spark-col"
-                    title={`${b.label}:00 · 共 ${b.total} 次（成功 ${b.ok} / 待处理 ${b.warn} / 失败 ${b.fail}）`}
+                    type="button"
+                    className={`hist-spark-col ${isSelected ? "is-active" : ""}`}
+                    aria-label={labelText}
+                    aria-pressed={isPinned}
+                    title={labelText}
+                    onMouseEnter={() => setHoveredBucketIdx(idx)}
+                    onFocus={() => setHoveredBucketIdx(idx)}
+                    onBlur={() => setHoveredBucketIdx((cur) => (cur === idx ? null : cur))}
+                    onClick={() => setPinnedBucketIdx((cur) => (cur === idx ? null : idx))}
                   >
                     <span className={`hist-spark-bar ${cls}`} style={{ height: `${pct}%` }} />
-                  </div>
+                  </button>
                 );
               })}
             </div>

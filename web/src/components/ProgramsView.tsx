@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { createPortal } from "react-dom";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
+import { ModalDialog } from "./ModalDialog";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { useI18n } from "../i18n";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
@@ -51,12 +52,22 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   REJECTED: { label: "已驳回", cls: "badge-danger" },
 };
 
+function statusTone(status: string): "ok" | "warn" | "danger" | "info" | "muted" {
+  const key = String(status || "").toUpperCase();
+  if (key === "DONE" || key === "SUCCEEDED" || key === "AUTO_CONSENSUS" || key === "APPROVED") return "ok";
+  if (key === "WAITING_HUMAN" || key === "REVIEW_READY" || key === "BLOCKED_L2" || key === "PENDING_HUMAN") return "warn";
+  if (key === "FAILED" || key === "REJECTED") return "danger";
+  if (key === "EXECUTING" || key === "RUNNING" || key === "DELIBERATING") return "info";
+  return "muted";
+}
+
 function badgeFor(status: string) {
   const key = String(status || "").toUpperCase();
   return STATUS_BADGE[key] || { label: status || "-", cls: "badge-muted" };
 }
 
 export const ProgramsView: React.FC = () => {
+  const { t, pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const overview = useRunStore((s) => s.overview);
   const refreshOverview = useRunStore((s) => s.refreshOverview);
@@ -143,19 +154,6 @@ export const ProgramsView: React.FC = () => {
       })),
     ];
   }, [workflows]);
-
-  useEffect(() => {
-    if (!createOpen && !boardOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (document.querySelector(".sp-popover")) return;
-        setCreateOpen(false);
-        setBoardOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [createOpen, boardOpen]);
 
   const loadList = useCallback(async (preferredId?: string) => {
     setLoadingList(true);
@@ -448,13 +446,11 @@ export const ProgramsView: React.FC = () => {
 
   return (
     <div className="secondary-view">
-      <div className="ade-page-container">
+      <div className="ade-page-container ade-prog-page">
         <div className="ade-clean-head">
           <div>
-            <h2 className="ade-clean-title">多工程统筹</h2>
-            <p className="ade-clean-subtitle">
-              同时推进跨多个项目的复杂任务：集中查看各项目进度与改动，关键变更前自动交由人工确认。
-            </p>
+            <h2 className="ade-clean-title">{t("programs.title")}</h2>
+            <p className="ade-clean-subtitle">{t("programs.subtitle")}</p>
           </div>
           <div className="ade-clean-actions">
             <button
@@ -463,7 +459,7 @@ export const ProgramsView: React.FC = () => {
               onClick={handleOpenCreate}
             >
               <Plus size={13} />
-              <span>新建专项</span>
+              <span>{pick("新建专项", "New Program")}</span>
             </button>
             <button
               type="button"
@@ -475,16 +471,17 @@ export const ProgramsView: React.FC = () => {
               }}
             >
               <RefreshCw size={13} className={loadingList || loadingDetail ? "spin" : ""} />
-              <span>刷新</span>
+              <span>{t("common.refresh")}</span>
             </button>
           </div>
         </div>
 
-        {/* Program Switcher Pills */}
+        {/* Program Switcher Tabs */}
         {programs.length > 0 && (
           <div className="ade-prog-switcher" role="tablist" aria-label="已立项专项">
             {programs.map((p) => {
               const st = badgeFor(p.status);
+              const tone = statusTone(p.status);
               const isSelected = p.program_id === selectedProgramId;
               return (
                 <button
@@ -493,13 +490,14 @@ export const ProgramsView: React.FC = () => {
                   role="tab"
                   aria-selected={isSelected}
                   className={`ade-prog-pill ${isSelected ? "active" : ""}`}
+                  title={`${p.title}（${st.label}）`}
                   onClick={() => setSelectedProgramId(p.program_id)}
                 >
-                  <Layers size={13} />
-                  <span>{p.title}</span>
-                  <span className={`badge ${st.cls}`}>{st.label}</span>
+                  <span className={`ade-prog-status-dot is-${tone}`} aria-hidden="true" />
+                  <span className="ade-prog-pill-title">{p.title}</span>
+                  <span className="ade-prog-pill-state">{st.label}</span>
                   {p.pending_board_reviews > 0 && (
-                    <span className="badge badge-amber mono">{p.pending_board_reviews} 呈批</span>
+                    <span className="ade-prog-pill-count mono">{p.pending_board_reviews} 呈批</span>
                   )}
                 </button>
               );
@@ -523,35 +521,38 @@ export const ProgramsView: React.FC = () => {
           </div>
         ) : (
           <>
-            {/* L0 KPI Strip */}
-            <div className="ade-prog-kpi-row">
+            {/* L0 Unified Hairline Telemetry Bar */}
+            <div className="ade-prog-kpi-row" role="region" aria-label="专项核心指标">
               <div className="ade-prog-kpi">
                 <span className="ade-prog-kpi-label">纳入子项目</span>
                 <span className="ade-prog-kpi-val">
                   {detail.units.length}
-                  <span style={{ fontSize: 12, fontWeight: 400, color: "var(--text-muted)", marginLeft: 6 }}>
-                    ({greenCount} 项全绿折叠)
+                  <span className="ade-prog-kpi-sub">
+                    {greenCount} 项全绿
                   </span>
                 </span>
               </div>
               <div className="ade-prog-kpi">
                 <span className="ade-prog-kpi-label">待人工确认</span>
-                <span className="ade-prog-kpi-val" style={{ color: pendingBoardCount + pendingUnitGates > 0 ? "var(--amber)" : undefined }}>
+                <span
+                  className={`ade-prog-kpi-val ${pendingBoardCount + pendingUnitGates > 0 ? "is-warn" : ""}`}
+                >
                   {pendingBoardCount + pendingUnitGates}
                 </span>
               </div>
               <div className="ade-prog-kpi">
                 <span className="ade-prog-kpi-label">跨项目提醒</span>
-                <span className="ade-prog-kpi-val" style={{ color: detail.program.alerts.length > 0 ? "var(--danger)" : undefined }}>
+                <span
+                  className={`ade-prog-kpi-val ${detail.program.alerts.length > 0 ? "is-danger" : ""}`}
+                >
                   {detail.program.alerts.length}
                 </span>
               </div>
               <div className="ade-prog-kpi">
                 <span className="ade-prog-kpi-label">专项当前状态</span>
-                <div>
-                  <span className={`badge ${badgeFor(detail.program.status).cls}`}>
-                    {badgeFor(detail.program.status).label}
-                  </span>
+                <div className="ade-prog-kpi-status">
+                  <span className={`ade-prog-status-dot is-${statusTone(detail.program.status)}`} aria-hidden="true" />
+                  <span className="ade-prog-kpi-status-text">{badgeFor(detail.program.status).label}</span>
                 </div>
               </div>
             </div>
@@ -619,22 +620,31 @@ export const ProgramsView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="ade-prog-matrix-wrap">
+              <div
+                className="ade-prog-matrix-wrap"
+                role="region"
+                aria-labelledby="prog-matrix-caption"
+                tabIndex={0}
+              >
                 <table className="ade-prog-matrix">
+                  <caption id="prog-matrix-caption" className="sr-only">
+                    {detail.program.title} 子项目统筹进度与代码变更总表
+                  </caption>
                   <thead>
                     <tr>
-                      <th>子项目 / 目录</th>
-                      <th className="ade-prog-col-secondary">访问模式</th>
-                      <th>任务进度</th>
-                      <th>检查结果与摘要</th>
-                      <th className="ade-prog-col-secondary">代码改动</th>
-                      <th>待确认</th>
-                      <th>状态</th>
+                      <th scope="col">子项目 / 目录</th>
+                      <th scope="col" className="ade-prog-col-secondary">访问模式</th>
+                      <th scope="col">任务进度</th>
+                      <th scope="col">检查结果与摘要</th>
+                      <th scope="col" className="ade-prog-col-secondary">代码改动</th>
+                      <th scope="col">待确认</th>
+                      <th scope="col">状态</th>
                     </tr>
                   </thead>
                   <tbody>
                     {detail.l0_matrix.map((row) => {
                       const st = badgeFor(row.status);
+                      const tone = statusTone(row.status);
                       const isSel = row.unit_id === selectedUnitId;
                       return (
                         <tr
@@ -642,28 +652,28 @@ export const ProgramsView: React.FC = () => {
                           className={isSel ? "selected" : ""}
                           onClick={() => setSelectedUnitId(row.unit_id)}
                         >
-                          <td>
+                          <th scope="row" data-label="子项目">
                             <div className="ade-prog-unit-name" title={row.project_name}>
                               {row.project_name}
                             </div>
                             <div className="ade-prog-unit-path mono" title={row.workspace_path}>
                               {row.workspace_path}
                             </div>
-                          </td>
-                          <td className="ade-prog-col-secondary">
-                            <span className="badge badge-muted mono">
+                          </th>
+                          <td className="ade-prog-col-secondary" data-label="访问模式">
+                            <span className="ade-prog-mode-tag mono">
                               {row.access_mode === "readonly" ? "只读隔离" : row.access_mode}
                             </span>
                           </td>
-                          <td className="mono" style={{ whiteSpace: "nowrap" }}>
+                          <td className="mono" data-label="任务进度" style={{ whiteSpace: "nowrap" }}>
                             {row.slice_progress}
                           </td>
-                          <td>
+                          <td data-label="检查结果">
                             {row.collapsed_green ? (
                               <span className="ade-prog-green-fold">
                                 <CheckCircle2 size={12} />
                                 <span>
-                                  全部通过 · +{row.diff_stats.added}/-{row.diff_stats.deleted} · 无异常
+                                  全部通过 · +{row.diff_stats.added}/-{row.diff_stats.deleted}
                                 </span>
                               </span>
                             ) : (
@@ -675,25 +685,30 @@ export const ProgramsView: React.FC = () => {
                               </span>
                             )}
                           </td>
-                          <td className="ade-prog-col-secondary mono" style={{ whiteSpace: "nowrap" }}>
-                            <span style={{ color: "var(--emerald)" }}>+{row.diff_stats.added}</span>
-                            {" / "}
-                            <span style={{ color: "var(--danger)" }}>-{row.diff_stats.deleted}</span>
-                            {row.diff_stats.files > 0 && (
-                              <span style={{ color: "var(--text-subtle)", marginLeft: 4 }}>
-                                ({row.diff_stats.files}f)
-                              </span>
-                            )}
+                          <td className="ade-prog-col-secondary mono" data-label="代码改动" style={{ whiteSpace: "nowrap" }}>
+                            <span className="ade-prog-diff-val">
+                              <span style={{ color: "var(--emerald)" }}>+{row.diff_stats.added}</span>
+                              {" / "}
+                              <span style={{ color: "var(--danger)" }}>-{row.diff_stats.deleted}</span>
+                              {row.diff_stats.files > 0 && (
+                                <span style={{ color: "var(--text-subtle)", marginLeft: 4 }}>
+                                  ({row.diff_stats.files}f)
+                                </span>
+                              )}
+                            </span>
                           </td>
-                          <td className="mono" style={{ whiteSpace: "nowrap" }}>
+                          <td className="mono" data-label="待确认" style={{ whiteSpace: "nowrap" }}>
                             {row.pending_gates > 0 ? (
                               <span className="badge badge-amber">{row.pending_gates} 待签批</span>
                             ) : (
                               <span style={{ color: "var(--text-subtle)" }}>0</span>
                             )}
                           </td>
-                          <td style={{ whiteSpace: "nowrap" }}>
-                            <span className={`badge ${st.cls}`}>{st.label}</span>
+                          <td data-label="状态" style={{ whiteSpace: "nowrap" }}>
+                            <span className={`ade-prog-inline-status is-${tone}`}>
+                              <span className={`ade-prog-status-dot is-${tone}`} aria-hidden="true" />
+                              <span>{st.label}</span>
+                            </span>
                           </td>
                         </tr>
                       );
@@ -841,7 +856,7 @@ export const ProgramsView: React.FC = () => {
                             <input
                               type="text"
                               className="input"
-                              style={{ flex: 1, minWidth: 200 }}
+                              style={{ flex: 1, minWidth: 0 }}
                               placeholder="可选签批意见或驳回理由..."
                               value={boardNotes[rev.review_id] || ""}
                               onChange={(e) =>
@@ -1017,16 +1032,19 @@ export const ProgramsView: React.FC = () => {
         )}
 
         {/* Create Program Modal */}
-        {createOpen &&
-          createPortal(
-            <div className="ade-prog-modal-backdrop" onClick={() => setCreateOpen(false)}>
-              <div className="ade-prog-modal" data-testid="create-program-modal" onClick={(e) => e.stopPropagation()}>
-                <div className="ade-prog-section-head">
-                  <strong style={{ fontSize: 15 }}>新建多工程专项（Program）</strong>
-                  <button type="button" className="btn btn-xs btn-ghost" onClick={() => setCreateOpen(false)}>
-                    <X size={14} />
-                  </button>
-                </div>
+        <ModalDialog
+          open={createOpen}
+          onClose={() => setCreateOpen(false)}
+          ariaLabel="新建多工程专项"
+          testId="create-program-modal"
+        >
+          <div className="ade-prog-modal">
+            <div className="ade-prog-section-head">
+              <h3 className="ade-prog-modal-title">新建多工程专项（Program）</h3>
+              <button type="button" className="btn btn-xs btn-ghost" aria-label="关闭" onClick={() => setCreateOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
 
                 <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
                   <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>专项名称</span>
@@ -1197,22 +1215,23 @@ export const ProgramsView: React.FC = () => {
                     <span>创建专项</span>
                   </button>
                 </div>
-              </div>
-            </div>,
-            document.body
-          )}
+          </div>
+        </ModalDialog>
 
         {/* Convene Board Review Modal */}
-        {boardOpen &&
-          createPortal(
-            <div className="ade-prog-modal-backdrop" onClick={() => setBoardOpen(false)}>
-              <div className="ade-prog-modal" onClick={(e) => e.stopPropagation()}>
-                <div className="ade-prog-section-head">
-                  <strong style={{ fontSize: 15 }}>发起三角色联席评审（Board Review）</strong>
-                  <button type="button" className="btn btn-xs btn-ghost" onClick={() => setBoardOpen(false)}>
-                    <X size={14} />
-                  </button>
-                </div>
+        <ModalDialog
+          open={boardOpen}
+          onClose={() => setBoardOpen(false)}
+          ariaLabel="发起三角色联席评审"
+          testId="convene-board-modal"
+        >
+          <div className="ade-prog-modal">
+            <div className="ade-prog-section-head">
+              <h3 className="ade-prog-modal-title">发起三角色联席评审（Board Review）</h3>
+              <button type="button" className="btn btn-xs btn-ghost" aria-label="关闭" onClick={() => setBoardOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
                 <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                   将并行拉起 <code>planner</code> / <code>coder</code> / <code>reviewer</code> 进行最多 2 轮只读结构化研讨（硬熔断 60K tokens / 120s）。
                 </div>
@@ -1263,10 +1282,8 @@ export const ProgramsView: React.FC = () => {
                     <span>召开联席评审</span>
                   </button>
                 </div>
-              </div>
-            </div>,
-            document.body
-          )}
+          </div>
+        </ModalDialog>
       </div>
     </div>
   );

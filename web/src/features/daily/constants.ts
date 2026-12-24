@@ -1,4 +1,5 @@
 import type { SlashCommandDef } from "../../components/AgentComposer";
+import type { ResolvedLocale } from "../../i18n/types";
 
 export const THREAD_SLASH_COMMANDS: SlashCommandDef[] = [
   // ---- 真实本地动作命令（点击或回车立刻执行） ----
@@ -114,24 +115,40 @@ export const THREAD_SLASH_COMMANDS: SlashCommandDef[] = [
   },
 ];
 
-export const HERO_STARTERS = [
+export interface HeroStarterItem {
+  id: "structure" | "workflows" | "diagnose" | "worktree";
+  title: string;
+  shortTitle: string;
+  desc: string;
+  prompt: string;
+}
+
+export const HERO_STARTERS: readonly HeroStarterItem[] = [
   {
+    id: "structure",
     title: "了解项目结构",
+    shortTitle: "了解项目结构",
     desc: "查看目录布局、核心模块和入口文件",
     prompt: "帮我梳理当前项目的核心目录结构、关键模块与使用方式，简明扼要列出。",
   },
   {
+    id: "workflows",
     title: "查看可用工作流",
+    shortTitle: "查看可用工作流",
     desc: "列出当前工作流和已接入的知识文档",
-    prompt: "调用 wf_list 和 wf_query_knowledge 列出当前可用工作流和已接入的知识资料。",
+    prompt: "调用 orlo_list 和 orlo_query_knowledge 列出当前可用工作流和已接入的知识资料。",
   },
   {
+    id: "diagnose",
     title: "排查最近变更与报错",
+    shortTitle: "排查变更与报错",
     desc: "检查工作区改动和日志，定位异常原因",
     prompt: "帮我检查当前工作区最近的变更与运行状态，看看有没有需要修复或优化的地方。",
   },
   {
+    id: "worktree",
     title: "用独立分支开发",
+    shortTitle: "独立分支开发",
     desc: "在 Worktree 副本里改动，确认后再合并",
     prompt: "我想在当前项目中推进一个新改动，先帮我了解现有约定并给出分步方案。",
   },
@@ -174,6 +191,83 @@ export const POLICY_OPTIONS = [
     badge: undefined,
   },
 ] as const;
+
+export const HERO_STARTERS_EN: readonly HeroStarterItem[] = [
+  {
+    id: "structure",
+    title: "Explore Project Structure",
+    shortTitle: "Project Structure",
+    desc: "Map directory layout, core modules, and entry points",
+    prompt: "Give me a concise overview of this repository's directory structure, core modules, and entry points.",
+  },
+  {
+    id: "workflows",
+    title: "Inspect Available Workflows",
+    shortTitle: "Workflows",
+    desc: "List declarative workflows and local knowledge playbooks",
+    prompt: "Call orlo_list and orlo_query_knowledge to summarize available workflows and indexed knowledge docs.",
+  },
+  {
+    id: "diagnose",
+    title: "Review Recent Changes & Logs",
+    shortTitle: "Review & Diagnose",
+    desc: "Inspect workspace diffs and runtime status for issues",
+    prompt: "Inspect recent workspace changes and current runtime status, and highlight any bugs or improvements.",
+  },
+  {
+    id: "worktree",
+    title: "Plan an Isolated Branch Change",
+    shortTitle: "Worktree Plan",
+    desc: "Develop safely in a Git worktree before merging back",
+    prompt: "I want to build a new feature in this project. Review repo conventions and propose a step-by-step plan.",
+  },
+];
+
+export function getHeroStarters(locale: ResolvedLocale): readonly HeroStarterItem[] {
+  return locale === "en-US" ? HERO_STARTERS_EN : HERO_STARTERS;
+}
+
+export const POLICY_OPTIONS_EN = [
+  {
+    value: "auto_all",
+    label: "Allow All",
+    description: "Auto-allow reads, edits & commands (keeps privacy & L2)",
+    dot: "warn" as const,
+    badge: undefined,
+  },
+  {
+    value: "auto_workspace_edit",
+    label: "Auto Edits",
+    description: "Auto-allow workspace reads & edits; ask for commands",
+    dot: "online" as const,
+    badge: undefined,
+  },
+  {
+    value: "auto_safe_all",
+    label: "Read-Only Auto",
+    description: "Auto-allow read-only search; ask for edits & commands",
+    dot: "online" as const,
+    badge: "Default",
+  },
+  {
+    value: "auto_wf_read",
+    label: "Workflow Read Only",
+    description: "Auto-allow wf_* queries only; ask for everything else",
+    dot: "warn" as const,
+    badge: undefined,
+  },
+  {
+    value: "ask_all",
+    label: "Ask Every Time",
+    description: "Require manual approval for every tool call",
+    dot: "offline" as const,
+    badge: undefined,
+  },
+] as const;
+
+export function getPolicyOptions(locale: ResolvedLocale) {
+  return locale === "en-US" ? POLICY_OPTIONS_EN : POLICY_OPTIONS;
+}
 
 export function deriveTitle(raw: string): string {
   const firstLine = raw.trim().split(/\r?\n/)[0] || "日常会话";

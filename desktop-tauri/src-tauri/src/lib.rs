@@ -11,7 +11,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, Theme};
+use tauri::{AppHandle, DragDropEvent, Emitter, Manager, RunEvent, Theme, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
@@ -120,23 +120,69 @@ fn resolved_data_path(app: &AppHandle) -> PathBuf {
         .unwrap_or_else(resolve_initial_data_dir)
 }
 
+fn normalize_dialog_initial_dir(initial_dir: Option<String>) -> Option<PathBuf> {
+    let raw = initial_dir?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_dir() {
+        Some(p)
+    } else {
+        p.parent()
+            .filter(|parent| parent.is_dir())
+            .map(std::path::Path::to_path_buf)
+    }
+}
+
 #[tauri::command]
-async fn pick_directory(app: AppHandle, initial_dir: Option<String>) -> Option<String> {
+async fn pick_directory(
+    app: AppHandle,
+    initial_dir: Option<String>,
+    title: Option<String>,
+) -> Option<String> {
     let mut builder = app.dialog().file();
-    if let Some(dir) = initial_dir {
-        if !dir.is_empty() {
-            builder = builder.set_directory(dir);
-        }
+    if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.set_title(t);
+    }
+    if let Some(dir) = normalize_dialog_initial_dir(initial_dir) {
+        builder = builder.set_directory(dir);
     }
     builder.blocking_pick_folder().map(|p| p.to_string())
 }
 
 #[tauri::command]
-async fn pick_file(app: AppHandle, initial_dir: Option<String>) -> Option<String> {
+async fn pick_file(
+    app: AppHandle,
+    initial_dir: Option<String>,
+    title: Option<String>,
+    accept: Option<Vec<String>>,
+) -> Option<String> {
     let mut builder = app.dialog().file();
-    if let Some(dir) = initial_dir {
-        if !dir.is_empty() {
-            builder = builder.set_directory(dir);
+    if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.set_title(t);
+    }
+    if let Some(dir) = normalize_dialog_initial_dir(initial_dir) {
+        builder = builder.set_directory(dir);
+    }
+    if let Some(exts) = accept {
+        let cleaned: Vec<String> = exts
+            .into_iter()
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            let ext_refs: Vec<&str> = cleaned.iter().map(String::as_str).collect();
+            let filter_label = format!(
+                "匹配文件 ({})",
+                ext_refs
+                    .iter()
+                    .map(|e| format!("*.{}", e))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            builder = builder.add_filter(filter_label, &ext_refs);
         }
     }
     builder.blocking_pick_file().map(|p| p.to_string())
@@ -271,7 +317,10 @@ async fn native_list_threads(
             .map_err(|e| e.message);
     }
     let dir = resolved_data_path(&app);
-    store::list_threads(&dir, scope_kind.as_deref().unwrap_or("thread"))
+    let sc = scope_kind.unwrap_or_else(|| "thread".to_string());
+    tokio::task::spawn_blocking(move || store::list_threads(&dir, &sc))
+        .await
+        .map_err(|e| format!("native_list_threads join error: {}", e))?
 }
 
 #[tauri::command]
@@ -558,7 +607,7 @@ fn app_ready(app: AppHandle) {
     inject_backend_endpoint(&app);
     reveal_main_and_close_splash(&app);
     // Once startup warm-up & first-frame asset loading settle, trim cold OS startup pages
-    // so steady-state resident working set stays lean.
+    // so steady-state resident working set stays lean (~35–60 MB instead of ~130 MB).
     static POST_BOOT_TRIMMED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
     if !POST_BOOT_TRIMMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -574,6 +623,56 @@ pub fn run() {
     let acp_mgr = Arc::new(NativeAcpManager::new());
 
     let app = tauri::Builder::default()
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(ev) = event {
+                let payload = match ev {
+                    DragDropEvent::Enter { paths, position } => {
+                        let list: Vec<String> = paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .collect();
+                        serde_json::json!({
+                            "kind": "enter",
+                            "paths": list,
+                            "x": position.x,
+                            "y": position.y,
+                        })
+                    }
+                    DragDropEvent::Over { position } => serde_json::json!({
+                        "kind": "over",
+                        "paths": [],
+                        "x": position.x,
+                        "y": position.y,
+                    }),
+                    DragDropEvent::Leave => serde_json::json!({
+                        "kind": "leave",
+                        "paths": [],
+                    }),
+                    DragDropEvent::Drop { paths, position } => {
+                        let list: Vec<String> = paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .collect();
+                        serde_json::json!({
+                            "kind": "drop",
+                            "paths": list,
+                            "x": position.x,
+                            "y": position.y,
+                        })
+                    }
+                    _ => return,
+                };
+                if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
+                    if let Ok(js_payload) = serde_json::to_string(&payload) {
+                        let script = format!(
+                            "window.dispatchEvent(new CustomEvent('wf:native-drag',{{detail:{}}}));",
+                            js_payload
+                        );
+                        let _ = wv.eval(&script);
+                    }
+                }
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())

@@ -28,10 +28,12 @@
           --pm-amber: var(--amber, #f59e0b);
           --pm-danger: var(--danger, #ef4444);
           --pm-mono: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+          --pm-heading: var(--font-heading, var(--font-sans, inherit));
           --pm-radius-card: var(--radius-card, 12px);
           --pm-radius-ctrl: var(--radius-control, 8px);
           --pm-radius-chip: var(--radius-chip, 999px);
 
+          container: pm-stage / inline-size;
           height: 100%;
           width: 100%;
           display: flex;
@@ -48,16 +50,13 @@
           box-sizing: border-box;
         }
 
-        /* Editorial Micro-Poster Banner */
+        /* Restrained Architectural Header (inherits host [data-style] tokens) */
         .pm-banner {
           position: relative;
           flex-shrink: 0;
-          padding: 18px 24px 16px;
+          padding: 16px 24px 14px;
           border-bottom: 1px solid var(--pm-border);
-          background:
-            radial-gradient(620px 220px at 88% -20%, color-mix(in srgb, var(--pm-accent) 16%, transparent), transparent 72%),
-            radial-gradient(420px 180px at 14% 120%, color-mix(in srgb, var(--pm-emerald) 10%, transparent), transparent 72%),
-            color-mix(in srgb, var(--pm-surface) 84%, transparent);
+          background: color-mix(in srgb, var(--pm-surface) 88%, transparent);
           overflow: hidden;
         }
         .pm-banner-art {
@@ -65,10 +64,10 @@
           right: 16px;
           top: 50%;
           transform: translateY(-50%);
-          width: 240px;
-          height: 120px;
+          width: 220px;
+          height: 108px;
           pointer-events: none;
-          opacity: 0.42;
+          opacity: 0.24;
           color: var(--pm-accent);
         }
         .pm-banner-inner {
@@ -82,7 +81,7 @@
         }
         .pm-banner-left {
           min-width: 0;
-          flex: 1 1 360px;
+          flex: 1 1 320px;
           display: flex;
           flex-direction: column;
           gap: 6px;
@@ -91,10 +90,11 @@
           display: inline-flex;
           align-items: center;
           gap: 8px;
+          flex-wrap: wrap;
           font-size: 10.5px;
-          letter-spacing: 0.1em;
+          letter-spacing: 0.08em;
           text-transform: uppercase;
-          color: var(--pm-accent);
+          color: var(--pm-muted);
           font-weight: 600;
         }
         .pm-eyebrow-dot {
@@ -106,20 +106,21 @@
         }
         .pm-title-row {
           display: flex;
-          align-items: center;
-          gap: 8px;
+          align-items: baseline;
+          gap: 10px;
+          flex-wrap: wrap;
           min-width: 0;
         }
         .pm-title {
           margin: 0;
+          font-family: var(--pm-heading);
           font-size: 20px;
-          font-weight: 680;
+          font-weight: 660;
           letter-spacing: -0.02em;
+          line-height: 1.25;
           color: var(--pm-text);
           min-width: 0;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          white-space: nowrap;
+          text-wrap: balance;
         }
         .pm-meta-row {
           display: flex;
@@ -146,6 +147,55 @@
           flex-wrap: wrap;
         }
 
+        /* Hairline-divided tabular telemetry bar */
+        .pm-telemetry-bar {
+          position: relative;
+          z-index: 1;
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          margin-top: 12px;
+          padding-top: 10px;
+          border-top: 1px solid var(--pm-border-soft);
+          font-variant-numeric: tabular-nums;
+        }
+        .pm-telemetry-cell {
+          display: flex;
+          align-items: baseline;
+          gap: 8px;
+          padding: 0 12px;
+          border-right: 1px solid var(--pm-border-soft);
+          min-width: 0;
+        }
+        .pm-telemetry-cell:first-child {
+          padding-left: 0;
+        }
+        .pm-telemetry-cell:last-child {
+          border-right: none;
+          padding-right: 0;
+        }
+        .pm-telemetry-label {
+          font-size: 11px;
+          color: var(--pm-muted);
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
+        .pm-telemetry-val {
+          font-family: var(--pm-mono);
+          font-size: 13px;
+          font-weight: 600;
+          color: var(--pm-text);
+          font-variant-numeric: tabular-nums;
+          white-space: nowrap;
+          flex-shrink: 0;
+          line-height: 1;
+        }
+        .pm-telemetry-val.is-accent {
+          color: var(--pm-accent);
+        }
+        .pm-telemetry-val.is-emerald {
+          color: var(--pm-emerald);
+        }
+
         /* Shared Chips & Buttons */
         .pm-chip {
           display: inline-flex;
@@ -164,6 +214,7 @@
         }
         .pm-chip.mono {
           font-family: var(--pm-mono);
+          font-variant-numeric: tabular-nums;
         }
         .pm-chip.accent {
           border-color: color-mix(in srgb, var(--pm-accent) 28%, transparent);
@@ -247,8 +298,8 @@
           align-items: center;
           gap: 7px;
           height: 28px;
-          padding: 0 11px;
-          border-radius: var(--pm-radius-chip);
+          padding: 0 10px;
+          border-radius: var(--pm-radius-ctrl);
           border: 1px solid transparent;
           background: transparent;
           color: var(--pm-text-2);
@@ -294,14 +345,38 @@
           min-height: 0;
           overflow-y: auto;
           overflow-x: hidden;
+          scrollbar-gutter: stable;
         }
         .pm-ledger {
           display: grid;
           grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
           min-height: 100%;
-          padding-bottom: 16px;
+          padding-bottom: 84px;
         }
-        @media (max-width: 880px) {
+        @container pm-stage (max-width: 720px) {
+          .pm-banner {
+            padding: 14px 16px 12px;
+          }
+          .pm-banner-art {
+            display: none;
+          }
+          .pm-strip {
+            padding: 8px 16px;
+          }
+          .pm-section {
+            padding: 14px 16px 16px;
+          }
+          .pm-telemetry-bar {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            row-gap: 8px;
+          }
+          .pm-telemetry-cell:nth-child(2n) {
+            border-right: none;
+            padding-right: 0;
+          }
+          .pm-telemetry-cell:nth-child(2n + 1) {
+            padding-left: 0;
+          }
           .pm-ledger {
             grid-template-columns: minmax(0, 1fr);
           }
@@ -459,6 +534,7 @@
         }
         .pm-stat-add {
           font-family: var(--pm-mono);
+          font-variant-numeric: tabular-nums;
           font-size: 11px;
           color: var(--pm-emerald);
           white-space: nowrap;
@@ -467,6 +543,7 @@
         }
         .pm-stat-del {
           font-family: var(--pm-mono);
+          font-variant-numeric: tabular-nums;
           font-size: 11px;
           color: var(--pm-danger);
           white-space: nowrap;
@@ -887,6 +964,26 @@
                       "data-testid": "pm-refresh-btn",
                       onClick: () => setRefreshNonce((n) => n + 1),
                     }, diffLoading || wtLoading ? "刷新中…" : "刷新")
+                  )
+                ),
+                h("div", { className: "pm-telemetry-bar", "aria-label": "当前项目运行概览" },
+                  h("div", { className: "pm-telemetry-cell" },
+                    h("span", { className: "pm-telemetry-label" }, "未提交变更"),
+                    h("span", { className: `pm-telemetry-val ${diffFiles.length > 0 ? "is-accent" : ""}` },
+                      activeProject.is_git ? `${diffFiles.length}` : "—"
+                    )
+                  ),
+                  h("div", { className: "pm-telemetry-cell" },
+                    h("span", { className: "pm-telemetry-label" }, "隔离分支"),
+                    h("span", { className: "pm-telemetry-val" }, activeProject.is_git ? `${worktrees.length}` : "—")
+                  ),
+                  h("div", { className: "pm-telemetry-cell" },
+                    h("span", { className: "pm-telemetry-label" }, "项目会话"),
+                    h("span", { className: "pm-telemetry-val is-emerald" }, `${projectThreads.length}`)
+                  ),
+                  h("div", { className: "pm-telemetry-cell" },
+                    h("span", { className: "pm-telemetry-label" }, "可用工作流"),
+                    h("span", { className: "pm-telemetry-val" }, `${filteredWorkflows.length}`)
                   )
                 )
               ),

@@ -1,15 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   ChevronDown,
   CornerDownLeft,
   FileText,
   LockKeyhole,
+  MessageSquareText,
   ShieldAlert,
   Terminal,
   X,
 } from "lucide-react";
 import type { SupervisorPermission } from "../types";
+import { useI18n, type ResolvedLocale } from "../i18n";
 import { SmoothCollapse } from "./SmoothCollapse";
 
 export interface PermissionApprovalCardProps {
@@ -62,29 +65,77 @@ function pickFirstString(obj: Record<string, any> | undefined, keys: string[]): 
   return "";
 }
 
-function inferCategoryFallback(kindRaw: string, titleRaw: string): string {
+function inferCategoryFallback(kindRaw: string, titleRaw: string, isEn: boolean): string {
   const kind = kindRaw.toLowerCase();
   const low = titleRaw.toLowerCase();
-  if (low.startsWith("mcp_") || low.includes("mcp")) return "MCP 工具";
-  if (kind === "execute") return "执行命令";
-  if (kind === "edit") return low.includes("write") || low.includes("create") ? "写入文件" : "修改文件";
-  if (kind === "delete") return "删除文件";
-  if (kind === "read") return "读取文件";
-  if (kind === "search") return "检索代码";
-  if (kind === "fetch") return "网络请求";
-  return "敏感操作";
+  if (low.startsWith("mcp_") || low.includes("mcp")) return isEn ? "MCP Tool" : "MCP 工具";
+  if (kind === "execute") return isEn ? "Run Command" : "执行命令";
+  if (kind === "edit") {
+    return low.includes("write") || low.includes("create")
+      ? isEn ? "Write File" : "写入文件"
+      : isEn ? "Edit File" : "修改文件";
+  }
+  if (kind === "delete") return isEn ? "Delete File" : "删除文件";
+  if (kind === "read") return isEn ? "Read File" : "读取文件";
+  if (kind === "search") return isEn ? "Search Code" : "检索代码";
+  if (kind === "fetch") return isEn ? "Network" : "网络请求";
+  return isEn ? "Sensitive Action" : "敏感操作";
+}
+
+function normalizeCategoryDisplay(rawCategory: string, isEn: boolean): string {
+  const c = rawCategory.trim();
+  if (!isEn) {
+    const enToZh: Record<string, string> = {
+      "Read File": "读取文件",
+      "Run Command": "执行命令",
+      "Read-only Check": "只读检查",
+      "MCP · Read-only": "MCP · 只读",
+      "Edit File": "修改文件",
+      "Write File": "写入文件",
+      "Delete File": "删除文件",
+      "Search Code": "检索代码",
+      "Network": "网络请求",
+      "MCP Tool": "MCP 工具",
+      "Sensitive Action": "敏感操作",
+    };
+    return enToZh[c] || c;
+  }
+  const zhToEn: Record<string, string> = {
+    "读取文件": "Read File",
+    "执行命令": "Run Command",
+    "只读检查": "Read-only Check",
+    "MCP · 只读": "MCP · Read-only",
+    "修改文件": "Edit File",
+    "写入文件": "Write File",
+    "删除文件": "Delete File",
+    "检索代码": "Search Code",
+    "网络请求": "Network",
+    "MCP 工具": "MCP Tool",
+    "敏感操作": "Sensitive Action",
+  };
+  return zhToEn[c] || c;
 }
 
 function inferPurposeFallback(
   kindRaw: string,
   titleRaw: string,
   raw: Record<string, any>,
-  targetPreview: string
+  targetPreview: string,
+  isEn: boolean
 ): string {
   const explicit = pickFirstString(raw, SUMMARY_KEYS);
   if (explicit) return explicit;
   const kind = kindRaw.toLowerCase();
-  const target = targetPreview || titleRaw;
+  const target = targetPreview || stripRunPrefix(titleRaw);
+  if (isEn) {
+    if (kind === "execute") return target ? `Run command: ${target.slice(0, 72)}` : "Run local shell command";
+    if (kind === "edit") return target ? `Modify file ${target}` : "Modify workspace file";
+    if (kind === "delete") return target ? `Delete ${target} (irreversible)` : "Delete workspace file";
+    if (kind === "read") return target ? `Read ${target}` : "Read local file contents";
+    if (kind === "search") return target ? `Search ${target}` : "Search workspace files & code";
+    if (kind === "fetch") return target ? `Request ${target}` : "Make external network request";
+    return target ? `Invoke tool \`${target}\`` : "Requesting approval before running action";
+  }
   if (kind === "execute") {
     const low = target.toLowerCase();
     if (/\bgit\b.*\bdiff\b/.test(low)) return "查看 Git 文件变更差异（只读检查，不修改代码）";
@@ -101,31 +152,76 @@ function inferPurposeFallback(
   if (kind === "read") return target ? `读取文件 ${target} 以获取上下文` : "读取本地文件内容";
   if (kind === "search") return target ? `检索代码或目录：${target}` : "检索项目代码与文件";
   if (kind === "fetch") return target ? `访问外部资源 ${target}` : "发起外部网络请求";
-  return titleRaw ? `调用「${titleRaw}」执行所需操作` : "执行操作前请求人工确认";
+  return target ? `调用「${target}」执行所需操作` : "执行操作前请求人工确认";
 }
 
-function inferQuestionTitle(category: string): string {
+function localizePermissionOptionName(rawName: string | undefined, kind: string | undefined, isEn: boolean): string {
+  const trimmed = String(rawName || "").trim();
+  const norm = trimmed.toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+  if (norm === "allow" || norm === "approve" || norm === "yes" || norm === "accept" || trimmed === "允许") {
+    return isEn ? "Allow" : "允许";
+  }
+  if (norm === "allow once" || norm === "approve once" || trimmed === "仅本次允许") {
+    return isEn ? "Allow Once" : "仅本次允许";
+  }
+  if (norm === "allow always" || norm === "always allow" || norm === "allow session" || norm === "allow for session" || trimmed === "始终允许") {
+    return isEn ? "Always Allow" : "始终允许";
+  }
+  if (norm === "deny" || norm === "reject" || norm === "reject once" || norm === "deny once" || norm === "cancel" || norm === "no" || trimmed === "拒绝") {
+    return isEn ? "Reject" : "拒绝";
+  }
+  if (norm === "deny always" || norm === "reject always" || norm === "always deny" || norm === "always reject" || trimmed === "始终拒绝") {
+    return isEn ? "Always Reject" : "始终拒绝";
+  }
+  if (!trimmed) {
+    const k = String(kind || "").toLowerCase();
+    if (k.includes("reject_always")) return isEn ? "Always Reject" : "始终拒绝";
+    if (k.includes("reject")) return isEn ? "Reject" : "拒绝";
+    if (k.includes("allow_always")) return isEn ? "Always Allow" : "始终允许";
+    if (k.includes("allow_once")) return isEn ? "Allow Once" : "仅本次允许";
+    return isEn ? "Allow" : "允许";
+  }
+  return trimmed;
+}
+
+function stripRunPrefix(title: string): string {
+  return title.trim().replace(/^(run|call|invoke|use)\s+/i, "").trim() || title.trim();
+}
+
+function inferQuestionTitle(category: string, _locale: ResolvedLocale, isEn: boolean): string {
   switch (category) {
     case "读取文件":
-      return "允许读取此文件吗？";
+    case "Read File":
+      return isEn ? "Allow reading this file?" : "允许读取此文件吗？";
     case "执行命令":
-      return "允许执行此命令吗？";
+    case "Run Command":
+      return isEn ? "Allow running this command?" : "允许执行此命令吗？";
     case "只读检查":
-      return "允许执行此只读检查吗？";
+    case "Read-only Check":
+      return isEn ? "Allow this read-only check?" : "允许执行此只读检查吗？";
+    case "MCP · 只读":
+    case "MCP · Read-only":
+      return isEn ? "Allow this read-only tool?" : "允许调用此只读工具吗？";
     case "修改文件":
-      return "允许修改此文件吗？";
+    case "Edit File":
+      return isEn ? "Allow editing this file?" : "允许修改此文件吗？";
     case "写入文件":
-      return "允许写入此文件吗？";
+    case "Write File":
+      return isEn ? "Allow writing this file?" : "允许写入此文件吗？";
     case "删除文件":
-      return "允许删除此文件吗？";
+    case "Delete File":
+      return isEn ? "Allow deleting this file?" : "允许删除此文件吗？";
     case "检索代码":
-      return "允许检索此目录吗？";
+    case "Search Code":
+      return isEn ? "Allow searching this workspace?" : "允许检索此目录吗？";
     case "网络请求":
-      return "允许发起此网络请求吗？";
+    case "Network":
+      return isEn ? "Allow this network request?" : "允许发起此网络请求吗？";
     case "MCP 工具":
-      return "允许调用此工具吗？";
+    case "MCP Tool":
+      return isEn ? "Allow running this tool?" : "允许调用此工具吗？";
     default:
-      return "允许执行此操作吗？";
+      return isEn ? "Allow this action?" : "允许执行此操作吗？";
   }
 }
 
@@ -136,37 +232,41 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
   onSelectOption,
   onSelectPermOption,
 }) => {
+  const { locale, isEn, t } = useI18n();
   const [showRaw, setShowRaw] = useState(false);
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [showRejectGuide, setShowRejectGuide] = useState(false);
   const [rejectGuidance, setRejectGuidance] = useState("");
   const guideInputRef = useRef<HTMLInputElement | null>(null);
 
-  const orderedOptions = useMemo(() => {
+  const { allowOptions, rejectOptions, primaryAllow, secondaryAllows, primaryReject } = useMemo(() => {
     const opts = perm.options || [];
-    const allowOpts = opts.filter((o) => !String(o.kind || "").toLowerCase().includes("reject"));
-    const rejectOpts = opts.filter((o) => String(o.kind || "").toLowerCase().includes("reject"));
-    return [...allowOpts, ...rejectOpts];
+    const allows = opts.filter((o) => !String(o.kind || "").toLowerCase().includes("reject"));
+    const rejects = opts.filter((o) => String(o.kind || "").toLowerCase().includes("reject"));
+    // Prefer allow_once / first allow as primary rightmost CTA; extra allows (e.g. allow_always) as secondary buttons
+    const primaryAllowIdx = allows.findIndex((o) => {
+      const k = String(o.kind || "").toLowerCase();
+      return k.includes("allow_once") || k === "allow";
+    });
+    const resolvedIdx = primaryAllowIdx >= 0 ? primaryAllowIdx : 0;
+    const primary = allows[resolvedIdx];
+    const secondaries = allows.filter((_, idx) => idx !== resolvedIdx);
+    const primReject =
+      rejects.find((o) => !String(o.kind || "").toLowerCase().includes("always")) || rejects[0];
+    return {
+      allowOptions: allows,
+      rejectOptions: rejects,
+      primaryAllow: primary,
+      secondaryAllows: secondaries,
+      primaryReject: primReject,
+    };
   }, [perm.options]);
 
-  const rejectOption = useMemo(
-    () => orderedOptions.find((o) => String(o.kind || "").toLowerCase().includes("reject")),
-    [orderedOptions]
-  );
-
-  // Reset selection & guidance when a different permission request renders in place
+  // Reset state when a different permission request renders in place
   useEffect(() => {
-    setSelectedIndex(0);
+    setShowRejectGuide(false);
     setRejectGuidance("");
     setShowRaw(false);
   }, [perm.request_id]);
-
-  const clampedIndex = orderedOptions.length > 0
-    ? Math.max(0, Math.min(selectedIndex, orderedOptions.length - 1))
-    : 0;
-  const activeOption = orderedOptions[clampedIndex];
-  const isActiveReject = Boolean(
-    activeOption && String(activeOption.kind || "").toLowerCase().includes("reject")
-  );
 
   const submitOption = useCallback(
     (opt: { optionId: string; kind?: string } | undefined, guidanceText?: string) => {
@@ -182,12 +282,14 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
     [onSelectOption, onSelectPermOption, perm]
   );
 
-  // Keyboard navigation (1-9, Up/Down, Enter, Esc) when user isn't typing elsewhere
+  // Direct keyboard shortcuts: Enter approves primary, Esc rejects (or closes guidance input)
   useEffect(() => {
-    if (!enableHotkeys || orderedOptions.length === 0) return;
+    if (!enableHotkeys || (allowOptions.length === 0 && rejectOptions.length === 0)) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (document.querySelector(".sp-popover, .modal-backdrop, .ade-qsearch-backdrop")) return;
+      if (document.querySelector(".sp-popover, dialog[open], .modal-backdrop, .ade-qsearch-backdrop")) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const inOwnGuide = Boolean(guideInputRef.current && target === guideInputRef.current);
       if (
@@ -200,56 +302,36 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
         return;
       }
       if (inOwnGuide) {
-        if (e.key === "Enter" && !e.shiftKey) {
+        if (e.key === "Enter" && !e.shiftKey && primaryReject) {
           e.preventDefault();
-          submitOption(activeOption, rejectGuidance);
+          submitOption(primaryReject, rejectGuidance);
         } else if (e.key === "Escape") {
           e.preventDefault();
+          setShowRejectGuide(false);
           guideInputRef.current?.blur();
         }
         return;
       }
-      if (e.key === "ArrowDown") {
+      if (e.key === "Enter" && primaryAllow) {
         e.preventDefault();
-        setSelectedIndex((i) => (i + 1) % orderedOptions.length);
+        submitOption(primaryAllow);
         return;
       }
-      if (e.key === "ArrowUp") {
+      if (e.key === "Escape" && primaryReject) {
         e.preventDefault();
-        setSelectedIndex((i) => (i - 1 + orderedOptions.length) % orderedOptions.length);
-        return;
-      }
-      if (e.key >= "1" && e.key <= "9") {
-        const idx = Number(e.key) - 1;
-        if (idx >= 0 && idx < orderedOptions.length) {
-          e.preventDefault();
-          setSelectedIndex(idx);
-          const picked = orderedOptions[idx];
-          if (String(picked.kind || "").toLowerCase().includes("reject")) {
-            window.setTimeout(() => guideInputRef.current?.focus(), 60);
-          }
-        }
-        return;
-      }
-      if (e.key === "Enter") {
-        e.preventDefault();
-        submitOption(activeOption, rejectGuidance);
-        return;
-      }
-      if (e.key === "Escape" && rejectOption) {
-        e.preventDefault();
-        submitOption(rejectOption, "");
+        submitOption(primaryReject, "");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [enableHotkeys, orderedOptions, activeOption, rejectOption, rejectGuidance, submitOption]);
+  }, [enableHotkeys, allowOptions.length, rejectOptions.length, primaryAllow, primaryReject, rejectGuidance, submitOption]);
 
   const info = useMemo(() => {
     const raw = (perm.raw_input && typeof perm.raw_input === "object" ? perm.raw_input : {}) as Record<string, any>;
-    const permTitle = perm.tool_title || perm.title || perm.tool_kind || perm.kind || "敏感操作";
+    const permTitle = perm.tool_title || perm.title || perm.tool_kind || perm.kind || (isEn ? "Sensitive Action" : "敏感操作");
     const kind = String(perm.tool_kind || perm.kind || "other");
-    const category = perm.action_category?.trim() || inferCategoryFallback(kind, permTitle);
+    const rawCat = perm.action_category?.trim() || inferCategoryFallback(kind, permTitle, isEn);
+    const category = normalizeCategoryDisplay(rawCat, isEn);
 
     const cmdVal = pickFirstString(raw, CMD_KEYS);
     const pathVal = pickFirstString(raw, PATH_KEYS);
@@ -260,10 +342,12 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
       Boolean(cmdVal) ||
       kind.toLowerCase() === "execute" ||
       category === "执行命令" ||
-      category === "只读检查";
+      category === "Run Command" ||
+      category === "只读检查" ||
+      category === "Read-only Check";
 
     const purpose =
-      perm.purpose?.trim() || inferPurposeFallback(kind, permTitle, raw, targetPreview);
+      perm.purpose?.trim() || inferPurposeFallback(kind, permTitle, raw, targetPreview, isEn);
     const agentRationale =
       perm.agent_rationale?.trim() &&
       !purpose.includes(perm.agent_rationale.trim()) &&
@@ -285,10 +369,21 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
       hasRawParams,
       rawJson,
     };
-  }, [perm]);
+  }, [perm, isEn]);
 
-  const questionTitle = inferQuestionTitle(info.category);
-  const codeBarText = info.targetPreview || info.permTitle;
+  const questionTitle = inferQuestionTitle(info.category, locale, isEn);
+  const codeBarText = info.targetPreview || stripRunPrefix(info.permTitle);
+  const canGuideReject = Boolean(primaryReject && onSelectPermOption);
+  const isReadonlyCategory =
+    info.category === "只读检查" ||
+    info.category === "读取文件" ||
+    info.category.includes("只读") ||
+    info.category.toLowerCase().includes("read");
+  const isCautionCategory =
+    info.category === "删除文件" ||
+    info.category === "敏感操作" ||
+    info.category === "Delete File" ||
+    info.category === "Sensitive Action";
 
   return (
     <div
@@ -308,9 +403,9 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
           <span className="ade-perm-dock-lead">{questionTitle}</span>
           <span
             className={`ade-perm-cat-pill ${
-              info.category === "只读检查" || info.category === "读取文件"
+              isReadonlyCategory
                 ? "is-readonly"
-                : info.category === "删除文件" || info.category === "敏感操作"
+                : isCautionCategory
                   ? "is-caution"
                   : ""
             }`}
@@ -320,7 +415,7 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
         </div>
       </div>
 
-      {/* Calm rounded code + purpose bar (Antigravity sheet rhythm) */}
+      {/* Calm rounded target + human-readable purpose bar */}
       <div className="ade-perm-dock-detail">
         <div className="ade-perm-dock-target-row">
           <div className="ade-perm-dock-target-wrap" title={codeBarText}>
@@ -338,7 +433,7 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
               onClick={() => setShowRaw((v) => !v)}
               aria-expanded={showRaw}
             >
-              <span>{showRaw ? "收起参数" : "原始参数"}</span>
+              <span>{showRaw ? t("perm.hideParams") : t("perm.rawParams")}</span>
               <span className={`trace-group-caret ${showRaw ? "is-open" : ""}`}>
                 <ChevronDown size={11} />
               </span>
@@ -346,18 +441,18 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
           )}
         </div>
         <div className="ade-perm-dock-purpose">
-          <span className="ade-perm-purpose-tag">目的</span>
-          <span className="ade-perm-purpose-text">{info.purpose}</span>
+          <span className="ade-perm-purpose-tag">{t("perm.purpose")}</span>
+          <span className="ade-perm-purpose-text" title={info.purpose}>{info.purpose}</span>
         </div>
         {info.agentRationale && (
           <div className="ade-perm-dock-rationale">
-            <span className="ade-perm-rationale-label">上下文</span>
+            <span className="ade-perm-rationale-label">{t("perm.context")}</span>
             <span className="ade-perm-rationale-text">{info.agentRationale}</span>
           </div>
         )}
         {info.rawJson && (
           <SmoothCollapse open={showRaw}>
-            <pre className="mono ade-perm-dock-cmd">{info.rawJson}</pre>
+            <pre className="mono ade-perm-dock-cmd" tabIndex={0} role="region" aria-label={t("perm.rawParams")}>{info.rawJson}</pre>
           </SmoothCollapse>
         )}
       </div>
@@ -369,90 +464,96 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
         </div>
       )}
 
-      {/* Numbered full-width selectable options (1..N) */}
-      {orderedOptions.length > 0 && (
-        <div className="ade-perm-opt-list" role="radiogroup" aria-label={questionTitle}>
-          {orderedOptions.map((opt, idx) => {
-            const optKind = String(opt.kind || "").toLowerCase();
-            const isReject = optKind.includes("reject");
-            const isSelected = idx === clampedIndex;
-            return (
-              <div key={opt.optionId} className="ade-perm-opt-item">
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={isSelected}
-                  className={`ade-perm-opt-row ${isSelected ? "is-selected" : ""} ${
-                    isReject ? "is-reject" : ""
-                  }`}
-                  onClick={() => {
-                    setSelectedIndex(idx);
-                    if (isReject) {
-                      window.setTimeout(() => guideInputRef.current?.focus(), 60);
-                    }
-                  }}
-                  onDoubleClick={() => submitOption(opt, rejectGuidance)}
-                >
-                  <span className="ade-perm-opt-num" aria-hidden="true">
-                    {idx + 1}
-                  </span>
-                  <span className="ade-perm-opt-text">
-                    <span className="ade-perm-opt-label">{opt.name}</span>
-                    {isReject && (
-                      <span className="ade-perm-opt-hint">
-                        （取消本次操作，或告诉 AI 改怎么做）
-                      </span>
-                    )}
-                  </span>
-                </button>
-                {isReject && (
-                  <SmoothCollapse open={isSelected}>
-                    <div className="ade-perm-reject-guide">
-                      <input
-                        ref={guideInputRef}
-                        type="text"
-                        className="ade-perm-guide-input"
-                        value={rejectGuidance}
-                        onChange={(e) => setRejectGuidance(e.target.value)}
-                        placeholder="告诉 AI 改怎么做（可选，直接回车或点「确认拒绝」即拒绝）"
-                      />
-                    </div>
-                  </SmoothCollapse>
-                )}
-              </div>
-            );
-          })}
-        </div>
+      {/* Optional reject-with-guidance drawer (only opens when user clicks "Guide AI…") */}
+      {canGuideReject && primaryReject && (
+        <SmoothCollapse open={showRejectGuide}>
+          <div className="ade-perm-reject-bar">
+            <input
+              ref={guideInputRef}
+              type="text"
+              className="ade-perm-guide-input"
+              value={rejectGuidance}
+              onChange={(e) => setRejectGuidance(e.target.value)}
+              placeholder={t("perm.guidePlaceholder")}
+            />
+            <button
+              type="button"
+              className="btn ade-perm-btn ade-perm-btn-reject-send"
+              onClick={() => submitOption(primaryReject, rejectGuidance)}
+            >
+              <span>{t("perm.rejectWithGuide")}</span>
+              <CornerDownLeft size={12} strokeWidth={2.2} aria-hidden="true" />
+            </button>
+          </div>
+        </SmoothCollapse>
       )}
 
-      {/* Bottom-anchored Submit / Quick Reject bar */}
+      {/* Direct 1-click interactive Allow / Reject action footer */}
       <div className="ade-perm-dock-foot">
-        {!compact && orderedOptions.length > 1 && (
-          <span className="ade-perm-kbd-hint">
-            1–{orderedOptions.length} 选择 · Enter 确认 · Esc 拒绝
-          </span>
-        )}
-        <div className="ade-perm-dock-actions">
-          {!isActiveReject && rejectOption && (
+        <div className="ade-perm-foot-left">
+          {!compact && canGuideReject && (
             <button
               type="button"
-              className="btn ade-perm-btn ade-perm-btn-reject"
-              onClick={() => submitOption(rejectOption, "")}
+              className={`ade-perm-guide-toggle ${showRejectGuide ? "is-open" : ""}`}
+              onClick={() => {
+                setShowRejectGuide((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    window.setTimeout(() => guideInputRef.current?.focus(), 60);
+                  }
+                  return next;
+                });
+              }}
+              aria-expanded={showRejectGuide}
+              title={t("perm.guideToggleTip")}
             >
-              <X size={13} strokeWidth={2.25} aria-hidden="true" />
-              <span>{rejectOption.name}</span>
+              <MessageSquareText size={12} aria-hidden="true" />
+              <span>{showRejectGuide ? t("perm.guideClose") : t("perm.guideToggle")}</span>
             </button>
           )}
-          {activeOption && (
+          {!compact && enableHotkeys && (primaryAllow || primaryReject) && (
+            <span className="ade-perm-kbd-hint">
+              {primaryAllow && primaryReject
+                ? t("perm.kbdBoth")
+                : primaryAllow
+                  ? t("perm.kbdAllow")
+                  : t("perm.kbdReject")}
+            </span>
+          )}
+        </div>
+        <div className="ade-perm-dock-actions">
+          {rejectOptions.map((opt) => (
+            <button
+              key={opt.optionId}
+              type="button"
+              className="btn ade-perm-btn ade-perm-btn-reject"
+              onClick={() => submitOption(opt, showRejectGuide ? rejectGuidance : "")}
+            >
+              <X size={13} strokeWidth={2.25} aria-hidden="true" />
+              <span>{localizePermissionOptionName(opt.name, opt.kind, isEn)}</span>
+            </button>
+          ))}
+          {secondaryAllows.map((opt) => (
+            <button
+              key={opt.optionId}
+              type="button"
+              className="btn ade-perm-btn ade-perm-btn-secondary"
+              onClick={() => submitOption(opt)}
+            >
+              <span>{localizePermissionOptionName(opt.name, opt.kind, isEn)}</span>
+            </button>
+          ))}
+          {primaryAllow && (
             <button
               type="button"
-              className={`btn ade-perm-btn ade-perm-btn-submit ${
-                isActiveReject ? "is-reject" : "btn-primary"
-              }`}
-              onClick={() => submitOption(activeOption, rejectGuidance)}
+              className="btn btn-primary ade-perm-btn ade-perm-btn-submit"
+              onClick={() => submitOption(primaryAllow)}
             >
-              <span>{isActiveReject ? "确认拒绝" : "确认"}</span>
-              <CornerDownLeft size={13} strokeWidth={2.2} aria-hidden="true" />
+              <Check size={13} strokeWidth={2.4} aria-hidden="true" />
+              <span>{localizePermissionOptionName(primaryAllow.name, primaryAllow.kind, isEn)}</span>
+              {enableHotkeys && !compact && (
+                <CornerDownLeft size={12} strokeWidth={2.1} aria-hidden="true" className="ade-perm-enter-ico" />
+              )}
             </button>
           )}
         </div>

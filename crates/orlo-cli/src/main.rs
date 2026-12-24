@@ -89,9 +89,39 @@ fn prepare_test_mode_sandbox(source_root: &Path) -> Result<PathBuf, String> {
     // Seed two clean isolated sample directories inside the temp sandbox
     let sample_git = sandbox.join("sample-projects").join("demo-git-repo");
     let sample_plain = sandbox.join("sample-projects").join("demo-plain-folder");
-    let _ = fs::create_dir_all(sample_git.join(".git"));
-    let _ = fs::write(sample_git.join(".git").join("HEAD"), "ref: refs/heads/main\n");
+    let _ = fs::create_dir_all(&sample_git);
     let _ = fs::write(sample_git.join("README.md"), "# Demo Git Repo (Test Mode)\n");
+    let init_ok = std::process::Command::new("git")
+        .args(["init"])
+        .current_dir(&sample_git)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if init_ok {
+        let _ = std::process::Command::new("git")
+            .args(["checkout", "-B", "main"])
+            .current_dir(&sample_git)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "demo@orlo.local"])
+            .current_dir(&sample_git)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Orlo Demo"])
+            .current_dir(&sample_git)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&sample_git)
+            .output();
+        let _ = std::process::Command::new("git")
+            .args(["commit", "-m", "Initial demo commit"])
+            .current_dir(&sample_git)
+            .output();
+    } else {
+        let _ = fs::create_dir_all(sample_git.join(".git"));
+        let _ = fs::write(sample_git.join(".git").join("HEAD"), "ref: refs/heads/main\n");
+    }
     let _ = fs::create_dir_all(&sample_plain);
     let _ = fs::write(sample_plain.join("notes.txt"), "Demo plain folder (Test Mode)\n");
 

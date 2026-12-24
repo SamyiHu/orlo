@@ -43,13 +43,11 @@ Orlo Studio 采用 **单一真理源令牌层（`tokens.css`）+ 语义基础原
 
 ## 3. 表单与交互控件规范（强制）
 
-### 3.1 严禁使用原生 `<select>`
+### 3.1 严禁使用原生 `<select>`，且弹窗与浮层统一采用浏览器原生 Top Layer
 - **所有下拉选择器必须使用 `SelectPopover`**（`web/src/components/SelectPopover.tsx`）。
-- 原因：原生 `<select>` 弹出菜单由操作系统绘制，在深色/浅色主题、自定义壁纸与不同系统缩放下与 Studio 视觉严重割裂，且无法展示副标题与状态点。
-- **使用要点**：
-  - 使用 `size="sm" | "md"`、`minMenuWidth`、`maxMenuWidth`、`testId` 保持尺寸和自动化可测性一致。
-  - **模态框 Escape 保护**：凡是在 Modal 内部渲染 `SelectPopover` 时，Modal 的 `keydown` 监听在响应 `Escape` 前**必须**先检查 `if (document.querySelector(".sp-popover")) return;`，避免收起下拉菜单时误关整个弹窗。
-  - 存量历史文件中若仍遗留原生 `<select>`（如早期弹窗/旧插件视图），**凡触碰该文件时必须一并迁移为 `SelectPopover`**，严禁新增任何原生 `<select>`。
+- **所有模态弹窗优先使用 `ModalDialog`**（`web/src/components/ModalDialog.tsx`）：基于原生 `<dialog>` + `showModal()`，在 `base.css` 中使用独立的 `transition-property` + `transition-behavior: allow-discrete` + `@starting-style` 实现平滑开关，且自动响应 `html[data-perf-mode="lite"]` 与 `prefers-reduced-motion`。
+- **Top-Layer 堆叠一致性**：`SelectPopover`（`.sp-popover`）与 `ToastHost`（`.wf-toast-stack`）均启用原生 `popover="manual"`，保证在任意已打开的 `<dialog open>` 之上永远不被遮挡；`ModalDialog` 内部已内置 `Escape` 与外点保护，展开 `SelectPopover` 时按 `Esc` 仅关闭下拉框而不会误关弹窗。
+- 存量历史文件中若仍遗留原生 `<select>` 或旧式 `div.modal-backdrop`，**凡触碰该文件时应顺手迁移为 `SelectPopover` / `ModalDialog`**，严禁新增任何原生 `<select>`。
 
 ### 3.2 开关、复选框、多选托盘与按钮层级
 - **布尔开关**：统一使用 `<label className="ade-switch"><input type="checkbox" ... /><span>已开启/已关闭</span></label>`。
@@ -88,26 +86,36 @@ Orlo Studio 采用 **单一真理源令牌层（`tokens.css`）+ 语义基础原
 
 ---
 
-## 5. 徽章、标签与文本截断铁律
+## 5. 徽章、标签、标题换行与现代 Web 布局基线
 
-以下两条规则用于彻底杜绝「长标题把状态徽章挤成 2–3 行竖排」的经典布局缺陷：
+遵循 **Modern Web Guidance (Baseline)** 与桌面工作台高密度防挤爆双原则，严格区分**页面/卡片主标题**与**紧凑单行列表项名称**：
 
 1. **所有状态徽章 / 标签 / Tab 严禁换行**：
-   - 凡是 `.badge`、`.ade-auth-badge`、`.ade-beta-badge`、`.ade-pill-tab`、`.wf-badge`、`.wf-pill` 等胶囊组件，必须具备：
+   - 凡是 `.badge`、`.ade-auth-badge`、`.ade-beta-badge`、`.ade-pill-tab`、`.ade-guide-concept-tag`、`.ade-dir-ghost-toggle`、`.wf-badge`、`.wf-pill` 等胶囊或紧凑控件，必须具备：
      ```css
      white-space: nowrap;
      flex-shrink: 0;
      line-height: 1;
      ```
-2. **同行标题必须弹性截断**：
-   - 与徽章并排的名称/标题容器（如 CLI 名称、主题名称、记忆标题）必须具备：
+2. **页面 / 弹窗 / 卡片主标题（`h1`–`h3`）禁止省略号截断**：
+   - 章节标题、卡片主标题、移动端标题（如 `.ade-guide-chapter-title`、`.ade-poster-headline`、`.pm-title`、`.ra-title-text`、`.mi-title`、`.mi-pair-title`）必须采用 `text-wrap: balance;` 并允许自然折行，正文字段采用 `text-wrap: pretty;`，严禁使用 `overflow: hidden; text-overflow: ellipsis; white-space: nowrap` 粗暴裁切主标题。
+3. **紧凑单行列表 / 表格项名称（与行内徽章并排）必须弹性截断**：
+   - 侧栏会话名、CLI 列表项名称、表格子项目名等高密度单行条目，为防止挤爆同行徽章，保持：
      ```css
      min-width: 0;
      overflow: hidden;
      text-overflow: ellipsis;
      white-space: nowrap;
      ```
-   - 且务必提供 `title={fullText}` 以便悬停查看完整文本。
+     且必须提供 `title={fullText}` 以便悬停查看完整文本。
+4. **两层美学分离原则（Editorial vs Operational）**：
+   - **出版物/导览类页面**（`QuickGuideModal` / `EditorialPosterStage`）可采用专题版画与精简说明层次，且仅真实快捷键使用 `<kbd>`，概念词使用 `.ade-guide-concept-tag`。
+   - **工程操作类页面**（多工程统筹、项目模式、待办审批、运行历史、插件目录、远程配对）必须严格继承宿主 `--font-heading`、`--radius-card`、`--radius-control` 与语义色，完整适配 `apple` / `google` / `soft` / `graphite` 四套 `[data-style]` 预设与壁纸遮罩。
+5. **现代 CSS 布局与性能基线**：
+   - **命名容器查询（`@container`）**：插件工作台（`pm-stage`）、多工程统筹（`prog-stage`）、待办审批（`inbox-stage`）、运行历史（`hist-stage`）、远程配对卡（`ra-card`）优先以容器宽度响应布局，而非绑定全局 `@media` 视口宽度。
+   - **响应式无障碍表格**：数据矩阵（如 `.ade-prog-matrix`）必须提供 `<caption>`、`role="region"`、`tabIndex={0}`、`scope="col|row"`、粘性表头，并在窄容器下通过 `data-label` + `::before` 变形为堆叠卡片。
+   - **等宽遥测与首屏外渲染优化**：KPI 概览优先使用单容器发丝线分割 + `font-variant-numeric: tabular-nums`；长列表仅对首屏外行（如 `:nth-child(n + 12)`）应用 `content-visibility: auto; contain-intrinsic-size: auto none auto 64px;`；可切换长短内容的滚动体设置 `scrollbar-gutter: stable`。
+   - **触控与窄屏人体工学**：紧凑视图保留 `viewport-fit=cover`、`env(safe-area-inset-*)` 留白与 `@media (pointer: coarse)` 下 `>=44px` 触控热区，长路径/命令仅使用 `overflow-wrap: anywhere`（禁止在常规正文使用 `word-break: break-all`）。
 
 ---
 
@@ -122,7 +130,7 @@ Orlo Studio 采用 **单一真理源令牌层（`tokens.css`）+ 语义基础原
 
 ### 6.2 双模式切换对比度安全（关键防回归）
 - 当用户从深色自定义主题（带有内联 `--bg` / `--text` 等 `tokens`）切换至浅色模式（如 `/theme light` 或点击明暗按钮），或反向切换时：
-  - **后端（`crates/orlo-core/src/themes.rs`）**：若目标 `mode` 与当前 `active.mode` 不同且未显式传入新 `tokens`，必须清空旧模式遗留的 `tokens`（或从匹配该 `mode` 的已保存主题恢复）。
+  - **后端（`crates/ade-core/src/themes.rs`）**：若目标 `mode` 与当前 `active.mode` 不同且未显式传入新 `tokens`，必须清空旧模式遗留的 `tokens`（或从匹配该 `mode` 的已保存主题恢复）。
   - **前端（`web/src/utils/uiPrefs.ts`）**：`applyActiveThemeFromBackend` **必须先执行 `clearCustomThemeTokens()` 再执行 `saveUiPrefs(...)`**，否则旧自定义主题的深色/浅色 inline CSS 变量会覆盖新模式令牌，导致文字不可读。
 
 ### 6.3 主题背景图（Wallpaper）安全与可读性
@@ -130,11 +138,12 @@ Orlo Studio 采用 **单一真理源令牌层（`tokens.css`）+ 语义基础原
 - **可读性保障**：提供 `全工作台 (all)` / `仅对话区 (chat)` 两种渲染范围，以及 `背景可见度 (opacity)`、`模糊柔和度 (blur_px)`、`护眼文字遮罩 (scrim)` 三个独立滑块；背景图层位于独立伪元素底层，配合 `scrim` 保证浅/深色模式下正文对比度始终清晰可读。
 - **打包持久化**：用户在「我的主题库」保存主题时，连同 `mode`、`base_style`、`custom_colors`、`tokens` 与 `wallpaper` 完整打包落盘，后续一键切换即同时还原配色与背景图。
 
-### 6.4 绝对 CSS 禁令
-1. **禁止硬编码业务颜色**：业务 CSS 或内联 `style` 中禁止写 `#fff`、`#0f172a` 等死色（仅纯色遮罩上的高对比标签或调色盘预览点例外），一律使用 `var(--...)`。
-2. **禁止分散声明主题块**：禁止在 `tokens.css` 与 `theme-presets.css` 之外新增 `:root` / `[data-theme]` 令牌块。
-3. **禁止用 `!important` 覆盖主题**：通过语义令牌与清晰层叠层级解决优先级问题。
-4. **禁止放行不安全 CSS 值**：任何来自用户或 Agent 的自定义 CSS token 必须经白名单键检查，拒绝包含 `url(`、`javascript:`、`;`、`expression(` 等注入特征的值。
+### 6.4 绝对 CSS 与视觉禁令
+1. **禁止在圆角卡片上使用彩色左侧粗边框/竖条**：严禁在带 `border-radius` 的卡片容器（如审批卡、待办卡、移动端卡、通知卡）上写 `border-left: 2px/3px/4px solid <accent/amber/danger>`，该写法会沿圆角弯曲成不协调的月牙弧条。卡片统一采用 `1px` 等宽细边框，风险与优先级层级通过语义徽章（`.badge-*`）、状态圆点与按钮层级表达。
+2. **禁止硬编码业务颜色**：业务 CSS 或内联 `style` 中禁止写 `#fff`、`#0f172a` 等死色（仅纯色遮罩上的高对比标签或调色盘预览点例外），一律使用 `var(--...)`。
+3. **禁止分散声明主题块**：禁止在 `tokens.css` 与 `theme-presets.css` 之外新增 `:root` / `[data-theme]` 令牌块。
+4. **禁止用 `!important` 覆盖主题**：通过语义令牌与清晰层叠层级解决优先级问题。
+5. **禁止放行不安全 CSS 值**：任何来自用户或 Agent 的自定义 CSS token 必须经白名单键检查，拒绝包含 `url(`、`javascript:`、`;`、`expression(` 等注入特征的值。
 
 ---
 

@@ -17,6 +17,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  Snowflake,
   Sparkles,
   SquarePen,
   Sun,
@@ -29,7 +30,9 @@ import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import { useWindowStore } from "../stores/windowStore";
 import type { PluginInfo } from "../types";
-import { loadUiPrefs, saveUiPrefs } from "../utils/uiPrefs";
+import { getHomeLayoutOptions, loadUiPrefs, saveUiPrefs } from "../utils/uiPrefs";
+import { formatComboDisplay, getEffectiveShortcut } from "../utils/shortcuts";
+import { formatRelativeTimeI18n, setUiLocale, useI18n } from "../i18n";
 
 interface QuickSearchModalProps {
   open: boolean;
@@ -80,6 +83,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
   theme,
   onToggleTheme,
 }) => {
+  const { locale, isEn, t, pick } = useI18n();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -143,13 +147,22 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         };
       });
 
+    const kb = loadUiPrefs().keybindings;
+    const fmtKey = (id: Parameters<typeof getEffectiveShortcut>[0]) => {
+      const c = getEffectiveShortcut(id, kb);
+      return c ? formatComboDisplay(c, true) : "";
+    };
+    const copilotKey = fmtKey("studio.copilot");
+    const shortcutsKey = fmtKey("global.shortcutsGuide");
+    const perfKey = fmtKey("global.perfHud");
+
     const actionDefs: SearchItem[] = [
       ...(activeTab === "studio"
         ? [
             {
               id: "act:studio-copilot",
               group: "actions" as const,
-              title: "唤起画布 AI 编排副驾 (Ctrl+I)",
+              title: copilotKey ? `唤起画布 AI 编排副驾 (${copilotKey})` : "唤起画布 AI 编排副驾",
               subtitle: "用自然语言新增、连线或重构当前工作流节点",
               icon: <Sparkles size={14} />,
               onSelect: () => {
@@ -174,11 +187,45 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:shortcuts",
         group: "actions",
-        title: "键盘快捷键速查 (Ctrl+/)",
+        title: shortcutsKey ? `键盘快捷键速查 (${shortcutsKey})` : "键盘快捷键速查",
         subtitle: "查看画布撤回、删除、克隆与日常会话全部快捷键",
         icon: <Keyboard size={14} />,
         onSelect: () => {
           setGuideOpen(true, "shortcuts");
+          onClose();
+        },
+      },
+      {
+        id: "act:customize-shortcuts",
+        group: "actions",
+        title: "自定义快捷键（设置）",
+        subtitle: "查看、录制修改或恢复全部全局 / 会话 / 画布快捷键",
+        keywords: "shortcuts keybindings 快捷键 按键 改键 设置",
+        icon: <Keyboard size={14} />,
+        onSelect: () => {
+          try {
+            window.sessionStorage.setItem("wf_settings_subtab", "shortcuts");
+          } catch {
+            // ignore
+          }
+          setActiveTab("settings");
+          window.dispatchEvent(new CustomEvent("wf:open-settings-tab", { detail: "shortcuts" }));
+          onClose();
+        },
+      },
+      {
+        id: "act:toggle-holiday",
+        group: "actions",
+        title: (loadUiPrefs().holidayEffects || "auto") !== "off"
+          ? "关闭节日特效"
+          : "开启节日特效",
+        subtitle: "开启后在特定节日期间自动展示节日氛围特效",
+        keywords: "snow christmas holiday santa new year spring lantern 节日 特效",
+        icon: <Snowflake size={14} />,
+        onSelect: () => {
+          const cur = loadUiPrefs();
+          const enabled = (cur.holidayEffects || "auto") !== "off";
+          saveUiPrefs({ holidayEffects: enabled ? "off" : "auto" });
           onClose();
         },
       },
@@ -267,13 +314,13 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         id: "act:perf",
         group: "actions",
         title: "打开性能调试面板",
-        subtitle: "查看 Rust 内存、FPS 与慢接口 (Ctrl+Shift+P)",
+        subtitle: perfKey ? `查看 Rust 内存、FPS 与慢接口 (${perfKey})` : "查看 Rust 内存、FPS 与慢接口",
         icon: <Activity size={14} />,
         onSelect: () => {
           openWindow({
             id: "perf-hud",
             kind: "perf",
-            title: "性能调试面板 (Ctrl+Shift+P)",
+            title: perfKey ? `性能调试面板 (${perfKey})` : "性能调试面板",
             runId: "",
             w: 620,
             h: 470,
@@ -304,11 +351,39 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
           onClose();
         },
       },
+      ...getHomeLayoutOptions(locale).map((opt) => ({
+        id: `act:home-layout:${opt.id}`,
+        group: "actions" as const,
+        title: pick(`切换新会话布局：${opt.label}`, `Home Layout: ${opt.label}`),
+        subtitle: opt.subtitle,
+        keywords: `layout 布局 首页 新会话 ${opt.id} ${opt.label} antigravity codex`,
+        badge: (loadUiPrefs().homeLayout || "classic") === opt.id ? pick("当前", "Active") : undefined,
+        badgeTone: "ok" as const,
+        icon: <LayoutGrid size={14} />,
+        onSelect: () => {
+          saveUiPrefs({ homeLayout: opt.id });
+          onClose();
+        },
+      })),
+      {
+        id: "act:toggle-language",
+        group: "actions",
+        title: isEn ? "Switch Language to 简体中文" : "切换语言为 English",
+        subtitle: pick("在中英文界面与 AI 审批说明间即时切换", "Switch UI and AI tool-approval copy between English and Chinese"),
+        keywords: "language english chinese i18n locale 语言 英语 中文",
+        badge: isEn ? "EN → 中文" : "中文 → EN",
+        badgeTone: "muted",
+        icon: <Sparkles size={14} />,
+        onSelect: () => {
+          setUiLocale(isEn ? "zh-CN" : "en-US");
+          onClose();
+        },
+      },
       {
         id: "act:toggle-theme",
         group: "actions",
-        title: theme === "dark" ? "切换为浅色主题" : "切换为深色主题",
-        subtitle: "立即应用外观主题",
+        title: theme === "dark" ? t("nav.switchLight") : t("nav.switchDark"),
+        subtitle: pick("立即应用外观主题", "Apply color mode immediately"),
         icon: theme === "dark" ? <Sun size={14} /> : <Moon size={14} />,
         onSelect: () => {
           onToggleTheme();
@@ -319,23 +394,23 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
     const actions = actionDefs.filter((it) => match(it.title, it.subtitle, it.keywords));
 
     const threadItems: SearchItem[] = threads
-      .filter((t) => (q ? true : !archivedSet.has(t.session_id)))
-      .filter((t) => match(t.title, t.session_id, t.provider_id, t.project_id ? projMap.get(t.project_id) : ""))
+      .filter((tr) => (q ? true : !archivedSet.has(tr.session_id)))
+      .filter((tr) => match(tr.title, tr.session_id, tr.provider_id, tr.project_id ? projMap.get(tr.project_id) : ""))
       .slice(0, q ? 12 : 6)
-      .map((t) => {
-        const pName = t.project_id ? projMap.get(t.project_id) : "";
-        const rel = formatRelativeTime(t.updated_at || t.created_at);
+      .map((tr) => {
+        const pName = tr.project_id ? projMap.get(tr.project_id) : "";
+        const rel = formatRelativeTimeI18n(tr.updated_at || tr.created_at, locale);
         return {
-          id: `thr:${t.session_id}`,
+          id: `thr:${tr.session_id}`,
           group: "threads" as const,
-          title: t.title || "未命名会话",
-          subtitle: [pName, shortProvider(t.provider_id), rel].filter(Boolean).join(" · "),
-          badge: archivedSet.has(t.session_id) ? "已归档" : undefined,
+          title: tr.title || pick("未命名会话", "Untitled Chat"),
+          subtitle: [pName, shortProvider(tr.provider_id), rel].filter(Boolean).join(" · "),
+          badge: archivedSet.has(tr.session_id) ? t("nav.archived") : undefined,
           badgeTone: "muted" as const,
           icon: <MessageSquare size={14} />,
           onSelect: () => {
             setActiveTab("threads");
-            selectThread(t.session_id);
+            selectThread(tr.session_id);
             onClose();
           },
         };
@@ -477,7 +552,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
             className="ade-qsearch-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索会话、工作流、Bot 或快捷操作…"
+            placeholder={t("qsearch.placeholder")}
             autoComplete="off"
             spellCheck={false}
           />
@@ -485,7 +560,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
             <button
               type="button"
               className="ade-qsearch-clear"
-              aria-label="清空搜索"
+              aria-label={t("common.clear")}
               onClick={() => setQuery("")}
             >
               <X size={13} />
@@ -496,11 +571,19 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
 
         <div ref={listRef} className="ade-qsearch-list">
           {flatItems.length === 0 ? (
-            <div className="ade-qsearch-empty">未找到与「{query.trim()}」匹配的条目</div>
+            <div className="ade-qsearch-empty">{t("qsearch.empty")}</div>
           ) : (
             grouped.map(({ group, items }) => (
               <div key={group} className="ade-qsearch-group">
-                <div className="ade-qsearch-group-label">{GROUP_LABELS[group]}</div>
+                <div className="ade-qsearch-group-label">
+                  {group === "actions"
+                    ? pick("快捷操作", "Quick Actions")
+                    : group === "threads"
+                      ? t("qsearch.groupThreads")
+                      : group === "workflows"
+                        ? t("qsearch.groupWorkflows")
+                        : t("nav.bots")}
+                </div>
                 {items.map(({ item, idx }) => (
                   <div
                     key={item.id}
@@ -521,7 +604,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
                       <button
                         type="button"
                         className="ade-qsearch-run-btn"
-                        title="直接启动此工作流"
+                        title={t("studio.runBtn")}
                         onClick={(e) => {
                           e.stopPropagation();
                           openLaunchModal(item.workflowIdForRun!);
@@ -529,7 +612,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
                         }}
                       >
                         <Play size={10} />
-                        <span>运行</span>
+                        <span>{t("common.run")}</span>
                       </button>
                     )}
                   </div>
@@ -541,15 +624,29 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
 
         <div className="ade-qsearch-foot">
           <span>
-            <kbd className="ade-kbd-chip mono">↑</kbd> <kbd className="ade-kbd-chip mono">↓</kbd> 选择
+            <kbd className="ade-kbd-chip mono">↑</kbd> <kbd className="ade-kbd-chip mono">↓</kbd> {pick("选择", "Navigate")}
           </span>
           <span>
             <kbd className="ade-kbd-chip mono">
               <CornerDownLeft size={10} />
             </kbd>{" "}
-            打开
+            {t("common.open")}
           </span>
-          <span className="ade-qsearch-foot-right">Ctrl+B 侧栏 · Ctrl+/ 快捷键 · 画布内 Ctrl+I 副驾</span>
+          <span className="ade-qsearch-foot-right">
+            {[
+              getEffectiveShortcut("global.toggleSidebar", loadUiPrefs().keybindings)
+                ? `${formatComboDisplay(getEffectiveShortcut("global.toggleSidebar", loadUiPrefs().keybindings), true)} ${pick("侧栏", "Sidebar")}`
+                : "",
+              getEffectiveShortcut("global.shortcutsGuide", loadUiPrefs().keybindings)
+                ? `${formatComboDisplay(getEffectiveShortcut("global.shortcutsGuide", loadUiPrefs().keybindings), true)} ${pick("快捷键", "Shortcuts")}`
+                : "",
+              getEffectiveShortcut("studio.copilot", loadUiPrefs().keybindings)
+                ? `${pick("画布内 ", "Canvas ")}${formatComboDisplay(getEffectiveShortcut("studio.copilot", loadUiPrefs().keybindings), true)} ${pick("副驾", "Copilot")}`
+                : "",
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </span>
         </div>
       </div>
     </div>,

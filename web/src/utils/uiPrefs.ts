@@ -1,5 +1,21 @@
 import { appendAuthToken } from "../api/client";
+import { resolveLocale, type ResolvedLocale, type UiLocaleChoice } from "../i18n/types";
 import type { ThemeWallpaperConfig } from "../types";
+import {
+  HOLIDAY_THEME_OPTIONS,
+  detectHolidayForDate,
+  getNewYearDisplayYear,
+  resolveHolidayTheme,
+  type HolidayThemeChoice,
+  type HolidayThemeId,
+} from "./holidayCalendar";
+
+export {
+  HOLIDAY_THEME_OPTIONS,
+  getNewYearDisplayYear,
+  type HolidayThemeChoice,
+  type HolidayThemeId,
+};
 
 export type DefaultLandingTab = "daily" | "inbox" | "studio" | "bots";
 export type UiDensity = "compact" | "default" | "comfortable";
@@ -7,8 +23,77 @@ export type UiStylePreset = "apple" | "google" | "soft" | "graphite";
 export type UiFontPreset = "theme" | "inter" | "noto" | "harmony" | "serif" | "mono";
 export type SendShortcutMode = "enter" | "ctrl_enter";
 export type ChatWidthPreset = "narrow" | "standard" | "wide";
+export type HomeLayoutPreset = "classic" | "antigravity" | "codex" | "docked";
 export type CanvasEdgeStyle = "ortho" | "bezier";
 export type SidebarMode = "focus" | "full";
+export type HolidayEffectsMode = "auto" | "on" | "off";
+export type UsageMetricMode = "speed" | "total_tokens";
+export type { ResolvedLocale, UiLocaleChoice };
+
+export interface HomeLayoutOptionMeta {
+  id: HomeLayoutPreset;
+  label: string;
+  shortLabel: string;
+  subtitle: string;
+}
+
+export const HOME_LAYOUT_OPTIONS: readonly HomeLayoutOptionMeta[] = [
+  {
+    id: "classic",
+    label: "经典居中",
+    shortLabel: "经典居中",
+    subtitle: "居中品牌问候、一体输入舱与 2×2 快捷卡片",
+  },
+  {
+    id: "antigravity",
+    label: "极简底舱",
+    shortLabel: "极简底舱",
+    subtitle: "居中品牌问候、无边框快捷列表与底部一体输入舱",
+  },
+  {
+    id: "codex",
+    label: "任务看板",
+    shortLabel: "任务看板",
+    subtitle: "上方左对齐快捷任务与会话看板，底部一体输入舱",
+  },
+  {
+    id: "docked",
+    label: "纯净沉底",
+    shortLabel: "纯净沉底",
+    subtitle: "零卡片干扰 · 极简状态留白与底部一体输入舱",
+  },
+] as const;
+
+export const HOME_LAYOUT_OPTIONS_EN: readonly HomeLayoutOptionMeta[] = [
+  {
+    id: "classic",
+    label: "Classic Centered",
+    shortLabel: "Classic",
+    subtitle: "Centered greeting, unified composer, and 2×2 quick-start cards",
+  },
+  {
+    id: "antigravity",
+    label: "Minimal Dock",
+    shortLabel: "Minimal",
+    subtitle: "Centered greeting, borderless starter list, and bottom composer",
+  },
+  {
+    id: "codex",
+    label: "Task Board",
+    shortLabel: "Task Board",
+    subtitle: "Left-aligned quick actions & recent sessions above a bottom composer",
+  },
+  {
+    id: "docked",
+    label: "Pure Canvas",
+    shortLabel: "Pure",
+    subtitle: "Zero card clutter — calm negative space with a bottom composer",
+  },
+] as const;
+
+export function getHomeLayoutOptions(locale: ResolvedLocale): readonly HomeLayoutOptionMeta[] {
+  return locale === "en-US" ? HOME_LAYOUT_OPTIONS_EN : HOME_LAYOUT_OPTIONS;
+}
 
 export const UI_FONT_STACKS: Record<Exclude<UiFontPreset, "theme">, string> = {
   inter: '"Inter", "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif',
@@ -39,6 +124,7 @@ export const UI_PREFS_SCHEMA_VERSION = 1;
 
 export interface UiPrefs {
   schemaVersion: number;
+  locale: UiLocaleChoice;
   defaultTab: DefaultLandingTab;
   uiStyle: UiStylePreset;
   uiFont: UiFontPreset;
@@ -46,8 +132,12 @@ export interface UiPrefs {
   uiDensity: UiDensity;
   uiScale: number;
   chatWidth: ChatWidthPreset;
+  homeLayout: HomeLayoutPreset;
   reduceMotion: boolean;
   chatEffects: boolean;
+  holidayEffects: HolidayEffectsMode;
+  holidayTheme: HolidayThemeChoice;
+  usageMetricMode: UsageMetricMode;
   showSidebarPerfHud: boolean;
   sectionGuidesEnabled: boolean;
   canvasEdgeStyle: CanvasEdgeStyle;
@@ -57,6 +147,8 @@ export interface UiPrefs {
   notifyOnlyWhenHidden: boolean;
   notifyEvents: NotifyEventPrefs;
   customColors: CustomThemeColors;
+  /** Sparse user keyboard shortcut overrides (`shortcutId -> canonical combo` or `""` to disable). */
+  keybindings: Record<string, string>;
 }
 
 const STORAGE_KEY = "wf_ui_prefs_v1";
@@ -68,6 +160,7 @@ export const DEFAULT_CUSTOM_COLORS: CustomThemeColors = {
 
 export const DEFAULT_UI_PREFS: UiPrefs = {
   schemaVersion: UI_PREFS_SCHEMA_VERSION,
+  locale: "auto",
   defaultTab: "daily",
   uiStyle: "apple",
   uiFont: "theme",
@@ -75,8 +168,12 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   uiDensity: "default",
   uiScale: 0,
   chatWidth: "standard",
+  homeLayout: "classic",
   reduceMotion: false,
   chatEffects: true,
+  holidayEffects: "auto",
+  holidayTheme: "auto",
+  usageMetricMode: "speed",
   showSidebarPerfHud: false,
   sectionGuidesEnabled: true,
   canvasEdgeStyle: "ortho",
@@ -93,18 +190,76 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
     light: { ...DEFAULT_CUSTOM_COLORS.light },
     dark: { ...DEFAULT_CUSTOM_COLORS.dark },
   },
+  keybindings: {},
 };
 
 const listeners = new Set<(prefs: UiPrefs) => void>();
 
+const VALID_LOCALES = new Set<UiLocaleChoice>(["auto", "zh-CN", "en-US"]);
 const VALID_TABS = new Set<DefaultLandingTab>(["daily", "inbox", "studio", "bots"]);
 const VALID_STYLES = new Set<UiStylePreset>(["apple", "google", "soft", "graphite"]);
 const VALID_FONTS = new Set<UiFontPreset>(["theme", "inter", "noto", "harmony", "serif", "mono"]);
 const VALID_DENSITIES = new Set<UiDensity>(["compact", "default", "comfortable"]);
 const VALID_CHAT_WIDTHS = new Set<ChatWidthPreset>(["narrow", "standard", "wide"]);
+const VALID_HOME_LAYOUTS = new Set<HomeLayoutPreset>(["classic", "antigravity", "codex", "docked"]);
 const VALID_EDGE_STYLES = new Set<CanvasEdgeStyle>(["ortho", "bezier"]);
 const VALID_SIDEBAR_MODES = new Set<SidebarMode>(["focus", "full"]);
 const VALID_SEND_SHORTCUTS = new Set<SendShortcutMode>(["enter", "ctrl_enter"]);
+const VALID_HOLIDAY_MODES = new Set<HolidayEffectsMode>(["auto", "on", "off"]);
+const VALID_HOLIDAY_THEMES = new Set<HolidayThemeChoice>([
+  "auto",
+  "christmas",
+  "new_year",
+  "lunar_eve",
+  "spring_festival",
+  "lantern_festival",
+]);
+const VALID_USAGE_METRIC_MODES = new Set<UsageMetricMode>(["speed", "total_tokens"]);
+
+let runtimeHolidayTestMode = false;
+
+export function isHolidayPreviewAllowed(): boolean {
+  const isDev = Boolean((import.meta as any)?.env?.DEV);
+  return runtimeHolidayTestMode || isDev;
+}
+
+export function setHolidayTestMode(enabled: boolean): void {
+  const next = Boolean(enabled);
+  if (runtimeHolidayTestMode === next) return;
+  runtimeHolidayTestMode = next;
+  const cur = loadUiPrefs();
+  listeners.forEach((fn) => {
+    try {
+      fn(cur);
+    } catch {
+      // ignore subscriber errors
+    }
+  });
+}
+
+export function isHolidaySeason(now: Date = new Date()): boolean {
+  return detectHolidayForDate(now) !== null;
+}
+
+export function resolveActiveHoliday(
+  prefs: Pick<UiPrefs, "holidayEffects" | "reduceMotion"> & { holidayTheme?: HolidayThemeChoice },
+  now: Date = new Date()
+): HolidayThemeId | null {
+  return resolveHolidayTheme(
+    prefs.holidayEffects || "auto",
+    prefs.holidayTheme || "auto",
+    Boolean(prefs.reduceMotion),
+    now,
+    isHolidayPreviewAllowed()
+  );
+}
+
+export function isHolidayEffectsActive(
+  prefs: Pick<UiPrefs, "holidayEffects" | "reduceMotion"> & { holidayTheme?: HolidayThemeChoice },
+  now: Date = new Date()
+): boolean {
+  return resolveActiveHoliday(prefs, now) !== null;
+}
 
 /**
  * Forward- and backward-compatible migration hook for persisted user UI preferences.
@@ -119,11 +274,15 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
     ...DEFAULT_UI_PREFS,
     ...parsed,
     schemaVersion: UI_PREFS_SCHEMA_VERSION,
+    locale: VALID_LOCALES.has(parsed.locale) ? parsed.locale : DEFAULT_UI_PREFS.locale,
     defaultTab: VALID_TABS.has(parsed.defaultTab) ? parsed.defaultTab : DEFAULT_UI_PREFS.defaultTab,
     uiStyle: VALID_STYLES.has(parsed.uiStyle) ? parsed.uiStyle : DEFAULT_UI_PREFS.uiStyle,
     uiFont: VALID_FONTS.has(parsed.uiFont) ? parsed.uiFont : DEFAULT_UI_PREFS.uiFont,
     uiDensity: VALID_DENSITIES.has(parsed.uiDensity) ? parsed.uiDensity : DEFAULT_UI_PREFS.uiDensity,
     chatWidth: VALID_CHAT_WIDTHS.has(parsed.chatWidth) ? parsed.chatWidth : DEFAULT_UI_PREFS.chatWidth,
+    homeLayout: VALID_HOME_LAYOUTS.has(parsed.homeLayout)
+      ? parsed.homeLayout
+      : DEFAULT_UI_PREFS.homeLayout,
     canvasEdgeStyle: VALID_EDGE_STYLES.has(parsed.canvasEdgeStyle)
       ? parsed.canvasEdgeStyle
       : DEFAULT_UI_PREFS.canvasEdgeStyle,
@@ -133,6 +292,15 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
     sendShortcut: VALID_SEND_SHORTCUTS.has(parsed.sendShortcut)
       ? parsed.sendShortcut
       : DEFAULT_UI_PREFS.sendShortcut,
+    holidayEffects: VALID_HOLIDAY_MODES.has(parsed.holidayEffects)
+      ? parsed.holidayEffects
+      : DEFAULT_UI_PREFS.holidayEffects,
+    holidayTheme: VALID_HOLIDAY_THEMES.has(parsed.holidayTheme)
+      ? parsed.holidayTheme
+      : DEFAULT_UI_PREFS.holidayTheme,
+    usageMetricMode: VALID_USAGE_METRIC_MODES.has(parsed.usageMetricMode)
+      ? parsed.usageMetricMode
+      : DEFAULT_UI_PREFS.usageMetricMode,
     notifyEvents: {
       ...DEFAULT_UI_PREFS.notifyEvents,
       ...(parsed?.notifyEvents || {}),
@@ -147,6 +315,17 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
         ...(parsed?.customColors?.dark || {}),
       },
     },
+    keybindings: (() => {
+      const out: Record<string, string> = {};
+      if (parsed?.keybindings && typeof parsed.keybindings === "object" && !Array.isArray(parsed.keybindings)) {
+        for (const [k, v] of Object.entries(parsed.keybindings as Record<string, unknown>)) {
+          if (typeof k === "string" && k.trim() && typeof v === "string") {
+            out[k] = v.trim();
+          }
+        }
+      }
+      return out;
+    })(),
   };
   return merged;
 }
@@ -435,9 +614,11 @@ export function applyActiveThemeFromBackend(
 export function applyUiPrefsToDom(prefs: UiPrefs): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
+  root.setAttribute("lang", resolveLocale(prefs.locale));
   root.setAttribute("data-style", prefs.uiStyle || "apple");
   root.setAttribute("data-density", prefs.uiDensity || "default");
   root.setAttribute("data-chat-width", prefs.chatWidth || "standard");
+  root.setAttribute("data-home-layout", prefs.homeLayout || "classic");
   root.setAttribute("data-sidebar-mode", prefs.sidebarMode || "focus");
   if (prefs.reduceMotion) {
     root.setAttribute("data-perf-mode", "lite");
@@ -510,7 +691,12 @@ export function saveUiPrefs(patch: Partial<UiPrefs>): UiPrefs {
       // ignore quota error
     }
   }
-  if (patch.uiStyle !== undefined || patch.customColors !== undefined || patch.uiDensity !== undefined) {
+  if (
+    patch.uiStyle !== undefined ||
+    patch.customColors !== undefined ||
+    patch.uiDensity !== undefined ||
+    patch.homeLayout !== undefined
+  ) {
     withInstantThemeSwitch(() => applyUiPrefsToDom(next));
   } else {
     applyUiPrefsToDom(next);

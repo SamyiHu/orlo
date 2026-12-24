@@ -33,6 +33,7 @@ import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
 import type { GraphIR, GraphNode, NodeKind, StepRecord } from "../types";
 import { hasBlockingOverlay, isEditableOrTerminalTarget } from "../utils/keyboard";
+import { isRecordingShortcut, matchesShortcut } from "../utils/shortcuts";
 import { loadUiPrefs, saveUiPrefs, subscribeUiPrefs, type CanvasEdgeStyle } from "../utils/uiPrefs";
 import { StudioCopilotFloat } from "./StudioCopilotFloat";
 import { WorkflowNodeCard, type WorkflowFlowNodeData } from "./WorkflowNodeCard";
@@ -287,7 +288,7 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (e.isComposing || isRecordingShortcut()) return;
       const st = useGraphStore.getState();
       const isStudioContext =
         st.activeTab === "studio" ||
@@ -296,42 +297,41 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
 
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
+      const kb = loadUiPrefs().keybindings;
 
-      if (mod && !e.altKey) {
-        if (key === "i" && !e.shiftKey) {
+      if (matchesShortcut(e, "studio.copilot", kb)) {
+        e.preventDefault();
+        setCommandBarOpen(!st.commandBarOpen);
+        return;
+      }
+      if (matchesShortcut(e, "studio.save", kb)) {
+        if (st.mode === "build" && st.activeGraph?.editable) {
           e.preventDefault();
-          setCommandBarOpen(!st.commandBarOpen);
-          return;
+          void saveCurrentGraph().then((res) => {
+            if (res.ok) {
+              useRunStore.getState().showToast("工作流已校验并保存", "ok");
+              void useRunStore.getState().refreshOverview();
+            } else {
+              useRunStore.getState().showToast(res.error || "保存失败", "error");
+            }
+          });
         }
-        if (key === "s" && !e.shiftKey) {
-          if (st.mode === "build" && st.activeGraph?.editable) {
-            e.preventDefault();
-            void saveCurrentGraph().then((res) => {
-              if (res.ok) {
-                useRunStore.getState().showToast("工作流已校验并保存", "ok");
-                void useRunStore.getState().refreshOverview();
-              } else {
-                useRunStore.getState().showToast(res.error || "保存失败", "error");
-              }
-            });
-          }
-          return;
+        return;
+      }
+      if (matchesShortcut(e, "studio.autoLayout", kb)) {
+        if (st.mode === "build" && st.activeGraph) {
+          e.preventDefault();
+          handleAutoLayoutFix();
         }
-        if (key === "l" && e.shiftKey) {
-          if (st.mode === "build" && st.activeGraph) {
-            e.preventDefault();
-            handleAutoLayoutFix();
-          }
-          return;
+        return;
+      }
+      if (matchesShortcut(e, "studio.fitView", kb)) {
+        if (st.activeGraph) {
+          e.preventDefault();
+          void reactFlow.fitView({ padding: 0.16, duration: 240 });
+          useRunStore.getState().showToast("已自适应居中画布视图", "info");
         }
-        if (key === "f" && e.shiftKey) {
-          if (st.activeGraph) {
-            e.preventDefault();
-            void reactFlow.fitView({ padding: 0.16, duration: 240 });
-            useRunStore.getState().showToast("已自适应居中画布视图", "info");
-          }
-          return;
-        }
+        return;
       }
 
       if (isEditableOrTerminalTarget(e.target) || hasBlockingOverlay()) return;
@@ -379,9 +379,7 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
         return;
       }
 
-      if (!mod || e.altKey) return;
-
-      if (key === "z" && !e.shiftKey) {
+      if (matchesShortcut(e, "studio.undo", kb)) {
         if (st.past.length > 0) {
           e.preventDefault();
           undo();
@@ -390,7 +388,7 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
         return;
       }
 
-      if ((key === "z" && e.shiftKey) || (key === "y" && !e.shiftKey)) {
+      if (matchesShortcut(e, "studio.redo", kb)) {
         if (st.future.length > 0) {
           e.preventDefault();
           redo();
@@ -399,7 +397,7 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
         return;
       }
 
-      if (key === "d" && !e.shiftKey && st.selectedNodeId) {
+      if (matchesShortcut(e, "studio.duplicate", kb) && st.selectedNodeId) {
         e.preventDefault();
         const dup = duplicateNode(st.selectedNodeId);
         if (dup) {
@@ -413,6 +411,8 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
         }
         return;
       }
+
+      if (!mod || e.altKey) return;
 
       if ((key === "c" || key === "x") && !e.shiftKey && st.selectedNodeId) {
         const selText = window.getSelection?.()?.toString()?.trim();

@@ -37,6 +37,7 @@ import { AgentComposer, type ConfigOptionItem, type SlashCommandDef } from "./Ag
 import { AgentMarkdown } from "./AgentMarkdown";
 import { LiveElapsedBadge } from "./LiveElapsedBadge";
 import { PermissionApprovalCard } from "./PermissionApprovalCard";
+import { useSmoothStreamText } from "../utils/useSmoothStreamText";
 
 const TRACKER_SLASH_COMMANDS: SlashCommandDef[] = [
   { cmd: "status", label: "当前进展", desc: "总结各节点状态、卡点与已产出文件", template: "总结当前运行进度、卡点与已产出文件" },
@@ -76,6 +77,7 @@ export const RunTrackerPanel: React.FC = () => {
   const [messages, setMessages] = useState<SupervisorMessage[]>([]);
   const [streamBuf, setStreamBuf] = useState("");
   const [thoughtBuf, setThoughtBuf] = useState("");
+  const smoothStream = useSmoothStreamText(streamBuf, Boolean(streamBuf));
   const [permissions, setPermissions] = useState<SupervisorPermission[]>([]);
   const [openThoughts, setOpenThoughts] = useState<Record<number, boolean>>({});
   const [lastPrompt, setLastPrompt] = useState("");
@@ -744,7 +746,7 @@ export const RunTrackerPanel: React.FC = () => {
             {thoughtBuf && <div className="agent-thought-body">{thoughtBuf.slice(-300)}</div>}
             {streamBuf && (
               <div className="agent-turn-ai">
-                <AgentMarkdown content={streamBuf} />
+                <AgentMarkdown content={smoothStream.displayText} />
               </div>
             )}
           </div>

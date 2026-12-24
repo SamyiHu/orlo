@@ -9,10 +9,21 @@ export type BuiltinGuideTab =
   | "memory"
   | "settings";
 
+import type { ResolvedLocale } from "../../i18n/types";
+
 export interface SectionGuideCue {
   key: string;
   label: string;
   detail: string;
+  isShortcut?: boolean;
+}
+
+const SHORTCUT_KEY_RE =
+  /^(?:(?:Ctrl|Alt|Shift|Cmd|Meta|Del|Delete|Backspace|Enter|Esc|Tab|Space|F\d+)\b|\/|@|\?)/i;
+
+export function isShortcutCue(cue: SectionGuideCue): boolean {
+  if (typeof cue.isShortcut === "boolean") return cue.isShortcut;
+  return SHORTCUT_KEY_RE.test(cue.key.trim());
 }
 
 export interface SectionGuideSpec {
@@ -116,6 +127,100 @@ export const SECTION_GUIDES: SectionGuideSpec[] = [
   },
 ];
 
+export const SECTION_GUIDES_EN: SectionGuideSpec[] = [
+  {
+    id: "threads",
+    title: "Daily Chat",
+    summary: "Chat directly to edit code, inspect files, or invoke local workflows and tools.",
+    cues: [
+      { key: "/", label: "Commands", detail: "Type / to launch workflows, switch themes, or extract memory." },
+      { key: "@", label: "Mention Files", detail: "Type @ to attach project files or folders as context." },
+      { key: "Alt+Z", label: "Rewind", detail: "Pull your last message back into the composer; press Ctrl+/ for all shortcuts." },
+      { key: "Worktree", label: "Branch Isolation", detail: "Edit inside an isolated Git worktree and review diffs via Ctrl+Shift+D." },
+    ],
+  },
+  {
+    id: "inbox",
+    title: "Approvals",
+    summary: "Workflow human gates, risky tool calls, and automation alerts wait for your sign-off here.",
+    cues: [
+      { key: "L2 Gate", label: "Human Sign-Off", detail: "Critical steps pause for explicit human approval before continuing." },
+      { key: "Inspect", label: "Review Output", detail: "Inspect generated artifacts and diffs before approving." },
+      { key: "Resume", label: "Continue Run", detail: "Approved runs resume immediately from the paused step." },
+    ],
+  },
+  {
+    id: "studio",
+    title: "Workflows",
+    summary: "Compose scripts, deterministic tools, and AI nodes into reusable graphs.",
+    cues: [
+      { key: "Del / Ctrl+Z", label: "Edit & Undo", detail: "Delete selected nodes/edges and undo or redo layout edits." },
+      { key: "Ctrl+I", label: "Canvas Copilot", detail: "Open the graph AI copilot to add nodes, wire edges, or explain flows." },
+      { key: "Ctrl+D", label: "Clone & Layout", detail: "Duplicate nodes with Ctrl+D or auto-layout with Ctrl+Shift+L." },
+    ],
+  },
+  {
+    id: "programs",
+    title: "Programs",
+    summary: "Coordinate multi-repository initiatives with unified progress, diffs, and board reviews.",
+    cues: [
+      { key: "Multi-Repo", label: "Isolated Units", detail: "Select local repositories to track and edit independently." },
+      { key: "Board", label: "Review Gate", detail: "Cross-repo interface changes trigger structured review options." },
+      { key: "Details", label: "Inspect Diff", detail: "Click any unit to inspect live status and file diffs." },
+    ],
+  },
+  {
+    id: "history",
+    title: "Run History",
+    summary: "Inspect workflow run durations, statuses, step traces, and artifacts.",
+    cues: [
+      { key: "Filter", label: "Search Runs", detail: "Filter by workflow, status, or keyword." },
+      { key: "View", label: "Local / Redacted", detail: "Compare full local output with privacy-redacted AI views." },
+      { key: "Retry", label: "Resume Step", detail: "Retry failed or paused runs right from the stopped checkpoint." },
+    ],
+  },
+  {
+    id: "bots",
+    title: "Automations",
+    summary: "Run workflows automatically on schedules, file changes, or webhooks.",
+    cues: [
+      { key: "Triggers", label: "Auto Run", detail: "Supports cron schedules, file watchers, git watchers, and webhooks." },
+      { key: "Dry Run", label: "Test First", detail: "Verify prefilters and payloads safely before enabling." },
+      { key: "Feed", label: "Trigger Log", detail: "Review hit counts and recent execution outcomes." },
+    ],
+  },
+  {
+    id: "plugins",
+    title: "Engines & Plugins",
+    summary: "Manage local ACP AI engines, multi-agent profiles, MCP servers, and UI plugins.",
+    cues: [
+      { key: "Probe", label: "Sign-In Status", detail: "Check CLI readiness and trigger login when needed." },
+      { key: "Profiles", label: "Multi-Agent", detail: "Configure multi-engine delegation roles and approval rules." },
+      { key: "Tools", label: "MCP & Widgets", detail: "Toggle MCP servers and dockable workbench plugins." },
+    ],
+  },
+  {
+    id: "memory",
+    title: "Memory",
+    summary: "Store persistent engineering conventions and decisions automatically reused in new chats.",
+    cues: [
+      { key: "Extract", label: "From Chats", detail: "Distill preferences and decisions from any conversation." },
+      { key: "Schedule", label: "Auto Tidy", detail: "Run periodic background extraction and deduplication." },
+      { key: "Proposals", label: "Review First", detail: "Playbook improvement proposals require Inbox approval." },
+    ],
+  },
+  {
+    id: "settings",
+    title: "Settings & Logs",
+    summary: "Configure language, visual theme, privacy rules, resource locks, and runtime logs.",
+    cues: [
+      { key: "Theme", label: "Palettes & Wallpapers", detail: "Switch light/dark modes, presets, and custom backgrounds." },
+      { key: "Privacy", label: "Redaction Rules", detail: "Manage sensitive patterns and review redaction audit logs." },
+      { key: "System", label: "Locks & Logs", detail: "Inspect CLI tools, resource locks, and live structured logs." },
+    ],
+  },
+];
+
 export const SECTION_GUIDE_MAP: Record<BuiltinGuideTab, SectionGuideSpec> = SECTION_GUIDES.reduce(
   (acc, item) => {
     acc[item.id] = item;
@@ -124,8 +229,17 @@ export const SECTION_GUIDE_MAP: Record<BuiltinGuideTab, SectionGuideSpec> = SECT
   {} as Record<BuiltinGuideTab, SectionGuideSpec>
 );
 
-export function getSectionGuide(tab: string): SectionGuideSpec | undefined {
-  return (SECTION_GUIDE_MAP as Record<string, SectionGuideSpec | undefined>)[tab];
+export const SECTION_GUIDE_MAP_EN: Record<BuiltinGuideTab, SectionGuideSpec> = SECTION_GUIDES_EN.reduce(
+  (acc, item) => {
+    acc[item.id] = item;
+    return acc;
+  },
+  {} as Record<BuiltinGuideTab, SectionGuideSpec>
+);
+
+export function getSectionGuide(tab: string, locale?: ResolvedLocale): SectionGuideSpec | undefined {
+  const map = locale === "en-US" ? SECTION_GUIDE_MAP_EN : SECTION_GUIDE_MAP;
+  return (map as Record<string, SectionGuideSpec | undefined>)[tab];
 }
 
 const SEEN_STORAGE_KEY = "wf_section_guides_seen_v1";

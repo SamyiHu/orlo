@@ -15,8 +15,10 @@ import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import { loadUiPrefs, saveUiPrefs, subscribeUiPrefs } from "../utils/uiPrefs";
+import { useI18n } from "../i18n";
 import {
   getSectionGuide,
+  isShortcutCue,
   loadSeenSectionGuides,
   markSectionGuideSeen,
   OPEN_SECTION_GUIDE_EVENT,
@@ -41,6 +43,7 @@ export const SECTION_ICONS: Record<BuiltinGuideTab, React.FC<{ size?: number }>>
  * Shows once per section without visual clutter, and can be reopened anytime from the `?` reference sheet.
  */
 export const SectionGuideFloat: React.FC = () => {
+  const { locale, pick } = useI18n();
   const activeTab = useGraphStore((s) => s.activeTab);
   const setGuideOpen = useWorkbenchStore((s) => s.setGuideOpen);
   const showToast = useRunStore((s) => s.showToast);
@@ -86,7 +89,7 @@ export const SectionGuideFloat: React.FC = () => {
   const isManual = manualTab === activeTab;
   const isAutoVisible = guidesEnabled && isWideViewport && !seenTabs.has(activeTab);
   const visible = isManual || isAutoVisible;
-  const spec = getSectionGuide(activeTab);
+  const spec = getSectionGuide(activeTab, locale);
 
   const handleDismiss = () => {
     setManualTab(null);
@@ -99,14 +102,17 @@ export const SectionGuideFloat: React.FC = () => {
     setManualTab(null);
     setSeenTabs(markSectionGuideSeen(activeTab));
     saveUiPrefs({ sectionGuidesEnabled: false });
-    showToast("已关闭首次页面提示，随时可在左下角「?」打开指南", "info");
+    showToast(
+      pick("已关闭首次页面提示，随时可在左下角「?」打开指南", "First-visit tips muted. Reopen anytime via ? in the sidebar."),
+      "info"
+    );
   };
 
   useEffect(() => {
     if (!visible) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (document.querySelector(".modal-backdrop, .ade-prog-modal-backdrop, .sp-popover, .model-picker-popover")) return;
+        if (document.querySelector("dialog[open], .modal-backdrop, .ade-prog-modal-backdrop, .sp-popover, .model-picker-popover")) return;
         handleDismiss();
       }
     };
@@ -149,7 +155,11 @@ export const SectionGuideFloat: React.FC = () => {
       <div className="ade-tour-cues">
         {spec.cues.map((cue, idx) => (
           <span key={idx} className="ade-tour-cue" title={cue.detail}>
-            <kbd className="ade-tour-kbd">{cue.key}</kbd>
+            {isShortcutCue(cue) ? (
+              <kbd className="ade-tour-kbd">{cue.key}</kbd>
+            ) : (
+              <span className="ade-guide-concept-tag is-compact">{cue.key}</span>
+            )}
             <span>{cue.label}</span>
           </span>
         ))}
@@ -162,7 +172,7 @@ export const SectionGuideFloat: React.FC = () => {
           data-testid="section-guide-mute-btn"
           onClick={handleDisableAuto}
         >
-          不再提示
+          {pick("不再提示", "Don't show again")}
         </button>
         <div className="ade-tour-foot-actions">
           <button
@@ -173,7 +183,7 @@ export const SectionGuideFloat: React.FC = () => {
               setGuideOpen(true);
             }}
           >
-            全部指南
+            {pick("全部指南", "All Guides")}
           </button>
           <button
             type="button"
@@ -181,7 +191,7 @@ export const SectionGuideFloat: React.FC = () => {
             data-testid="section-guide-ack-btn"
             onClick={handleDismiss}
           >
-            知道了
+            {pick("知道了", "Got it")}
           </button>
         </div>
       </div>

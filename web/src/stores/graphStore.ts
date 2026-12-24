@@ -20,7 +20,8 @@ export type BuiltinStudioTab =
   | "bots"
   | "plugins"
   | "memory"
-  | "settings";
+  | "settings"
+  | "project-settings";
 export type PluginWorkbenchTab = `plugin:${string}`;
 export type StudioTab = BuiltinStudioTab | PluginWorkbenchTab;
 export type RightDockTab = "copilot" | "inspector";
@@ -47,6 +48,7 @@ interface GraphState {
   selectedEdgeId: string | null;
   mode: StudioMode;
   activeTab: StudioTab;
+  settingsModalOpen: boolean;
   rightTab: RightDockTab;
   edgeDrawKind: EdgeKind;
   past: GraphIR[];
@@ -58,6 +60,7 @@ interface GraphState {
 
   setMode: (mode: StudioMode) => void;
   setActiveTab: (tab: StudioTab) => void;
+  closeSettingsModal: () => void;
   setRightTab: (tab: RightDockTab) => void;
   setEdgeDrawKind: (kind: EdgeKind) => void;
   setCommandBarOpen: (open: boolean) => void;
@@ -343,6 +346,7 @@ export const useGraphStore = create<GraphState>((set, get) => {
     selectedEdgeId: null,
     mode: "build",
     activeTab: "threads",
+    settingsModalOpen: false,
     rightTab: "copilot",
     edgeDrawKind: "control",
     past: [],
@@ -353,7 +357,17 @@ export const useGraphStore = create<GraphState>((set, get) => {
     commandBarOpen: false,
 
     setMode: (mode) => set({ mode, rightTab: "copilot" }),
-    setActiveTab: (activeTab) => set({ activeTab }),
+    setActiveTab: (activeTab) =>
+      set((s) => {
+        if (activeTab === "settings") {
+          return { settingsModalOpen: true };
+        }
+        return {
+          activeTab,
+          settingsModalOpen: false,
+        };
+      }),
+    closeSettingsModal: () => set({ settingsModalOpen: false }),
     setRightTab: (rightTab) => set({ rightTab }),
     setEdgeDrawKind: (edgeDrawKind) => set({ edgeDrawKind }),
     setCommandBarOpen: (commandBarOpen) => set({ commandBarOpen }),

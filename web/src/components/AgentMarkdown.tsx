@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { useRunStore } from "../stores/runStore";
+import { splitMarkdownFences } from "../utils/markdownStream";
 import { MorphActionButton } from "./MorphActionButton";
 
 interface ParsedFileHref {
@@ -359,17 +360,16 @@ const FencedCode: React.FC<{ lang: string; code: string }> = React.memo(({ lang,
 
 const AgentMarkdownInner: React.FC<{ content: string }> = ({ content }) => {
   if (!content) return null;
-  const segments = content.split(/(```[\s\S]*?```)/g);
+  const segments = splitMarkdownFences(content);
 
   return (
     <div className="md-root">
-      {segments.map((seg, segIdx) => {
-        const fence = seg.match(/^```([^\n]*)\n([\s\S]*?)```$/);
-        if (fence) {
-          return <FencedCode key={segIdx} lang={fence[1].trim()} code={fence[2].replace(/\n$/, "")} />;
+      {segments.map((segment, segIdx) => {
+        if (segment.type === "code") {
+          return <FencedCode key={segIdx} lang={segment.lang} code={segment.code} />;
         }
 
-        const lines = seg.split("\n");
+        const lines = segment.text.split("\n");
         const nodes: React.ReactNode[] = [];
         let listItems: React.ReactNode[] = [];
         let ordered = false;

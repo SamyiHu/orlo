@@ -668,7 +668,8 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
 
           <button
             type="button"
-            className="btn btn-xs btn-ghost"
+            className="btn btn-xs btn-ghost ade-split-close-btn"
+            data-testid="diff-review-close-btn"
             title="关闭 Diff 审阅视图"
             onClick={onClose}
           >

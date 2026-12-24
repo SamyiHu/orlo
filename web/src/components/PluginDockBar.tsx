@@ -16,6 +16,7 @@ function shortPluginLabel(p: PluginInfo): string {
   const id = p.tool_id || p.id || "";
   if (id === "serialkit") return "串口";
   if (id === "dsh-visio") return "Visio";
+  if (id === "mcu-svd-cdb") return "MCU库";
   if (id === "local-media") return "本地媒体";
   const lbl = (p.label || id).trim();
   return lbl.length > 10 ? `${lbl.slice(0, 10)}…` : lbl;
@@ -41,8 +42,9 @@ export function openPluginFloatingWindow(p: PluginInfo) {
 
 export const PluginDockBar: React.FC<{
   threadKey: string;
+  triggerOnly?: boolean;
   onShowToast?: (text: string, tone?: "info" | "ok" | "error") => void;
-}> = ({ threadKey, onShowToast }) => {
+}> = ({ threadKey, triggerOnly = false, onShowToast }) => {
   const overview = useRunStore((s) => s.overview);
   const openWindows = useWindowStore((s) => s.windows);
   const focusWindow = useWindowStore((s) => s.focusWindow);
@@ -204,76 +206,84 @@ export const PluginDockBar: React.FC<{
   const pinnedList = pinnedInThread[threadKey] || [];
 
   return (
-    <div className="ade-plugin-dock" ref={wrapRef}>
+    <div className={`ade-plugin-dock ${triggerOnly ? "is-trigger-only" : ""}`} ref={wrapRef}>
       <div className="ade-plugin-dock-chips" role="toolbar" aria-label="插件快捷小窗">
-        {visiblePlugins.map((p) => {
-          const pid = p.tool_id || p.id || "";
-          const live = liveDockSummaries[pid];
-          const isOpen = openPopoverId === pid;
-          const win = openWindows.find((w) => w.id === `plugin-console-${pid}`);
-          const isFloatOpen = Boolean(win && !win.minimized);
-          const isOnline = live
-            ? live.connected || live.online
-            : p.status === "ONLINE" || p.status === "ACTIVE";
-          const dotClass = live
-            ? live.connected
-              ? "online"
-              : live.online
-                ? "warn"
-                : ""
-            : isOnline
-              ? "online"
-              : "";
-
-          const chipText =
-            pid === "serialkit" && live
+        {!triggerOnly &&
+          visiblePlugins.map((p) => {
+            const pid = p.tool_id || p.id || "";
+            const live = liveDockSummaries[pid];
+            const isOpen = openPopoverId === pid;
+            const win = openWindows.find((w) => w.id === `plugin-console-${pid}`);
+            const isFloatOpen = Boolean(win && !win.minimized);
+            const isOnline = live
+              ? live.connected || live.online
+              : p.status === "ONLINE" || p.status === "ACTIVE";
+            const dotClass = live
               ? live.connected
-                ? `${live.label}${live.rate ? ` ${live.rate}/s` : ""}`
-                : `${shortPluginLabel(p)} · ${live.label}`
-              : shortPluginLabel(p);
+                ? "online"
+                : live.online
+                  ? "warn"
+                  : ""
+              : isOnline
+                ? "online"
+                : "";
 
-          return (
-            <button
-              key={pid}
-              type="button"
-              className={`ade-plugin-dock-chip ${isOpen ? "is-open" : ""} ${isFloatOpen ? "is-floating" : ""}`}
-              aria-expanded={isOpen}
-              title={`单击展开「${p.label || pid}」小窗 · 双击弹出悬浮窗`}
-              onClick={() => {
-                setManageOpen(false);
-                setOpenPopoverId(isOpen ? null : pid);
-              }}
-              onDoubleClick={() => {
-                setOpenPopoverId(null);
-                if (win) {
-                  focusWindow(win.id);
-                } else {
-                  openPluginFloatingWindow(p);
-                }
-              }}
-            >
-              <span className="ade-plugin-dock-glyph">
-                <PluginGlyph pluginId={pid} size={12} />
-              </span>
-              <span className={`dot ${dotClass}`} style={{ width: 5, height: 5 }} />
-              <span className="ade-plugin-dock-label">{chipText}</span>
-            </button>
-          );
-        })}
+            const chipText =
+              pid === "serialkit" && live && live.connected
+                ? `${live.label}${live.rate ? ` ${live.rate}/s` : ""}`
+                : shortPluginLabel(p);
+
+            const statusNote =
+              pid === "serialkit" && live && !live.connected
+                ? `（${live.label}）`
+                : "";
+
+            return (
+              <button
+                key={pid}
+                type="button"
+                className={`ade-plugin-dock-chip ${isOpen ? "is-open" : ""} ${isFloatOpen ? "is-floating" : ""}`}
+                aria-expanded={isOpen}
+                title={`${p.label || pid}${statusNote} · 单击展开小窗 · 双击弹出悬浮窗`}
+                onClick={() => {
+                  setManageOpen(false);
+                  setOpenPopoverId(isOpen ? null : pid);
+                }}
+                onDoubleClick={() => {
+                  setOpenPopoverId(null);
+                  if (win) {
+                    focusWindow(win.id);
+                  } else {
+                    openPluginFloatingWindow(p);
+                  }
+                }}
+              >
+                <span className="ade-plugin-dock-glyph">
+                  <PluginGlyph pluginId={pid} size={12} />
+                </span>
+                <span className={`dot ${dotClass}`} style={{ width: 5, height: 5 }} />
+                <span className="ade-plugin-dock-label">{chipText}</span>
+              </button>
+            );
+          })}
 
         <button
           type="button"
           className={`ade-plugin-dock-mgr-btn ${manageOpen ? "active" : ""}`}
           data-testid="plugin-dock-mgr-btn"
           aria-expanded={manageOpen}
-          title="管理底栏插件小窗与悬浮球"
+          title={
+            triggerOnly
+              ? `插件小窗与悬浮球（已安装 ${capablePlugins.length} 个插件，进入会话后显示底栏胶囊）`
+              : "管理底栏插件小窗与悬浮球"
+          }
           onClick={() => {
             setOpenPopoverId(null);
             setManageOpen((v) => !v);
           }}
         >
-          <SlidersHorizontal size={11} />
-          {visiblePlugins.length === 0 && <span>插件小窗</span>}
+          <SlidersHorizontal size={12} />
+          {!triggerOnly && visiblePlugins.length === 0 && <span>插件小窗</span>}
         </button>
       </div>
 

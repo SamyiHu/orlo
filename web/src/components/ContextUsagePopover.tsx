@@ -1,20 +1,33 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  Activity,
   Check,
   Copy,
-  Database,
+  Gauge,
   Play,
   Plus,
   RefreshCw,
   Settings2,
+  Sigma,
   Trash2,
   X,
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
 import { SelectPopover } from "./SelectPopover";
+import {
+  loadUiPrefs,
+  saveUiPrefs,
+  subscribeUiPrefs,
+  type UsageMetricMode,
+} from "../utils/uiPrefs";
+import {
+  classifyCacheHitTone,
+  formatTokPerSec,
+  pickUsageBarTier,
+  type UsageBarMetrics,
+  type UsageBarTier,
+} from "../utils/usageBarLayout";
 import type {
   QuotaBucket,
   SessionUsageInfo,
@@ -30,6 +43,8 @@ export interface ContextUsageBarProps {
   messages: SupervisorMessage[];
   toolCallCount: number;
   isLive: boolean;
+  liveTokPerSec?: number | null;
+  isStreaming?: boolean;
   centerSlot?: React.ReactNode;
   onShowToast?: (msg: string, kind?: "ok" | "error" | "info") => void;
 }
@@ -195,6 +210,8 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
   messages,
   toolCallCount,
   isLive,
+  liveTokPerSec = null,
+  isStreaming = false,
   centerSlot,
   onShowToast,
 }) => {
@@ -205,6 +222,10 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
   const [loadingQuotas, setLoadingQuotas] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [copiedSchema, setCopiedSchema] = useState(false);
+  const [metricMode, setMetricMode] = useState<UsageMetricMode>(
+    () => loadUiPrefs().usageMetricMode || "speed"
+  );
+  const [barTier, setBarTier] = useState<UsageBarTier>("full");
 
   // Add/Edit custom provider form state
   const [formId, setFormId] = useState("");
@@ -216,7 +237,26 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
   const [savingProvider, setSavingProvider] = useState(false);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const barMetricsRef = useRef<UsageBarMetrics>({
+    fullWidth: 0,
+    compactWidth: 0,
+    tightWidth: 0,
+  });
+  const barTierRef = useRef<UsageBarTier>("full");
   const followUpTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () =>
+      subscribeUiPrefs((next) => {
+        setMetricMode(next.usageMetricMode || "speed");
+      }),
+    []
+  );
+
+  const setUsageMetricMode = useCallback((next: UsageMetricMode) => {
+    setMetricMode(next);
+    saveUiPrefs({ usageMetricMode: next });
+  }, []);
 
   const loadQuotas = useCallback(async (refresh = false, forceNetwork = false) => {
     if (
@@ -354,11 +394,15 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
     const usedPct = contextSize > 0 ? Math.min(100, Math.round((totalUsed / contextSize) * 100)) : 0;
 
     const cumulativeTokens =
-      typeof usage?.total_tokens === "number" && usage.total_tokens > 0
-        ? usage.total_tokens
-        : typeof usage?.input_tokens === "number" || typeof usage?.output_tokens === "number"
-          ? (usage?.input_tokens || 0) + (usage?.output_tokens || 0)
-          : totalUsed;
+      typeof usage?.cum_total_tokens === "number" && usage.cum_total_tokens > 0
+        ? usage.cum_total_tokens
+        : typeof usage?.total_tokens === "number" && usage.total_tokens > 0
+          ? usage.total_tokens
+          : typeof usage?.cum_input_tokens === "number" || typeof usage?.cum_output_tokens === "number"
+            ? (usage?.cum_input_tokens || 0) + (usage?.cum_output_tokens || 0)
+            : typeof usage?.input_tokens === "number" || typeof usage?.output_tokens === "number"
+              ? (usage?.input_tokens || 0) + (usage?.output_tokens || 0)
+              : totalUsed;
 
     const cacheReadTokens =
       usage?.cum_cache_read_tokens ??
@@ -402,9 +446,18 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
           : null;
 
     const tokPerSec =
-      typeof usage?.tokens_per_sec === "number" && usage.tokens_per_sec > 0
-        ? Math.round(usage.tokens_per_sec)
+      typeof usage?.tokens_per_sec === "number" &&
+      Number.isFinite(usage.tokens_per_sec) &&
+      usage.tokens_per_sec > 0
+        ? Math.round(usage.tokens_per_sec * 10) / 10
         : null;
+
+    const outputTokens =
+      typeof usage?.cum_output_tokens === "number" && usage.cum_output_tokens > 0
+        ? usage.cum_output_tokens
+        : typeof usage?.output_tokens === "number" && usage.output_tokens > 0
+          ? usage.output_tokens
+          : null;
 
     const instrPct = contextSize > 0 ? Math.min(100, (instrTokens / contextSize) * 100) : 0;
     const convPct = contextSize > 0 ? Math.min(100 - instrPct, (convTokens / contextSize) * 100) : 0;
@@ -422,6 +475,7 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
       instrPct,
       convPct,
       cumulativeTokens,
+      outputTokens,
       cacheHitPct: computedCacheHitPct,
       lastTurnCacheHitPct,
       cacheReadTokens,
@@ -517,38 +571,203 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
     });
   };
 
+  const effectiveTokPerSec =
+    isStreaming && liveTokPerSec !== null && liveTokPerSec > 0
+      ? liveTokPerSec
+      : metrics.tokPerSec !== null && metrics.tokPerSec > 0
+        ? metrics.tokPerSec
+        : liveTokPerSec !== null && liveTokPerSec > 0
+          ? liveTokPerSec
+          : null;
+  const speedText = formatTokPerSec(effectiveTokPerSec);
+  const cacheTone =
+    metrics.cacheHitPct !== null ? classifyCacheHitTone(metrics.cacheHitPct) : null;
+  const cacheStatusHint =
+    cacheTone === "low"
+      ? "命中率偏低，建议留意上下文变动或缓存失效"
+      : cacheTone === "mid"
+        ? "命中率一般"
+        : "缓存命中良好";
+
+  const hasLeftMetrics = Boolean(
+    effectiveTokPerSec !== null ||
+      metrics.cumulativeTokens > 0 ||
+      metrics.outputTokens ||
+      metrics.cacheHitPct !== null ||
+      messages.length > 0
+  );
+
+  const barContentKey = useMemo(() => {
+    const qSig = groups
+      .map((g) => `${g.provider_id}:${(g.buckets || []).length}`)
+      .join(",");
+    return [
+      metricMode,
+      speedText,
+      formatTokens(metrics.cumulativeTokens),
+      metrics.cacheHitPct !== null ? Math.round(metrics.cacheHitPct) : "nc",
+      metrics.usedPct,
+      Boolean(centerSlot),
+      qSig,
+    ].join("|");
+  }, [metricMode, speedText, metrics.cumulativeTokens, metrics.cacheHitPct, metrics.usedPct, centerSlot, groups]);
+
+  useLayoutEffect(() => {
+    const barEl = rootRef.current;
+    if (!barEl) return;
+
+    const measureAndApply = (remeasureContent: boolean) => {
+      const availWidth = Math.floor(barEl.clientWidth);
+      if (availWidth <= 0) return;
+
+      if (remeasureContent || barMetricsRef.current.fullWidth <= 0) {
+        const prevMeasure = barEl.dataset.usageMeasure;
+        barEl.dataset.usageMeasure = "full";
+
+        const style = window.getComputedStyle(barEl);
+        const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+        const leftEl = barEl.querySelector<HTMLElement>(".ade-usage-bar-left");
+        const centerEl = barEl.querySelector<HTMLElement>(".ade-usage-bar-center");
+        const rightEl = barEl.querySelector<HTMLElement>(".ade-usage-bar-right");
+
+        const leftW = leftEl ? Math.ceil(leftEl.getBoundingClientRect().width) : 0;
+        const centerW = centerEl ? Math.ceil(centerEl.getBoundingClientRect().width) : 0;
+        const rightW = rightEl ? Math.ceil(rightEl.getBoundingClientRect().width) : 0;
+        const sectionCount = (leftW > 0 ? 1 : 0) + (centerW > 0 ? 1 : 0) + (rightW > 0 ? 1 : 0);
+
+        const mgrSpan = centerEl?.querySelector<HTMLElement>(".ade-plugin-dock-mgr-btn > span");
+        const mgrLabelW = mgrSpan ? Math.ceil(mgrSpan.getBoundingClientRect().width) + 4 : 0;
+        let unitLabelsW = 0;
+        barEl.querySelectorAll<HTMLElement>(".ade-usage-unit").forEach((el) => {
+          unitLabelsW += Math.ceil(el.getBoundingClientRect().width);
+        });
+
+        const fullGaps = Math.max(0, sectionCount - 1) * 10;
+        const fullWidth = Math.ceil(padX + leftW + centerW + rightW + fullGaps + 4);
+
+        const compactPadX = 12;
+        const compactGaps = Math.max(0, sectionCount - 1) * 6;
+        const compactCenterW = Math.max(0, centerW - mgrLabelW);
+        const compactWidth = Math.max(
+          140,
+          Math.ceil(compactPadX + Math.max(0, leftW + rightW - 10) + compactCenterW + compactGaps + 6)
+        );
+
+        const tightPadX = 8;
+        const tightGaps = Math.max(0, sectionCount - 1) * 4;
+        const tightWidth = Math.max(
+          120,
+          Math.ceil(
+            tightPadX +
+              Math.max(0, leftW + rightW - unitLabelsW - 14) +
+              compactCenterW +
+              tightGaps +
+              8
+          )
+        );
+
+        barMetricsRef.current = { fullWidth, compactWidth, tightWidth };
+        barEl.dataset.usageFullW = String(fullWidth);
+        barEl.dataset.usageCompactW = String(compactWidth);
+        barEl.dataset.usageTightW = String(tightWidth);
+
+        if (prevMeasure === undefined) delete barEl.dataset.usageMeasure;
+        else barEl.dataset.usageMeasure = prevMeasure;
+      }
+
+      const nextTier = pickUsageBarTier(availWidth, barMetricsRef.current, barTierRef.current);
+      if (nextTier !== barTierRef.current) {
+        barTierRef.current = nextTier;
+        setBarTier(nextTier);
+      }
+    };
+
+    measureAndApply(true);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => measureAndApply(false));
+      ro.observe(barEl);
+    }
+
+    let mo: MutationObserver | null = null;
+    if (typeof MutationObserver !== "undefined") {
+      mo = new MutationObserver(() => measureAndApply(true));
+      mo.observe(barEl, { childList: true, subtree: true, characterData: true });
+    }
+
+    let cancelled = false;
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) measureAndApply(true);
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      ro?.disconnect();
+      mo?.disconnect();
+    };
+  }, [barContentKey]);
+
   return (
-    <div className="ade-usage-bar" ref={rootRef}>
-      <div className="ade-usage-bar-left">
-        <span className="ade-usage-metric" title="当前会话轮次与执行步数">
-          <Activity size={12.5} />
-          <span>
-            {metrics.turns} 轮 {metrics.steps} 步
-            {metrics.tokPerSec ? ` · ${metrics.tokPerSec} tok/s` : ""}
-          </span>
-        </span>
-
-        <span className="ade-usage-metric" title="累计 Token 用量">
-          <Database size={12.5} />
-          <span>{formatTokens(metrics.cumulativeTokens)} tok</span>
-        </span>
-
-        {metrics.cacheHitPct !== null && (
+    <div className="ade-usage-bar" ref={rootRef} data-usage-tier={barTier}>
+      {hasLeftMetrics && (
+        <div className="ade-usage-bar-left">
           <button
             type="button"
-            className={`ade-usage-cache-pill tone-${
-              metrics.cacheHitPct >= 75 ? "good" : metrics.cacheHitPct >= 40 ? "mid" : "low"
+            className={`ade-usage-metric-btn ${
+              metricMode === "speed" && isStreaming && effectiveTokPerSec ? "is-streaming" : ""
             }`}
-            onClick={() => setOpenPanel((cur) => (cur === "context" ? null : "context"))}
-            title={`Prompt 缓存命中率 ${metrics.cacheHitPct}%（命中 ${formatTokens(
-              metrics.cacheReadTokens
-            )} / 新增 ${formatTokens(metrics.freshInputTokens)}）· 点击查看上下文与缓存明细`}
+            data-testid="usage-metric-toggle"
+            data-metric-mode={metricMode}
+            onClick={() =>
+              setUsageMetricMode(metricMode === "speed" ? "total_tokens" : "speed")
+            }
+            title={
+              metricMode === "speed"
+                ? `输出速度：${speedText}（当前窗口总消耗 ${formatTokens(
+                    metrics.cumulativeTokens
+                  )} tok）· 点击切换为窗口总消耗 Token`
+                : `窗口总消耗：${formatTokens(metrics.cumulativeTokens)} tok（输出速度 ${speedText}）· 点击切换为输出速度 (t/s)`
+            }
           >
-            <Zap size={11.5} />
-            <span>缓存 {Math.round(metrics.cacheHitPct)}%</span>
+            {metricMode === "speed" ? (
+              <>
+                <Gauge size={12} />
+                <span className="ade-usage-pill-text">{speedText}</span>
+              </>
+            ) : (
+              <>
+                <Sigma size={12} />
+                <span className="ade-usage-pill-text">
+                  <span className="ade-usage-unit">总消耗 </span>
+                  <span>{formatTokens(metrics.cumulativeTokens)}</span>
+                </span>
+              </>
+            )}
           </button>
-        )}
-      </div>
+
+          {metrics.cacheHitPct !== null && cacheTone && (
+            <button
+              type="button"
+              className={`ade-usage-cache-pill tone-${cacheTone}`}
+              data-testid="usage-cache-pill"
+              data-cache-tone={cacheTone}
+              onClick={() => setOpenPanel((cur) => (cur === "context" ? null : "context"))}
+              title={`Prompt 缓存命中率 ${metrics.cacheHitPct}%（${cacheStatusHint} · 命中 ${formatTokens(
+                metrics.cacheReadTokens
+              )} / 新增 ${formatTokens(metrics.freshInputTokens)}）· 点击查看上下文与缓存明细`}
+            >
+              <Zap size={11.5} />
+              <span className="ade-usage-pill-text">
+                <span className="ade-usage-unit">缓存 </span>
+                <span>{Math.round(metrics.cacheHitPct)}%</span>
+              </span>
+            </button>
+          )}
+        </div>
+      )}
 
       {centerSlot && <div className="ade-usage-bar-center">{centerSlot}</div>}
 
@@ -563,7 +782,8 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
           const findGroupBuckets = (pred: (g: UsageQuotaGroup) => boolean) =>
             validGroups.filter(pred).flatMap((g) => g.buckets || []);
 
-          let pillText = "额度 · 配置";
+          let quotaPrefix = "额度 · ";
+          let quotaValue = "配置";
           let quotaTone: "good" | "warn" | "danger" | "idle" = "idle";
           let quotaPercent = 30;
           let hasData = pctBuckets.length > 0 || balBuckets.length > 0;
@@ -597,28 +817,33 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
 
             if (isDeepSeek && dsBuckets.length > 0) {
               const b = dsBuckets[0];
-              pillText = `余额 ${b.value_text}`;
+              quotaPrefix = "余额 ";
+              quotaValue = b.value_text || "";
               const lowBal = typeof b.used === "number" && b.used <= 1.0;
               quotaTone = lowBal ? "warn" : "good";
               quotaPercent = lowBal ? 18 : 76;
             } else if (isClaudeOrGpt && claudeBuckets.length > 0) {
               const minP = Math.min(...claudeBuckets.map((b) => Math.round(b.left_percent as number)));
-              pillText = `额度 ${minP}%`;
+              quotaPrefix = "额度 ";
+              quotaValue = `${minP}%`;
               quotaTone = minP <= 5 ? "danger" : minP <= 15 ? "warn" : "good";
               quotaPercent = minP;
             } else if (isGeminiOrAgy && geminiBuckets.length > 0) {
               const minP = Math.min(...geminiBuckets.map((b) => Math.round(b.left_percent as number)));
-              pillText = `额度 ${minP}%`;
+              quotaPrefix = "额度 ";
+              quotaValue = `${minP}%`;
               quotaTone = minP <= 5 ? "danger" : minP <= 15 ? "warn" : "good";
               quotaPercent = minP;
             } else if (pctBuckets.length > 0) {
               const minP = Math.min(...pctBuckets.map((b) => Math.round(b.left_percent as number)));
-              pillText = `额度 ${minP}%`;
+              quotaPrefix = "额度 ";
+              quotaValue = `${minP}%`;
               quotaTone = minP <= 5 ? "danger" : minP <= 15 ? "warn" : "good";
               quotaPercent = minP;
             } else if (balBuckets.length > 0) {
               const b = balBuckets[0];
-              pillText = `余额 ${b.value_text}`;
+              quotaPrefix = "余额 ";
+              quotaValue = b.value_text || "";
               const lowBal = typeof b.used === "number" && b.used <= 1.0;
               quotaTone = lowBal ? "warn" : "good";
               quotaPercent = lowBal ? 18 : 76;
@@ -638,12 +863,15 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
               }
               title={
                 hasData
-                  ? "点击查看各模型实时额度、重置倒计时与余额明细"
+                  ? `${quotaPrefix}${quotaValue} · 点击查看各模型实时额度、重置倒计时与余额明细`
                   : "配置 AGY / DeepSeek / 自定义额度数据源"
               }
             >
               <MiniLiquidPool percent={quotaPercent} size={16} tone={quotaTone} />
-              <span>{pillText}</span>
+              <span className="ade-usage-pill-text">
+                {quotaPrefix && <span className="ade-usage-unit">{quotaPrefix}</span>}
+                <span>{quotaValue}</span>
+              </span>
             </button>
           );
         })()}
@@ -710,6 +938,34 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                 <span className="ade-ctx-legend-val">{formatTokens(metrics.freeTokens)}</span>
               </div>
             </div>
+
+            <div className="ade-usage-mode-strip">
+              <div className="ade-usage-mode-stats">
+                <span>总消耗 {formatTokens(metrics.cumulativeTokens)}</span>
+                <span className="ade-usage-mode-sep">·</span>
+                <span>速度 {speedText}</span>
+              </div>
+              <div className="ade-usage-mode-switch" role="radiogroup" aria-label="底栏令牌指标显示">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={metricMode === "speed"}
+                  className={metricMode === "speed" ? "active" : ""}
+                  onClick={() => setUsageMetricMode("speed")}
+                >
+                  速度 t/s
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={metricMode === "total_tokens"}
+                  className={metricMode === "total_tokens" ? "active" : ""}
+                  onClick={() => setUsageMetricMode("total_tokens")}
+                >
+                  窗口总消耗
+                </button>
+              </div>
+            </div>
           </div>
 
           <div className="ade-usage-divider" />
@@ -730,7 +986,9 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
             {metrics.cacheHitPct !== null ? (
               <>
                 <div className="ade-ctx-summary">
-                  <strong className="ade-ctx-pct">{metrics.cacheHitPct}% hit</strong>
+                  <strong className={`ade-ctx-pct cache-tone-${cacheTone || "good"}`}>
+                    {metrics.cacheHitPct}% hit
+                  </strong>
                   <span className="ade-ctx-ratio">
                     {formatTokens(metrics.cacheReadTokens)} cached ·{" "}
                     {formatTokens(metrics.freshInputTokens)} fresh
@@ -738,13 +996,13 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                 </div>
                 <div className="ade-ctx-bar" aria-hidden="true">
                   <div
-                    className="ade-ctx-seg cache"
+                    className={`ade-ctx-seg cache tone-${cacheTone || "good"}`}
                     style={{ width: `${Math.max(metrics.cacheHitPct, metrics.cacheHitPct > 0 ? 2 : 0)}%` }}
                   />
                 </div>
                 <div className="ade-ctx-legend">
                   <div className="ade-ctx-legend-row">
-                    <span className="ade-ctx-dot cache" />
+                    <span className={`ade-ctx-dot cache tone-${cacheTone || "good"}`} />
                     <span className="ade-ctx-legend-label">缓存命中 (Cache Read)</span>
                     <span className="ade-ctx-legend-val">{formatTokens(metrics.cacheReadTokens)}</span>
                   </div>

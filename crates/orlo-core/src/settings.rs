@@ -131,7 +131,8 @@ fn default_app_settings() -> Value {
             "default_provider_id": "",
             "default_permission_policy": "auto_safe_all",
             "default_use_worktree": false,
-            "multi_agent_approval_enabled": true
+            "multi_agent_approval_enabled": true,
+            "ui_locale": "auto"
         },
         "memory_extraction": {
             "silent_enabled": true,
@@ -242,6 +243,19 @@ fn normalize_app_settings(mut val: Value) -> Value {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         gen_obj.insert("multi_agent_approval_enabled".to_string(), json!(ma_enabled));
+        let raw_locale = gen_obj
+            .get("ui_locale")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto");
+        let norm_locale = match raw_locale.to_ascii_lowercase().as_str() {
+            "en" | "en-us" | "en_us" => "en-US".to_string(),
+            "zh" | "zh-cn" | "zh_cn" => "zh-CN".to_string(),
+            "auto" => "auto".to_string(),
+            _ => raw_locale.to_string(),
+        };
+        gen_obj.insert("ui_locale".to_string(), json!(norm_locale));
     }
 
     let mem_val = obj
@@ -366,6 +380,21 @@ pub fn is_multi_agent_approval_enabled(data_dir: &Path) -> bool {
         .and_then(|g| g.get("multi_agent_approval_enabled"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true)
+}
+
+pub fn get_ui_locale(data_dir: &Path) -> String {
+    load_app_settings(data_dir)
+        .get("general")
+        .and_then(|g| g.get("ui_locale"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_string()
+}
+
+pub fn is_english_locale(data_dir: &Path) -> bool {
+    get_ui_locale(data_dir).to_ascii_lowercase().starts_with("en")
 }
 
 pub fn load_memory_extraction_config(data_dir: &Path) -> Value {
@@ -1171,6 +1200,7 @@ pub fn update_settings(
         if let Ok(mut cache) = cli_probe_cache.lock() {
             *cache = None;
         }
+        crate::acp::invalidate_providers_cache(Some(data_dir));
         append_log_entry(
             data_dir,
             "INFO",

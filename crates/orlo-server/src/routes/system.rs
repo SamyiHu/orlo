@@ -118,8 +118,10 @@ pub(crate) async fn api_overview(
         }
     };
     let inbox_count = build_inbox_items(&state).await.len();
+    let test_mode = auth::is_test_mode(&state.data_dir);
     if let Some(obj) = val.as_object_mut() {
         obj.insert("inbox_count".to_string(), json!(inbox_count));
+        obj.insert("test_mode".to_string(), json!(test_mode));
     }
     if q.probe.unwrap_or(false) {
         let probed = state
@@ -1212,6 +1214,174 @@ pub(crate) async fn api_fs_browse(
         Ok(Ok(res)) => Json(res).into_response(),
         Ok(Err(e)) => structured_error(StatusCode::NOT_FOUND, "fs_error", e),
         Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct FsPickBody {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    initial_path: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    accept: Option<Vec<String>>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+}
+
+static NATIVE_PICK_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct NativePickGuard;
+impl Drop for NativePickGuard {
+    fn drop(&mut self) {
+        NATIVE_PICK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn resolve_initial_picker_dir(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_dir() {
+        Some(p)
+    } else if p.is_file() {
+        p.parent().filter(|parent| parent.is_dir()).map(Path::to_path_buf)
+    } else {
+        p.parent().filter(|parent| parent.is_dir()).map(Path::to_path_buf)
+    }
+}
+
+pub(crate) async fn api_fs_pick(
+    State(state): State<AppState>,
+    Json(body): Json<FsPickBody>,
+) -> Response {
+    let _ = &state;
+    let mode = body
+        .mode
+        .as_deref()
+        .unwrap_or("dir")
+        .trim()
+        .to_ascii_lowercase();
+    if mode != "dir" && mode != "file" {
+        return Json(json!({
+            "supported": false,
+            "cancelled": false,
+            "path": Value::Null,
+            "reason": "unsupported_mode",
+        }))
+        .into_response();
+    }
+
+    let env_disabled = std::env::var("WF_DISABLE_NATIVE_DIALOG")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if body.dry_run == Some(true) || env_disabled {
+        return Json(json!({
+            "supported": false,
+            "cancelled": false,
+            "path": Value::Null,
+            "reason": "dry_run",
+        }))
+        .into_response();
+    }
+
+    if NATIVE_PICK_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return Json(json!({
+            "supported": true,
+            "busy": true,
+            "cancelled": true,
+            "path": Value::Null,
+        }))
+        .into_response();
+    }
+
+    let initial_dir = resolve_initial_picker_dir(body.initial_path.as_deref());
+    let title = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let accept: Vec<String> = body
+        .accept
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    // Dedicated OS thread guarantees a clean STA COM apartment on Windows and never ties up Tokio's pool.
+    let spawn_res = std::thread::Builder::new()
+        .name("ade-native-fs-pick".to_string())
+        .spawn(move || {
+            let _guard = NativePickGuard;
+            let mut dialog = rfd::FileDialog::new();
+            if let Some(t) = title {
+                dialog = dialog.set_title(t);
+            }
+            if let Some(dir) = initial_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            if mode == "file" && !accept.is_empty() {
+                let ext_refs: Vec<&str> = accept.iter().map(String::as_str).collect();
+                let filter_label = format!("匹配文件 ({})", ext_refs.iter().map(|e| format!("*.{}", e)).collect::<Vec<_>>().join(", "));
+                dialog = dialog.add_filter(filter_label, &ext_refs);
+            }
+            let picked = if mode == "file" {
+                dialog.pick_file()
+            } else {
+                dialog.pick_folder()
+            };
+            let normalized = picked.map(|p| orlo_core::paths::norm_slash(&p));
+            let _ = tx.send(normalized);
+        });
+
+    if let Err(e) = spawn_res {
+        NATIVE_PICK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        return Json(json!({
+            "supported": false,
+            "cancelled": false,
+            "path": Value::Null,
+            "reason": format!("thread_spawn_failed: {}", e),
+        }))
+        .into_response();
+    }
+
+    match rx.await {
+        Ok(Some(path)) => Json(json!({
+            "supported": true,
+            "cancelled": false,
+            "path": path,
+        }))
+        .into_response(),
+        Ok(None) => Json(json!({
+            "supported": true,
+            "cancelled": true,
+            "path": Value::Null,
+        }))
+        .into_response(),
+        Err(_) => Json(json!({
+            "supported": false,
+            "cancelled": false,
+            "path": Value::Null,
+            "reason": "dialog_channel_closed",
+        }))
+        .into_response(),
     }
 }
 

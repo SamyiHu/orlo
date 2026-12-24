@@ -122,7 +122,26 @@ interface WorkbenchState {
   hasPendingThreadDelete: () => boolean;
   togglePinThread: (sessionId: string) => boolean;
   toggleArchiveThread: (sessionId: string) => boolean;
-  addProject: (body: { path: string; name?: string; description?: string }) => Promise<ProjectInfo | null>;
+  addProject: (body: {
+    path: string;
+    name?: string;
+    description?: string;
+    extra_folders?: string[];
+  }) => Promise<ProjectInfo | null>;
+  updateProject: (
+    projectId: string,
+    body: {
+      name?: string;
+      description?: string;
+      path?: string;
+      extra_folders?: string[];
+      disabled_mcp_servers?: string[];
+      disabled_skills?: string[];
+      disabled_plugins?: string[];
+      rules_note?: string;
+    }
+  ) => Promise<ProjectInfo | null>;
+  deleteProject: (projectId: string) => Promise<boolean>;
 }
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
@@ -419,6 +438,37 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return res.project || null;
     } catch {
       return null;
+    }
+  },
+
+  updateProject: async (projectId, body) => {
+    try {
+      const res = await api.updateProject(projectId, body);
+      if (res.project) {
+        set((s) => ({
+          projects: s.projects.map((p) => (p.id === projectId ? res.project : p)),
+        }));
+      }
+      return res.project || null;
+    } catch {
+      return null;
+    }
+  },
+
+  deleteProject: async (projectId) => {
+    try {
+      await api.deleteProject(projectId);
+      set((s) => {
+        const nextProjects = s.projects.filter((p) => p.id !== projectId);
+        const nextSelected =
+          s.selectedProjectId === projectId
+            ? nextProjects[0]?.id || NO_PROJECT_ID
+            : s.selectedProjectId;
+        return { projects: nextProjects, selectedProjectId: nextSelected };
+      });
+      return true;
+    } catch {
+      return false;
     }
   },
 }));

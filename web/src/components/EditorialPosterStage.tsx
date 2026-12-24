@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useState } from "react";
 
 export type PosterFlavor = "codex" | "zed" | "field";
-export type PosterMotif = "threads" | "graphs" | "workbench" | "keys" | "welcome";
+export type PosterMotif = "threads" | "graphs" | "workbench" | "keys" | "current_view" | "keymap" | "welcome";
 
 export interface EditorialPosterStageProps {
   variant: "split" | "banner";
@@ -13,24 +13,8 @@ export interface EditorialPosterStageProps {
   colophon?: string;
   footerNote?: string;
   flavor?: PosterFlavor;
-  onFlavorChange?: (next: PosterFlavor) => void;
   className?: string;
 }
-
-export const POSTER_FLAVOR_STORAGE_KEY = "wf_poster_flavor_v1";
-const POSTER_FLAVOR_EVENT = "wf:poster_flavor_changed";
-
-interface FlavorOption {
-  id: PosterFlavor;
-  label: string;
-  hint: string;
-}
-
-const FLAVOR_OPTIONS: FlavorOption[] = [
-  { id: "codex", label: "版画", hint: "版画暖调" },
-  { id: "zed", label: "蓝图", hint: "精密蓝图" },
-  { id: "field", label: "色域", hint: "极简色域" },
-];
 
 interface PosterPalette {
   bgStart: string;
@@ -55,27 +39,6 @@ function mapStyleToFlavor(style: string | null | undefined): PosterFlavor {
   if (style === "graphite") return "zed";
   if (style === "google") return "field";
   return "codex";
-}
-
-function readStoredFlavor(): PosterFlavor | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = window.localStorage.getItem(POSTER_FLAVOR_STORAGE_KEY);
-    if (raw === "codex" || raw === "zed" || raw === "field") return raw;
-  } catch {
-    // ignore storage errors
-  }
-  return null;
-}
-
-function writeStoredFlavor(next: PosterFlavor): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(POSTER_FLAVOR_STORAGE_KEY, next);
-    window.dispatchEvent(new CustomEvent(POSTER_FLAVOR_EVENT, { detail: { flavor: next } }));
-  } catch {
-    // ignore storage errors
-  }
 }
 
 function readDocTheme(): { theme: "dark" | "light"; style: string } {
@@ -210,12 +173,14 @@ function getPalette(flavor: PosterFlavor, theme: "dark" | "light"): PosterPalett
 
 const SplitMotifArtwork: React.FC<{
   motif: PosterMotif;
+  flavor: PosterFlavor;
   p: PosterPalette;
   uid: string;
-}> = ({ motif, p, uid }) => {
+}> = ({ motif, flavor, p, uid }) => {
+  const animKey = `${flavor}-${motif}`;
   if (motif === "threads") {
     return (
-      <g className="ade-poster-motif-group" key="threads">
+      <g className="ade-poster-motif-group" key={animKey}>
         {/* Coordinate hairlines */}
         <line x1="56" y1="26" x2="56" y2="236" stroke={p.line} strokeWidth="1" strokeDasharray="2 4" />
         <line x1="264" y1="26" x2="264" y2="236" stroke={p.line} strokeWidth="1" strokeDasharray="2 4" />
@@ -271,23 +236,16 @@ const SplitMotifArtwork: React.FC<{
         <circle cx="92" cy="66" r="5.5" fill={p.primary} />
         <circle cx="92" cy="66" r="2.2" fill={p.bgStart} />
 
-        {/* Micro drafting labels */}
-        <text x="178" y="131" fill={p.inkMuted} fontSize="8.5" fontFamily="var(--font-mono)" letterSpacing="0.08em">
-          WT/A
-        </text>
-        <text x="233" y="121" fill={p.inkFaint} fontSize="8.5" fontFamily="var(--font-mono)" letterSpacing="0.08em">
-          WT/B
-        </text>
-        <text x="108" y="54" fill={p.ink} fontSize="8.5" fontFamily="var(--font-mono)" letterSpacing="0.1em">
-          MERGE
-        </text>
+        {/* Clean registration ticks */}
+        <path d="M 180 128 L 194 128 M 234 118 L 246 118" stroke={p.lineStrong} strokeWidth="1" strokeLinecap="round" />
+        <path d="M 106 66 L 122 66" stroke={p.primary} strokeWidth="1.1" strokeLinecap="round" opacity="0.65" />
       </g>
     );
   }
 
   if (motif === "graphs") {
     return (
-      <g className="ade-poster-motif-group" key="graphs">
+      <g className="ade-poster-motif-group" key={animKey}>
         {/* Stepped deterministic orthogonal routes */}
         <path
           d="M 76 62 L 138 62 Q 146 62 146 70 L 146 116 Q 146 124 154 124 L 182 124"
@@ -348,18 +306,23 @@ const SplitMotifArtwork: React.FC<{
         </text>
 
         {/* Node 3: Verified Artifact Output */}
-        <rect x="136" y="174" width="58" height="28" rx="6" fill={p.bgStart} stroke={p.secondary} strokeWidth="1.5" />
-        <circle cx="151" cy="188" r="3" fill={p.secondary} />
-        <text x="160" y="191" fill={p.inkMuted} fontSize="8.5" fontFamily="var(--font-mono)" letterSpacing="0.06em">
-          PASS
-        </text>
+        <rect x="144" y="174" width="50" height="28" rx="6" fill={p.bgStart} stroke={p.secondary} strokeWidth="1.5" />
+        <circle cx="158" cy="188" r="3" fill={p.secondary} />
+        <path
+          d="M 168 188.5 L 172.5 193 L 182 183"
+          fill="none"
+          stroke={p.secondary}
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
       </g>
     );
   }
 
   if (motif === "workbench") {
     return (
-      <g className="ade-poster-motif-group" key="workbench">
+      <g className="ade-poster-motif-group" key={animKey}>
         {/* Subtle architectural alignment guides */}
         <line x1="46" y1="54" x2="274" y2="54" stroke={p.line} strokeWidth="0.9" strokeDasharray="2 4" />
         <line x1="46" y1="204" x2="274" y2="204" stroke={p.line} strokeWidth="0.9" strokeDasharray="2 4" />
@@ -372,9 +335,7 @@ const SplitMotifArtwork: React.FC<{
         <line x1="66" y1="102" x2="144" y2="102" stroke={p.lineStrong} strokeWidth="1.4" strokeLinecap="round" />
         <line x1="66" y1="116" x2="122" y2="116" stroke={p.line} strokeWidth="1.4" strokeLinecap="round" />
         <line x1="66" y1="130" x2="132" y2="130" stroke={p.line} strokeWidth="1.4" strokeLinecap="round" />
-        <text x="66" y="149" fill={p.inkFaint} fontSize="8" fontFamily="var(--font-mono)" letterSpacing="0.08em">
-          PROGRAM · MULTI
-        </text>
+        <line x1="66" y1="144" x2="104" y2="144" stroke={p.line} strokeWidth="1.2" strokeLinecap="round" opacity="0.7" />
 
         {/* Interlocking foreground plane: Project Mode & Extension Stage */}
         <rect x="136" y="100" width="134" height="96" rx="8" fill={p.bgMid} stroke={p.primary} strokeWidth="1.6" />
@@ -402,7 +363,7 @@ const SplitMotifArtwork: React.FC<{
 
   if (motif === "keys") {
     return (
-      <g className="ade-poster-motif-group" key="keys">
+      <g className="ade-poster-motif-group" key={animKey}>
         {/* Matrix baseline */}
         <line x1="42" y1="176" x2="278" y2="176" stroke={p.line} strokeWidth="0.9" />
 
@@ -456,9 +417,126 @@ const SplitMotifArtwork: React.FC<{
     );
   }
 
+  if (motif === "current_view") {
+    return (
+      <g className="ade-poster-motif-group" key={animKey}>
+        {/* Blueprint alignment guides */}
+        <line x1="28" y1="54" x2="292" y2="54" stroke={p.line} strokeWidth="0.9" strokeDasharray="2 4" />
+        <line x1="28" y1="208" x2="292" y2="208" stroke={p.line} strokeWidth="0.9" strokeDasharray="2 4" />
+
+        {/* Outer desktop studio shell frame */}
+        <rect x="44" y="60" width="232" height="142" rx="10" fill={p.bgStart} stroke={p.lineStrong} strokeWidth="1.4" />
+        {/* Window top bar */}
+        <line x1="44" y1="82" x2="276" y2="82" stroke={p.line} strokeWidth="1" />
+        <circle cx="58" cy="71" r="2.5" fill={p.inkFaint} />
+        <circle cx="67" cy="71" r="2.5" fill={p.inkFaint} />
+        <circle cx="76" cy="71" r="2.5" fill={p.inkFaint} />
+        <rect x="218" y="67.5" width="44" height="7" rx="3.5" fill="none" stroke={p.lineStrong} strokeWidth="1" />
+
+        {/* Left navigation rail with active item indicator */}
+        <line x1="98" y1="82" x2="98" y2="202" stroke={p.line} strokeWidth="1" />
+        <rect x="54" y="94" width="34" height="9" rx="3.5" fill={p.glowA} stroke={p.primary} strokeWidth="1.2" />
+        <line x1="56" y1="115" x2="84" y2="115" stroke={p.lineStrong} strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="56" y1="127" x2="78" y2="127" stroke={p.line} strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="56" y1="139" x2="86" y2="139" stroke={p.line} strokeWidth="1.4" strokeLinecap="round" />
+        <line x1="56" y1="184" x2="74" y2="184" stroke={p.line} strokeWidth="1.3" strokeLinecap="round" />
+
+        {/* Active focal viewport panel + precision reticle */}
+        <rect x="110" y="94" width="106" height="96" rx="7" fill={p.bgMid} stroke={p.primary} strokeWidth="1.5" />
+        <circle cx="163" cy="134" r="26" fill={`url(#${uid}-merge-halo)`} />
+        <circle cx="163" cy="134" r="15" fill="none" stroke={p.primary} strokeWidth="1.2" strokeDasharray="3 2.5" />
+        <circle cx="163" cy="134" r="4.5" fill={p.primary} />
+        <line x1="163" y1="108" x2="163" y2="116" stroke={p.secondary} strokeWidth="1.1" strokeLinecap="round" />
+        <line x1="163" y1="152" x2="163" y2="160" stroke={p.secondary} strokeWidth="1.1" strokeLinecap="round" />
+        <line x1="137" y1="134" x2="145" y2="134" stroke={p.secondary} strokeWidth="1.1" strokeLinecap="round" />
+        <line x1="181" y1="134" x2="189" y2="134" stroke={p.secondary} strokeWidth="1.1" strokeLinecap="round" />
+        {/* Bottom docked composer hint inside active viewport */}
+        <rect x="120" y="168" width="86" height="14" rx="4" fill={p.bgStart} stroke={p.lineStrong} strokeWidth="1.1" />
+        <circle cx="198" cy="175" r="2.8" fill={p.secondary} />
+
+        {/* Right auxiliary drawer column */}
+        <rect x="224" y="94" width="40" height="96" rx="6" fill="none" stroke={p.lineStrong} strokeWidth="1.1" strokeDasharray="3 3" />
+        <line x1="232" y1="108" x2="256" y2="108" stroke={p.secondary} strokeWidth="1.3" strokeLinecap="round" />
+        <line x1="232" y1="120" x2="252" y2="120" stroke={p.line} strokeWidth="1.3" strokeLinecap="round" />
+        <line x1="232" y1="132" x2="254" y2="132" stroke={p.line} strokeWidth="1.3" strokeLinecap="round" />
+
+        {/* Corner framing ticks */}
+        <path d="M 34 60 L 34 72 M 34 60 L 42 60" stroke={p.secondary} strokeWidth="1.2" strokeLinecap="round" />
+        <path d="M 286 202 L 286 190 M 286 202 L 278 202" stroke={p.primary} strokeWidth="1.2" strokeLinecap="round" />
+      </g>
+    );
+  }
+
+  if (motif === "keymap") {
+    return (
+      <g className="ade-poster-motif-group" key={animKey}>
+        {/* Precision outer keybed deck */}
+        <rect x="36" y="54" width="248" height="152" rx="14" fill={p.bgStart} stroke={p.lineStrong} strokeWidth="1.3" />
+        <rect x="42" y="60" width="236" height="140" rx="10" fill="none" stroke={p.line} strokeWidth="0.9" />
+
+        {/* Row 1: Global command row (Ctrl + K glowing + / + B) */}
+        <circle cx="144" cy="92" r="34" fill={`url(#${uid}-merge-halo)`} />
+        <rect x="54" y="74" width="58" height="34" rx="7" fill={p.bgMid} stroke={p.lineStrong} strokeWidth="1.3" />
+        <text x="83" y="95" textAnchor="middle" fill={p.ink} fontSize="10.5" fontFamily="var(--font-mono)" fontWeight="600">
+          Ctrl
+        </text>
+        <rect x="120" y="74" width="46" height="34" rx="7" fill={p.bgMid} stroke={p.primary} strokeWidth="1.65" />
+        <text x="143" y="96" textAnchor="middle" fill={p.primary} fontSize="12.5" fontFamily="var(--font-mono)" fontWeight="650">
+          K
+        </text>
+        <rect x="174" y="74" width="42" height="34" rx="7" fill={p.bgStart} stroke={p.secondary} strokeWidth="1.35" />
+        <text x="195" y="95" textAnchor="middle" fill={p.secondary} fontSize="11.5" fontFamily="var(--font-mono)" fontWeight="600">
+          /
+        </text>
+        <rect x="224" y="74" width="42" height="34" rx="7" fill={p.bgStart} stroke={p.lineStrong} strokeWidth="1.2" />
+        <text x="245" y="95" textAnchor="middle" fill={p.inkMuted} fontSize="11" fontFamily="var(--font-mono)" fontWeight="550">
+          B
+        </text>
+
+        {/* Row 2: Canvas & thread action caps */}
+        <rect x="54" y="116" width="46" height="32" rx="7" fill={p.bgStart} stroke={p.lineStrong} strokeWidth="1.2" />
+        <text x="77" y="136" textAnchor="middle" fill={p.inkMuted} fontSize="10" fontFamily="var(--font-mono)" fontWeight="550">
+          Alt
+        </text>
+        <rect x="108" y="116" width="34" height="32" rx="7" fill={p.bgStart} stroke={p.tertiary} strokeWidth="1.35" />
+        <text x="125" y="136" textAnchor="middle" fill={p.tertiary} fontSize="11" fontFamily="var(--font-mono)" fontWeight="600">
+          Z
+        </text>
+        <rect x="150" y="116" width="34" height="32" rx="7" fill={p.bgStart} stroke={p.lineStrong} strokeWidth="1.2" />
+        <text x="167" y="136" textAnchor="middle" fill={p.inkMuted} fontSize="11" fontFamily="var(--font-mono)">
+          I
+        </text>
+        <rect x="192" y="116" width="34" height="32" rx="7" fill={p.bgStart} stroke={p.lineStrong} strokeWidth="1.2" />
+        <text x="209" y="136" textAnchor="middle" fill={p.inkMuted} fontSize="11" fontFamily="var(--font-mono)">
+          D
+        </text>
+        <rect x="234" y="116" width="32" height="32" rx="7" fill={p.bgStart} stroke={p.lineStrong} strokeWidth="1.2" />
+        <text x="250" y="136" textAnchor="middle" fill={p.inkMuted} fontSize="11" fontFamily="var(--font-mono)">
+          S
+        </text>
+
+        {/* Row 3: Command bar & Esc */}
+        <rect x="54" y="156" width="52" height="28" rx="6.5" fill={p.bgStart} stroke={p.lineStrong} strokeWidth="1.2" />
+        <text x="80" y="174" textAnchor="middle" fill={p.inkMuted} fontSize="9.5" fontFamily="var(--font-mono)" fontWeight="550">
+          Esc
+        </text>
+        <rect x="114" y="156" width="106" height="28" rx="6.5" fill={p.bgMid} stroke={p.lineStrong} strokeWidth="1.2" />
+        <line x1="146" y1="170" x2="188" y2="170" stroke={p.primary} strokeWidth="1.6" strokeLinecap="round" opacity="0.72" />
+        <rect x="228" y="156" width="38" height="28" rx="6.5" fill={p.bgStart} stroke={p.secondary} strokeWidth="1.25" />
+        <text x="247" y="174" textAnchor="middle" fill={p.secondary} fontSize="10" fontFamily="var(--font-mono)" fontWeight="600">
+          ↵
+        </text>
+
+        {/* Top calibration ticks */}
+        <line x1="56" y1="42" x2="108" y2="42" stroke={p.primary} strokeWidth="1.2" strokeLinecap="round" opacity="0.65" />
+        <line x1="212" y1="218" x2="264" y2="218" stroke={p.secondary} strokeWidth="1.2" strokeLinecap="round" opacity="0.65" />
+      </g>
+    );
+  }
+
   // Fallback "welcome" motif for split view
   return (
-    <g className="ade-poster-motif-group" key="welcome-split">
+    <g className="ade-poster-motif-group" key={animKey}>
       <path
         d="M 42 184 C 102 184, 128 84, 210 84 C 244 84, 266 104, 282 126"
         fill="none"
@@ -481,12 +559,10 @@ export const EditorialPosterStage: React.FC<EditorialPosterStageProps> = ({
   colophon,
   footerNote,
   flavor: controlledFlavor,
-  onFlavorChange,
   className = "",
 }) => {
   const uid = useId().replace(/:/g, "");
   const [docMeta, setDocMeta] = useState<{ theme: "dark" | "light"; style: string }>(() => readDocTheme());
-  const [storedFlavor, setStoredFlavor] = useState<PosterFlavor | null>(() => readStoredFlavor());
 
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -497,27 +573,13 @@ export const EditorialPosterStage: React.FC<EditorialPosterStageProps> = ({
       attributes: true,
       attributeFilter: ["data-theme", "data-style"],
     });
-    const onFlavorSync = (ev: Event) => {
-      const next = (ev as CustomEvent<{ flavor?: PosterFlavor }>).detail?.flavor;
-      if (next === "codex" || next === "zed" || next === "field") {
-        setStoredFlavor(next);
-      }
-    };
-    window.addEventListener(POSTER_FLAVOR_EVENT, onFlavorSync);
     return () => {
       observer.disconnect();
-      window.removeEventListener(POSTER_FLAVOR_EVENT, onFlavorSync);
     };
   }, []);
 
-  const activeFlavor: PosterFlavor = controlledFlavor ?? storedFlavor ?? mapStyleToFlavor(docMeta.style);
+  const activeFlavor: PosterFlavor = controlledFlavor ?? mapStyleToFlavor(docMeta.style);
   const p = getPalette(activeFlavor, docMeta.theme);
-
-  const handleSelectFlavor = (next: PosterFlavor) => {
-    setStoredFlavor(next);
-    writeStoredFlavor(next);
-    onFlavorChange?.(next);
-  };
 
   if (variant === "banner") {
     return (
@@ -687,7 +749,7 @@ export const EditorialPosterStage: React.FC<EditorialPosterStageProps> = ({
 
         {/* Codex: concentric orbital hairlines & registration marks */}
         {activeFlavor === "codex" && (
-          <g>
+          <g className="ade-poster-bg-layer" key="bg-codex">
             <circle cx="180" cy="264" r="144" fill="none" stroke={p.line} strokeWidth="0.9" />
             <circle cx="180" cy="264" r="102" fill="none" stroke={p.line} strokeWidth="0.85" strokeDasharray="3 5" />
             <circle cx="180" cy="264" r="188" fill="none" stroke={p.line} strokeWidth="0.7" opacity="0.6" />
@@ -697,7 +759,7 @@ export const EditorialPosterStage: React.FC<EditorialPosterStageProps> = ({
 
         {/* Zed: 1px isometric & orthogonal drafting grid + prism diagonal */}
         {activeFlavor === "zed" && (
-          <g>
+          <g className="ade-poster-bg-layer" key="bg-zed">
             <rect width="360" height="560" fill={`url(#${uid}-grid)`} opacity="0.82" />
             <line x1="0" y1="430" x2="360" y2="110" stroke={p.secondary} strokeWidth="0.9" opacity="0.34" />
             <line x1="0" y1="442" x2="360" y2="122" stroke={p.primary} strokeWidth="0.7" opacity="0.28" />
@@ -708,13 +770,13 @@ export const EditorialPosterStage: React.FC<EditorialPosterStageProps> = ({
 
         {/* Field: oversized serif chapter numeral watermark + floating nodes */}
         {activeFlavor === "field" && (
-          <g>
+          <g className="ade-poster-bg-layer" key="bg-field">
             <text
               x="332"
               y="386"
               textAnchor="end"
               fill={p.watermark}
-              fontSize="188"
+              fontSize={(chapterNum || "01").length > 2 ? 124 : 188}
               fontFamily='Georgia, "Times New Roman", serif'
               fontStyle="italic"
               letterSpacing="-0.04em"
@@ -741,8 +803,8 @@ export const EditorialPosterStage: React.FC<EditorialPosterStageProps> = ({
       <div className="ade-poster-topbar">
         <span className="ade-poster-colophon" style={{ color: p.inkMuted }}>
           <span className="ade-poster-colophon-dot" style={{ background: p.primary }} aria-hidden="true" />
-          <span className="ade-poster-colophon-text" title={chapterTag || "WORKFLOW ADE"}>
-            {chapterTag || "WORKFLOW ADE"}
+          <span className="ade-poster-colophon-text" title={chapterTag || "Orlo"}>
+            {chapterTag || "Orlo"}
           </span>
         </span>
         {chapterNum && (
@@ -767,11 +829,11 @@ export const EditorialPosterStage: React.FC<EditorialPosterStageProps> = ({
               <stop offset="100%" stopColor="transparent" />
             </radialGradient>
           </defs>
-          <SplitMotifArtwork motif={motif} p={p} uid={uid} />
+          <SplitMotifArtwork motif={motif} flavor={activeFlavor} p={p} uid={uid} />
         </svg>
       </div>
 
-      {/* Bottom caption + corner flavor switcher */}
+      {/* Bottom caption */}
       <div className="ade-poster-bottom">
         <div className="ade-poster-caption">
           {headline && (
@@ -784,40 +846,6 @@ export const EditorialPosterStage: React.FC<EditorialPosterStageProps> = ({
               {footerNote}
             </div>
           )}
-        </div>
-
-        <div
-          className="ade-poster-flavor-switch"
-          data-testid="poster-flavor-switch"
-          role="group"
-          aria-label="切换海报美学风格"
-          style={{ borderTopColor: p.line }}
-        >
-          {FLAVOR_OPTIONS.map((opt, idx) => {
-            const isActive = activeFlavor === opt.id;
-            return (
-              <React.Fragment key={opt.id}>
-                {idx > 0 && (
-                  <span className="ade-poster-flavor-sep" style={{ color: p.inkFaint }} aria-hidden="true">
-                    ·
-                  </span>
-                )}
-                <button
-                  type="button"
-                  className={`ade-poster-flavor-btn ${isActive ? "is-active" : ""}`}
-                  data-flavor={opt.id}
-                  aria-pressed={isActive}
-                  title={opt.hint}
-                  style={{
-                    color: isActive ? p.ink : p.inkMuted,
-                  }}
-                  onClick={() => handleSelectFlavor(opt.id)}
-                >
-                  {opt.label}
-                </button>
-              </React.Fragment>
-            );
-          })}
         </div>
       </div>
     </aside>

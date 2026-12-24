@@ -1,6 +1,6 @@
-import React, { useEffect } from "react";
-import { createPortal } from "react-dom";
+import React from "react";
 import { CheckCircle2, FlaskConical, X, XCircle } from "lucide-react";
+import { ModalDialog } from "../../components/ModalDialog";
 import type { BotDryRunResult, BotInfo } from "../../types";
 
 interface BotDryRunModalProps {
@@ -30,20 +30,14 @@ export const BotDryRunModal: React.FC<BotDryRunModalProps> = ({
   onRun,
   onClose,
 }) => {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (document.querySelector(".sp-popover, .model-picker-popover")) return;
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
-  const modal = (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" role="dialog" aria-modal="true" aria-label={`演练哨兵：${target.name}`} style={{ width: 580, maxWidth: "94vw" }} onClick={(e) => e.stopPropagation()}>
+  return (
+    <ModalDialog
+      open={true}
+      onClose={onClose}
+      ariaLabel={`演练哨兵：${target.name}`}
+      testId="bot-dryrun-modal"
+    >
+      <div className="modal-card" style={{ width: 580, maxWidth: "94vw" }}>
         <div className="modal-header">
           <div className="modal-title">
             <FlaskConical size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
@@ -134,8 +128,6 @@ export const BotDryRunModal: React.FC<BotDryRunModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
-
-  return typeof document !== "undefined" ? createPortal(modal, document.body) : modal;
 };

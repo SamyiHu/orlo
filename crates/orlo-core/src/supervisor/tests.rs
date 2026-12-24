@@ -19,7 +19,7 @@ fn make_test_repo() -> PathBuf {
                 "mock-acp": {
                     "enabled": true,
                     "label": "Mock",
-                    "command": "wf",
+                    "command": "orlo",
                     "args": ["mock-acp"],
                     "multiplex": true,
                     "pass_mcp_servers": false,
@@ -1047,8 +1047,17 @@ fn merge_acp_usage_extracts_camel_case_nested_and_cumulative_cache_hit_rate() {
     ));
     assert_eq!(map["cum_input_tokens"], json!(20000));
     assert_eq!(map["cum_cache_read_tokens"], json!(18000));
+    assert_eq!(map["last_turn_output_tokens"], json!(400));
     assert_eq!(map["cache_hit_pct"], json!(90.0));
     assert_eq!(map["last_turn_cache_hit_pct"], json!(95.0));
+
+    // Token speed helper and CJK-weighted estimator
+    assert_eq!(compute_tokens_per_sec(600, 10.0), Some(60.0));
+    assert_eq!(compute_tokens_per_sec(637, 11.2), Some(56.9));
+    assert_eq!(compute_tokens_per_sec(0, 5.0), None);
+    assert_eq!(compute_tokens_per_sec(500, 0.01), None);
+    assert!(estimate_chunk_tokens("你好世界") >= 5.0);
+    assert!(estimate_chunk_tokens("hello world!") >= 2.5);
 
     // Anthropic additive shape (input_tokens excludes cache_read_input_tokens)
     let mut anth = serde_json::Map::new();

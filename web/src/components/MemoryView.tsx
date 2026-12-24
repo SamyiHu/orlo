@@ -19,6 +19,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
+import { useI18n } from "../i18n";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
 import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
 import { MorphActionButton, type MorphButtonStatus } from "./MorphActionButton";
@@ -64,6 +65,7 @@ function fmtDate(iso?: string | null): string {
 }
 
 export const MemoryView: React.FC = () => {
+  const { t, pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const acpProviders = useRunStore((s) => s.overview?.acp_providers || []);
   const projects = useWorkbenchStore((s) => s.projects);
@@ -568,13 +570,8 @@ export const MemoryView: React.FC = () => {
         {/* Clean Header matching PluginsView */}
         <div className="ade-clean-head">
           <div>
-            <h2 className="ade-clean-title" style={{ display: "flex", alignItems: "center", gap: 9 }}>
-              <Brain size={20} style={{ color: "var(--violet)" }} />
-              <span>记忆库</span>
-            </h2>
-            <p className="ade-clean-subtitle">
-              记住你的常用习惯、项目规范与历史结论，新对话自动生效，无需反复交代。
-            </p>
+            <h2 className="ade-clean-title">{t("memory.title")}</h2>
+            <p className="ade-clean-subtitle">{t("memory.subtitle")}</p>
           </div>
           <div className="ade-clean-actions">
             <SlidingIndicatorTrack activeKey={scopeFilter} className="ade-pill-tabs">
@@ -585,7 +582,13 @@ export const MemoryView: React.FC = () => {
                   className={`ade-pill-tab ${scopeFilter === sc ? "active" : ""}`}
                   onClick={() => setScopeFilter(sc)}
                 >
-                  {sc === "all" ? "全部" : SCOPE_LABELS[sc]}
+                  {sc === "all"
+                    ? t("common.all")
+                    : sc === "global"
+                      ? pick("全局", "Global")
+                      : sc === "project"
+                        ? pick("项目", "Project")
+                        : pick("会话摘要", "Episodes")}
                 </button>
               ))}
             </SlidingIndicatorTrack>
@@ -596,7 +599,7 @@ export const MemoryView: React.FC = () => {
               onClick={() => void loadMemories()}
             >
               <RefreshCw size={13} className={loading ? "spin" : ""} />
-              <span>刷新</span>
+              <span>{t("common.refresh")}</span>
             </button>
             <button
               type="button"
@@ -605,11 +608,11 @@ export const MemoryView: React.FC = () => {
               onClick={openAgentExtractModal}
             >
               <Bot size={13} />
-              <span>Agent 智能提取</span>
+              <span>{pick("Agent 智能提取", "AI Extract")}</span>
             </button>
             <button type="button" className="btn btn-sm btn-primary" onClick={openCreate}>
               <Plus size={13} />
-              <span>新建记忆</span>
+              <span>{pick("新建记忆", "New Memory")}</span>
             </button>
           </div>
         </div>
@@ -617,14 +620,14 @@ export const MemoryView: React.FC = () => {
         {/* Compact Telemetry Strip — Unified Numeric Baselines */}
         <div className="bot-kpi-strip">
           <div className="bot-kpi-card">
-            <span className="bot-kpi-label">生效中记忆</span>
+            <span className="bot-kpi-label">{pick("生效中记忆", "Active Memories")}</span>
             <div className="bot-kpi-value mono">
               <span className={`dot ${(stats?.active ?? 0) > 0 ? "online" : ""}`} />
               <strong>{stats?.active ?? 0}</strong>
               <span className="bot-kpi-sub">
-                <span className="bot-kpi-sub-part">条</span>
-                <span className="bot-kpi-sub-part">· 全局 {stats?.by_scope?.global ?? 0}</span>
-                <span className="bot-kpi-sub-part">· 项目 {stats?.by_scope?.project ?? 0}</span>
+                <span className="bot-kpi-sub-part">{pick("条", "total")}</span>
+                <span className="bot-kpi-sub-part">· {pick("全局", "Global")} {stats?.by_scope?.global ?? 0}</span>
+                <span className="bot-kpi-sub-part">· {pick("项目", "Project")} {stats?.by_scope?.project ?? 0}</span>
               </span>
             </div>
           </div>

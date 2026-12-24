@@ -15,7 +15,7 @@ use orlo_core::copilot::{CopilotError, StudioCopilotManager};
 #[allow(unused_imports)]
 use orlo_core::engine::{EngineError, RunEngine};
 #[allow(unused_imports)]
-use orlo_core::git::{self, AddProjectOpts, GitError};
+use orlo_core::git::{self, AddProjectOpts, GitError, UpdateProjectOpts};
 #[allow(unused_imports)]
 use orlo_core::ir::{self, CreateWorkflowInput, IrError};
 #[allow(unused_imports)]
@@ -99,6 +99,45 @@ pub(crate) async fn api_add_project(
     let dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || git::add_project(&dir, body)).await {
         Ok(Ok(project)) => Json(json!({ "ok": true, "project": project })).into_response(),
+        Ok(Err(e)) => git_err_resp(e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+pub(crate) async fn api_update_project(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    Json(body): Json<UpdateProjectOpts>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || git::update_project(&dir, &project_id, body)).await {
+        Ok(Ok(project)) => Json(json!({ "ok": true, "project": project })).into_response(),
+        Ok(Err(e)) => git_err_resp(e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+pub(crate) async fn api_delete_project(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || git::remove_project(&dir, &project_id)).await {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => git_err_resp(e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+pub(crate) async fn api_get_project_capabilities(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || git::get_project_capabilities(&dir, &project_id))
+        .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
         Ok(Err(e)) => git_err_resp(e),
         Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
     }
@@ -278,6 +317,51 @@ pub(crate) struct GitCommitBody {
     stage_all: bool,
     #[serde(default)]
     worktree_path: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct GitBranchesQuery {
+    #[serde(default)]
+    worktree_path: Option<String>,
+}
+
+pub(crate) async fn api_list_project_branches(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    Query(q): Query<GitBranchesQuery>,
+) -> Response {
+    match git::list_branches(&state.data_dir, &project_id, q.worktree_path.as_deref()).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => git_err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct GitCheckoutBody {
+    branch: String,
+    #[serde(default)]
+    create: bool,
+    #[serde(default)]
+    worktree_path: Option<String>,
+}
+
+pub(crate) async fn api_git_checkout(
+    State(state): State<AppState>,
+    AxumPath(project_id): AxumPath<String>,
+    Json(body): Json<GitCheckoutBody>,
+) -> Response {
+    match git::checkout_branch(
+        &state.data_dir,
+        &project_id,
+        &body.branch,
+        body.create,
+        body.worktree_path.as_deref(),
+    )
+    .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => git_err_resp(e),
+    }
 }
 
 pub(crate) async fn api_git_commit(

@@ -6,8 +6,10 @@ import type {
   BotTemplateInfo,
   CopilotSessionState,
   InboxItem,
+  ProjectCapabilitiesResponse,
   ProjectInfo,
   FsBrowseResult,
+  FsPickResult,
   GraphIR,
   McpServerConfig,
   MemoryItem,
@@ -204,6 +206,7 @@ export function getAuthToken(): string {
     const fromQuery = qs.get("token");
     if (fromQuery && fromQuery.trim()) {
       const tok = fromQuery.trim();
+      (window as any).__ORLO_ACCESS_TOKEN__ = tok;
       (window as any).__WF_ACCESS_TOKEN__ = tok;
       return tok;
     }
@@ -802,6 +805,17 @@ export const api = {
     if (params.accept?.length) qs.set("accept", params.accept.join(","));
     return apiFetch<FsBrowseResult>(`/api/fs/browse?${qs.toString()}`);
   },
+  pickFs: (params: {
+    mode: "dir" | "file";
+    initial_path?: string;
+    title?: string;
+    accept?: string[];
+    dry_run?: boolean;
+  }) =>
+    apiFetch<FsPickResult>("/api/fs/pick", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
   revealLocalPath: (path: string) =>
     apiFetch<{ ok: boolean; path: string; kind: "file" | "dir"; fallback_parent?: boolean; simulated?: boolean }>(
       "/api/fs/reveal",
@@ -961,6 +975,16 @@ export const api = {
       body: JSON.stringify({ provider_id: providerId }),
       signal: opts?.signal,
     }),
+  switchSessionWorktree: (
+    sessionId: string,
+    body: { worktree_path?: string | null; create_worktree_task?: string },
+    opts?: { signal?: AbortSignal }
+  ) =>
+    apiFetch<any>(`/api/supervisor/sessions/${encodeURIComponent(sessionId)}/switch-worktree`, {
+      method: "POST",
+      body: JSON.stringify(body),
+      signal: opts?.signal,
+    }),
   listSessionEarlierEvents: (sessionId: string, beforeSeq: number, limit = 400) =>
     apiFetch<{ events: any[]; has_more_earlier: boolean }>(
       `/api/supervisor/sessions/${encodeURIComponent(sessionId)}/events?before_seq=${encodeURIComponent(
@@ -988,6 +1012,35 @@ export const api = {
       body: file,
     });
     return parseApiResponse<import("../types").ChatAttachment>(res);
+  },
+  attachImageFromPath: (path: string) =>
+    apiFetch<import("../types").ChatAttachment>("/api/attachments/from-path", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  uploadDroppedFile: async (
+    file: File
+  ): Promise<{ id: string; name: string; path: string; size_bytes: number }> => {
+    await waitForBackendReady();
+    if (isLocalTauriHosted() && !getApiBaseUrl()) {
+      throw new ApiError("本地 Rust 后端尚未就绪，请稍后重试", {
+        status: 503,
+        code: "backend_offline",
+      });
+    }
+    const token = getAuthToken();
+    const qs = new URLSearchParams({ filename: file.name || "dropped_file.bin" });
+    const targetUrl = resolveApiUrl(`/api/attachments/file?${qs.toString()}`);
+    const headers: Record<string, string> = {
+      "Content-Type": file.type || "application/octet-stream",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    };
+    const res = await fetch(targetUrl, {
+      method: "POST",
+      headers,
+      body: file,
+    });
+    return parseApiResponse<{ id: string; name: string; path: string; size_bytes: number }>(res);
   },
   sendPrompt: (
     sessionId: string,
@@ -1305,6 +1358,12 @@ export const api = {
   getInbox: () =>
     apiFetch<{ items: InboxItem[]; total: number; privacy_enabled?: boolean }>("/api/inbox"),
 
+  dismissInboxAlert: (opts?: { bot_run_id?: string; all_alerts?: boolean }) =>
+    apiFetch<{ ok: boolean; dismissed: number }>("/api/inbox/dismiss", {
+      method: "POST",
+      body: JSON.stringify(opts || { all_alerts: true }),
+    }),
+
   // E5: Lazy On-Demand ConPTY Terminal Drawer
   listPtySessions: () =>
     apiFetch<{
@@ -1360,11 +1419,51 @@ export const api = {
     if (nativeRes) return nativeRes;
     return apiFetch<{ projects: ProjectInfo[] }>("/api/projects");
   },
-  addProject: (body: { path: string; name?: string; description?: string; default_branch?: string }) =>
+  addProject: (body: {
+    path: string;
+    name?: string;
+    description?: string;
+    default_branch?: string;
+    extra_folders?: string[];
+    disabled_mcp_servers?: string[];
+    disabled_skills?: string[];
+    disabled_plugins?: string[];
+    rules_note?: string;
+  }) =>
     apiFetch<{ ok: boolean; project: ProjectInfo }>("/api/projects", {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  updateProject: (
+    projectId: string,
+    body: {
+      name?: string;
+      description?: string;
+      path?: string;
+      default_branch?: string;
+      extra_folders?: string[];
+      disabled_mcp_servers?: string[];
+      disabled_skills?: string[];
+      disabled_plugins?: string[];
+      rules_note?: string;
+    }
+  ) =>
+    apiFetch<{ ok: boolean; project: ProjectInfo }>(
+      `/api/projects/${encodeURIComponent(projectId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify(body),
+      }
+    ),
+  deleteProject: (projectId: string) =>
+    apiFetch<{ ok: boolean; deleted_id: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}`,
+      { method: "DELETE" }
+    ),
+  getProjectCapabilities: (projectId: string) =>
+    apiFetch<ProjectCapabilitiesResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/capabilities`
+    ),
   listWorktrees: (projectId: string) =>
     apiFetch<{ project_id: string; worktrees: Array<{ path: string; branch?: string }> }>(
       `/api/projects/${encodeURIComponent(projectId)}/worktrees`
@@ -1379,6 +1478,41 @@ export const api = {
       `/api/projects/${encodeURIComponent(projectId)}/worktrees?worktree_path=${encodeURIComponent(worktreePath)}&force=${force ? "true" : "false"}`,
       { method: "DELETE" }
     ),
+  listProjectBranches: (projectId: string, worktreePath?: string) => {
+    const qs = worktreePath ? `?worktree_path=${encodeURIComponent(worktreePath)}` : "";
+    return apiFetch<{
+      project_id: string;
+      current_branch: string;
+      active_path: string;
+      primary_path: string;
+      branches: Array<{
+        name: string;
+        current: boolean;
+        short_sha: string;
+        worktree_path?: string | null;
+      }>;
+      worktrees: Array<{
+        path: string;
+        branch?: string;
+        head?: string;
+        is_primary?: boolean;
+      }>;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/git/branches${qs}`);
+  },
+  checkoutProjectBranch: (
+    projectId: string,
+    body: { branch: string; create?: boolean; worktree_path?: string }
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      project_id: string;
+      branch: string;
+      path: string;
+      created: boolean;
+    }>(`/api/projects/${encodeURIComponent(projectId)}/git/checkout`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   getProjectDiff: (projectId: string, worktreePath?: string) => {
     const qs = worktreePath ? `?worktree_path=${encodeURIComponent(worktreePath)}` : "";
     return apiFetch<{ diff: string; status_lines: string[]; truncated: boolean }>(
@@ -1729,6 +1863,7 @@ export interface AppSettingsPayload {
     default_permission_policy: "auto_safe_all" | "auto_wf_read" | "ask_all";
     default_use_worktree: boolean;
     multi_agent_approval_enabled?: boolean;
+    ui_locale?: string;
   };
   memory_extraction?: import("../types").MemoryExtractionConfig;
   privacy: {

@@ -9,14 +9,16 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::fs;
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -210,7 +212,7 @@ pub struct AcpProviderPatchInput {
 }
 
 /// Generic, zero-private-data default `registry/harnesses.json` used when bootstrapping
-/// standalone clean-machine installs (`%LOCALAPPDATA%\Orlo`).
+/// standalone clean-machine installs (`%LOCALAPPDATA%\WorkflowADE`).
 pub fn default_harnesses_registry_json() -> Value {
     json!({
         "harnesses": {
@@ -558,15 +560,15 @@ fn unwrap_windows_cmd_shim_with_dirs(cmd_path: &Path, extra_dirs: &[PathBuf]) ->
     None
 }
 
-fn resolve_argv(
+fn resolve_argv_with_env(
     provider_id: &str,
     command: &str,
     fallbacks: &[String],
     args: &[String],
     data_dir: &Path,
+    env_ov: &Value,
+    search_dirs: &[PathBuf],
 ) -> Option<Vec<String>> {
-    let env_ov = load_env_overrides(data_dir);
-    let (search_dirs, _) = augmented_search_dirs(data_dir);
     let mut candidates = Vec::with_capacity(3 + fallbacks.len());
     if let Some(tp_map) = env_ov.get("tool_paths").and_then(|v| v.as_object()) {
         for key in [provider_id, command] {
@@ -588,7 +590,7 @@ fn resolve_argv(
     let mut found: Option<PathBuf> = None;
     for cand in candidates {
         if let Some(p) = which_command(&cand)
-            .or_else(|| find_executable_in_dirs(&cand, &search_dirs))
+            .or_else(|| find_executable_in_dirs(&cand, search_dirs))
         {
             found = Some(p);
             break;
@@ -604,7 +606,7 @@ fn resolve_argv(
             .unwrap_or("")
             .to_lowercase();
         if ext == "cmd" || ext == "bat" {
-            if let Some(mut unwrapped) = unwrap_windows_cmd_shim_with_dirs(&resolved_path, &search_dirs) {
+            if let Some(mut unwrapped) = unwrap_windows_cmd_shim_with_dirs(&resolved_path, search_dirs) {
                 unwrapped.extend(expanded_args);
                 return Some(unwrapped);
             }
@@ -622,6 +624,27 @@ fn resolve_argv(
     let mut argv = vec![resolved_path.to_string_lossy().to_string()];
     argv.extend(expanded_args);
     Some(argv)
+}
+
+#[allow(dead_code)]
+fn resolve_argv(
+    provider_id: &str,
+    command: &str,
+    fallbacks: &[String],
+    args: &[String],
+    data_dir: &Path,
+) -> Option<Vec<String>> {
+    let env_ov = load_env_overrides(data_dir);
+    let (search_dirs, _) = augmented_search_dirs(data_dir);
+    resolve_argv_with_env(
+        provider_id,
+        command,
+        fallbacks,
+        args,
+        data_dir,
+        &env_ov,
+        &search_dirs,
+    )
 }
 
 fn glob_match_case_sensitive(pattern: &str, text: &str) -> bool {
@@ -854,7 +877,9 @@ fn save_custom_providers_doc(
     })?;
     fs::write(&path, pretty).map_err(|e| {
         AcpProviderError::bad_request(format!("写入 custom_providers.json 失败: {}", e))
-    })
+    })?;
+    invalidate_providers_cache(Some(data_dir));
+    Ok(())
 }
 
 fn read_builtin_provider_ids(data_dir: &Path) -> HashSet<String> {
@@ -1133,7 +1158,64 @@ pub fn delete_provider(data_dir: &Path, provider_id: &str) -> Result<Value, AcpP
     Ok(list_providers_json(data_dir))
 }
 
+const PROVIDERS_CACHE_TTL: Duration = Duration::from_secs(30);
+const PROVIDERS_CACHE_MAX_ENTRIES: usize = 32;
+
+struct ProvidersCacheEntry {
+    fingerprint: u64,
+    cached_at: Instant,
+    providers: Vec<ResolvedAcpProvider>,
+}
+
+fn providers_cache() -> &'static StdMutex<HashMap<PathBuf, ProvidersCacheEntry>> {
+    static CACHE: OnceLock<StdMutex<HashMap<PathBuf, ProvidersCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn compute_providers_fingerprint(data_dir: &Path) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let reg_dir = data_dir.join("registry");
+    let tracked = [
+        reg_dir.join("harnesses.json"),
+        reg_dir.join("local.overrides.json"),
+        custom_providers_file(data_dir),
+        data_dir.join("env_overrides.json"),
+    ];
+    for path in &tracked {
+        match fs::read(path) {
+            Ok(bytes) => {
+                1u8.hash(&mut hasher);
+                bytes.hash(&mut hasher);
+            }
+            Err(_) => {
+                0u8.hash(&mut hasher);
+            }
+        }
+    }
+    std::env::var("PATH").unwrap_or_default().hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn invalidate_providers_cache(data_dir: Option<&Path>) {
+    if let Ok(mut guard) = providers_cache().lock() {
+        if let Some(dir) = data_dir {
+            guard.remove(dir);
+        } else {
+            guard.clear();
+        }
+    }
+}
+
 pub fn load_providers(data_dir: &Path) -> Vec<ResolvedAcpProvider> {
+    let fp = compute_providers_fingerprint(data_dir);
+    if let Ok(guard) = providers_cache().lock() {
+        if let Some(entry) = guard.get(data_dir) {
+            if entry.fingerprint == fp && entry.cached_at.elapsed() < PROVIDERS_CACHE_TTL {
+                return entry.providers.clone();
+            }
+        }
+    }
+
     let reg_dir = data_dir.join("registry");
     let mut merged: HashMap<String, Map<String, Value>> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
@@ -1225,6 +1307,9 @@ pub fn load_providers(data_dir: &Path) -> Vec<ResolvedAcpProvider> {
             &mut custom_ids,
         );
     }
+
+    let env_ov = load_env_overrides(data_dir);
+    let (search_dirs, _) = augmented_search_dirs(data_dir);
 
     let mut out = Vec::with_capacity(order.len());
     for pid in order {
@@ -1394,10 +1479,10 @@ pub fn load_providers(data_dir: &Path) -> Vec<ResolvedAcpProvider> {
             .unwrap_or(20);
         let resolved_argv = if enabled {
             if is_builtin_mock {
-                resolve_argv(&pid, &command, &fallbacks, &args, data_dir)
+                resolve_argv_with_env(&pid, &command, &fallbacks, &args, data_dir, &env_ov, &search_dirs)
                     .or_else(|| Some(vec!["builtin:mock-acp".to_string()]))
             } else {
-                resolve_argv(&pid, &command, &fallbacks, &args, data_dir)
+                resolve_argv_with_env(&pid, &command, &fallbacks, &args, data_dir, &env_ov, &search_dirs)
             }
         } else {
             None
@@ -1432,6 +1517,20 @@ pub fn load_providers(data_dir: &Path) -> Vec<ResolvedAcpProvider> {
             is_builtin_mock,
             startup_timeout_sec,
         });
+    }
+
+    if let Ok(mut guard) = providers_cache().lock() {
+        if guard.len() >= PROVIDERS_CACHE_MAX_ENTRIES && !guard.contains_key(data_dir) {
+            guard.clear();
+        }
+        guard.insert(
+            data_dir.to_path_buf(),
+            ProvidersCacheEntry {
+                fingerprint: fp,
+                cached_at: Instant::now(),
+                providers: out.clone(),
+            },
+        );
     }
     out
 }
@@ -2073,7 +2172,7 @@ impl AcpClient {
                         "fs": { "readTextFile": true, "writeTextFile": true },
                         "terminal": false
                     },
-                    "clientInfo": { "name": "orlo-rust", "version": "1.0.0" }
+                    "clientInfo": { "name": "orlo-rust", "version": "1.3.0" }
                 }),
                 Some(timeout),
             )
@@ -2448,7 +2547,7 @@ impl NativeAcpManager {
             "params": {
                 "protocolVersion": 1,
                 "clientCapabilities": {},
-                "clientInfo": { "name": "orlo-rust", "version": "1.0.0" }
+                "clientInfo": { "name": "orlo-rust", "version": "1.3.0" }
             }
         });
         stdin
@@ -2884,7 +2983,7 @@ mod tests {
         let Some(node_path) = which_command("node") else {
             return;
         };
-        let dir = std::env::temp_dir().join(format!("orlo_clibridge_{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("ade_clibridge_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("registry")).unwrap();
 
         let script = dir.join("echo_cli.mjs");
@@ -2995,6 +3094,51 @@ console.log(JSON.stringify({ type: 'text', text: `MODEL=${model}|ECHO=${prompt}`
         assert!(joined2.contains("follow up"), "missing turn2: {}", joined2);
 
         client.close().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_providers_caches_and_invalidates_on_override_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "ade_acp_cache_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let reg = dir.join("registry");
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(
+            reg.join("harnesses.json"),
+            json!({
+                "acp_providers": {
+                    "mock-acp": { "label": "Mock V1", "enabled": true, "command": "mock-acp" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let p1 = load_providers(&dir);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].label, "Mock V1");
+
+        // Second call hits cache and returns identical result
+        let p2 = load_providers(&dir);
+        assert_eq!(p2[0].label, "Mock V1");
+
+        // Overwriting local.overrides.json with same-length or new text immediately busts cache
+        fs::write(
+            reg.join("local.overrides.json"),
+            json!({
+                "acp_providers": {
+                    "mock-acp": { "label": "Mock V2" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let p3 = load_providers(&dir);
+        assert_eq!(p3[0].label, "Mock V2");
+
+        invalidate_providers_cache(Some(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
 }

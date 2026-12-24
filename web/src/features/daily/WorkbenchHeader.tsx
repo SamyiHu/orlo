@@ -4,7 +4,6 @@ import {
   Check,
   ChevronDown,
   Edit3,
-  GitBranch,
   GitFork,
   Loader2,
   PanelRightClose,
@@ -14,11 +13,18 @@ import {
   SquareTerminal,
 } from "lucide-react";
 import { api } from "../../api/client";
+import { BranchWorktreePopover } from "../../components/BranchWorktreePopover";
 import { MorphActionButton, type MorphButtonStatus } from "../../components/MorphActionButton";
 import { ProjectPickerPopover } from "../../components/ProjectPickerPopover";
 import { SelectPopover } from "../../components/SelectPopover";
 import { NO_PROJECT_ID } from "../../stores/workbenchStore";
-import { saveUiPrefs, type ChatWidthPreset } from "../../utils/uiPrefs";
+import {
+  getHomeLayoutOptions,
+  saveUiPrefs,
+  type ChatWidthPreset,
+  type HomeLayoutPreset,
+} from "../../utils/uiPrefs";
+import { useI18n } from "../../i18n";
 import type { OrchestratorProfile, ProjectInfo, SupervisorSessionDetail } from "../../types";
 
 export interface WorkbenchHeaderProps {
@@ -30,6 +36,14 @@ export interface WorkbenchHeaderProps {
   connecting: boolean;
   projects: ProjectInfo[];
   activeProject: ProjectInfo | null;
+  currentBranch?: string;
+  useWorktreeForNew: boolean;
+  setUseWorktreeForNew: (v: boolean) => void;
+  onBranchChanged: () => void;
+  onSwitchWorktree: (opts: {
+    worktree_path?: string | null;
+    create_worktree_task?: string;
+  }) => Promise<void>;
   setSelectedProjectId: (id: string) => void;
   onPickNewProjectFolder: () => void;
   onRenameThread: (sessionId: string, title: string) => Promise<boolean>;
@@ -45,6 +59,8 @@ export interface WorkbenchHeaderProps {
   onExtractMemory: () => void;
   chatWidth: ChatWidthPreset;
   setChatWidth: (w: ChatWidthPreset) => void;
+  homeLayout: HomeLayoutPreset;
+  setHomeLayout: (layout: HomeLayoutPreset) => void;
   diffFilesCount: number;
   hasQaOutput: boolean;
   drawerOpen: boolean;
@@ -97,6 +113,11 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
   connecting,
   projects,
   activeProject,
+  currentBranch,
+  useWorktreeForNew,
+  setUseWorktreeForNew,
+  onBranchChanged,
+  onSwitchWorktree,
   setSelectedProjectId,
   onPickNewProjectFolder,
   onRenameThread,
@@ -112,6 +133,8 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
   onExtractMemory,
   chatWidth,
   setChatWidth,
+  homeLayout,
+  setHomeLayout,
   diffFilesCount,
   hasQaOutput,
   drawerOpen,
@@ -122,6 +145,8 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
   onToggleTerminal,
   showToast,
 }) => {
+  const { locale, t, pick } = useI18n();
+  const homeLayoutOptions = getHomeLayoutOptions(locale);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [cmdMenuOpen, setCmdMenuOpen] = useState(false);
@@ -140,12 +165,37 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
   });
   const cmdMenuRef = useRef<HTMLDivElement | null>(null);
   const widthMenuRef = useRef<HTMLDivElement | null>(null);
+  const [reconnectPhase, setReconnectPhase] = useState<"idle" | "done" | "exiting">("idle");
+  const prevThreadLiveRef = useRef<{ id: string | null; isLive: boolean }>({
+    id: activeThreadId,
+    isLive,
+  });
 
   useEffect(() => {
     setEditingTitle(false);
     setCmdMenuOpen(false);
     setWidthMenuOpen(false);
+    setReconnectPhase("idle");
+    prevThreadLiveRef.current = { id: activeThreadId, isLive };
   }, [activeThreadId]);
+
+  useEffect(() => {
+    const prev = prevThreadLiveRef.current;
+    prevThreadLiveRef.current = { id: activeThreadId, isLive };
+    if (!activeThreadId || prev.id !== activeThreadId) return;
+    if (!prev.isLive && isLive) {
+      setReconnectPhase("done");
+      const tFade = window.setTimeout(() => setReconnectPhase("exiting"), 950);
+      const tEnd = window.setTimeout(() => setReconnectPhase("idle"), 1200);
+      return () => {
+        window.clearTimeout(tFade);
+        window.clearTimeout(tEnd);
+      };
+    }
+    if (!isLive && reconnectPhase !== "idle") {
+      setReconnectPhase("idle");
+    }
+  }, [activeThreadId, isLive]);
 
   useEffect(() => {
     if (!cmdMenuOpen) return;
@@ -187,6 +237,13 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
     setChatWidth(nextWidth);
     saveUiPrefs({ chatWidth: nextWidth });
     setWidthMenuOpen(false);
+  };
+
+  const handleSelectHomeLayout = (nextLayout: HomeLayoutPreset, label: string) => {
+    setHomeLayout(nextLayout);
+    saveUiPrefs({ homeLayout: nextLayout });
+    setWidthMenuOpen(false);
+    showToast(pick(`已切换新会话布局：${label}`, `Home layout switched to ${label}`), "ok");
   };
 
   return (
@@ -270,28 +327,91 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
         {(activeProject || (activeThreadId && detail)) && (
           <div className="ade-header-meta">
             {activeProject && activeProject.is_git && (
-              <span className="ade-context-pill mono" title={detail?.worktree_path || activeProject.path}>
-                <GitBranch size={11} />
-                <span>
-                  {detail?.worktree_path
-                    ? `wt/${detail.worktree_path.split("/").pop()}`
-                    : activeProject.default_branch || "main"}
-                </span>
-              </span>
+              <BranchWorktreePopover
+                activeProject={activeProject}
+                activeThreadId={activeThreadId}
+                activeWorktreePath={detail?.worktree_path}
+                currentBranch={currentBranch}
+                turning={turning}
+                useWorktreeForNew={useWorktreeForNew}
+                setUseWorktreeForNew={setUseWorktreeForNew}
+                onBranchChanged={onBranchChanged}
+                onSwitchWorktree={onSwitchWorktree}
+                showToast={showToast}
+              />
             )}
 
-            {activeThreadId && detail && !isLive && (
-              <button
-                type="button"
-                className="ade-status-pill mono is-actionable"
-                title="会话连接已休眠，发消息或点击重连"
-                disabled={connecting}
-                onClick={onResume}
-              >
-                <span>{connecting ? "连接中…" : "重连"}</span>
-                <RefreshCw size={10.5} className={`ade-status-pill-ico ${connecting ? "spin" : ""}`} />
-              </button>
-            )}
+            {activeThreadId && detail && (!isLive || reconnectPhase !== "idle") && (() => {
+              const isDone = reconnectPhase === "done" || reconnectPhase === "exiting";
+              const isConnecting = !isDone && connecting;
+              const isDormant = !isDone && !isConnecting;
+              const phaseClass = isDone
+                ? reconnectPhase === "exiting"
+                  ? "is-done is-exiting"
+                  : "is-done"
+                : isConnecting
+                  ? "is-connecting"
+                  : "is-dormant";
+              return (
+                <button
+                  type="button"
+                  className={`wf-morph-btn ade-reconnect-orb ${phaseClass}`}
+                  data-testid="header-reconnect-orb"
+                  title={
+                    isDone
+                      ? "已恢复实时连接"
+                      : isConnecting
+                        ? "正在恢复会话连接…"
+                        : "会话连接已休眠，点击恢复连接"
+                  }
+                  aria-label={
+                    isDone ? "已恢复实时连接" : isConnecting ? "正在恢复连接" : "恢复会话连接"
+                  }
+                  disabled={isConnecting || isDone}
+                  onClick={onResume}
+                >
+                  <span
+                    className={`wf-morph-slot ${isDormant ? "is-active" : "is-hidden-above"}`}
+                    aria-hidden={!isDormant}
+                  >
+                    <RefreshCw size={12} strokeWidth={2} />
+                  </span>
+                  <span
+                    className={`wf-morph-slot ${
+                      isConnecting
+                        ? "is-active"
+                        : isDone
+                          ? "is-hidden-above"
+                          : "is-hidden-below"
+                    }`}
+                    aria-hidden={!isConnecting}
+                  >
+                    <Loader2 size={12.5} className="spin" />
+                  </span>
+                  <span
+                    className={`wf-morph-slot ${isDone ? "is-active" : "is-hidden-below"}`}
+                    aria-hidden={!isDone}
+                  >
+                    <svg
+                      width="12.5"
+                      height="12.5"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <path
+                        className="wf-morph-check-path"
+                        d="M3.2 8.4L6.5 11.6L12.8 4.8"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  </span>
+                </button>
+              );
+            })()}
           </div>
         )}
       </div>
@@ -311,13 +431,13 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
               }}
             >
               <Play size={12} />
-              <span>脚本</span>
+              <span>{pick("脚本", "Scripts")}</span>
               <ChevronDown size={11} className="sp-chevron" />
             </button>
             {cmdMenuOpen && (
-              <div className="ade-cmd-popover" role="menu" aria-label="项目快捷脚本">
+              <div className="ade-cmd-popover" role="menu" aria-label={pick("项目快捷脚本", "Project Scripts")}>
                 <div className="ade-cmd-popover-head">
-                  <span>快捷脚本 · {activeProject.name}</span>
+                  <span>{pick("快捷脚本", "Scripts")} · {activeProject.name}</span>
                 </div>
                 <div
                   className="ade-cmd-popover-list"
@@ -371,50 +491,48 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
         )}
 
         {activeThreadId && orchProfiles.length > 0 && (
-          <div
+          <SelectPopover
+            size="xs"
+            preferDirection="down"
+            minMenuWidth={280}
+            maxMenuWidth={380}
+            ariaLabel="切换模型编排模式"
+            leadingIcon={<GitFork size={12.5} className="ade-header-orch-ico" />}
             className={`ade-header-orch ${orchProfileId !== "single" ? "is-multi" : ""}`}
-            title="切换当前会话的多 ACP 模型编排模式"
-          >
-            <GitFork size={12} className="ade-header-orch-ico" />
-            <SelectPopover
-              size="pill"
-              preferDirection="down"
-              minMenuWidth={280}
-              maxMenuWidth={380}
-              ariaLabel="切换模型编排模式"
-              style={{ border: "none", background: "transparent", boxShadow: "none", height: 24, padding: "0 2px" }}
-              value={orchProfileId}
-              options={orchProfiles.map((p) => ({
-                value: p.id,
-                label: p.name,
-                shortLabel: shortOrchLabel(p.name),
-                subtitle: p.description,
-              }))}
-              onChange={(val) => {
-                setOrchProfileId(val);
-                void api
-                  .setSessionOrchestratorProfile(activeThreadId, val)
-                  .then(() =>
-                    showToast(
-                      `已切换编排模式：${shortOrchLabel(orchProfiles.find((p) => p.id === val)?.name || val)}`,
-                      "ok"
-                    )
+            title={`编排模式：${shortOrchLabel(
+              orchProfiles.find((p) => p.id === orchProfileId)?.name || orchProfileId
+            )} · 点击切换当前会话的多 ACP 模型编排`}
+            value={orchProfileId}
+            options={orchProfiles.map((p) => ({
+              value: p.id,
+              label: p.name,
+              shortLabel: shortOrchLabel(p.name),
+              subtitle: p.description,
+            }))}
+            onChange={(val) => {
+              setOrchProfileId(val);
+              void api
+                .setSessionOrchestratorProfile(activeThreadId, val)
+                .then(() =>
+                  showToast(
+                    `已切换编排模式：${shortOrchLabel(orchProfiles.find((p) => p.id === val)?.name || val)}`,
+                    "ok"
                   )
-                  .catch(() => {});
-              }}
-            />
-          </div>
+                )
+                .catch(() => {});
+            }}
+          />
         )}
 
         {activeThreadId && messagesCount >= 2 && (
           <MorphActionButton
             status={extractStatus}
-            idleLabel="提炼记忆"
-            loadingLabel="提炼中…"
-            doneLabel="已提炼"
+            idleLabel={pick("提炼记忆", "Extract Memory")}
+            loadingLabel={pick("提炼中…", "Extracting…")}
+            doneLabel={pick("已提炼", "Extracted")}
             idleIcon={<Brain size={13} />}
             className="btn btn-xs btn-ghost ade-header-extract-btn"
-            title="从当前会话提炼长期记忆与阶段摘要到记忆库"
+            title={pick("从当前会话提炼长期记忆与阶段摘要到记忆库", "Extract long-term memories from this chat")}
             disabled={extractingMemory}
             onClick={onExtractMemory}
           />
@@ -427,8 +545,8 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
           className={`btn btn-xs btn-ghost ade-width-trigger ${terminalOpen ? "ade-header-toggle-active" : ""}`}
           data-testid="header-terminal-toggle-btn"
           aria-pressed={terminalOpen}
-          aria-label="打开或关闭本地终端"
-          title={terminalOpen ? "关闭终端 (Ctrl+`)" : "本地终端 (Ctrl+`)"}
+          aria-label={t("daily.openTerminal")}
+          title={terminalOpen ? pick("关闭终端 (Ctrl+`)", "Hide Terminal (Ctrl+`)") : pick("本地终端 (Ctrl+`)", "Terminal (Ctrl+`)")}
           onClick={onToggleTerminal}
         >
           <SquareTerminal size={14} />
@@ -440,9 +558,12 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
             className={`btn btn-xs btn-ghost ade-width-trigger ${widthMenuOpen ? "ade-header-toggle-active" : ""}`}
             aria-haspopup="menu"
             aria-expanded={widthMenuOpen}
-            aria-label="调节对话页面阅读宽度"
+            aria-label={t("appearance.chatWidth")}
             data-testid="chat-width-selector"
-            title={`阅读宽度：${chatWidth === "narrow" ? "窄屏精读 (660px)" : chatWidth === "wide" ? "宽屏展示" : "标准宽度 (840px)"}（点击切换）`}
+            title={pick(
+              `页面排版：${chatWidth === "narrow" ? "窄屏精读" : chatWidth === "wide" ? "宽屏展示" : "标准宽度"} · 新会话布局：${homeLayoutOptions.find((o) => o.id === homeLayout)?.label || "经典居中"}（点击切换）`,
+              `Width: ${chatWidth} · Home layout: ${homeLayoutOptions.find((o) => o.id === homeLayout)?.label || "Classic"}`
+            )}
             onClick={() => {
               setWidthHoverPill((prev) => ({ ...prev, visible: false, instant: true }));
               setWidthMenuOpen((v) => !v);
@@ -451,8 +572,8 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
             {renderWidthGlyph(chatWidth, 14)}
           </button>
           {widthMenuOpen && (
-            <div className="ade-width-popover" role="menu" aria-label="页面阅读宽度">
-              <div className="ade-width-popover-head">阅读宽度</div>
+            <div className="ade-width-popover" role="menu" aria-label={t("appearance.chatWidth")}>
+              <div className="ade-width-popover-head">{pick("阅读宽度", "Reading Width")}</div>
               <div
                 className="ade-width-popover-list"
                 onMouseLeave={() => setWidthHoverPill((prev) => ({ ...prev, visible: false }))}
@@ -467,9 +588,9 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
                   }}
                 />
                 {([
-                  { id: "narrow" as ChatWidthPreset, label: "窄屏精读", meta: "660px" },
-                  { id: "standard" as ChatWidthPreset, label: "标准宽度", meta: "840px" },
-                  { id: "wide" as ChatWidthPreset, label: "宽屏展示", meta: "宽幅" },
+                  { id: "narrow" as ChatWidthPreset, label: pick("窄屏精读", "Narrow") },
+                  { id: "standard" as ChatWidthPreset, label: pick("标准宽度", "Standard") },
+                  { id: "wide" as ChatWidthPreset, label: pick("宽屏展示", "Wide") },
                 ]).map((opt) => {
                   const active = chatWidth === opt.id;
                   return (
@@ -493,7 +614,45 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
                     >
                       <span className="ade-width-popover-ico">{renderWidthGlyph(opt.id, 14)}</span>
                       <span className="ade-width-popover-label">{opt.label}</span>
-                      <span className="ade-width-popover-meta mono">{opt.meta}</span>
+                      <span className="ade-width-popover-check">
+                        {active ? <Check size={12} /> : null}
+                      </span>
+                    </button>
+                  );
+                })}
+                <div className="ade-width-popover-sep" role="separator" />
+                <div className="ade-width-popover-subhead">{pick("新会话布局", "Home Layout")}</div>
+                {homeLayoutOptions.map((opt) => {
+                  const active = homeLayout === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={active}
+                      data-testid={`header-home-layout-${opt.id}`}
+                      className={`ade-width-popover-item ${active ? "active" : ""}`}
+                      onMouseEnter={(e) => {
+                        const el = e.currentTarget;
+                        setWidthHoverPill((prev) => ({
+                          y: el.offsetTop,
+                          h: el.offsetHeight,
+                          visible: true,
+                          instant: !prev.visible,
+                        }));
+                      }}
+                      onClick={() => handleSelectHomeLayout(opt.id, opt.label)}
+                    >
+                      <span className="ade-width-popover-label">{opt.label}</span>
+                      <span className="ade-width-popover-meta">
+                        {opt.id === "antigravity"
+                          ? pick("底舱", "Dock")
+                          : opt.id === "codex"
+                          ? pick("看板", "Board")
+                          : opt.id === "docked"
+                          ? pick("极简", "Minimal")
+                          : pick("居中", "Center")}
+                      </span>
                       <span className="ade-width-popover-check">
                         {active ? <Check size={12} /> : null}
                       </span>
@@ -509,7 +668,7 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
           <button
             type="button"
             className={`btn btn-xs ade-header-drawer-btn ${drawerOpen ? "ade-header-toggle-active" : ""}`}
-            title="查看 Git 变更与工作分支 (Ctrl+Shift+D)"
+            title={pick("查看 Git 变更与工作分支 (Ctrl+Shift+D)", "Git Changes & Branches (Ctrl+Shift+D)")}
             onClick={() => {
               React.startTransition(() => {
                 if (!drawerOpen && drawerTab === "actions" && !hasQaOutput) setDrawerTab("diff");
@@ -518,7 +677,7 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
             }}
           >
             {drawerOpen ? <PanelRightClose size={13} /> : <PanelRightOpen size={13} />}
-            <span>变更</span>
+            <span>{t("daily.openChanges")}</span>
             {diffFilesCount > 0 && (
               <span className="ade-diff-badge mono">{diffFilesCount}</span>
             )}

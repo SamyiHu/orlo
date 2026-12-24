@@ -269,9 +269,9 @@
 }
 
 .wf-pill.is-active {
-  background: var(--accent-soft);
-  border-color: rgba(var(--accent-rgb), 0.28);
-  color: var(--accent);
+  background: color-mix(in srgb, var(--text) 7.5%, transparent);
+  border-color: var(--border-strong);
+  color: var(--text);
 }
 
 .wf-badge {
