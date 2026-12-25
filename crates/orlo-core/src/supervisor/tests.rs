@@ -1661,3 +1661,41 @@ async fn auto_title_and_permission_purpose_work_end_to_end() {
     mgr.shutdown_all_blocking();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn space_separated_mcp_tool_titles_and_generic_execute_kind_normalize_cleanly() {
+    assert_eq!(
+        permissions::extract_bare_mcp_tool_name("MCP Tool orlo_batch_read").as_deref(),
+        Some("orlo_batch_read")
+    );
+    assert_eq!(
+        permissions::extract_bare_mcp_tool_name("MCP Tool orlo-runtime__orlo_list").as_deref(),
+        Some("orlo_list")
+    );
+    assert_eq!(
+        normalize_wf_tool_name("MCP Tool orlo_batch_read"),
+        Some("orlo_batch_read")
+    );
+    assert_eq!(
+        normalize_wf_tool_name("MCP Tool orlo-runtime__orlo_inspect"),
+        Some("orlo_inspect")
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool orlo_batch_read"),
+        "read"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool orlo_list"),
+        "read"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool orlo_batch_edit"),
+        "edit"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool orlo_run_checks"),
+        "execute"
+    );
+    // Unrelated shell execute must remain execute
+    assert_eq!(infer_effective_tool_kind("execute", "bash rm -rf tmp"), "execute");
+}

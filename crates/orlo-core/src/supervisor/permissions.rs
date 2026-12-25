@@ -85,16 +85,51 @@ pub(super) fn is_sensitive_text(text: &str) -> bool {
     re.is_match(text)
 }
 
+pub fn extract_bare_mcp_tool_name(title: &str) -> Option<String> {
+    let t = title.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let low = t.to_ascii_lowercase();
+    let stripped = if let Some(rest) = low.strip_prefix("mcp tool ") {
+        rest.trim()
+    } else if let Some(rest) = low.strip_prefix("mcp:") {
+        rest.trim()
+    } else {
+        low.as_str()
+    };
+    let head = stripped
+        .split(|c: char| c.is_whitespace() || c == '(' || c == '{')
+        .next()
+        .unwrap_or("");
+    let tail = head
+        .rsplit("__")
+        .next()
+        .unwrap_or(head)
+        .rsplit(|c: char| c == '/' || c == ':' || c == '.')
+        .next()
+        .unwrap_or(head)
+        .trim();
+    if tail.is_empty() {
+        None
+    } else {
+        Some(tail.to_string())
+    }
+}
+
 pub fn normalize_wf_tool_name(title: &str) -> Option<&'static str> {
     let t = title.trim();
     if t.is_empty() {
         return None;
     }
+    let bare = extract_bare_mcp_tool_name(t);
     for &name in ALL_WF_TOOLS {
         if t == name
             || t.ends_with(&format!("__{}", name))
             || t.ends_with(&format!("/{}", name))
             || t.ends_with(&format!(":{}", name))
+            || t.ends_with(&format!(" {}", name))
+            || bare.as_deref() == Some(name)
         {
             return Some(name);
         }
@@ -107,23 +142,27 @@ pub fn normalize_wf_tool_name(title: &str) -> Option<&'static str> {
 /// tools map to `"edit"`; everything else stays `"other"` or `"execute"` so dangerous shell
 /// operations are never auto-approved.
 pub fn infer_effective_tool_kind(raw_kind: &str, tool_title: &str) -> String {
+    // Normalize known Orlo workspace tools first so ACP harnesses that tag all MCP calls
+    // as generic "execute" still respect fine-grained read/edit/execute classification.
+    if let Some(wf) = normalize_wf_tool_name(tool_title) {
+        if matches!(wf, "orlo_batch_search" | "orlo_batch_read") || SAFE_WF_READ_TOOLS.contains(&wf)
+        {
+            return "read".to_string();
+        }
+        if wf == "orlo_batch_edit" {
+            return "edit".to_string();
+        }
+        if wf == "orlo_run_checks" {
+            return "execute".to_string();
+        }
+    }
     let k = raw_kind.trim().to_ascii_lowercase();
     if !k.is_empty() && k != "other" && k != "unknown" && k != "tool" {
         return k;
     }
     let low = tool_title.trim().to_ascii_lowercase();
-    let first_tok = low
-        .split(|c: char| c.is_whitespace() || c == '(' || c == ':')
-        .next()
-        .unwrap_or("");
-    let tail_tok = first_tok
-        .rsplit(|c: char| c == '/' || c == ':' || c == '.')
-        .next()
-        .unwrap_or(first_tok);
-    let tail_tok = tail_tok
-        .rsplit("__")
-        .next()
-        .unwrap_or(tail_tok);
+    let tail_owned = extract_bare_mcp_tool_name(&low).unwrap_or_default();
+    let tail_tok = tail_owned.as_str();
 
     const READ_TOKENS: &[&str] = &[
         "read", "read_file", "view_file", "view_file_outline", "view_code_item",
