@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
+import * as ReactDOM from "react-dom";
+import * as ReactJsxRuntime from "react/jsx-runtime";
 import { AlertCircle, Loader2, RefreshCw } from "lucide-react";
-import { api, appendAuthToken } from "../api/client";
+import { api, appendAuthToken, getAuthToken } from "../api/client";
 import { useGraphStore, type StudioTab } from "../stores/graphStore";
 import { usePluginUiStore } from "../stores/pluginUiStore";
 import { useRunStore } from "../stores/runStore";
@@ -77,8 +79,17 @@ function createScopedFetch(pluginId: string, routePrefix: string): typeof window
           `/api/plugins/${encodeURIComponent(pluginId)}/dsh/${sub}${qs ? `?${qs}` : ""}`
         );
         const headers = new Headers(init?.headers || {});
-        const tok = (window as any).__WF_ACCESS_TOKEN__;
-        if (typeof tok === "string" && tok && !headers.has("Authorization")) {
+        const tok = getAuthToken();
+        if (tok && !headers.has("Authorization")) {
+          headers.set("Authorization", `Bearer ${tok}`);
+        }
+        return window.fetch(target, { ...init, headers });
+      }
+      if (parsed.pathname.startsWith("/api/")) {
+        const target = appendAuthToken(`${parsed.pathname}${parsed.search}`);
+        const headers = new Headers(init?.headers || {});
+        const tok = getAuthToken();
+        if (tok && !headers.has("Authorization")) {
           headers.set("Authorization", `Bearer ${tok}`);
         }
         return window.fetch(target, { ...init, headers });
@@ -118,8 +129,8 @@ function createScopedWindow(onModuleLoad: (mod: any) => void): Window {
 async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<LoadedDshPlugin> {
   const url = appendAuthToken(`/api/plugins/${encodeURIComponent(pluginId)}/client.js`);
   const headers: Record<string, string> = {};
-  const tok = (window as any).__WF_ACCESS_TOKEN__;
-  if (typeof tok === "string" && tok) {
+  const tok = getAuthToken();
+  if (tok) {
     headers.Authorization = `Bearer ${tok}`;
   }
   const resp = await window.fetch(url, { headers, cache: "no-store" });
@@ -144,6 +155,10 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
 
   const pluginExport = loadedMod.factory((depName: string) => {
     if (depName === "react") return React;
+    if (depName === "react-dom") return ReactDOM;
+    if (depName === "react/jsx-runtime" || depName === "react/jsx-dev-runtime") {
+      return ReactJsxRuntime;
+    }
     throw new Error(`宿主未提供模块依赖: ${depName}`);
   });
 

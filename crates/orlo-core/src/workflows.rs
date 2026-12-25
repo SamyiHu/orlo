@@ -1,7 +1,7 @@
 //! Workflows, bots, orchestrator catalog, locks, logs, overview parity, and prototype DAG runner (Tauri-free).
 
 use crate::{acp, store};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -219,34 +219,6 @@ pub fn clear_logs(data_dir: &Path) -> Value {
     crate::settings::clear_logs(data_dir)
 }
 
-fn load_tools_merged(data_dir: &Path) -> Map<String, Value> {
-    let reg_dir = data_dir.join("registry");
-    let mut merged: Map<String, Value> = Map::new();
-    for filename in ["tools.json", "local.overrides.json"] {
-        let p = reg_dir.join(filename);
-        let Ok(text) = fs::read_to_string(&p) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        if let Some(tools) = val.get("tools").and_then(|v| v.as_object()) {
-            for (tid, cfg) in tools {
-                if let Some(cfg_obj) = cfg.as_object() {
-                    if let Some(Value::Object(existing)) = merged.get_mut(tid) {
-                        for (k, v) in cfg_obj {
-                            existing.insert(k.clone(), v.clone());
-                        }
-                    } else {
-                        merged.insert(tid.clone(), Value::Object(cfg_obj.clone()));
-                    }
-                }
-            }
-        }
-    }
-    merged
-}
-
 /// Exact FastAPI `/api/overview` schema parity (fast static plugin status; live HTTP probe optional in `orlo-server`).
 pub fn get_native_overview(data_dir: &Path) -> Value {
     let acp_val = acp::list_providers_json(data_dir);
@@ -299,7 +271,7 @@ pub fn get_native_overview(data_dir: &Path) -> Value {
         });
 
     let workflows = crate::ir::list_workflows_metadata(data_dir);
-    let tools_map = load_tools_merged(data_dir);
+    let tools_map = crate::mcp::load_tools_merged(data_dir);
     let builtin_tool_ids = crate::mcp::load_builtin_tool_ids(data_dir);
     let mut plugins: Vec<Value> = Vec::with_capacity(tools_map.len());
     for (tid, cfg) in &tools_map {

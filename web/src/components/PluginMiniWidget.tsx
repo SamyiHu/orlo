@@ -21,6 +21,7 @@ import {
 import { api, appendAuthToken } from "../api/client";
 import { usePluginUiStore } from "../stores/pluginUiStore";
 import type { PluginInfo } from "../types";
+import { DshPluginHost } from "./DshPluginHost";
 import { SelectPopover } from "./SelectPopover";
 import { VisioNativeView } from "./VisioNativeView";
 
@@ -760,8 +761,10 @@ export const PluginWidgetCard: React.FC<PluginWidgetCardProps> = ({
 }) => {
   const pluginId = plugin.tool_id || plugin.id || "";
   const isNative = hasNativePluginRenderer(plugin);
+  const hasClientBundle = Boolean(plugin.has_client_bundle);
+  const supportsNative = isNative || hasClientBundle;
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
-  const [renderMode, setRenderMode] = useState<"native" | "web">(isNative ? "native" : "web");
+  const [renderMode, setRenderMode] = useState<"native" | "web">(supportsNative ? "native" : "web");
 
   return (
     <div className={`ade-plugin-widget-card mode-${mode} ${collapsed ? "is-collapsed" : ""}`}>
@@ -781,7 +784,7 @@ export const PluginWidgetCard: React.FC<PluginWidgetCardProps> = ({
         </span>
         <span className="ade-plugin-widget-title">{plugin.label || pluginId}</span>
         <span style={{ flex: 1 }} />
-        {isNative && plugin.web_url && renderMode === "web" && !collapsed && (
+        {supportsNative && plugin.web_url && renderMode === "web" && !collapsed && (
           <button
             type="button"
             className="ade-serial-link-btn"
@@ -841,6 +844,10 @@ export const PluginWidgetCard: React.FC<PluginWidgetCardProps> = ({
               onSwitchToWeb={plugin.web_url ? () => setRenderMode("web") : undefined}
               onShowToast={onShowToast}
             />
+          ) : renderMode === "native" && hasClientBundle ? (
+            <div style={{ height: mode === "popover" ? 310 : 340, display: "flex", flexDirection: "column" }}>
+              <DshPluginHost pluginId={pluginId} routePrefix={pluginId} />
+            </div>
           ) : plugin.web_url ? (
             <IframeMiniView
               url={plugin.web_url}
