@@ -1288,8 +1288,8 @@ html[data-perf-mode="lite"] .ade-split-host-inner {
 .ade-collapse.is-open {
   grid-template-rows: 1fr;
   opacity: 1;
-  pointer-events: auto;
-  visibility: visible;
+  pointer-events: inherit;
+  visibility: inherit;
   transition:
     grid-template-rows var(--collapse-dur, 230ms) var(--ease-swift, cubic-bezier(0.32, 0.72, 0, 1)),
     opacity calc(var(--collapse-dur, 230ms) * 0.78) ease,
