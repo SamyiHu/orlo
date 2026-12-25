@@ -866,7 +866,11 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   return (
     <aside className={`ade-sidebar ${sidebarCollapsed ? "collapsed" : ""}`}>
       {/* Collapsed Icon Rail Layer */}
-      <div className="ade-sidebar-collapsed-layer" aria-hidden={!sidebarCollapsed}>
+      <div
+        className="ade-sidebar-collapsed-layer"
+        aria-hidden={!sidebarCollapsed}
+        inert={!sidebarCollapsed ? true : undefined}
+      >
         <div className="ade-sidebar-top collapsed">
           <button
             type="button"
@@ -1019,7 +1023,11 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
       </div>
 
       {/* Expanded Full Sidebar Layer */}
-      <div className="ade-sidebar-expanded-layer" aria-hidden={sidebarCollapsed}>
+      <div
+        className="ade-sidebar-expanded-layer"
+        aria-hidden={sidebarCollapsed}
+        inert={sidebarCollapsed ? true : undefined}
+      >
         {/* 1. Compact Brand Header + Quick Create (+) + Collapse */}
         <div className="ade-sidebar-top">
           <div className="ade-brand" onClick={() => setActiveTab("threads")}>
