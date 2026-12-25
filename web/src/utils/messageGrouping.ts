@@ -1,5 +1,11 @@
 import type { SupervisorMessage } from "../types";
 
+export type TraceDisplayMode = "segmented" | "unified";
+
+export type TraceSegment =
+  | { kind: "step"; id: string; items: SupervisorMessage[]; startTs?: string; endTs?: string }
+  | { kind: "prose"; id: string; msg: SupervisorMessage };
+
 export interface TraceGroupBlock {
   type: "trace";
   id: string;
@@ -7,6 +13,12 @@ export interface TraceGroupBlock {
   startTs?: string;
   endTs?: string;
   providerId?: string;
+  isTurnStart?: boolean;
+  isTurnContinuation?: boolean;
+  unified?: boolean;
+  segments?: TraceSegment[];
+  hasFinalReply?: boolean;
+  wasCancelled?: boolean;
 }
 
 export interface SwitchGroupBlock {
@@ -19,7 +31,14 @@ export interface SwitchGroupBlock {
 
 export type ChatRenderBlock =
   | { type: "user"; msg: SupervisorMessage; origIdx: number }
-  | { type: "assistant"; msg: SupervisorMessage; origIdx: number; providerId?: string }
+  | {
+      type: "assistant";
+      msg: SupervisorMessage;
+      origIdx: number;
+      providerId?: string;
+      isIntermediate?: boolean;
+      isTurnContinuation?: boolean;
+    }
   | { type: "error"; msg: SupervisorMessage; origIdx: number; providerId?: string }
   | { type: "system"; msg: SupervisorMessage; origIdx: number }
   | SwitchGroupBlock
@@ -58,7 +77,8 @@ function isWorktreeSwitchNetNoOp(events: SupervisorMessage[]): boolean {
  */
 export function groupMessagesForRender(
   messages: SupervisorMessage[],
-  fallbackProviderId?: string
+  fallbackProviderId?: string,
+  traceDisplayMode: TraceDisplayMode = "segmented"
 ): ChatRenderBlock[] {
   const blocks: ChatRenderBlock[] = [];
   let currentTrace: TraceGroupBlock | null = null;
@@ -120,10 +140,17 @@ export function groupMessagesForRender(
     currentTrace = null;
   };
 
+  const cancelledBeforeIdx = new Set<number>();
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
     const isTraceItem =
       m.role === "thought" || m.kind === "thought" || m.role === "tool" || m.kind === "tool_call";
+
+    if (m.role === "system" && m.kind === "turn_cancelled") {
+      flushTrace(m.created_at);
+      cancelledBeforeIdx.add(blocks.length);
+      continue;
+    }
 
     if (m.role === "system" && (m.kind === "provider_switched" || m.kind === "worktree_switched")) {
       flushTrace(m.created_at);
@@ -199,5 +226,169 @@ export function groupMessagesForRender(
 
   flushTrace();
   flushSwitches();
-  return blocks;
+
+  // Annotate multi-step assistant turns so traces and intermediate prose flow continuously
+  // without repeating provider headers or footer action bars between steps.
+  const finalBlocks: ChatRenderBlock[] = [];
+  let turnBlocks: ChatRenderBlock[] = [];
+
+  const earliestTs = (candidates: Array<string | undefined>): string | undefined => {
+    let best: string | undefined;
+    let bestMs = Number.POSITIVE_INFINITY;
+    for (const c of candidates) {
+      if (!c) continue;
+      const ms = Date.parse(c);
+      if (Number.isFinite(ms) && ms < bestMs) {
+        bestMs = ms;
+        best = c;
+      } else if (!best) {
+        best = c;
+      }
+    }
+    return best;
+  };
+
+  const latestTs = (candidates: Array<string | undefined>): string | undefined => {
+    let best: string | undefined;
+    let bestMs = Number.NEGATIVE_INFINITY;
+    for (const c of candidates) {
+      if (!c) continue;
+      const ms = Date.parse(c);
+      if (Number.isFinite(ms) && ms > bestMs) {
+        bestMs = ms;
+        best = c;
+      } else if (!best) {
+        best = c;
+      }
+    }
+    return best;
+  };
+
+  const finalizeTurn = (wasCancelled = false) => {
+    if (turnBlocks.length === 0) return;
+
+    const hasTrace = turnBlocks.some((b) => b.type === "trace");
+    if (traceDisplayMode === "unified" && hasTrace) {
+      const lastBlk = turnBlocks[turnBlocks.length - 1];
+      const trailingFinal = lastBlk.type === "assistant" ? lastBlk : null;
+      const prefixBlocks = trailingFinal ? turnBlocks.slice(0, -1) : turnBlocks;
+
+      const segments: TraceSegment[] = [];
+      const allItems: SupervisorMessage[] = [];
+      const prefixStarts: Array<string | undefined> = [];
+      const prefixEnds: Array<string | undefined> = [];
+      let firstTraceId = "";
+      let providerId: string | undefined;
+
+      for (const blk of prefixBlocks) {
+        if (blk.type === "trace") {
+          if (!providerId && blk.providerId) providerId = blk.providerId;
+          if (!firstTraceId) firstTraceId = blk.id;
+          segments.push({
+            kind: "step",
+            id: blk.id,
+            items: blk.items,
+            startTs: blk.startTs,
+            endTs: blk.endTs,
+          });
+          allItems.push(...blk.items);
+          prefixStarts.push(blk.startTs);
+          prefixEnds.push(blk.endTs);
+        } else if (blk.type === "assistant") {
+          if (!providerId && blk.providerId) providerId = blk.providerId;
+          segments.push({
+            kind: "prose",
+            id: `prose-${blk.msg.id ?? blk.origIdx}`,
+            msg: blk.msg,
+          });
+          prefixStarts.push(blk.msg.created_at);
+          prefixEnds.push(blk.msg.created_at);
+        }
+      }
+
+      if (!providerId && trailingFinal?.providerId) {
+        providerId = trailingFinal.providerId;
+      }
+      const startTs = earliestTs(prefixStarts);
+      const finalCreatedAt = trailingFinal?.msg.created_at;
+      const endTs =
+        finalCreatedAt &&
+        (!startTs ||
+          !Number.isFinite(Date.parse(startTs)) ||
+          (Number.isFinite(Date.parse(finalCreatedAt)) &&
+            Date.parse(finalCreatedAt) >= Date.parse(startTs)))
+          ? finalCreatedAt
+          : latestTs(prefixEnds);
+
+      finalBlocks.push({
+        type: "trace",
+        id: `unified-${firstTraceId || (trailingFinal?.msg.id ?? trailingFinal?.origIdx ?? 0)}`,
+        items: allItems,
+        startTs,
+        endTs,
+        providerId,
+        isTurnStart: true,
+        isTurnContinuation: false,
+        unified: true,
+        segments,
+        hasFinalReply: Boolean(trailingFinal),
+        wasCancelled,
+      });
+
+      if (trailingFinal) {
+        finalBlocks.push({
+          ...trailingFinal,
+          isTurnContinuation: true,
+          isIntermediate: false,
+        });
+      }
+      turnBlocks = [];
+      return;
+    }
+
+    let lastAssistantPos = -1;
+    let hasSeenVisible = false;
+    for (let k = 0; k < turnBlocks.length; k++) {
+      if (turnBlocks[k].type === "assistant") {
+        lastAssistantPos = k;
+      }
+    }
+    for (let k = 0; k < turnBlocks.length; k++) {
+      const blk = turnBlocks[k];
+      if (blk.type === "trace") {
+        if (!hasSeenVisible) {
+          blk.isTurnStart = true;
+          hasSeenVisible = true;
+        } else {
+          blk.isTurnContinuation = true;
+        }
+        if (wasCancelled) blk.wasCancelled = true;
+      } else if (blk.type === "assistant") {
+        if (hasSeenVisible) {
+          blk.isTurnContinuation = true;
+        } else {
+          hasSeenVisible = true;
+        }
+        blk.isIntermediate = k !== lastAssistantPos || k < turnBlocks.length - 1;
+      }
+      finalBlocks.push(blk);
+    }
+    turnBlocks = [];
+  };
+
+  for (let i = 0; i < blocks.length; i++) {
+    if (cancelledBeforeIdx.has(i)) {
+      finalizeTurn(true);
+    }
+    const blk = blocks[i];
+    if (blk.type === "trace" || blk.type === "assistant") {
+      turnBlocks.push(blk);
+    } else {
+      finalizeTurn(false);
+      finalBlocks.push(blk);
+    }
+  }
+  finalizeTurn(cancelledBeforeIdx.has(blocks.length));
+
+  return finalBlocks;
 }

@@ -73,4 +73,18 @@ describe("migrateUiPrefs (homeLayout backward & forward compatibility)", () => {
     assert.equal(migrateUiPrefs({ holidayEffects: "off" }).holidayEffects, "off");
     assert.equal(migrateUiPrefs({ holidayEffects: "invalid" }).holidayEffects, "auto");
   });
+
+  it("backfills traceDisplayMode='segmented' and validates enum safely", () => {
+    assert.equal(migrateUiPrefs({}).traceDisplayMode, "segmented");
+    assert.equal(migrateUiPrefs({ traceDisplayMode: "segmented" }).traceDisplayMode, "segmented");
+    assert.equal(migrateUiPrefs({ traceDisplayMode: "unified" }).traceDisplayMode, "unified");
+    assert.equal(migrateUiPrefs({ traceDisplayMode: "future_mode" }).traceDisplayMode, "segmented");
+  });
+
+  it("backfills busySendMode='queue' and validates enum safely", () => {
+    assert.equal(migrateUiPrefs({}).busySendMode, "queue");
+    assert.equal(migrateUiPrefs({ busySendMode: "queue" }).busySendMode, "queue");
+    assert.equal(migrateUiPrefs({ busySendMode: "steer" }).busySendMode, "steer");
+    assert.equal(migrateUiPrefs({ busySendMode: "invalid_mode" }).busySendMode, "queue");
+  });
 });

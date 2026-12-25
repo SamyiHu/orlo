@@ -9,8 +9,13 @@ import type { DiffFileDetail } from "./DiffReviewPane";
 import { formatDiffCommentsMarkdown, type DiffInlineComment } from "../utils/diffComments";
 import { WorktreeMergeModal } from "./WorktreeMergeModal";
 import { MarkdownSplitPane, type SplitMarkdownDoc } from "./MarkdownSplitPane";
+import { BackgroundTaskSplitPane } from "./BackgroundTaskSplitPane";
+import { SubSessionView } from "./SubSessionView";
 import { TurnTraceGroup, groupMessagesForRender } from "./TurnTraceGroup";
 import type { CodePreviewTarget } from "./CodePreviewSplitPane";
+import { UserMessageContextChips } from "./UserMessageContextChips";
+import { HarnessAvatar } from "./HarnessAvatar";
+import { contextItemsToChips, parseUserMessageContent } from "../utils/userMessageContext";
 
 const DiffReviewPane = lazy(() =>
   import("./DiffReviewPane").then((m) => ({ default: m.DiffReviewPane }))
@@ -27,12 +32,14 @@ const CodePreviewSplitPane = lazy(() =>
 import { TurnMinimap, stripMarkdownForPreview, type TurnMinimapItem } from "../features/daily/TurnMinimap";
 import {
   AlertCircle,
+  ArrowUp,
   Brain,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
+  ArrowRight,
   Edit3,
   FileDiff,
   FolderGit2,
@@ -46,6 +53,7 @@ import {
   MessageSquare,
   PanelRightClose,
   PanelRightOpen,
+  Pencil,
   Play,
   Plug,
   Plus,
@@ -55,6 +63,7 @@ import {
   Shield,
   Sparkles,
   Terminal,
+  Trash2,
   Workflow,
   Wrench,
   X,
@@ -70,17 +79,21 @@ import {
   saveUiPrefs,
   setHolidayTestMode,
   subscribeUiPrefs,
+  type BusySendMode,
   type ChatWidthPreset,
   type HolidayThemeId,
   type HomeLayoutPreset,
   type SendShortcutMode,
+  type TraceDisplayMode,
 } from "../utils/uiPrefs";
-import { HolidayComposerDecor, HolidayEffectLayer } from "./HolidaySnowLayer";
+import { HolidayComposerDecor } from "./HolidaySnowLayer";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { NO_PROJECT_ID, useWorkbenchStore } from "../stores/workbenchStore";
 import type {
+  BackgroundTaskItem,
   ChatAttachment,
+  DelegationItem,
   McpServerConfig,
   OrchestratorProfile,
   SupervisorMessage,
@@ -122,7 +135,12 @@ import { GitContextDrawer } from "../features/daily/GitContextDrawer";
 import { SystemSwitchDivider } from "../features/daily/SystemSwitchDivider";
 import { WorkbenchHeader } from "../features/daily/WorkbenchHeader";
 import { useSlashCommands } from "../features/daily/useSlashCommands";
-import { samePermissionList, threadPermissionsCache, useThreadStream } from "../features/daily/useThreadStream";
+import {
+  applyQueuedStateUpdate,
+  samePermissionList,
+  threadPermissionsCache,
+  useThreadStream,
+} from "../features/daily/useThreadStream";
 
 
 function formatCompactAgo(iso?: string): string {
@@ -154,6 +172,11 @@ export const DailyWorkbench: React.FC = () => {
 
   const projects = useWorkbenchStore((s) => s.projects);
   const threads = useWorkbenchStore((s) => s.threads);
+  const delegations = useWorkbenchStore((s) => s.delegations);
+  const activeSubSessionId = useWorkbenchStore((s) => s.activeSubSessionId);
+  const refreshDelegations = useWorkbenchStore((s) => s.refreshDelegations);
+  const openSubSession = useWorkbenchStore((s) => s.openSubSession);
+  const closeSubSession = useWorkbenchStore((s) => s.closeSubSession);
   const selectedProjectId = useWorkbenchStore((s) => s.selectedProjectId);
   const setSelectedProjectId = useWorkbenchStore((s) => s.setSelectedProjectId);
   const setAddProjectOpen = useWorkbenchStore((s) => s.setAddProjectOpen);
@@ -231,14 +254,18 @@ export const DailyWorkbench: React.FC = () => {
     thoughtPendingRef.current = "";
   }, []);
 
+  const [traceDisplayMode, setTraceDisplayMode] = useState<TraceDisplayMode>(
+    () => loadUiPrefs().traceDisplayMode || "segmented"
+  );
   const groupedBlocks = useMemo(
-    () => groupMessagesForRender(messages, detail?.provider_id || defaultPid),
-    [messages, detail?.provider_id, defaultPid]
+    () => groupMessagesForRender(messages, detail?.provider_id || defaultPid, traceDisplayMode),
+    [messages, detail?.provider_id, defaultPid, traceDisplayMode]
   );
   const [configOptions, setConfigOptions] = useState<ConfigOptionItem[]>([]);
   const [connecting, setConnecting] = useState(false);
   const [turning, setTurning] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [compacting, setCompacting] = useState(false);
   const lastCancelAtRef = useRef<number>(0);
   const connectAbortRef = useRef<AbortController | null>(null);
   const [connectError, setConnectError] = useState("");
@@ -311,6 +338,14 @@ export const DailyWorkbench: React.FC = () => {
     }>
   >([]);
   const [diffCurrentBranch, setDiffCurrentBranch] = useState<string>("");
+  const [bgTasks, setBgTasks] = useState<BackgroundTaskItem[]>([]);
+  const [overviewOpen, setOverviewOpen] = useState(false);
+  const [steeringQueueId, setSteeringQueueId] = useState<string | null>(null);
+  const [removingQueueId, setRemovingQueueId] = useState<string | null>(null);
+  const [queueCollapsed, setQueueCollapsed] = useState(false);
+  const [selectedBgTaskId, setSelectedBgTaskId] = useState<string | null>(null);
+  const [bgTaskSplitOpen, setBgTaskSplitOpen] = useState(false);
+  const [bgTaskLayoutMode, setBgTaskLayoutMode] = useState<"split" | "full">("split");
   const [diffComments, setDiffComments] = useState<DiffInlineComment[]>([]);
   const [stagingBusy, setStagingBusy] = useState(false);
   const [commitMsg, setCommitMsg] = useState("");
@@ -444,6 +479,7 @@ export const DailyWorkbench: React.FC = () => {
   }, [drawerOpen, setDrawerOpen]);
 
   const [composerDraft, setComposerDraft] = useState("");
+  const [composerDraftChips, setComposerDraftChips] = useState<ContextChip[]>([]);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [newWtTask, setNewWtTask] = useState("");
   const [creatingWt, setCreatingWt] = useState(false);
@@ -536,9 +572,12 @@ export const DailyWorkbench: React.FC = () => {
       if (blk.type !== "user") continue;
       const m = blk.msg;
       const key = String(m.id ?? blk.origIdx);
+      const parsedUser = parseUserMessageContent(m.content || "");
       const firstLine =
-        (m.content || "").split(/\r?\n/).find((l) => l.trim())?.trim() ||
-        (m.attachments && m.attachments.length > 0
+        parsedUser.body.split(/\r?\n/).find((l) => l.trim())?.trim() ||
+        (parsedUser.items.length > 0
+          ? `[文件] ${parsedUser.items[0].label}`
+          : m.attachments && m.attachments.length > 0
           ? `[图片] ${m.attachments[0].name}`
           : "空消息");
       const title = firstLine.length > 100 ? `${firstLine.slice(0, 100)}…` : firstLine;
@@ -559,6 +598,14 @@ export const DailyWorkbench: React.FC = () => {
           toolCount += next.items.filter(
             (it) => it.role === "tool" || it.kind === "tool_call"
           ).length;
+          if (replyParts.length === 0 && next.segments) {
+            for (const seg of next.segments) {
+              if (seg.kind === "prose") {
+                const text = String(seg.msg.content || "").trim();
+                if (text) replyParts.push(text);
+              }
+            }
+          }
           if (!fallbackTime && next.endTs) fallbackTime = next.endTs;
         }
       }
@@ -723,6 +770,7 @@ export const DailyWorkbench: React.FC = () => {
     return subscribeUiPrefs((next) => {
       setChatWidth(next.chatWidth || "standard");
       setHomeLayout(next.homeLayout || "classic");
+      setTraceDisplayMode(next.traceDisplayMode || "segmented");
       setSendShortcut(next.sendShortcut || "enter");
       setHolidayTheme(resolveActiveHoliday(next));
     });
@@ -836,6 +884,7 @@ export const DailyWorkbench: React.FC = () => {
       setSelectedCanvasWfId(null);
       setActiveSplitDocId(null);
       setPreviewFileTarget(null);
+      setBgTaskSplitOpen(false);
       setSelectedDiffPath(relPath);
       setLoadingFileDiff(true);
       try {
@@ -860,6 +909,7 @@ export const DailyWorkbench: React.FC = () => {
     setActiveDiffDetail(null);
     setSelectedCanvasWfId(null);
     setPreviewFileTarget(null);
+    setBgTaskSplitOpen(false);
     setSplitDocs((prev) => {
       const exists = prev.some((d) => d.id === id);
       return exists
@@ -1077,14 +1127,28 @@ export const DailyWorkbench: React.FC = () => {
 
   const handleQuoteDiffToChat = useCallback(
     (fileDetail: DiffFileDetail) => {
+      const rawName = fileDetail.path.replace(/\\/g, "/").split("/").pop() || fileDetail.path;
       const excerpt = (fileDetail.patch || "").slice(0, 1600).trim();
-      const fence = "```";
-      const block = `请审阅变更文件 ${fileDetail.path} (+${fileDetail.additions} / -${fileDetail.deletions})：\n${fence}diff\n${excerpt}\n${fence}\n`;
-      setComposerDraft((prev) => (prev ? `${prev}\n\n${block}` : block));
+      const chipId = `code:diff:${fileDetail.path}`;
+      const newChip: ContextChip = {
+        id: chipId,
+        kind: "code",
+        label: `${rawName} · +${fileDetail.additions}/-${fileDetail.deletions}`,
+        value: fileDetail.path,
+        path: fileDetail.path,
+        lineRange: `+${fileDetail.additions}/-${fileDetail.deletions}`,
+        language: "diff",
+        snippet: excerpt,
+      };
+      setComposerDraftChips((prev) =>
+        prev.some((c) => c.id === chipId)
+          ? prev.map((c) => (c.id === chipId ? newChip : c))
+          : [...prev, newChip]
+      );
       if (diffLayoutMode === "full") {
         setDiffLayoutMode("split");
       }
-      showToast(`已将 ${fileDetail.path} 的 Diff 引用到对话输入框`, "ok");
+      showToast(`已添加 Diff 引用片段：${rawName}`, "ok");
     },
     [diffLayoutMode, showToast]
   );
@@ -1129,6 +1193,7 @@ export const DailyWorkbench: React.FC = () => {
       setActiveDiffDetail(null);
       setSelectedCanvasWfId(null);
       setActiveSplitDocId(null);
+      setBgTaskSplitOpen(false);
       setPreviewFileTarget({
         path: ce.detail.path,
         label: ce.detail.label || ce.detail.path,
@@ -1152,10 +1217,18 @@ export const DailyWorkbench: React.FC = () => {
 
   const handleQuoteTerminalOutput = useCallback(
     (snippet: string, cwd: string) => {
-      const fence = "```";
-      const block = `以下是我本地终端（\`${cwd}\`）的输出，请帮我分析排查：\n${fence}text\n${snippet}\n${fence}\n`;
-      setComposerDraft((prev) => (prev ? `${prev}\n\n${block}` : block));
-      showToast("已将终端输出引用到对话输入框", "ok");
+      const shortSnippet = snippet.slice(0, 1600).trim();
+      const lineCount = shortSnippet ? shortSnippet.split(/\r?\n/).length : 0;
+      const newChip: ContextChip = {
+        id: `code:terminal:${Date.now()}`,
+        kind: "code",
+        label: `终端输出 · ${lineCount} 行`,
+        value: "terminal",
+        language: "text",
+        snippet: shortSnippet,
+      };
+      setComposerDraftChips((prev) => [...prev, newChip]);
+      showToast(`已添加终端输出引用片段（${cwd}）`, "ok");
     },
     [showToast]
   );
@@ -1302,14 +1375,267 @@ export const DailyWorkbench: React.FC = () => {
     setStreamBuf("");
     setThoughtBuf("");
     setOpenThoughts({});
+    setBgTaskSplitOpen(false);
+    setSteeringQueueId(null);
+    setRemovingQueueId(null);
     if (!activeThreadId) {
       setHasMoreEarlier(false);
     }
   }, [activeThreadId, streamNonce, resetLiveBuffers]);
 
+  const selectedBgTaskIdRef = useRef<string | null>(selectedBgTaskId);
+  selectedBgTaskIdRef.current = selectedBgTaskId;
+  const refreshBgTasks = useCallback(async () => {
+    try {
+      const res = await api.listBackgroundTasks();
+      const incoming = Array.isArray(res?.tasks) ? res.tasks : [];
+      const incomingIds = new Set(incoming.map((t) => t.task_id));
+      setBgTasks((prev) => {
+        const keepHistorical = prev.filter(
+          (t) =>
+            t.source === "delegation" &&
+            t.task_id === selectedBgTaskIdRef.current &&
+            !incomingIds.has(t.task_id)
+        );
+        return [...keepHistorical, ...incoming];
+      });
+    } catch {
+      // keep existing state when offline
+    }
+  }, []);
+
+  const handleBgTaskUpdate = useCallback((task: BackgroundTaskItem) => {
+    setBgTasks((prev) => {
+      const idx = prev.findIndex((t) => t.task_id === task.task_id);
+      const next =
+        idx >= 0
+          ? prev.map((t, i) =>
+              i === idx
+                ? {
+                    ...t,
+                    ...task,
+                    title: task.title || t.title,
+                    command: task.command || t.command,
+                    sub_session_id: task.sub_session_id ?? t.sub_session_id,
+                    provider_id: task.provider_id ?? t.provider_id,
+                    model: task.model ?? t.model,
+                    role: task.role ?? t.role,
+                  }
+                : t
+            )
+          : [task, ...prev];
+      return [...next].sort((a, b) => {
+        const ra = a.status === "running" ? 0 : 1;
+        const rb = b.status === "running" ? 0 : 1;
+        if (ra !== rb) return ra - rb;
+        return (b.started_at_ms || 0) - (a.started_at_ms || 0);
+      });
+    });
+  }, []);
+
+  const handleStopBgTask = useCallback(
+    async (taskId: string) => {
+      try {
+        const res = await api.stopBackgroundTask(taskId);
+        if (res?.task) handleBgTaskUpdate(res.task);
+        showToast("已停止后台任务", "info");
+      } catch (err: any) {
+        showToast(err?.message || "停止后台任务失败", "error");
+      }
+    },
+    [handleBgTaskUpdate, showToast]
+  );
+
+  const handleRemoveBgTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await api.deleteBackgroundTask(taskId);
+        setBgTasks((prev) => prev.filter((t) => t.task_id !== taskId));
+      } catch (err: any) {
+        showToast(err?.message || "移除任务失败", "error");
+      }
+    },
+    [showToast]
+  );
+
+  const handleClearFinishedBgTasks = useCallback(
+    async (sessionId?: string) => {
+      try {
+        await api.clearFinishedBackgroundTasks(sessionId);
+        await refreshBgTasks();
+      } catch (err: any) {
+        showToast(err?.message || "清理已结束任务失败", "error");
+      }
+    },
+    [refreshBgTasks, showToast]
+  );
+
+  const commandBgTasks = useMemo(
+    () => bgTasks.filter((t) => t.kind !== "delegation" && t.source !== "delegation"),
+    [bgTasks]
+  );
+
+  const handleOpenBgTasks = useCallback(
+    (taskId?: string) => {
+      if (taskId) {
+        setSelectedBgTaskId(taskId);
+      } else if (commandBgTasks.length > 0 && !selectedBgTaskId) {
+        setSelectedBgTaskId(commandBgTasks[0].task_id);
+      }
+      setSelectedDiffPath(null);
+      setActiveDiffDetail(null);
+      setSelectedCanvasWfId(null);
+      setActiveSplitDocId(null);
+      setPreviewFileTarget(null);
+      setOverviewOpen(false);
+      setBgTaskSplitOpen(true);
+      void refreshBgTasks();
+    },
+    [commandBgTasks, selectedBgTaskId, refreshBgTasks]
+  );
+
+  const handleOpenSubSession = useCallback(
+    (dlg: DelegationItem) => {
+      if (!dlg.sub_session_id) return;
+      setOverviewOpen(false);
+      setBgTaskSplitOpen(false);
+      openSubSession(dlg.parent_session_id || activeThreadId, dlg.sub_session_id);
+    },
+    [activeThreadId, openSubSession]
+  );
+
+  const handleStopDelegation = useCallback(
+    async (dlg: DelegationItem) => {
+      try {
+        await api.stopDelegation(dlg.delegation_id, dlg.sub_session_id || undefined);
+        await refreshDelegations();
+        showToast("已停止委派子会话", "info");
+      } catch (err: any) {
+        showToast(err?.message || "停止委派子会话失败", "error");
+      }
+    },
+    [refreshDelegations, showToast]
+  );
+
+  const sessionBgTasks = useMemo(
+    () =>
+      activeThreadId
+        ? commandBgTasks.filter((t) => !t.session_id || t.session_id === activeThreadId)
+        : commandBgTasks,
+    [commandBgTasks, activeThreadId]
+  );
+
+  const activeDelegation = useMemo(
+    () =>
+      activeSubSessionId
+        ? delegations.find((d) => d.sub_session_id === activeSubSessionId) || null
+        : null,
+    [delegations, activeSubSessionId]
+  );
+
+  const activeSubParentId = activeDelegation?.parent_session_id || activeThreadId;
+  const activeSubParentTitle = useMemo(() => {
+    const t = activeSubParentId
+      ? threads.find((item) => item.session_id === activeSubParentId)
+      : null;
+    return t?.title || detail?.title || "主会话";
+  }, [activeSubParentId, threads, detail?.title]);
+
+  const activeSubSiblings = useMemo(
+    () =>
+      activeSubParentId
+        ? delegations.filter(
+            (d) => d.parent_session_id === activeSubParentId && Boolean(d.sub_session_id)
+          )
+        : activeDelegation
+          ? [activeDelegation]
+          : [],
+    [delegations, activeSubParentId, activeDelegation]
+  );
+
+  useEffect(() => {
+    void refreshBgTasks();
+    void refreshDelegations();
+  }, [activeThreadId, turning, refreshBgTasks, refreshDelegations]);
+
+  // Poll gently only while at least one background task is actively running (zero polling when idle)
+  const hasRunningBgTask = useMemo(
+    () => commandBgTasks.some((t) => t.status === "running"),
+    [commandBgTasks]
+  );
+  useEffect(() => {
+    if (!hasRunningBgTask) return;
+    const timer = window.setInterval(() => {
+      void refreshBgTasks();
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningBgTask, refreshBgTasks]);
+
+  const hasRunningDelegation = useMemo(
+    () => delegations.some((d) => d.status === "running"),
+    [delegations]
+  );
+  const activeRunningSubagents = useMemo(
+    () =>
+      activeThreadId
+        ? delegations.filter(
+            (d) => d.parent_session_id === activeThreadId && d.status === "running"
+          ).length
+        : 0,
+    [delegations, activeThreadId]
+  );
+  const queuedPromptCount = detail?.queued_prompts?.length || 0;
+  useEffect(() => {
+    if (queuedPromptCount === 0) setQueueCollapsed(false);
+  }, [queuedPromptCount, activeThreadId]);
+  useEffect(() => {
+    if (!hasRunningDelegation) return;
+    const timer = window.setInterval(() => {
+      void refreshDelegations();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [hasRunningDelegation, refreshDelegations]);
+
+  // Guarded Escape: return from child sub-session or exit maximized split pane
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (
+        document.querySelector("dialog[open]") ||
+        document.querySelector(".sp-popover") ||
+        document.querySelector("[popover]:popover-open")
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (activeSubSessionId) {
+        e.preventDefault();
+        closeSubSession();
+        return;
+      }
+      if (bgTaskSplitOpen && bgTaskLayoutMode === "full") {
+        e.preventDefault();
+        setBgTaskLayoutMode("split");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activeSubSessionId, closeSubSession, bgTaskSplitOpen, bgTaskLayoutMode]);
+
+  const queueRevRef = useRef<number>(0);
+
   useThreadStream({
     activeThreadId,
     streamNonce,
+    queueRevRef,
     lastCancelAtRef,
     thoughtPendingRef,
     streamPendingRef,
@@ -1329,6 +1655,7 @@ export const DailyWorkbench: React.FC = () => {
     setStopping,
     onSnapshotMessages: handleSnapshotMessages,
     onLiveSpeedUpdate: handleLiveSpeedUpdate,
+    onBgTaskUpdate: handleBgTaskUpdate,
     patchThreadTitle,
     showToast,
   });
@@ -1420,6 +1747,7 @@ export const DailyWorkbench: React.FC = () => {
       if (ac.signal.aborted) return;
       const sess = res.session || res;
       if (sess?.session_id) {
+        queueRevRef.current = typeof sess.queue_rev === "number" ? sess.queue_rev : 0;
         setDetail({ ...sess, live: Boolean(sess.is_live ?? true) });
         setConfigOptions(sess.config_options || []);
         setMessages(res.events ? eventsToMessages(res.events) : []);
@@ -1451,6 +1779,9 @@ export const DailyWorkbench: React.FC = () => {
       const res: any = await api.resumeSession(activeThreadId, { signal: ac.signal });
       if (ac.signal.aborted) return false;
       const s = res.session || res;
+      if (typeof s.queue_rev === "number" && s.queue_rev >= queueRevRef.current) {
+        queueRevRef.current = s.queue_rev;
+      }
       setDetail({ ...s, live: Boolean(s.is_live ?? true) });
       setConfigOptions(s.config_options || []);
       setMessages(res.events ? eventsToMessages(res.events) : messages);
@@ -1494,6 +1825,7 @@ export const DailyWorkbench: React.FC = () => {
         const sess = created.session || created;
         if (!sess?.session_id) throw new Error("创建会话失败");
         sid = sess.session_id;
+        queueRevRef.current = typeof sess.queue_rev === "number" ? sess.queue_rev : 0;
         setDetail({ ...sess, live: Boolean(sess.is_live ?? true) });
         setConfigOptions(sess.config_options || []);
         setMessages(created.events ? eventsToMessages(created.events) : []);
@@ -1523,6 +1855,7 @@ export const DailyWorkbench: React.FC = () => {
       if (fresh?.events) {
         setMessages(eventsToMessages(fresh.events));
       }
+      void refreshDelegations();
       showToast(
         `多 Agent 协作完成：${res.succeeded}/${res.count} 成功${res.warm_reused ? `（Warm 复用 ${res.warm_reused}）` : ""}`,
         res.ok ? "ok" : "error"
@@ -1540,7 +1873,8 @@ export const DailyWorkbench: React.FC = () => {
     composed: string,
     rawText: string,
     chips: ContextChip[],
-    attachments: ChatAttachment[] = []
+    attachments: ChatAttachment[] = [],
+    busyMode?: BusySendMode
   ) => {
     // Explicit single-session `@role <task>` or `@group <task>` deterministic dispatch
     const mentionMatch = rawText.trim().match(/^@([a-zA-Z0-9_\-\u4e00-\u9fa5]+)\s+([\s\S]+)$/);
@@ -1578,20 +1912,162 @@ export const DailyWorkbench: React.FC = () => {
     }
     try {
       lastCancelAtRef.current = 0;
-      setStopping(false);
-      setTurning(true);
-      await api.sendPrompt(
+      const isBusy = turning;
+      const effectiveBusyMode: BusySendMode = busyMode || "queue";
+      if (!isBusy || effectiveBusyMode === "steer") {
+        setStopping(false);
+        setTurning(true);
+      }
+      const res: any = await api.sendPrompt(
         activeThreadId,
         composed,
         null,
         false,
-        attachments.length > 0 ? attachments : undefined
+        attachments.length > 0 ? attachments : undefined,
+        isBusy ? effectiveBusyMode : undefined
       );
+      if (isBusy && effectiveBusyMode === "steer") {
+        showToast("已中断当前回复并直接发送", "info");
+      } else if (res?.queued) {
+        const incoming = Array.isArray(res.queued_prompts) ? res.queued_prompts : undefined;
+        const qlen = Number(
+          incoming?.length ??
+            res.queued_count ??
+            res.queue_position ??
+            res.queue_len ??
+            (detail?.queued_count || 0) + 1
+        );
+        const qid = String(res.queue_id || `q_${Date.now()}`);
+        setDetail((d) =>
+          applyQueuedStateUpdate(d, queueRevRef, {
+            queueRev: typeof res.queue_rev === "number" ? res.queue_rev : undefined,
+            queuedPrompts: incoming,
+            queuedCount: qlen,
+            fallbackAdd: incoming
+              ? undefined
+              : { id: qid, text: rawText || composed, preview: (rawText || composed).slice(0, 160) },
+          })
+        );
+      }
     } catch (err: any) {
-      setTurning(false);
+      if (!turning) setTurning(false);
       const msg = err?.message || "发送失败";
       setConnectError(msg);
       showToast(msg, "error");
+    }
+  };
+
+  const handleSteerQueuedPrompt = async (queueId: string) => {
+    if (!activeThreadId || steeringQueueId === queueId) return;
+    setSteeringQueueId(queueId);
+    setStopping(false);
+    setTurning(true);
+    try {
+      const res: any = await api.steerQueuedPrompt(activeThreadId, queueId);
+      const incoming = Array.isArray(res?.queued_prompts) ? res.queued_prompts : undefined;
+      setDetail((d) =>
+        applyQueuedStateUpdate(d, queueRevRef, {
+          queueRev: typeof res?.queue_rev === "number" ? res.queue_rev : undefined,
+          queuedPrompts: incoming,
+          queuedCount: typeof res?.queued_count === "number" ? res.queued_count : undefined,
+          fallbackRemoveId: incoming ? undefined : queueId,
+        })
+      );
+    } catch (err: any) {
+      showToast(err?.message || "插队发送失败", "error");
+    } finally {
+      setSteeringQueueId(null);
+    }
+  };
+
+  const handleRemoveQueuedPrompt = async (queueId: string) => {
+    if (!activeThreadId || removingQueueId === queueId) return;
+    setRemovingQueueId(queueId);
+    try {
+      const res: any = await api.removeQueuedPrompt(activeThreadId, queueId);
+      const incoming = Array.isArray(res?.queued_prompts) ? res.queued_prompts : undefined;
+      setDetail((d) =>
+        applyQueuedStateUpdate(d, queueRevRef, {
+          queueRev: typeof res?.queue_rev === "number" ? res.queue_rev : undefined,
+          queuedPrompts: incoming,
+          queuedCount: typeof res?.queued_count === "number" ? res.queued_count : undefined,
+          fallbackRemoveId: incoming ? undefined : queueId,
+        })
+      );
+    } catch (err: any) {
+      showToast(err?.message || "移出队列失败", "error");
+    } finally {
+      setRemovingQueueId(null);
+    }
+  };
+
+  const handleEditQueuedPrompt = async (item: { id: string; text: string }) => {
+    if (!activeThreadId || removingQueueId === item.id || steeringQueueId === item.id) return;
+    setRemovingQueueId(item.id);
+    try {
+      const res: any = await api.removeQueuedPrompt(activeThreadId, item.id);
+      const incoming = Array.isArray(res?.queued_prompts) ? res.queued_prompts : undefined;
+      setDetail((d) =>
+        applyQueuedStateUpdate(d, queueRevRef, {
+          queueRev: typeof res?.queue_rev === "number" ? res.queue_rev : undefined,
+          queuedPrompts: incoming,
+          queuedCount: typeof res?.queued_count === "number" ? res.queued_count : undefined,
+          fallbackRemoveId: incoming ? undefined : item.id,
+        })
+      );
+      setComposerDraft((prev) => (prev.trim() ? `${item.text}\n${prev}` : item.text));
+      requestAnimationFrame(() => {
+        const ta = document.querySelector(
+          ".ade-home-console.is-active-chat .composer-textarea"
+        ) as HTMLTextAreaElement | null;
+        if (ta) {
+          ta.focus();
+          const len = ta.value.length;
+          ta.setSelectionRange(len, len);
+        }
+      });
+    } catch (err: any) {
+      showToast(err?.message || "移回输入框失败", "error");
+    } finally {
+      setRemovingQueueId(null);
+    }
+  };
+
+  const handleCompactSession = async () => {
+    if (!activeThreadId || compacting) return;
+    setCompacting(true);
+    try {
+      const res = await api.compactSession(activeThreadId, { keep_recent_turns: 4 });
+      if (res?.session) {
+        const s = res.session;
+        if (typeof s.queue_rev === "number" && s.queue_rev >= queueRevRef.current) {
+          queueRevRef.current = s.queue_rev;
+        }
+        setDetail((d) => ({ ...(d || {}), ...s, live: Boolean(s.is_live ?? true) }));
+      }
+      if (Array.isArray(res?.events)) {
+        setMessages(eventsToMessages(res.events));
+      }
+      setStreamNonce((n) => n + 1);
+      showToast(
+        `上下文已语义压缩：保留最近 ${res?.compaction?.kept_recent_turns ?? 4} 轮，历史要点已归档至记忆库`,
+        "ok"
+      );
+    } catch (err: any) {
+      showToast(err?.message || "压缩上下文失败", "error");
+    } finally {
+      setCompacting(false);
+    }
+  };
+
+  const handleEvolveThread = async () => {
+    if (!activeThreadId) return;
+    try {
+      const res = await api.evolveThread(activeThreadId);
+      const title = res?.proposal?.title || res?.title || "会话演进提案";
+      showToast(`已生成「${title}」，请在「待办审批」中审阅确认后生效`, "ok");
+    } catch (err: any) {
+      showToast(err?.message || "生成会话演进提案失败", "error");
     }
   };
 
@@ -1609,6 +2085,9 @@ export const DailyWorkbench: React.FC = () => {
       });
       if (ac.signal.aborted) return;
       const s = res.session || res;
+      if (typeof s.queue_rev === "number" && s.queue_rev >= queueRevRef.current) {
+        queueRevRef.current = s.queue_rev;
+      }
       setDetail({ ...s, live: Boolean(s.is_live ?? true) });
       setConfigOptions(s.config_options || []);
       const switchedPerms: SupervisorPermission[] = s.pending_permissions || [];
@@ -1673,6 +2152,9 @@ export const DailyWorkbench: React.FC = () => {
       if (ac.signal.aborted) return;
       const s = res.session || res;
       const liveNow = Boolean(s.is_live ?? s.live ?? false);
+      if (typeof s.queue_rev === "number" && s.queue_rev >= queueRevRef.current) {
+        queueRevRef.current = s.queue_rev;
+      }
       setDetail({ ...s, live: liveNow });
       if (Array.isArray(s.config_options)) {
         setConfigOptions(s.config_options);
@@ -1738,7 +2220,7 @@ export const DailyWorkbench: React.FC = () => {
   };
 
   const handleRewindToUserMessage = async (msg: SupervisorMessage, idx: number) => {
-    const text = msg.content || "";
+    const parsed = parseUserMessageContent(msg.content || "");
     if (activeThreadId && typeof msg.id === "number") {
       try {
         const res: any = await api.rewindSession(activeThreadId, msg.id);
@@ -1756,7 +2238,8 @@ export const DailyWorkbench: React.FC = () => {
       setThoughtBuf("");
       setTurning(false);
     }
-    setComposerDraft(text);
+    setComposerDraft(parsed.body);
+    setComposerDraftChips(contextItemsToChips(parsed.items));
     showToast("已回退到该消息，修改后按 Enter 重新发送", "info");
   };
 
@@ -1987,13 +2470,16 @@ export const DailyWorkbench: React.FC = () => {
     ? `md:${activeSplitDocId}`
     : previewFileTarget
     ? `code:${previewFileTarget.path}:${previewFileTarget.lineTag || ""}`
+    : bgTaskSplitOpen
+    ? "bg-tasks"
     : "";
 
   const activeSplitIsFull =
     (Boolean(selectedDiffPath) && diffLayoutMode === "full") ||
     (Boolean(selectedCanvasWfId) && canvasLayoutMode === "full") ||
     (Boolean(activeSplitDocId) && splitDocs.length > 0 && mdLayoutMode === "full") ||
-    (Boolean(previewFileTarget) && codePreviewLayoutMode === "full");
+    (Boolean(previewFileTarget) && codePreviewLayoutMode === "full") ||
+    (bgTaskSplitOpen && bgTaskLayoutMode === "full");
 
   const hasAnySplitMounted = Boolean(activeSplitKey);
   const hasSplitPane = hasAnySplitMounted && !activeSplitIsFull && splitAnimPhase !== "closing";
@@ -2064,6 +2550,8 @@ export const DailyWorkbench: React.FC = () => {
     setOpenDockPopoverId,
     setComposerDraft,
     handleExtractMemory,
+    handleCompactSession,
+    handleEvolveThread,
     handleSendInThread,
     runExplicitMultiAgentDispatch,
     handleResume,
@@ -2074,11 +2562,21 @@ export const DailyWorkbench: React.FC = () => {
   return (
     <div ref={workspaceRef} className="ade-workspace">
       <div ref={mainColRef} className="ade-main-column">
-        <HolidayEffectLayer
-          containerRef={mainColRef}
-          enabled={Boolean(holidayTheme)}
-          theme={holidayTheme || "christmas"}
-        />
+        {activeSubSessionId ? (
+          <SubSessionView
+            parentSessionId={activeSubParentId}
+            parentTitle={activeSubParentTitle}
+            subSessionId={activeSubSessionId}
+            delegation={activeDelegation}
+            siblings={activeSubSiblings}
+            traceDisplayMode={traceDisplayMode}
+            onBack={closeSubSession}
+            onSelectSibling={(nextSubId) => openSubSession(activeSubParentId, nextSubId)}
+            onStopDelegation={handleStopDelegation}
+            showToast={showToast}
+          />
+        ) : (
+        <>
         <WorkbenchHeader
           activeThreadId={activeThreadId}
           detail={detail}
@@ -2110,6 +2608,8 @@ export const DailyWorkbench: React.FC = () => {
           setChatWidth={setChatWidth}
           homeLayout={homeLayout}
           setHomeLayout={setHomeLayout}
+          traceDisplayMode={traceDisplayMode}
+          setTraceDisplayMode={setTraceDisplayMode}
           diffFilesCount={diffFiles.length}
           hasQaOutput={Boolean(qaOutput)}
           drawerOpen={drawerOpen}
@@ -2118,6 +2618,23 @@ export const DailyWorkbench: React.FC = () => {
           setDrawerTab={setDrawerTab}
           terminalOpen={terminalOpen}
           onToggleTerminal={() => setTerminalOpen((v) => !v)}
+          overviewOpen={overviewOpen}
+          onOverviewOpenChange={(nextOpen) => {
+            setOverviewOpen(nextOpen);
+            if (nextOpen) {
+              void refreshBgTasks();
+              void refreshDelegations();
+            }
+          }}
+          bgTasks={commandBgTasks}
+          onSelectBgTask={(taskId) => handleOpenBgTasks(taskId)}
+          onStopBgTask={handleStopBgTask}
+          onRemoveBgTask={handleRemoveBgTask}
+          onClearFinishedBgTasks={handleClearFinishedBgTasks}
+          delegations={delegations}
+          activeSubSessionId={activeSubSessionId}
+          onOpenSubSession={handleOpenSubSession}
+          onStopDelegation={handleStopDelegation}
           showToast={showToast}
         />
 
@@ -2156,6 +2673,8 @@ export const DailyWorkbench: React.FC = () => {
             connecting={connecting}
             composerDraft={composerDraft}
             setComposerDraft={setComposerDraft}
+            composerDraftChips={composerDraftChips}
+            setComposerDraftChips={setComposerDraftChips}
             enrichedSlashCommands={enrichedSlashCommands}
             onSlashCommand={handleSlashCommand}
             onCreateAndSend={handleCreateAndSend}
@@ -2244,6 +2763,19 @@ export const DailyWorkbench: React.FC = () => {
                   const lastBlock = blocks[blocks.length - 1];
                   const attachLiveToLastTrace =
                     Boolean(connecting || turning) && lastBlock?.type === "trace" && !streamBuf;
+                  const showLiveAssistant = Boolean((connecting || turning) && streamBuf);
+                  let lastAssistantBlockIdx = -1;
+                  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+                    if (blocks[i]?.type === "assistant") {
+                      lastAssistantBlockIdx = i;
+                      break;
+                    }
+                  }
+                  const hasLiveAfterLastBlock = Boolean(
+                    (connecting || turning) && (!attachLiveToLastTrace || showLiveAssistant)
+                  );
+                  const liveTurnHasPriorBlock =
+                    lastBlock?.type === "trace" || lastBlock?.type === "assistant";
 
                   return (
                     <>
@@ -2287,6 +2819,7 @@ export const DailyWorkbench: React.FC = () => {
                         if (block.type === "user") {
                           const m = block.msg;
                           const turnKey = String(m.id ?? block.origIdx);
+                          const parsedUser = parseUserMessageContent(m.content || "");
                           return (
                             <div
                               key={turnKey}
@@ -2327,8 +2860,12 @@ export const DailyWorkbench: React.FC = () => {
                                     })}
                                   </div>
                                 )}
-                                {m.content.trim() && (
-                                  <div className="ade-msg-user-bubble">{m.content}</div>
+                                <UserMessageContextChips
+                                  items={parsedUser.items}
+                                  onShowToast={showToast}
+                                />
+                                {parsedUser.body.trim() && (
+                                  <div className="ade-msg-user-bubble">{parsedUser.body}</div>
                                 )}
                                 <div className="ade-msg-user-actions">
                                   <button
@@ -2337,7 +2874,7 @@ export const DailyWorkbench: React.FC = () => {
                                     title="复制消息"
                                     aria-label="复制消息"
                                     onClick={() => {
-                                      void navigator.clipboard?.writeText(m.content);
+                                      void navigator.clipboard?.writeText(parsedUser.body || m.content);
                                       showToast("已复制消息", "ok");
                                     }}
                                   >
@@ -2375,11 +2912,24 @@ export const DailyWorkbench: React.FC = () => {
                           }
                           return (
                             <React.Fragment key={block.id}>
+                              {block.isTurnStart && (
+                                <div className="ade-turn-provider-eyebrow" data-testid="turn-provider-eyebrow">
+                                  <span className="ade-ai-avatar">
+                                    <HarnessAvatar providerId={block.providerId || currentProviderId} size={14} />
+                                  </span>
+                                  <span className="mono">{block.providerId || currentProviderId}</span>
+                                </div>
+                              )}
                               <TurnTraceGroup
                                 items={block.items}
                                 startTs={block.startTs}
                                 endTs={block.endTs}
                                 isLive={isActiveTail}
+                                isContinuation={Boolean(block.isTurnContinuation)}
+                                unified={block.unified}
+                                segments={block.segments}
+                                hasFinalReply={block.hasFinalReply}
+                                wasCancelled={block.wasCancelled}
                                 liveThought={isActiveTail ? thoughtBuf : ""}
                                 providerLabel={block.providerId || currentProviderId}
                               />
@@ -2578,6 +3128,11 @@ export const DailyWorkbench: React.FC = () => {
                           }
                           msgHandoffMapRef.current.set(msgKey, handoff);
                         }
+                        const effIsIntermediate = Boolean(
+                          block.isIntermediate ||
+                            (hasLiveAfterLastBlock && bIdx === blocks.length - 1)
+                        );
+                        const effHideHeader = Boolean(block.isTurnContinuation || effIsIntermediate);
                         return (
                           <AssistantMessageItem
                             key={msgKey}
@@ -2588,9 +3143,32 @@ export const DailyWorkbench: React.FC = () => {
                             smoothReveal={!isHistorical}
                             initialRevealLen={handoff.seedLen}
                             skipEnterAnim={handoff.fromLive}
+                            isIntermediate={effIsIntermediate}
+                            hideHeader={effHideHeader}
                             onRevealTick={handleLiveRevealScrollTick}
                             onCopy={handleCopyAssistantContent}
                             onOpenSplit={openMarkdownInSplit}
+                            backgroundTasks={
+                              !showLiveAssistant && !effIsIntermediate && bIdx === lastAssistantBlockIdx
+                                ? sessionBgTasks
+                                : undefined
+                            }
+                            onOpenBackgroundTasks={handleOpenBgTasks}
+                            onStopBackgroundTask={handleStopBgTask}
+                            changedFiles={
+                              !showLiveAssistant &&
+                              !effIsIntermediate &&
+                              bIdx === lastAssistantBlockIdx &&
+                              activeProject?.is_git &&
+                              diffFiles.length > 0
+                                ? diffFiles
+                                : undefined
+                            }
+                            onReviewChanges={() => {
+                              setDrawerTab("diff");
+                              setDrawerOpen(true);
+                            }}
+                            onSelectChangedFile={handleSelectDiffNav}
                             onExpandArtifact={(art) =>
                               openWindow({
                                 id: `artifact-${msgKey}-${art.id}`,
@@ -2609,9 +3187,19 @@ export const DailyWorkbench: React.FC = () => {
                       {/* Live Thinking Trace (keeps trace indent when not attached to last trace) */}
                       {(connecting || turning) && !attachLiveToLastTrace && !streamBuf && (
                         <div className="ade-live-turn">
+                          {!liveTurnHasPriorBlock && (
+                            <div className="ade-turn-provider-eyebrow">
+                              <span className="ade-ai-avatar">
+                                <HarnessAvatar providerId={currentProviderId} size={14} />
+                              </span>
+                              <span className="mono">{currentProviderId}</span>
+                            </div>
+                          )}
                           <TurnTraceGroup
                             items={[]}
                             isLive
+                            isContinuation={liveTurnHasPriorBlock}
+                            unified={traceDisplayMode === "unified"}
                             liveThought={thoughtBuf}
                             providerLabel={currentProviderId}
                           />
@@ -2619,13 +3207,17 @@ export const DailyWorkbench: React.FC = () => {
                       )}
 
                       {/* Live Streaming Assistant Reply (direct sibling of finalized AssistantMessageItem -> 0px shift on handoff) */}
-                      {(connecting || turning) && streamBuf && (
+                      {showLiveAssistant && (
                         <AssistantMessageItem
                           key="live-assistant-stream"
                           msgKey="live-assistant-stream"
                           providerId={currentProviderId}
                           content={streamBuf}
                           isLive
+                          hideHeader={liveTurnHasPriorBlock}
+                          backgroundTasks={sessionBgTasks}
+                          onOpenBackgroundTasks={handleOpenBgTasks}
+                          onStopBackgroundTask={handleStopBgTask}
                           onRevealProgress={handleLiveMsgRevealProgress}
                           onRevealTick={handleLiveRevealScrollTick}
                         />
@@ -2715,6 +3307,108 @@ export const DailyWorkbench: React.FC = () => {
                     })}
                   </div>
                 )}
+                {(detail?.queued_prompts || []).length > 0 && (() => {
+                  const queuedList = detail?.queued_prompts || [];
+                  const waitStatus =
+                    activeRunningSubagents > 0
+                      ? `正在等待 ${activeRunningSubagents} 个子智能体`
+                      : turning
+                        ? "正在等待当前回复完成"
+                        : "";
+                  return (
+                    <div
+                      className={`ade-queue-dock${queueCollapsed ? " is-collapsed" : ""}`}
+                      data-testid="composer-queue-dock"
+                      role="region"
+                      aria-label="排队消息"
+                    >
+                      <div className="ade-queue-header">
+                        <div
+                          className="ade-queue-header-meta"
+                          onClick={() => setQueueCollapsed((v) => !v)}
+                        >
+                          <span className="ade-queue-title">排队消息</span>
+                          <span className="ade-queue-count mono">{queuedList.length}</span>
+                          {waitStatus && <span className="ade-queue-status">{waitStatus}</span>}
+                        </div>
+                        <button
+                          type="button"
+                          className="ade-queue-collapse-btn"
+                          data-testid="composer-queue-toggle-btn"
+                          aria-expanded={!queueCollapsed}
+                          aria-label={queueCollapsed ? "展开排队消息" : "收起排队消息"}
+                          onClick={() => setQueueCollapsed((v) => !v)}
+                        >
+                          <ChevronDown size={15} strokeWidth={1.9} />
+                        </button>
+                      </div>
+                      {!queueCollapsed && (
+                        <div className="ade-queue-list">
+                          {queuedList.map((q) => {
+                            const isSteering = steeringQueueId === q.id;
+                            const isRemoving = removingQueueId === q.id;
+                            const busyItem = isSteering || isRemoving;
+                            return (
+                              <div
+                                key={q.id}
+                                className="ade-queue-item"
+                                data-testid={`queued-prompt-row-${q.id}`}
+                              >
+                                <span className="ade-queue-text" title={q.text}>
+                                  {q.preview || q.text}
+                                </span>
+                                {(q.attachments_count || 0) > 0 && (
+                                  <span className="ade-queue-att-tag mono">
+                                    {q.attachments_count} 附件
+                                  </span>
+                                )}
+                                <div className="ade-queue-actions">
+                                  <button
+                                    type="button"
+                                    className="ade-queue-icon-btn is-steer"
+                                    data-testid={`queued-prompt-steer-${q.id}`}
+                                    title="立即发送（插队）"
+                                    aria-label="立即发送（插队）"
+                                    disabled={busyItem}
+                                    onClick={() => void handleSteerQueuedPrompt(q.id)}
+                                  >
+                                    {isSteering ? (
+                                      <Loader2 size={14} className="spin" />
+                                    ) : (
+                                      <ArrowRight size={15} strokeWidth={1.85} />
+                                    )}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="ade-queue-icon-btn is-edit"
+                                    data-testid={`queued-prompt-edit-${q.id}`}
+                                    title="编辑（移回输入框）"
+                                    aria-label="编辑（移回输入框）"
+                                    disabled={busyItem}
+                                    onClick={() => void handleEditQueuedPrompt(q)}
+                                  >
+                                    <Pencil size={14} strokeWidth={1.85} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="ade-queue-icon-btn is-remove"
+                                    data-testid={`queued-prompt-remove-${q.id}`}
+                                    title="删除排队消息"
+                                    aria-label="删除排队消息"
+                                    disabled={busyItem}
+                                    onClick={() => void handleRemoveQueuedPrompt(q.id)}
+                                  >
+                                    <Trash2 size={14} strokeWidth={1.85} />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
                 <div
                   className="ade-home-console is-active-chat"
                   data-holiday-frame={holidayTheme || undefined}
@@ -2757,14 +3451,19 @@ export const DailyWorkbench: React.FC = () => {
                   }}
                   turning={turning || connecting}
                   stopping={stopping}
+                  allowQueueWhileTurning={Boolean(activeThreadId && isLive && !connecting)}
+                  queuedCount={detail?.queued_count || 0}
                   disabled={connecting}
                   draftText={composerDraft}
                   onDraftTextChange={setComposerDraft}
+                  draftChips={composerDraftChips}
+                  onDraftChipsChange={setComposerDraftChips}
                   slashCommands={enrichedSlashCommands}
                   onSlashCommand={handleSlashCommand}
-                    onSend={(composed, raw, chips, attachments) => {
+                    onSend={(composed, raw, chips, attachments, busyMode) => {
                       setComposerDraft("");
-                      void handleSendInThread(composed, raw, chips, attachments);
+                      setComposerDraftChips([]);
+                      void handleSendInThread(composed, raw, chips, attachments, busyMode);
                     }}
                     onStop={handleStop}
                   />
@@ -2783,6 +3482,9 @@ export const DailyWorkbench: React.FC = () => {
                   isLive={isLive}
                   liveTokPerSec={liveSpeedState.tps}
                   isStreaming={turning || liveSpeedState.streaming}
+                  canCompact={Boolean(activeThreadId && messages.length >= 2)}
+                  compacting={compacting}
+                  onCompactSession={handleCompactSession}
                   centerSlot={<PluginDockBar threadKey={threadKey} onShowToast={showToast} />}
                   onShowToast={showToast}
                 />
@@ -2812,6 +3514,8 @@ export const DailyWorkbench: React.FC = () => {
               onClose={() => setTerminalOpen(false)}
             />
           </Suspense>
+        )}
+        </>
         )}
       </div>
 
@@ -2951,8 +3655,23 @@ export const DailyWorkbench: React.FC = () => {
                   target={previewFileTarget}
                   layoutMode={codePreviewLayoutMode}
                   onToggleLayout={() => setCodePreviewLayoutMode((m) => (m === "split" ? "full" : "split"))}
-                  onQuoteToChat={(block) => {
-                    setComposerDraft((prev) => (prev ? `${prev}\n\n${block}` : block));
+                  onQuoteToChat={(payload) => {
+                    const chipId = `code:${payload.path}#${payload.lineRange}`;
+                    const newChip: ContextChip = {
+                      id: chipId,
+                      kind: "code",
+                      label: `${payload.fileName} · ${payload.lineRange}`,
+                      value: `${payload.path}#${payload.lineRange}`,
+                      path: payload.path,
+                      lineRange: payload.lineRange,
+                      language: payload.language,
+                      snippet: payload.snippet,
+                    };
+                    setComposerDraftChips((prev) =>
+                      prev.some((c) => c.id === chipId)
+                        ? prev.map((c) => (c.id === chipId ? newChip : c))
+                        : [...prev, newChip]
+                    );
                     if (codePreviewLayoutMode === "full") setCodePreviewLayoutMode("split");
                   }}
                   onClose={() =>
@@ -2964,6 +3683,32 @@ export const DailyWorkbench: React.FC = () => {
                 />
               </Suspense>
             )}
+
+            {bgTaskSplitOpen &&
+              !selectedDiffPath &&
+              !selectedCanvasWfId &&
+              !(activeSplitDocId && splitDocs.length > 0) &&
+              !previewFileTarget && (
+                <BackgroundTaskSplitPane
+                  tasks={commandBgTasks}
+                  activeTaskId={selectedBgTaskId}
+                  layoutMode={bgTaskLayoutMode}
+                  onSelectTask={setSelectedBgTaskId}
+                  onStopTask={handleStopBgTask}
+                  onRemoveTask={handleRemoveBgTask}
+                  onClearFinished={() => handleClearFinishedBgTasks()}
+                  onTaskSnapshot={handleBgTaskUpdate}
+                  onToggleLayout={() =>
+                    setBgTaskLayoutMode((m) => (m === "split" ? "full" : "split"))
+                  }
+                  onClose={() =>
+                    requestCloseSplitPane(
+                      () => setBgTaskSplitOpen(false),
+                      bgTaskLayoutMode === "full"
+                    )
+                  }
+                />
+              )}
           </div>
         </div>
       )}

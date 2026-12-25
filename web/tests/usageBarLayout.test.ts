@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  ActiveStreamSpeedMeter,
   classifyCacheHitTone,
   estimateStreamTokens,
   formatTokPerSec,
@@ -43,5 +44,26 @@ assert.equal(pickUsageBarTier(333, metrics, "tight", 6), "tight");
 assert.equal(pickUsageBarTier(336, metrics, "tight", 6), "compact");
 assert.equal(pickUsageBarTier(258, metrics, "wrap", 6), "wrap");
 assert.equal(pickUsageBarTier(261, metrics, "wrap", 6), "tight");
+
+// 5. ActiveStreamSpeedMeter: fencepost-safe interval math (Chunk 1 never inflates numerator)
+const meter = new ActiveStreamSpeedMeter();
+const chunk40 = "a".repeat(160); // 40 tokens (Chunk 1 MUST anchor only, not count)
+const chunk10 = "a".repeat(40); // 10 tokens each
+meter.onChunk(chunk40, 1000);
+assert.equal(meter.getTps(), null);
+for (let i = 1; i <= 6; i++) {
+  meter.onChunk(chunk10, 1000 + i * 100); // +100ms, +10 tok each
+}
+// 60 interval tokens over 600ms = 100 t/s (NOT 166.7 t/s)
+assert.equal(meter.getTps(), 100);
+// >2500ms network stall resets anchor cleanly without adding stall time or burst tokens
+meter.onChunk(chunk40, 9000);
+assert.equal(meter.getTps(), 100);
+// Explicit tool pause excludes wait cleanly
+meter.pauseBurst();
+meter.onChunk(chunk40, 9500);
+assert.equal(meter.getTps(), 100);
+meter.reset();
+assert.equal(meter.getTps(), null);
 
 console.log("PASS usageBarLayout.test.ts (all assertions ok)");

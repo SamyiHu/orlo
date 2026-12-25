@@ -1059,6 +1059,87 @@ fn merge_acp_usage_extracts_camel_case_nested_and_cumulative_cache_hit_rate() {
     assert!(estimate_chunk_tokens("你好世界") >= 5.0);
     assert!(estimate_chunk_tokens("hello world!") >= 2.5);
 
+    // ActiveStreamSpeedMeter: per-step wall-clock accounting excludes tool & human permission waits
+    // while retaining silent thinking/tool-JSON generation time, preventing 1275 t/s spikes.
+    let base = Instant::now();
+    let mut meter = ActiveStreamSpeedMeter::default();
+    let chunk_txt = "a".repeat(80); // 20 estimated tokens
+    meter.start_turn_at(base);
+    meter.record_chunk_at(&chunk_txt, true, base + Duration::from_millis(1000));
+    meter.record_chunk_at(&chunk_txt, false, base + Duration::from_millis(4000));
+    meter.on_tool_start_at("tc_1", "in_progress", base + Duration::from_secs(12));
+    // 120s human permission approval wait inside active tool MUST be excluded
+    meter.on_permission_start_at(base + Duration::from_secs(15));
+    meter.on_permission_end_at(base + Duration::from_secs(135));
+    meter.on_tool_update_at("tc_1", "completed", base + Duration::from_secs(138));
+    // Step 2 silent generation (125s wall, 1.0s bounded prefill = 124.0s); total gen = 135.0s
+    let multi_tps = meter
+        .finalize_tps_at(Some(16383), base + Duration::from_secs(263))
+        .unwrap();
+    assert!(
+        (120.0..=123.0).contains(&multi_tps),
+        "unexpected multi-step tps={}",
+        multi_tps
+    );
+
+    // Single-step mid-message 10s network freeze MUST be subtracted accurately
+    let mut stall_meter = ActiveStreamSpeedMeter::default();
+    stall_meter.start_turn_at(base);
+    stall_meter.record_chunk_at(&chunk_txt, false, base + Duration::from_millis(500));
+    stall_meter.record_chunk_at(&chunk_txt, false, base + Duration::from_millis(1000));
+    stall_meter.record_chunk_at(&chunk_txt, false, base + Duration::from_millis(11000));
+    let stall_tps = stall_meter
+        .finalize_tps_at(Some(200), base + Duration::from_millis(12000))
+        .unwrap();
+    assert!(
+        (79.0..=81.0).contains(&stall_tps),
+        "unexpected stall-adjusted tps={}",
+        stall_tps
+    );
+
+    // Fallback interval-only mode (no reported tokens) MUST exclude Chunk 1 fencepost inflation
+    let mut fb_meter = ActiveStreamSpeedMeter::default();
+    fb_meter.start_turn_at(base);
+    fb_meter.record_chunk_at(&"a".repeat(160), false, base);
+    for step in 1..=5 {
+        fb_meter.record_chunk_at(&chunk_txt, false, base + Duration::from_millis(step * 200));
+    }
+    let fb_tps = fb_meter
+        .finalize_tps_at(None, base + Duration::from_millis(1000))
+        .unwrap();
+    assert!(
+        (98.0..=102.0).contains(&fb_tps),
+        "unexpected fallback interval tps={}",
+        fb_tps
+    );
+
+    // Separate thoughtTokens summed (Gemini/ACP), nested reasoning_tokens NOT double-counted (OpenAI)
+    assert_eq!(meter.effective_output_tokens(Some(60), Some(40), false, Some(100), Some(200)), 100);
+    assert_eq!(meter.effective_output_tokens(Some(100), Some(40), true, Some(100), Some(200)), 100);
+    // Streamed thought compensated when provider only reports visible outputTokens
+    let mut comp_meter = ActiveStreamSpeedMeter::default();
+    comp_meter.start_turn_at(base);
+    comp_meter.record_chunk_at(&chunk_txt, true, base + Duration::from_millis(200));
+    comp_meter.record_chunk_at(&chunk_txt, true, base + Duration::from_millis(400));
+    comp_meter.record_chunk_at(&chunk_txt, false, base + Duration::from_millis(600));
+    comp_meter.record_chunk_at(&chunk_txt, false, base + Duration::from_millis(800));
+    comp_meter.record_chunk_at(&chunk_txt, false, base + Duration::from_millis(1000));
+    assert_eq!(comp_meter.effective_output_tokens(Some(60), None, false, None, None), 100);
+
+    // Verify nested completion_tokens_details.reasoning_tokens sets thought_included flag
+    let mut oai_reason = serde_json::Map::new();
+    assert!(merge_acp_usage(
+        &mut oai_reason,
+        &json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "completion_tokens_details": { "reasoning_tokens": 120 }
+        }),
+        true
+    ));
+    assert_eq!(oai_reason["last_turn_thought_tokens"], json!(120));
+    assert_eq!(oai_reason["last_turn_thought_included_in_output"], json!(true));
+
     // Anthropic additive shape (input_tokens excludes cache_read_input_tokens)
     let mut anth = serde_json::Map::new();
     assert!(merge_acp_usage(
@@ -1083,6 +1164,152 @@ fn merge_acp_usage_extracts_camel_case_nested_and_cumulative_cache_hit_rate() {
         false
     ));
     assert_eq!(oai["cache_hit_pct"], json!(75.0));
+
+    // Real agy-acp (Gemini) uncached inputTokens shape across 3 turns + live turnUsage snapshot
+    let mut agy = serde_json::Map::new();
+    // Simulate mid-turn usage_update arriving before Turn 1 result (must NOT double-count thought_tokens)
+    assert!(merge_acp_usage(
+        &mut agy,
+        &json!({
+            "inputTokens": 22132,
+            "outputTokens": 27,
+            "cachedReadTokens": 0,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 24,
+            "totalTokens": 22159
+        }),
+        false
+    ));
+    assert!(merge_acp_usage(
+        &mut agy,
+        &json!({
+            "inputTokens": 22132,
+            "outputTokens": 27,
+            "cachedReadTokens": 0,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 24,
+            "totalTokens": 22159
+        }),
+        true
+    ));
+    assert_eq!(agy["cache_hit_pct"], json!(0.0));
+    assert_eq!(agy["last_turn_cache_hit_pct"], json!(0.0));
+    assert_eq!(agy["cum_input_tokens"], json!(22132));
+    assert_eq!(agy["cum_uncached_input_tokens"], json!(22132));
+    assert_eq!(agy["thought_tokens"], json!(24));
+    assert_eq!(agy["cum_thought_tokens"], json!(24));
+
+    // Turn 2: 2295 uncached + 19939 cached = 22234 total input (totalTokens 22242 incl 8 out)
+    assert!(merge_acp_usage(
+        &mut agy,
+        &json!({
+            "inputTokens": 2295,
+            "outputTokens": 8,
+            "cachedReadTokens": 19939,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 5,
+            "totalTokens": 22242
+        }),
+        true
+    ));
+    assert_eq!(agy["last_turn_input_tokens"], json!(22234));
+    assert_eq!(agy["last_turn_uncached_input_tokens"], json!(2295));
+    assert_eq!(agy["last_turn_cache_hit_pct"], json!(89.7));
+    assert_eq!(agy["cum_input_tokens"], json!(44366));
+    assert_eq!(agy["cum_uncached_input_tokens"], json!(24427));
+    assert_eq!(agy["cum_cache_read_tokens"], json!(19939));
+    assert_eq!(agy["cache_hit_pct"], json!(44.9));
+
+    // Live mid-turn usage_update snapshot MUST update last_turn_* without clobbering cum_*
+    assert!(merge_acp_usage(
+        &mut agy,
+        &json!({
+            "inputTokens": 2132,
+            "outputTokens": 8,
+            "cachedReadTokens": 20185,
+            "cachedWriteTokens": 0,
+            "thoughtTokens": 5,
+            "totalTokens": 22325
+        }),
+        false
+    ));
+    assert_eq!(agy["last_turn_cache_hit_pct"], json!(90.4));
+    assert_eq!(agy["cum_input_tokens"], json!(44366));
+    assert_eq!(agy["cache_hit_pct"], json!(44.9));
+
+    // Thought tokens MUST NOT double-count when input + output == total (real agy-acp shape)
+    assert_eq!(
+        meter.effective_output_tokens(Some(23), Some(20), false, Some(21927), Some(21950)),
+        23
+    );
+
+    // Static session preamble stays byte-identical across sessions with different titles
+    let p_a = format_static_session_preamble(false, "thread", true, "E:/repo", None);
+    let p_b = format_static_session_preamble(false, "thread", true, "E:/repo", None);
+    assert_eq!(p_a, p_b);
+    assert!(!p_a.contains("title="));
+
+    // Multi-step turn-cumulative agy-acp usage_update delta computes true latest-step hit rate
+    let mut step_usage = serde_json::Map::new();
+    let mut step_snap = None;
+    assert!(merge_acp_usage_with_step_delta(
+        &mut step_usage,
+        &json!({
+            "inputTokens": 246733,
+            "cachedReadTokens": 1655691,
+            "cachedWriteTokens": 0,
+            "outputTokens": 60183
+        }),
+        false,
+        &mut step_snap
+    ));
+    assert!(merge_acp_usage_with_step_delta(
+        &mut step_usage,
+        &json!({
+            "inputTokens": 249637,
+            "cachedReadTokens": 1898312,
+            "cachedWriteTokens": 0,
+            "outputTokens": 84775
+        }),
+        false,
+        &mut step_snap
+    ));
+    // Delta step: (1898312-1655691) / (2147949-1902424) = 242621 / 245525 = 98.8%
+    assert_eq!(step_usage["last_step_cache_hit_pct"], json!(98.8));
+    assert_eq!(step_usage["last_turn_cache_hit_pct"], json!(88.4));
+    // Duplicate final turn result with identical totals preserves last_step_cache_hit_pct
+    assert!(merge_acp_usage_with_step_delta(
+        &mut step_usage,
+        &json!({
+            "inputTokens": 249637,
+            "cachedReadTokens": 1898312,
+            "cachedWriteTokens": 0,
+            "outputTokens": 84775
+        }),
+        true,
+        &mut step_snap
+    ));
+    assert_eq!(step_usage["last_step_cache_hit_pct"], json!(98.8));
+
+    // Legacy pre-normalization cumulative row (cum_input < cum_cache_read) repairs cleanly on next turn
+    let mut legacy = serde_json::Map::new();
+    legacy.insert("cum_input_tokens".to_string(), json!(584036));
+    legacy.insert("cum_cache_read_tokens".to_string(), json!(4455474));
+    legacy.insert("cum_cache_write_tokens".to_string(), json!(0));
+    assert!(merge_acp_usage_with_step_delta(
+        &mut legacy,
+        &json!({
+            "inputTokens": 2000,
+            "cachedReadTokens": 98000,
+            "cachedWriteTokens": 0,
+            "outputTokens": 500
+        }),
+        true,
+        &mut None
+    ));
+    assert_eq!(legacy["cum_input_tokens"], json!(5139510));
+    assert_eq!(legacy["cum_cache_read_tokens"], json!(4553474));
+    assert_eq!(legacy["cache_hit_pct"], json!(88.6));
 }
 
 #[test]
@@ -1143,6 +1370,8 @@ fn enrich_dsh_projcache_extracts_cumulative_and_last_turn_cache_hit_rate() {
     assert_eq!(usage["cache_hit_pct"], json!(98.6));
     // Last step: 316928 / (1061 + 316928) = 99.7%
     assert_eq!(usage["last_turn_cache_hit_pct"], json!(99.7));
+    assert_eq!(usage["last_step_cache_hit_pct"], json!(99.7));
+    assert_eq!(usage["last_step_uncached_input_tokens"], json!(1061));
 
     // Same seq -> idempotent no-op (avoids redundant SQLite writes & SSE pushes)
     assert!(!enrich_dsh_projcache_usage_from_path(&mut usage, &tmp));
@@ -1492,6 +1721,85 @@ fn permission_purpose_extracts_git_diff_summary_and_agent_rationale() {
     let rm_info = build_permission_purpose("run_command", "execute", &raw_rm, None, None);
     assert_eq!(rm_info.action_category, "删除文件");
     assert!(rm_info.purpose.contains("删除"));
+
+    // 4. MCP batch_search with "Run " prefix: must never self-echo tool title and must suppress raw English thought
+    let raw_mcp_glob = json!({
+        "queries": [
+            { "type": "glob", "pattern": "*" },
+            { "type": "glob", "pattern": "web/*" }
+        ],
+        "toolSummary": "List workspace files across directories"
+    });
+    let mcp_info = build_permission_purpose(
+        "Run mcp_agy-fast_fast_batch_search",
+        "other",
+        &raw_mcp_glob,
+        None,
+        Some("Directory listing confirms a workflow runtime structure with active profiles."),
+    );
+    assert_eq!(mcp_info.action_category, "MCP · 只读");
+    assert!(
+        mcp_info.purpose.contains("列出工作区目录和文件结构（只读）"),
+        "expected natural Chinese purpose, got: {}",
+        mcp_info.purpose
+    );
+    assert!(
+        !mcp_info.purpose.contains("执行「Run mcp_"),
+        "must not self-echo tool title: {}",
+        mcp_info.purpose
+    );
+    assert_eq!(mcp_info.agent_rationale, None);
+
+    // 5. Unknown MCP tool with "Run " prefix and Chinese toolSummary uses human Chinese directly
+    let raw_mcp_zh = json!({
+        "toolSummary": "扫描项目里的插件清单，检查是否有未注册入口"
+    });
+    let mcp_zh = build_permission_purpose(
+        "Run mcp_custom_scan_plugins",
+        "other",
+        &raw_mcp_zh,
+        None,
+        None,
+    );
+    assert_eq!(mcp_zh.purpose, "扫描项目里的插件清单，检查是否有未注册入口");
+    assert_eq!(mcp_zh.target_preview, None);
+
+    // 6. Unknown MCP tool without summary never self-echoes "对 Run ... 执行「Run ...」"
+    let mcp_plain = build_permission_purpose(
+        "Run mcp_custom_sync",
+        "other",
+        &json!({}),
+        None,
+        None,
+    );
+    assert!(
+        !mcp_plain.purpose.contains("对 Run ") && mcp_plain.purpose.contains("custom_sync"),
+        "unexpected generic mcp purpose: {}",
+        mcp_plain.purpose
+    );
+
+    // 7. English locale produces natural English category & purpose with zero self-echo
+    let en_mcp = build_permission_purpose_for_locale(
+        "Run mcp_agy-fast_fast_batch_search",
+        "other",
+        &raw_mcp_glob,
+        None,
+        None,
+        true,
+    );
+    assert_eq!(en_mcp.action_category, "MCP · Read-only");
+    assert_eq!(en_mcp.purpose, "List workspace files across directories");
+
+    let en_inferred = build_permission_purpose_for_locale(
+        "Run mcp_agy-fast_fast_batch_search",
+        "other",
+        &json!({ "queries": [{ "type": "glob", "pattern": "*" }] }),
+        None,
+        None,
+        true,
+    );
+    assert_eq!(en_inferred.action_category, "MCP · Read-only");
+    assert!(en_inferred.purpose.contains("List workspace files"));
 }
 
 #[test]
@@ -1659,5 +1967,418 @@ async fn auto_title_and_permission_purpose_work_end_to_end() {
 
     let _ = mgr.close_session(&sid).await;
     mgr.shutdown_all_blocking();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn semantic_compaction_and_nonblocking_prompt_queue_work_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("ade_sup_cmp_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("runs")).unwrap();
+    let (tx, _) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let created = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Compaction & Queue Test".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            scope_kind: Some("thread".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+
+    mgr.send_prompt(&sid, "初始目标：重构串口校验并决定保留兼容协议", None, false)
+        .await
+        .unwrap();
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        d["session"]["status"] == "READY"
+    })
+    .await;
+
+    let cmp = mgr
+        .compact_session(&sid, Some(2), Some("准备进入第二阶段"))
+        .await
+        .unwrap();
+    assert_eq!(cmp["compaction"]["ok"], true);
+    assert!(cmp["compaction"]["before_turns"].as_u64().unwrap() >= 1);
+    assert!(cmp["compaction"]["compacted_chars"].as_u64().unwrap() > 40);
+
+    mgr.send_prompt(&sid, "echo_context verify compact", None, false)
+        .await
+        .unwrap();
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        d["session"]["status"] == "READY"
+            && d["events"].as_array().unwrap().iter().any(|e| {
+                e["kind"] == "assistant_message"
+                    && e["payload"]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("[CTX_ECHO")
+            })
+    })
+    .await;
+    let det = mgr.get_session_detail(&sid).await.unwrap();
+    let events = det["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["kind"] == "session_compacted"));
+    let last_reply = events
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "assistant_message")
+        .and_then(|e| e["payload"]["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        last_reply.contains("语义压实快照") && last_reply.contains("准备进入第二阶段"),
+        "expected compacted context packet in next turn, got: {}",
+        last_reply
+    );
+
+    mgr.send_prompt(&sid, "slow_turn", None, false).await.unwrap();
+    let queued = mgr
+        .send_prompt_with_mode(&sid, "queued follow-up message", None, false, &[], Some("queue"))
+        .await
+        .unwrap();
+    assert_eq!(queued["queued"], true);
+    assert_eq!(queued["queue_position"], 1);
+
+    wait_until(6000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        let ready = d["session"]["status"] == "READY";
+        let has_q_msg = d["events"]
+            .as_array()
+            .map(|arr| {
+                arr.iter().any(|e| {
+                    e["kind"] == "user_message"
+                        && e["payload"]["text"].as_str() == Some("queued follow-up message")
+                })
+            })
+            .unwrap_or(false);
+        ready && has_q_msg
+    })
+    .await;
+
+    let _ = mgr.close_session(&sid).await;
+    mgr.shutdown_all_blocking();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn steer_interrupts_active_turn_without_404_and_preserves_queue_order() {
+    let dir = std::env::temp_dir().join(format!("ade_sup_steer_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("runs")).unwrap();
+    let (tx, _) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let created = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Steer & Queue Order Test".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            scope_kind: Some("thread".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+
+    mgr.send_prompt(&sid, "slow_cancel task", None, false)
+        .await
+        .unwrap();
+    let queued = mgr
+        .send_prompt_with_mode(
+            &sid,
+            "queued after steer",
+            None,
+            false,
+            &[],
+            Some("queue"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued["queued"], true);
+    assert_eq!(queued["queue_position"], 1);
+
+    let steered = mgr
+        .send_prompt_with_mode(
+            &sid,
+            "steered urgent prompt",
+            None,
+            false,
+            &[],
+            Some("steer"),
+        )
+        .await;
+    assert!(
+        steered.is_ok(),
+        "steer must succeed without 404, got: {:?}",
+        steered.err().map(|e| e.message)
+    );
+
+    wait_until(6000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        let ready = d["session"]["status"] == "READY";
+        let events = d["events"].as_array();
+        let has_steered = events
+            .map(|arr| {
+                arr.iter().any(|e| {
+                    e["kind"] == "user_message"
+                        && e["payload"]["text"].as_str() == Some("steered urgent prompt")
+                })
+            })
+            .unwrap_or(false);
+        let has_queued = events
+            .map(|arr| {
+                arr.iter().any(|e| {
+                    e["kind"] == "user_message"
+                        && e["payload"]["text"].as_str() == Some("queued after steer")
+                })
+            })
+            .unwrap_or(false);
+        ready && has_steered && has_queued
+    })
+    .await;
+
+    let det = mgr.get_session_detail(&sid).await.unwrap();
+    let events = det["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["kind"] == "turn_steered"),
+        "expected turn_steered event"
+    );
+    assert!(
+        events.iter().any(|e| e["kind"] == "prompt_dequeued"),
+        "expected prompt_dequeued event"
+    );
+    let steered_idx = events
+        .iter()
+        .position(|e| {
+            e["kind"] == "user_message"
+                && e["payload"]["text"].as_str() == Some("steered urgent prompt")
+        })
+        .expect("steered user_message index");
+    let queued_idx = events
+        .iter()
+        .position(|e| {
+            e["kind"] == "user_message"
+                && e["payload"]["text"].as_str() == Some("queued after steer")
+        })
+        .expect("queued user_message index");
+    assert!(
+        steered_idx < queued_idx,
+        "steered message ({}) must run before queued message ({})",
+        steered_idx,
+        queued_idx
+    );
+
+    let _ = mgr.close_session(&sid).await;
+    mgr.shutdown_all_blocking();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn queued_prompt_steer_jumps_queue_and_remove_works() {
+    let dir = std::env::temp_dir().join(format!("ade_sup_qsteer_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("registry")).unwrap();
+    fs::create_dir_all(dir.join("workflows")).unwrap();
+    let (tx, _) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let created = mgr
+        .create_thread_session(CreateThreadOpts {
+            session_id: None,
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("queue-steer-test".to_string()),
+            project_id: None,
+            cwd: Some(dir.to_string_lossy().to_string()),
+            worktree_path: None,
+            permission_policy: Some("auto_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            scope_kind: Some("thread".to_string()),
+            initial_prompt: None,
+            inject_memory: Some(false),
+            extra_preamble: None,
+            disabled_mcp_servers: None,
+            attachments: Vec::new(),
+            auto_title: Some(false),
+            tool_packs: Vec::new(),
+            allowed_tools: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+
+    mgr.send_prompt_with_mode(&sid, "slow_cancel initial work", None, false, &[], None)
+        .await
+        .unwrap();
+    wait_until(2000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        d["session"]["status"] == "RUNNING"
+    })
+    .await;
+
+    let q1 = mgr
+        .send_prompt_with_mode(&sid, "first queued item", None, false, &[], Some("queue"))
+        .await
+        .unwrap();
+    let q2 = mgr
+        .send_prompt_with_mode(&sid, "second queued jump", None, false, &[], Some("queue"))
+        .await
+        .unwrap();
+    let q1_id = q1["queue_id"].as_str().unwrap().to_string();
+    let q2_id = q2["queue_id"].as_str().unwrap().to_string();
+    let arr = q2["queued_prompts"].as_array().expect("queued_prompts array");
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["id"], q1_id);
+    assert_eq!(arr[1]["id"], q2_id);
+    let rev_q1 = q1["queue_rev"].as_u64().expect("q1 queue_rev");
+    let rev_q2 = q2["queue_rev"].as_u64().expect("q2 queue_rev");
+    assert!(rev_q1 < rev_q2, "queue_rev must increase q1 ({}) -> q2 ({})", rev_q1, rev_q2);
+
+    // Jump the queue with q2: interrupts active turn, runs q2 immediately, preserves q1
+    let jumped = mgr.steer_queued_prompt(&sid, &q2_id).await;
+    assert!(
+        jumped.is_ok(),
+        "steer_queued_prompt should succeed, got: {:?}",
+        jumped.as_ref().err().map(|e| e.message.clone())
+    );
+    let jumped_val = jumped.unwrap();
+    let rev_steer = jumped_val["queue_rev"].as_u64().expect("steer queue_rev");
+    assert!(rev_steer > rev_q2, "steer queue_rev ({}) must exceed q2 ({})", rev_steer, rev_q2);
+
+    wait_until(6000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        let ready = d["session"]["status"] == "READY";
+        let events = d["events"].as_array();
+        let has_q1 = events
+            .map(|a| a.iter().any(|e| e["kind"] == "user_message" && e["payload"]["text"] == "first queued item"))
+            .unwrap_or(false);
+        let has_q2 = events
+            .map(|a| a.iter().any(|e| e["kind"] == "user_message" && e["payload"]["text"] == "second queued jump"))
+            .unwrap_or(false);
+        ready && has_q1 && has_q2
+    })
+    .await;
+
+    let det = mgr.get_session_detail(&sid).await.unwrap();
+    let events = det["events"].as_array().unwrap();
+    let q2_idx = events
+        .iter()
+        .position(|e| e["kind"] == "user_message" && e["payload"]["text"] == "second queued jump")
+        .unwrap();
+    let q1_idx = events
+        .iter()
+        .position(|e| e["kind"] == "user_message" && e["payload"]["text"] == "first queued item")
+        .unwrap();
+    assert!(q2_idx < q1_idx, "jumped q2 ({}) must run before q1 ({})", q2_idx, q1_idx);
+    let rev_after_drain = det["session"]["queue_rev"].as_u64().expect("post-drain queue_rev");
+    assert!(
+        rev_after_drain > rev_steer,
+        "post-drain queue_rev ({}) must exceed steer ({})",
+        rev_after_drain,
+        rev_steer
+    );
+    assert_eq!(det["session"]["queued_count"], 0);
+    assert!(det["session"]["queued_prompts"].as_array().unwrap().is_empty());
+
+    // Verify remove_queued_prompt removes cleanly
+    mgr.send_prompt_with_mode(&sid, "slow_cancel remove check", None, false, &[], None)
+        .await
+        .unwrap();
+    wait_until(2000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        d["session"]["status"] == "RUNNING"
+    })
+    .await;
+    let q_del = mgr
+        .send_prompt_with_mode(&sid, "to be removed", None, false, &[], Some("queue"))
+        .await
+        .unwrap();
+    let q_del_id = q_del["queue_id"].as_str().unwrap().to_string();
+    let after_rm = mgr.remove_queued_prompt(&sid, &q_del_id).await.unwrap();
+    assert_eq!(after_rm["queued_count"], 0);
+    assert_eq!(after_rm["queued_prompts"].as_array().unwrap().len(), 0);
+    let rev_del = q_del["queue_rev"].as_u64().expect("q_del queue_rev");
+    let rev_after_rm = after_rm["queue_rev"].as_u64().expect("after_rm queue_rev");
+    assert!(
+        rev_after_rm > rev_del,
+        "after_rm queue_rev ({}) must exceed q_del ({})",
+        rev_after_rm,
+        rev_del
+    );
+    let _ = mgr.cancel_turn_with_options(&sid, true).await;
+
+    let _ = mgr.close_session(&sid).await;
+    mgr.shutdown_all_blocking();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grouped_model_config_label_and_latest_provider_db_cache() {
+    let grouped_cfg = json!([
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "openrouter/deepseek-v4.1-flash",
+            "options": [
+                {
+                    "group": "deepseek",
+                    "name": "DeepSeek 官方",
+                    "options": [
+                        { "value": "deepseek/deepseek-v4.1-flash", "name": "DeepSeek-V4.1-Flash" }
+                    ]
+                },
+                {
+                    "group": "openrouter",
+                    "name": "OpenRouter",
+                    "options": [
+                        { "value": "openrouter/deepseek-v4.1-flash", "name": "DeepSeek-V4.1-Flash" }
+                    ]
+                }
+            ]
+        }
+    ]);
+    assert_eq!(
+        extract_model_label_from_config(&grouped_cfg).as_deref(),
+        Some("DeepSeek-V4.1-Flash")
+    );
+    assert!(extract_model_option_from_config(&grouped_cfg).is_some());
+
+    let dir = std::env::temp_dir().join(format!("ade_model_cache_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("runs")).unwrap();
+    let mut row = store::SupervisorSessionRow {
+        session_id: "thr_m_1".to_string(),
+        run_id: None,
+        step_id: None,
+        scope_kind: "thread".to_string(),
+        title: "Model cache test".to_string(),
+        project_id: None,
+        cwd: None,
+        worktree_path: None,
+        provider_id: "dsh-acp".to_string(),
+        acp_session_id: None,
+        status: "CLOSED".to_string(),
+        permission_policy: "ask_all".to_string(),
+        supervision_mode: "dev".to_string(),
+        agent_info: json!({}),
+        config_options: grouped_cfg,
+        usage: json!({}),
+        error: None,
+        created_at: "2026-12-25T05:00:00Z".to_string(),
+        updated_at: "2026-12-25T05:00:00Z".to_string(),
+        closed_at: None,
+    };
+    store::save_supervisor_session(&dir, &mut row).unwrap();
+
+    let map = store::list_latest_provider_config_options(&dir);
+    assert!(map.contains_key("dsh-acp"));
+    assert_eq!(
+        map["dsh-acp"]["currentValue"],
+        json!("openrouter/deepseek-v4.1-flash")
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }

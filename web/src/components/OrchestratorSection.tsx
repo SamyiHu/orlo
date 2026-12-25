@@ -9,6 +9,7 @@ import {
   Network,
   Pencil,
   Plus,
+  RefreshCw,
   Save,
   ShieldCheck,
   Trash2,
@@ -100,6 +101,9 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
   const [newRoleId, setNewRoleId] = useState("");
   const [newRoleLabel, setNewRoleLabel] = useState("");
   const [newGroupName, setNewGroupName] = useState("");
+  const [probedModelOptions, setProbedModelOptions] = useState<Record<string, any>>({});
+  const [probingProviders, setProbingProviders] = useState<Record<string, boolean>>({});
+  const autoProbedRef = React.useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!editing) return;
@@ -186,7 +190,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
   };
 
   const profiles = catalog?.profiles || [];
-  const providers = useMemo(() => {
+  const providers = useMemo<OrchestratorCatalog["providers"]>(() => {
     if (Array.isArray(catalog?.providers) && catalog.providers.length > 0) {
       return catalog.providers;
     }
@@ -195,6 +199,8 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
       label: p.label || p.provider_id,
       available: Boolean(p.available),
       is_default: p.provider_id === defaultOverviewPid,
+      default_model: null,
+      model_config_option: null,
       modes: ["triage", "dev"],
     }));
   }, [catalog?.providers, overviewProviders, defaultOverviewPid]);
@@ -274,6 +280,159 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
     });
   };
 
+  const getProviderModelConfig = useCallback(
+    (pid: string): any => {
+      if (probedModelOptions[pid]) return probedModelOptions[pid];
+      const hit = providers.find((p) => p.provider_id === pid);
+      return hit?.model_config_option || null;
+    },
+    [probedModelOptions, providers]
+  );
+
+  const probeProviderModels = useCallback(
+    async (pid: string, silent = false) => {
+      const clean = (pid || "").trim();
+      if (!clean || probingProviders[clean]) return;
+      setProbingProviders((prev) => ({ ...prev, [clean]: true }));
+      try {
+        const res: any = await api.testAcpProvider(clean);
+        const opts = Array.isArray(res?.config_options) ? res.config_options : [];
+        const modelOpt = opts.find(
+          (o: any) =>
+            (o?.id === "model" || o?.category === "model") &&
+            Array.isArray(o?.options) &&
+            o.options.length > 0
+        );
+        if (modelOpt) {
+          setProbedModelOptions((prev) => ({ ...prev, [clean]: modelOpt }));
+          if (!silent) showToast(`已更新「${clean}」可用模型列表`, "ok");
+        } else if (!silent) {
+          showToast(
+            res?.ok ? `「${clean}」未返回可选模型列表，请使用默认模型` : res?.error || `探测「${clean}」模型失败`,
+            res?.ok ? "info" : "error"
+          );
+        }
+      } catch (err: any) {
+        if (!silent) showToast(err?.message || `探测「${clean}」模型失败`, "error");
+      } finally {
+        setProbingProviders((prev) => ({ ...prev, [clean]: false }));
+      }
+    },
+    [probingProviders, showToast]
+  );
+
+  const flattenProviderModels = useCallback(
+    (providerId: string) => {
+      const opt = getProviderModelConfig(providerId);
+      const rawEntries = Array.isArray(opt?.options) ? opt.options : [];
+      const flat: Array<{
+        value: string;
+        label: string;
+        group?: string;
+        description?: string;
+      }> = [];
+      for (const entry of rawEntries) {
+        if (entry && typeof entry === "object" && Array.isArray(entry.options)) {
+          const groupName = String(entry.name || entry.group || "").trim();
+          for (const sub of entry.options) {
+            const val = String(sub?.value ?? "").trim();
+            if (!val) continue;
+            if (/(^|[/:])custom_model_/i.test(val)) continue;
+            flat.push({
+              value: val,
+              label: String(sub?.name || sub?.label || val).trim(),
+              group: groupName || undefined,
+              description: typeof sub?.description === "string" ? sub.description.trim() : undefined,
+            });
+          }
+        } else if (entry && typeof entry === "object") {
+          const val = String(entry.value ?? "").trim();
+          if (!val) continue;
+          if (/(^|[/:])custom_model_/i.test(val)) continue;
+          flat.push({
+            value: val,
+            label: String(entry.name || entry.label || val).trim(),
+            description: typeof entry.description === "string" ? entry.description.trim() : undefined,
+          });
+        }
+      }
+      const labelCounts = new Map<string, number>();
+      for (const it of flat) {
+        labelCounts.set(it.label, (labelCounts.get(it.label) || 0) + 1);
+      }
+      return { flat, labelCounts };
+    },
+    [getProviderModelConfig]
+  );
+
+  const buildModelOptions = useCallback(
+    (providerId: string, currentModel: string): SelectOption[] => {
+      const { flat, labelCounts } = flattenProviderModels(providerId);
+      const out: SelectOption[] = [
+        {
+          value: "",
+          label: "默认模型",
+          subtitle: "留空，使用引擎当前默认模型",
+          statusDot: "none",
+        },
+      ];
+      for (const it of flat) {
+        const isDup = (labelCounts.get(it.label) || 0) > 1;
+        const sourceTag = it.group || (it.value !== it.label ? it.value : "");
+        out.push({
+          value: it.value,
+          label: it.label,
+          shortLabel: isDup && sourceTag ? `${it.label} (${sourceTag})` : it.label,
+          subtitle:
+            it.description ||
+            (it.value !== it.label ? it.value : isDup && it.group ? it.group : undefined),
+          badge: isDup && it.group ? it.group : undefined,
+          group: it.group,
+          statusDot: "none",
+        });
+      }
+      const cleanCur = (currentModel || "").trim();
+      if (cleanCur && !flat.some((it) => it.value === cleanCur)) {
+        out.push({
+          value: cleanCur,
+          label: cleanCur,
+          subtitle: "已保存配置（点击右侧刷新可探测最新模型）",
+          statusDot: "none",
+        });
+      }
+      return out;
+    },
+    [flattenProviderModels]
+  );
+
+  const resolveDisplayModel = useCallback(
+    (providerId: string, rawModel?: string): string => {
+      const clean = (rawModel || "").trim();
+      if (!clean) return "";
+      const { flat, labelCounts } = flattenProviderModels(providerId);
+      const hit = flat.find((it) => it.value === clean);
+      if (!hit) return clean;
+      const isDup = (labelCounts.get(hit.label) || 0) > 1;
+      return isDup && hit.group ? `${hit.label} (${hit.group})` : hit.label;
+    },
+    [flattenProviderModels]
+  );
+
+  // Silently probe uncached available providers once when the editor opens
+  useEffect(() => {
+    if (!editing) return;
+    const rolePids = Object.values(editing.roles || {}).map((r) => r.provider_id);
+    const uniquePids = Array.from(new Set(rolePids.filter(Boolean)));
+    for (const pid of uniquePids) {
+      if (autoProbedRef.current.has(pid)) continue;
+      if (getProviderModelConfig(pid)) continue;
+      const info = providers.find((p) => p.provider_id === pid);
+      if (info && info.available === false) continue;
+      autoProbedRef.current.add(pid);
+      void probeProviderModels(pid, true);
+    }
+  }, [editing, providers, getProviderModelConfig, probeProviderModels]);
+
   const updateRoleField = (roleName: string, field: keyof OrchestratorRoleBinding, val: any) => {
     if (!editing) return;
     const prev = editing.roles?.[roleName] || {
@@ -282,11 +441,28 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
       effort: "default",
       supervision_mode: "triage",
     };
+    let nextRole: OrchestratorRoleBinding = { ...prev, [field]: val };
+    if (field === "provider_id" && val !== prev.provider_id) {
+      const { flat } = flattenProviderModels(String(val));
+      if (prev.model && flat.length > 0 && !flat.some((it) => it.value === prev.model)) {
+        nextRole = { ...nextRole, model: "" };
+      } else if (prev.model && flat.length === 0) {
+        nextRole = { ...nextRole, model: "" };
+      }
+      const nextPid = String(val);
+      if (!autoProbedRef.current.has(nextPid) && !getProviderModelConfig(nextPid)) {
+        const info = providers.find((p) => p.provider_id === nextPid);
+        if (!info || info.available !== false) {
+          autoProbedRef.current.add(nextPid);
+          void probeProviderModels(nextPid, true);
+        }
+      }
+    }
     setEditing({
       ...editing,
       roles: {
         ...editing.roles,
-        [roleName]: { ...prev, [field]: val },
+        [roleName]: nextRole,
       },
     });
   };
@@ -565,7 +741,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                               <span className="orch-route-provider">{rcfg.provider_id}</span>
                               {rcfg.model && (
                                 <span className="orch-route-model mono" title={rcfg.model}>
-                                  {rcfg.model}
+                                  {resolveDisplayModel(rcfg.provider_id, rcfg.model)}
                                 </span>
                               )}
                             </div>
@@ -816,12 +992,33 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                                     ariaLabel={`${rname} 目标 ACP 引擎`}
                                     onChange={(val) => updateRoleField(rname, "provider_id", val)}
                                   />
-                                  <input
-                                    className="input orch-editor-input"
-                                    placeholder="模型名（留空用默认）"
-                                    value={cfg.model || ""}
-                                    onChange={(e) => updateRoleField(rname, "model", e.target.value)}
-                                  />
+                                  <div className="orch-model-picker-wrap">
+                                    <SelectPopover
+                                      size="md"
+                                      testId={`orch-role-model-${rname}`}
+                                      value={cfg.model || ""}
+                                      options={buildModelOptions(cfg.provider_id, cfg.model || "")}
+                                      minMenuWidth={240}
+                                      maxMenuWidth={360}
+                                      placeholder="默认模型"
+                                      ariaLabel={`${rname} 目标模型`}
+                                      onChange={(val) => updateRoleField(rname, "model", val)}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="btn btn-xs btn-ghost orch-model-refresh-btn"
+                                      data-testid={`orch-role-model-refresh-${rname}`}
+                                      title="探测该引擎最新可用模型列表"
+                                      aria-label={`刷新 ${cfg.provider_id} 模型列表`}
+                                      disabled={Boolean(probingProviders[cfg.provider_id])}
+                                      onClick={() => void probeProviderModels(cfg.provider_id, false)}
+                                    >
+                                      <RefreshCw
+                                        size={12.5}
+                                        className={probingProviders[cfg.provider_id] ? "spin" : ""}
+                                      />
+                                    </button>
+                                  </div>
                                   <SelectPopover
                                     size="md"
                                     value={cfg.supervision_mode || "triage"}

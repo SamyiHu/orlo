@@ -1158,7 +1158,7 @@ pub fn delete_provider(data_dir: &Path, provider_id: &str) -> Result<Value, AcpP
     Ok(list_providers_json(data_dir))
 }
 
-const PROVIDERS_CACHE_TTL: Duration = Duration::from_secs(30);
+const PROVIDERS_CACHE_TTL: Duration = Duration::from_secs(300);
 const PROVIDERS_CACHE_MAX_ENTRIES: usize = 32;
 
 struct ProvidersCacheEntry {
@@ -1170,6 +1170,40 @@ struct ProvidersCacheEntry {
 fn providers_cache() -> &'static StdMutex<HashMap<PathBuf, ProvidersCacheEntry>> {
     static CACHE: OnceLock<StdMutex<HashMap<PathBuf, ProvidersCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn model_options_cache() -> &'static StdMutex<HashMap<String, Value>> {
+    static CACHE: OnceLock<StdMutex<HashMap<String, Value>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+pub fn record_provider_model_option(provider_id: &str, opt: Value) {
+    let pid = provider_id.trim();
+    if pid.is_empty() {
+        return;
+    }
+    let has_choices = opt
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if !has_choices {
+        return;
+    }
+    if let Ok(mut guard) = model_options_cache().lock() {
+        if guard.len() >= 64 && !guard.contains_key(pid) {
+            guard.clear();
+        }
+        guard.insert(pid.to_string(), opt);
+    }
+}
+
+pub fn get_cached_provider_model_option(provider_id: &str) -> Option<Value> {
+    let pid = provider_id.trim();
+    model_options_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(pid).cloned())
 }
 
 fn compute_providers_fingerprint(data_dir: &Path) -> u64 {
@@ -1204,6 +1238,7 @@ pub fn invalidate_providers_cache(data_dir: Option<&Path>) {
             guard.clear();
         }
     }
+    crate::auth::invalidate_auth_cache(data_dir);
 }
 
 pub fn load_providers(data_dir: &Path) -> Vec<ResolvedAcpProvider> {
@@ -1584,10 +1619,14 @@ fn spawn_acp_command(
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(cwd)
-        .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let explicit_keys: std::collections::HashSet<String> = env.keys().cloned().collect();
+    if env.get("ORLO_SANDBOX_SCRUB_ENV").map(|s| s.as_str()) == Some("1") {
+        let _ = crate::process_guard::apply_sandbox_env(&mut cmd, &explicit_keys);
+    }
+    cmd.envs(env);
 
     #[cfg(target_os = "windows")]
     {
@@ -2446,10 +2485,18 @@ pub async fn test_provider(data_dir: &Path, provider_id: &str) -> Value {
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|o| {
+                            let id = o.get("id")?.as_str()?;
+                            let cat = o.get("category").and_then(|v| v.as_str());
+                            if id == "model" || cat == Some("model") {
+                                record_provider_model_option(provider_id, o.clone());
+                            }
                             Some(json!({
-                                "id": o.get("id")?,
+                                "id": id,
                                 "name": o.get("name"),
+                                "category": o.get("category"),
+                                "type": o.get("type"),
                                 "currentValue": o.get("currentValue"),
+                                "options": o.get("options"),
                             }))
                         })
                         .collect()

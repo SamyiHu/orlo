@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Gauge,
+  Minimize2,
   Play,
   Plus,
   RefreshCw,
@@ -45,6 +46,9 @@ export interface ContextUsageBarProps {
   isLive: boolean;
   liveTokPerSec?: number | null;
   isStreaming?: boolean;
+  canCompact?: boolean;
+  compacting?: boolean;
+  onCompactSession?: () => void | Promise<void>;
   centerSlot?: React.ReactNode;
   onShowToast?: (msg: string, kind?: "ok" | "error" | "info") => void;
 }
@@ -212,6 +216,9 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
   isLive,
   liveTokPerSec = null,
   isStreaming = false,
+  canCompact = false,
+  compacting = false,
+  onCompactSession,
   centerSlot,
   onShowToast,
 }) => {
@@ -436,13 +443,40 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
       Number.isFinite(usage.last_turn_cache_hit_pct)
         ? Math.min(100, Math.max(0, Math.round(usage.last_turn_cache_hit_pct * 10) / 10))
         : null;
+    const lastStepCacheHitPct =
+      typeof usage?.last_step_cache_hit_pct === "number" &&
+      Number.isFinite(usage.last_step_cache_hit_pct)
+        ? Math.min(100, Math.max(0, Math.round(usage.last_step_cache_hit_pct * 10) / 10))
+        : null;
     const freshInputTokens =
-      typeof usage?.uncached_input_tokens === "number" && usage.uncached_input_tokens >= 0
-        ? usage.uncached_input_tokens
-        : typeof cacheReadTokens === "number" && typeof inputBase === "number"
-          ? cacheReadTokens > inputBase
-            ? inputBase
-            : Math.max(0, inputBase - cacheReadTokens - (typeof cacheWriteTokens === "number" && cacheWriteTokens > 0 ? cacheWriteTokens : 0))
+      typeof usage?.cum_uncached_input_tokens === "number" && usage.cum_uncached_input_tokens >= 0
+        ? usage.cum_uncached_input_tokens
+        : typeof usage?.uncached_input_tokens === "number" && usage.uncached_input_tokens >= 0
+          ? usage.uncached_input_tokens
+          : typeof cacheReadTokens === "number" && typeof inputBase === "number"
+            ? cacheReadTokens > inputBase
+              ? inputBase
+              : Math.max(0, inputBase - cacheReadTokens - (typeof cacheWriteTokens === "number" && cacheWriteTokens > 0 ? cacheWriteTokens : 0))
+            : null;
+    const lastTurnCacheReadTokens = usage?.last_turn_cache_read_tokens ?? null;
+    const lastTurnCacheWriteTokens = usage?.last_turn_cache_write_tokens ?? null;
+    const lastTurnFreshTokens =
+      typeof usage?.last_turn_uncached_input_tokens === "number" && usage.last_turn_uncached_input_tokens >= 0
+        ? usage.last_turn_uncached_input_tokens
+        : typeof lastTurnCacheReadTokens === "number" && typeof usage?.last_turn_input_tokens === "number"
+          ? lastTurnCacheReadTokens > usage.last_turn_input_tokens
+            ? usage.last_turn_input_tokens
+            : Math.max(0, usage.last_turn_input_tokens - lastTurnCacheReadTokens - (typeof lastTurnCacheWriteTokens === "number" && lastTurnCacheWriteTokens > 0 ? lastTurnCacheWriteTokens : 0))
+          : null;
+    const lastStepCacheReadTokens = usage?.last_step_cache_read_tokens ?? null;
+    const lastStepCacheWriteTokens = usage?.last_step_cache_write_tokens ?? null;
+    const lastStepFreshTokens =
+      typeof usage?.last_step_uncached_input_tokens === "number" && usage.last_step_uncached_input_tokens >= 0
+        ? usage.last_step_uncached_input_tokens
+        : typeof lastStepCacheReadTokens === "number" && typeof usage?.last_step_input_tokens === "number"
+          ? lastStepCacheReadTokens > usage.last_step_input_tokens
+            ? usage.last_step_input_tokens
+            : Math.max(0, usage.last_step_input_tokens - lastStepCacheReadTokens - (typeof lastStepCacheWriteTokens === "number" && lastStepCacheWriteTokens > 0 ? lastStepCacheWriteTokens : 0))
           : null;
 
     const tokPerSec =
@@ -478,9 +512,16 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
       outputTokens,
       cacheHitPct: computedCacheHitPct,
       lastTurnCacheHitPct,
+      lastStepCacheHitPct,
       cacheReadTokens,
       cacheWriteTokens,
       freshInputTokens,
+      lastTurnCacheReadTokens,
+      lastTurnCacheWriteTokens,
+      lastTurnFreshTokens,
+      lastStepCacheReadTokens,
+      lastStepCacheWriteTokens,
+      lastStepFreshTokens,
       tokPerSec,
     };
   }, [usage, messages, toolCallCount, modelName, providerId]);
@@ -580,8 +621,46 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
           ? liveTokPerSec
           : null;
   const speedText = formatTokPerSec(effectiveTokPerSec);
+  const displayCacheScope: "step" | "turn" | "session" | null =
+    metrics.lastStepCacheHitPct !== null
+      ? "step"
+      : metrics.lastTurnCacheHitPct !== null
+        ? "turn"
+        : metrics.cacheHitPct !== null
+          ? "session"
+          : null;
+  const displayCacheHitPct =
+    displayCacheScope === "step"
+      ? metrics.lastStepCacheHitPct
+      : displayCacheScope === "turn"
+        ? metrics.lastTurnCacheHitPct
+        : metrics.cacheHitPct;
+  const scopedCacheRead =
+    displayCacheScope === "step"
+      ? metrics.lastStepCacheReadTokens ?? metrics.cacheReadTokens
+      : displayCacheScope === "turn"
+        ? metrics.lastTurnCacheReadTokens ?? metrics.cacheReadTokens
+        : metrics.cacheReadTokens;
+  const scopedCacheWrite =
+    displayCacheScope === "step"
+      ? metrics.lastStepCacheWriteTokens ?? metrics.cacheWriteTokens
+      : displayCacheScope === "turn"
+        ? metrics.lastTurnCacheWriteTokens ?? metrics.cacheWriteTokens
+        : metrics.cacheWriteTokens;
+  const scopedFreshInput =
+    displayCacheScope === "step"
+      ? metrics.lastStepFreshTokens ?? metrics.freshInputTokens
+      : displayCacheScope === "turn"
+        ? metrics.lastTurnFreshTokens ?? metrics.freshInputTokens
+        : metrics.freshInputTokens;
+  const displayCacheScopeLabel =
+    displayCacheScope === "step"
+      ? "最近一步"
+      : displayCacheScope === "turn"
+        ? "本轮"
+        : "会话累计";
   const cacheTone =
-    metrics.cacheHitPct !== null ? classifyCacheHitTone(metrics.cacheHitPct) : null;
+    displayCacheHitPct !== null ? classifyCacheHitTone(displayCacheHitPct) : null;
   const cacheStatusHint =
     cacheTone === "low"
       ? "命中率偏低，建议留意上下文变动或缓存失效"
@@ -593,7 +672,7 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
     effectiveTokPerSec !== null ||
       metrics.cumulativeTokens > 0 ||
       metrics.outputTokens ||
-      metrics.cacheHitPct !== null ||
+      displayCacheHitPct !== null ||
       messages.length > 0
   );
 
@@ -605,12 +684,12 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
       metricMode,
       speedText,
       formatTokens(metrics.cumulativeTokens),
-      metrics.cacheHitPct !== null ? Math.round(metrics.cacheHitPct) : "nc",
+      displayCacheHitPct !== null ? Math.round(displayCacheHitPct) : "nc",
       metrics.usedPct,
       Boolean(centerSlot),
       qSig,
     ].join("|");
-  }, [metricMode, speedText, metrics.cumulativeTokens, metrics.cacheHitPct, metrics.usedPct, centerSlot, groups]);
+  }, [metricMode, speedText, metrics.cumulativeTokens, displayCacheHitPct, metrics.usedPct, centerSlot, groups]);
 
   useLayoutEffect(() => {
     const barEl = rootRef.current;
@@ -748,21 +827,25 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
             )}
           </button>
 
-          {metrics.cacheHitPct !== null && cacheTone && (
+          {displayCacheHitPct !== null && cacheTone && (
             <button
               type="button"
               className={`ade-usage-cache-pill tone-${cacheTone}`}
               data-testid="usage-cache-pill"
               data-cache-tone={cacheTone}
               onClick={() => setOpenPanel((cur) => (cur === "context" ? null : "context"))}
-              title={`Prompt 缓存命中率 ${metrics.cacheHitPct}%（${cacheStatusHint} · 命中 ${formatTokens(
-                metrics.cacheReadTokens
-              )} / 新增 ${formatTokens(metrics.freshInputTokens)}）· 点击查看上下文与缓存明细`}
+              title={`${displayCacheScopeLabel}缓存命中率 ${displayCacheHitPct}%${
+                metrics.cacheHitPct !== null && displayCacheScope !== "session"
+                  ? `（会话累计 ${metrics.cacheHitPct}%）`
+                  : ""
+              } · ${cacheStatusHint} · 命中 ${formatTokens(
+                scopedCacheRead
+              )} / 新增 ${formatTokens(scopedFreshInput)} · 点击查看上下文与缓存明细`}
             >
               <Zap size={11.5} />
               <span className="ade-usage-pill-text">
                 <span className="ade-usage-unit">缓存 </span>
-                <span>{Math.round(metrics.cacheHitPct)}%</span>
+                <span>{Math.round(displayCacheHitPct)}%</span>
               </span>
             </button>
           )}
@@ -900,7 +983,30 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
           <div className="ade-usage-sec">
             <div className="ade-usage-sec-head">
               <span>Context Window</span>
-              {!metrics.hasRealContext && <span className="ade-usage-est-tag">估算</span>}
+              <div className="ade-usage-sec-actions">
+                {!metrics.hasRealContext && <span className="ade-usage-est-tag">估算</span>}
+                {canCompact && onCompactSession && (
+                  <button
+                    type="button"
+                    className="ade-usage-text-btn"
+                    data-testid="usage-compact-btn"
+                    disabled={compacting || isStreaming}
+                    style={
+                      metrics.usedPct >= 75
+                        ? { color: "var(--amber)", fontWeight: 500 }
+                        : undefined
+                    }
+                    title="提炼阶段要点写入长期记忆并重建紧凑上下文，保持高 Prompt 缓存命中"
+                    onClick={() => {
+                      void onCompactSession();
+                      setOpenPanel(null);
+                    }}
+                  >
+                    <Minimize2 size={11.5} />
+                    <span>{compacting ? "压缩中…" : "压缩上下文"}</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="ade-ctx-summary">
@@ -974,48 +1080,60 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
           <div className="ade-usage-sec">
             <div className="ade-usage-sec-head">
               <span>Prompt Cache（提示词缓存）</span>
-              {metrics.lastTurnCacheHitPct !== null &&
-                metrics.cacheHitPct !== null &&
-                Math.abs(metrics.lastTurnCacheHitPct - metrics.cacheHitPct) >= 1 && (
-                  <span className="ade-usage-est-tag">
-                    本轮 {metrics.lastTurnCacheHitPct}%
-                  </span>
-                )}
+              {displayCacheScope && displayCacheScope !== "session" && metrics.cacheHitPct !== null && (
+                <span className="ade-usage-est-tag">
+                  会话累计 {metrics.cacheHitPct}%
+                </span>
+              )}
             </div>
 
-            {metrics.cacheHitPct !== null ? (
+            {displayCacheHitPct !== null ? (
               <>
                 <div className="ade-ctx-summary">
                   <strong className={`ade-ctx-pct cache-tone-${cacheTone || "good"}`}>
-                    {metrics.cacheHitPct}% hit
+                    {displayCacheHitPct}% hit
                   </strong>
                   <span className="ade-ctx-ratio">
-                    {formatTokens(metrics.cacheReadTokens)} cached ·{" "}
-                    {formatTokens(metrics.freshInputTokens)} fresh
+                    {displayCacheScopeLabel} · {formatTokens(scopedCacheRead)} cached · {formatTokens(
+                      scopedFreshInput
+                    )} fresh
                   </span>
                 </div>
                 <div className="ade-ctx-bar" aria-hidden="true">
                   <div
                     className={`ade-ctx-seg cache tone-${cacheTone || "good"}`}
-                    style={{ width: `${Math.max(metrics.cacheHitPct, metrics.cacheHitPct > 0 ? 2 : 0)}%` }}
+                    style={{
+                      width: `${Math.max(displayCacheHitPct, displayCacheHitPct > 0 ? 2 : 0)}%`,
+                    }}
                   />
                 </div>
                 <div className="ade-ctx-legend">
                   <div className="ade-ctx-legend-row">
                     <span className={`ade-ctx-dot cache tone-${cacheTone || "good"}`} />
-                    <span className="ade-ctx-legend-label">缓存命中 (Cache Read)</span>
-                    <span className="ade-ctx-legend-val">{formatTokens(metrics.cacheReadTokens)}</span>
+                    <span className="ade-ctx-legend-label">缓存命中（{displayCacheScopeLabel}）</span>
+                    <span className="ade-ctx-legend-val">{formatTokens(scopedCacheRead)}</span>
                   </div>
                   <div className="ade-ctx-legend-row">
                     <span className="ade-ctx-dot conv" />
-                    <span className="ade-ctx-legend-label">新增未缓存输入 (Fresh)</span>
-                    <span className="ade-ctx-legend-val">{formatTokens(metrics.freshInputTokens)}</span>
+                    <span className="ade-ctx-legend-label">新增未缓存（{displayCacheScopeLabel}）</span>
+                    <span className="ade-ctx-legend-val">{formatTokens(scopedFreshInput)}</span>
                   </div>
-                  {typeof metrics.cacheWriteTokens === "number" && metrics.cacheWriteTokens > 0 && (
+                  {typeof scopedCacheWrite === "number" && scopedCacheWrite > 0 && (
                     <div className="ade-ctx-legend-row">
                       <span className="ade-ctx-dot instr" />
-                      <span className="ade-ctx-legend-label">缓存写入 (Cache Write)</span>
-                      <span className="ade-ctx-legend-val">{formatTokens(metrics.cacheWriteTokens)}</span>
+                      <span className="ade-ctx-legend-label">缓存写入（{displayCacheScopeLabel}）</span>
+                      <span className="ade-ctx-legend-val">{formatTokens(scopedCacheWrite)}</span>
+                    </div>
+                  )}
+                  {displayCacheScope !== "session" && metrics.cacheHitPct !== null && (
+                    <div className="ade-ctx-legend-row">
+                      <span className="ade-ctx-dot free" />
+                      <span className="ade-ctx-legend-label">
+                        会话累计（{metrics.cacheHitPct}%）
+                      </span>
+                      <span className="ade-ctx-legend-val">
+                        {formatTokens(metrics.cacheReadTokens)} / {formatTokens(metrics.freshInputTokens)}
+                      </span>
                     </div>
                   )}
                 </div>

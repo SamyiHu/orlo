@@ -48,11 +48,36 @@ pub async fn start_on_listener(
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
 
-    let orchestrator = OrchestratorManager::new(config.data_dir.clone(), Arc::clone(&supervisor));
+    let swarm = Arc::new(SwarmEngine::new());
+    let orchestrator = OrchestratorManager::new_with_swarm(
+        config.data_dir.clone(),
+        Arc::clone(&supervisor),
+        Arc::clone(&swarm),
+    );
+    // Wire deterministic PostTurn Hooks & real runtime `auto_review_on_diff` into SupervisorManager
+    {
+        let hook_dir = config.data_dir.clone();
+        let hook_sup = Arc::clone(&supervisor);
+        let hook_orch = Arc::clone(&orchestrator);
+        supervisor
+            .set_post_turn_hook(Arc::new(move |ctx| {
+                let d = hook_dir.clone();
+                let s = Arc::clone(&hook_sup);
+                let o = Arc::clone(&hook_orch);
+                Box::pin(async move {
+                    let _ = orlo_core::hooks::run_post_turn_hooks(&d, &s, &o, ctx).await;
+                })
+            }))
+            .await;
+    }
     let copilot = StudioCopilotManager::new(config.data_dir.clone());
     let copilot_shutdown = Arc::clone(&copilot);
     let notifier = Arc::new(NotifierManager::new(config.data_dir.clone()));
-    let swarm = Arc::new(SwarmEngine::new());
+    let bg_tasks = orlo_core::background_tasks::BackgroundTaskManager::new(
+        config.data_dir.clone(),
+        events_tx.clone(),
+    );
+    supervisor.set_bg_tasks(Arc::clone(&bg_tasks));
     let engine = RunEngine::new(
         config.data_dir.clone(),
         Arc::clone(&supervisor),
@@ -95,6 +120,7 @@ pub async fn start_on_listener(
         plugin_probes: Arc::new(PluginProbeManager::new()),
         plugin_bridges: Arc::new(mcp::PluginBridgePool::new()),
         pty: orlo_core::pty::PtyManager::new(config.data_dir.clone()),
+        bg_tasks,
         usage_registry: Arc::new(UsageQuotaRegistry::new_with_auto_discover(
             config.data_dir.clone(),
             !cfg!(test),
@@ -220,6 +246,16 @@ pub async fn start_on_listener(
     });
 
     // Periodic Resource Lifecycle Reaper: bounds memory and reclaims idle ACP/Bridge/Swarm resources.
+    if !cfg!(test) && !orlo_core::auth::is_test_mode(&config.data_dir) {
+        let warm_dir = config.data_dir.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            let _ = orlo_core::auth::list_auth_providers_cached(&warm_dir, false).await;
+            let skills_dir = warm_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || orlo_core::skills::discover_skills(&skills_dir)).await;
+        });
+    }
+
     let mut reaper_shutdown_rx = shutdown_tx.subscribe();
     let reaper_sup = Arc::clone(&state.supervisor);
     let reaper_orch = Arc::clone(&state.orchestrator);

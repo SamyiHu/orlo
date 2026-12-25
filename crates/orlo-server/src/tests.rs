@@ -398,7 +398,7 @@ async fn pure_rust_supervisor_http_and_sse_work_with_sidecar_off() {
                 "mock-acp": {
                     "enabled": true,
                     "label": "Rust Mock",
-                    "command": "wf",
+                    "command": "orlo",
                     "args": ["mock-acp"],
                     "multiplex": true,
                     "pass_mcp_servers": false,
@@ -718,7 +718,7 @@ async fn batch6_routes_work_end_to_end_with_sidecar_off() {
                 "mock-acp": {
                     "enabled": true,
                     "label": "Rust Mock",
-                    "command": "wf",
+                    "command": "orlo",
                     "args": ["mock-acp"],
                     "multiplex": true,
                     "pass_mcp_servers": false,
@@ -1724,7 +1724,7 @@ async fn batch8_routes_work_end_to_end_with_sidecar_off() {
                 "mock-acp": {
                     "enabled": true,
                     "label": "Rust Mock",
-                    "command": "wf",
+                    "command": "orlo",
                     "args": ["mock-acp"],
                     "multiplex": true,
                     "pass_mcp_servers": false,
@@ -2260,7 +2260,7 @@ async fn chat_image_attachment_upload_fetch_and_prompt_blocks() {
                 "mock-acp": {
                     "enabled": true,
                     "label": "Rust Mock",
-                    "command": "wf",
+                    "command": "orlo",
                     "args": ["mock-acp"],
                     "multiplex": true,
                     "pass_mcp_servers": false,
@@ -2544,13 +2544,53 @@ console.log('CLI_REPLY:' + (args[0] || ''));
 
 #[tokio::test]
 async fn api_plugin_proxy_loopback_forward_and_ssrf_guard() {
+    use axum::response::IntoResponse;
     use axum::routing::get;
 
-    // Spawn a tiny local mock plugin server
-    let plugin_app = Router::new().route(
-        "/api/status",
-        get(|| async { Json(json!({ "ok": true, "seq": 42, "active": { "config": { "path": "COM9", "baudRate": 115200 } } })) }),
-    );
+    // Spawn a tiny local mock plugin server enforcing uartd-style Host/Origin/Sec-Fetch-Site guards
+    let plugin_app = Router::new()
+        .route(
+            "/",
+            get(|headers: HeaderMap| async move {
+                if headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) == Some("cross-site")
+                    || headers.contains_key(header::ORIGIN)
+                    || headers.contains_key(header::REFERER)
+                {
+                    return (StatusCode::FORBIDDEN, "cross-site blocked").into_response();
+                }
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                        (header::X_FRAME_OPTIONS, "DENY"),
+                    ],
+                    "<html><script type=\"module\" src=\"static/app.js\"></script></html>",
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/static/app.js",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    "console.log('ok');",
+                )
+            }),
+        )
+        .route(
+            "/api/status",
+            get(|headers: HeaderMap| async move {
+                if headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) == Some("cross-site")
+                    || headers.contains_key(header::ORIGIN)
+                    || headers.contains_key(header::REFERER)
+                {
+                    return (StatusCode::FORBIDDEN, "cross-site blocked").into_response();
+                }
+                Json(json!({ "ok": true, "seq": 42, "active": { "config": { "path": "COM9", "baudRate": 115200 } } })).into_response()
+            }),
+        );
     let plugin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let plugin_port = plugin_listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -2592,12 +2632,19 @@ async fn api_plugin_proxy_loopback_forward_and_ssrf_guard() {
     let (listener, addr) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
     let handle = start_on_listener(listener, cfg).await.unwrap();
     let base = format!("http://{}", addr);
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
 
-    // 1. Loopback plugin proxy forwards cleanly
+    // 1. Loopback plugin proxy strips cross-site headers (Origin/Referer/Sec-Fetch-Site) & forwards cleanly
     let ok_resp = client
         .get(format!("{}/api/plugins/mock-local/proxy/api/status", base))
         .header("Authorization", format!("Bearer {}", tok))
+        .header("Origin", "http://tauri.localhost")
+        .header("Referer", "http://tauri.localhost/")
+        .header("Sec-Fetch-Site", "cross-site")
         .send()
         .await
         .unwrap();
@@ -2605,6 +2652,74 @@ async fn api_plugin_proxy_loopback_forward_and_ssrf_guard() {
     let body: Value = ok_resp.json().await.unwrap();
     assert_eq!(body["ok"], true);
     assert_eq!(body["seq"], 42);
+
+    // 1b. Trailing-slash root and non-/api static assets succeed, stripping X-Frame-Options
+    let root_resp = client
+        .get(format!("{}/api/plugins/mock-local/proxy/", base))
+        .header("Authorization", format!("Bearer {}", tok))
+        .header("Origin", "http://tauri.localhost")
+        .header("Sec-Fetch-Site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(root_resp.status(), StatusCode::OK);
+    assert!(root_resp.headers().get(header::X_FRAME_OPTIONS).is_none());
+    let root_html = root_resp.text().await.unwrap();
+    assert!(root_html.contains("static/app.js"));
+
+    let asset_resp = client
+        .get(format!("{}/api/plugins/mock-local/proxy/static/app.js", base))
+        .header("Authorization", format!("Bearer {}", tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset_resp.status(), StatusCode::OK);
+    assert!(asset_resp.text().await.unwrap().contains("console.log('ok')"));
+
+    // 1c. Capability-path iframe routes authenticate without Authorization / ?token=
+    let frame_redir = client
+        .get(format!("{}/api/plugins/mock-local/frame/{}", base, tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frame_redir.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        frame_redir.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()),
+        Some(format!("/api/plugins/mock-local/frame/{}/", tok).as_str())
+    );
+
+    let frame_root = client
+        .get(format!("{}/api/plugins/mock-local/frame/{}/", base, tok))
+        .header("Origin", "http://tauri.localhost")
+        .header("Sec-Fetch-Site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frame_root.status(), StatusCode::OK);
+    assert!(frame_root.headers().get(header::X_FRAME_OPTIONS).is_none());
+
+    let frame_js = client
+        .get(format!("{}/api/plugins/mock-local/frame/{}/static/app.js", base, tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frame_js.status(), StatusCode::OK);
+
+    let frame_bad_tok = client
+        .get(format!("{}/api/plugins/mock-local/frame/wrong-tok/", base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frame_bad_tok.status(), StatusCode::UNAUTHORIZED);
+
+    // 1d. Encoded traversal is rejected with 400
+    let trav_resp = client
+        .get(format!("{}/api/plugins/mock-local/proxy/..%2fsecret", base))
+        .header("Authorization", format!("Bearer {}", tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trav_resp.status(), StatusCode::BAD_REQUEST);
 
     // 2. Non-loopback web_url is blocked by SSRF guard (403)
     let bad_resp = client
@@ -2673,6 +2788,826 @@ async fn api_plugin_proxy_loopback_forward_and_ssrf_guard() {
         .unwrap()
         .iter()
         .any(|p| p["tool_id"] == "imported-demo"));
+
+    handle.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn native_fs_pick_dry_run_and_project_capabilities_crud() {
+    let dir = make_temp_repo();
+    fs::write(
+        dir.join("registry").join("harnesses.json"),
+        json!({
+            "acp_providers": {
+                "mock-acp": {
+                    "enabled": true,
+                    "label": "Rust Mock",
+                    "command": "orlo",
+                    "args": ["mock-acp"],
+                    "multiplex": true,
+                    "pass_mcp_servers": false,
+                    "startup_timeout_sec": 10
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let proj_a = dir.join("proj_alpha");
+    let proj_b = dir.join("proj_beta");
+    fs::create_dir_all(proj_a.join(".agents").join("skills").join("alpha-skill")).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+    fs::write(proj_a.join("AGENTS.md"), "# Alpha Rules\nKeep edits minimal.\n").unwrap();
+    fs::write(
+        proj_a.join(".agents").join("skills").join("alpha-skill").join("SKILL.md"),
+        "---\nname: alpha-skill\ndescription: Project-local alpha skill.\n---\nBody\n",
+    )
+    .unwrap();
+
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let token = "tok-proj-cap-test".to_string();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some(token.clone()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let auth_hdr = format!("Bearer {}", token);
+
+    // 1. /api/fs/pick dry_run returns supported=false cleanly without popping GUI
+    let pick_resp = client
+        .post(format!("{}/api/fs/pick", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "mode": "dir", "dry_run": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pick_resp.status(), StatusCode::OK);
+    let pick_json: Value = pick_resp.json().await.unwrap();
+    assert_eq!(pick_json["supported"], json!(false));
+    assert_eq!(pick_json["reason"], json!("dry_run"));
+
+    // 2. Create project with custom name & extra folder
+    let add_resp = client
+        .post(format!("{}/api/projects", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "name": "Alpha Workspace",
+            "path": proj_a.to_string_lossy().to_string(),
+            "extra_folders": [proj_b.to_string_lossy().to_string()],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_resp.status(), StatusCode::OK);
+    let add_json: Value = add_resp.json().await.unwrap();
+    let pid = add_json["project"]["id"].as_str().unwrap().to_string();
+    assert_eq!(add_json["project"]["name"], json!("Alpha Workspace"));
+    assert_eq!(add_json["project"]["extra_folders"].as_array().unwrap().len(), 1);
+
+    // 3. Inspect capabilities (rules + project-local skill + budget)
+    let cap_resp = client
+        .get(format!("{}/api/projects/{}/capabilities", base, pid))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_resp.status(), StatusCode::OK);
+    let cap_json: Value = cap_resp.json().await.unwrap();
+    assert_eq!(cap_json["folders"].as_array().unwrap().len(), 2);
+    assert!(cap_json["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "AGENTS.md"));
+    assert!(cap_json["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["name"] == "alpha-skill" && s["scope"] == "project" && s["enabled"] == true));
+
+    // 4. Disable alpha-skill for this project and verify reflected in capabilities
+    let upd_resp = client
+        .put(format!("{}/api/projects/{}", base, pid))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "name": "Alpha Renamed",
+            "disabled_skills": ["alpha-skill"],
+            "rules_note": "Always explain tradeoffs."
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upd_resp.status(), StatusCode::OK);
+    let cap_after: Value = client
+        .get(format!("{}/api/projects/{}/capabilities", base, pid))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cap_after["project"]["name"], json!("Alpha Renamed"));
+    assert!(cap_after["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["name"] == "alpha-skill" && s["enabled"] == false && s["project_disabled"] == true));
+
+    // 5. Dropped local image by path + general dropped file upload
+    let png_bytes: [u8; 24] = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    ];
+    let local_img = dir.join("dropped_sample.png");
+    fs::write(&local_img, &png_bytes).unwrap();
+    let from_path_resp = client
+        .post(format!("{}/api/attachments/from-path", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "path": local_img.to_string_lossy().to_string() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(from_path_resp.status(), StatusCode::OK);
+    let from_path_json: Value = from_path_resp.json().await.unwrap();
+    assert_eq!(from_path_json["mime_type"], json!("image/png"));
+
+    let drop_file_resp = client
+        .post(format!("{}/api/attachments/file?filename=notes.txt", base))
+        .header("Authorization", &auth_hdr)
+        .body("hello dropped file")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(drop_file_resp.status(), StatusCode::OK);
+    let drop_file_json: Value = drop_file_resp.json().await.unwrap();
+    assert_eq!(drop_file_json["name"], json!("notes.txt"));
+    assert!(std::path::Path::new(drop_file_json["path"].as_str().unwrap()).is_file());
+
+    // 6. Git branch list/checkout & live thread worktree switch
+    let git_repo = dir.join("proj_git_branch_demo");
+    fs::create_dir_all(&git_repo).unwrap();
+    let _ = std::process::Command::new("git")
+        .args(["init"])
+        .current_dir(&git_repo)
+        .output();
+    let _ = std::process::Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(&git_repo)
+        .output();
+    let _ = std::process::Command::new("git")
+        .args(["config", "user.name", "Tester"])
+        .current_dir(&git_repo)
+        .output();
+    fs::write(git_repo.join("README.md"), "# demo\n").unwrap();
+    let _ = std::process::Command::new("git")
+        .args(["add", "."])
+        .current_dir(&git_repo)
+        .output();
+    let _ = std::process::Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(&git_repo)
+        .output();
+    let git_proj_resp: Value = client
+        .post(format!("{}/api/projects", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "name": "Git Branch Demo",
+            "path": git_repo.to_string_lossy().to_string(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gpid = git_proj_resp["project"]["id"].as_str().unwrap().to_string();
+    let co_resp = client
+        .post(format!("{}/api/projects/{}/git/checkout", base, gpid))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "branch": "feat-header-switch", "create": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(co_resp.status(), StatusCode::OK);
+    let br_resp: Value = client
+        .get(format!("{}/api/projects/{}/git/branches", base, gpid))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(br_resp["current_branch"], json!("feat-header-switch"));
+    assert!(br_resp["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["name"] == "feat-header-switch" && b["current"] == true));
+
+    let th_resp: Value = client
+        .post(format!("{}/api/threads", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "provider_id": "mock-acp",
+            "project_id": gpid,
+            "title": "WT switch test"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = th_resp["session"]["session_id"].as_str().unwrap().to_string();
+    let sw_resp = client
+        .post(format!("{}/api/supervisor/sessions/{}/switch-worktree", base, sid))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "create_worktree_task": "quick-fix" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sw_resp.status(), StatusCode::OK);
+    let sw_json: Value = sw_resp.json().await.unwrap();
+    assert!(sw_json["session"]["worktree_path"]
+        .as_str()
+        .unwrap_or("")
+        .contains("quick-fix"));
+    let back_resp: Value = client
+        .post(format!("{}/api/supervisor/sessions/{}/switch-worktree", base, sid))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "worktree_path": Value::Null }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(back_resp["session"]["worktree_path"].is_null());
+
+    // 7. Delete project cleanly
+    let del_resp = client
+        .delete(format!("{}/api/projects/{}", base, pid))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    let list_after: Value = client
+        .get(format!("{}/api/projects", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!list_after["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["id"] == pid));
+
+    handle.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn frontier_upgrades_hooks_compact_consolidate_evolve_eval_and_jobs_e2e() {
+    let dir = make_temp_repo();
+    fs::write(
+        dir.join("registry").join("harnesses.json"),
+        json!({
+            "acp_providers": {
+                "mock-acp": {
+                    "enabled": true,
+                    "label": "Rust Mock",
+                    "command": "orlo",
+                    "args": ["mock-acp"],
+                    "multiplex": true,
+                    "pass_mcp_servers": false,
+                    "startup_timeout_sec": 10
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let token = "tok-frontier-e2e".to_string();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some(token.clone()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let auth_hdr = format!("Bearer {}", token);
+
+    // 1. Deterministic Hooks CRUD
+    let hooks_init: Value = client
+        .get(format!("{}/api/hooks", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hooks_init["hooks"].as_array().unwrap().len() >= 1);
+
+    let upsert_resp = client
+        .post(format!("{}/api/hooks", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "id": "e2e_block_secret",
+            "name": "Block Force Push",
+            "event": "pre_tool_use",
+            "enabled": true,
+            "action": "block_if_match",
+            "match_pattern": "git\\s+push\\s+--force",
+            "reason": "禁止强制推送"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upsert_resp.status(), StatusCode::OK);
+
+    let del_hook_resp = client
+        .delete(format!("{}/api/hooks/e2e_block_secret", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_hook_resp.status(), StatusCode::OK);
+
+    // 2. Memory consolidation endpoint
+    let _ = client
+        .post(format!("{}/api/memories", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "scope": "global",
+            "kind": "fact",
+            "title": "UART 波特率约定",
+            "content": "标准嵌入式开发板串口调试默认采用 115200 波特率。",
+            "importance": 4
+        }))
+        .send()
+        .await
+        .unwrap();
+    let _ = client
+        .post(format!("{}/api/memories", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "scope": "global",
+            "kind": "fact",
+            "title": "UART 波特率约定",
+            "content": "标准嵌入式开发板串口调试默认采用 115200 波特率。",
+            "importance": 4
+        }))
+        .send()
+        .await
+        .unwrap();
+    let cons_resp: Value = client
+        .post(format!("{}/api/memories/consolidate", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cons_resp["ok"], json!(true));
+
+    // 3. Thread prompt + Semantic Compaction + Thread-level Evolution (L2 proposal)
+    let th_resp: Value = client
+        .post(format!("{}/api/threads", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "provider_id": "mock-acp",
+            "title": "Frontier E2E Thread"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = th_resp["session"]["session_id"].as_str().unwrap().to_string();
+
+    let p_resp = client
+        .post(format!("{}/api/supervisor/sessions/{}/prompt", base, sid))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "text": "请检查波特率配置", "queue_mode": "queue" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p_resp.status(), StatusCode::OK);
+    for _ in 0..40 {
+        let cur: Value = client
+            .get(format!("{}/api/supervisor/sessions/{}", base, sid))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if cur["session"]["status"] == "READY"
+            && cur["events"]
+                .as_array()
+                .map(|a| a.iter().any(|e| e["kind"] == "turn_end"))
+                .unwrap_or(false)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let compact_resp = client
+        .post(format!("{}/api/supervisor/sessions/{}/compact", base, sid))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "keep_recent_turns": 2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(compact_resp.status(), StatusCode::OK);
+    let compact_json: Value = compact_resp.json().await.unwrap();
+    assert_eq!(compact_json["compaction"]["ok"], json!(true));
+
+    let evolve_resp = client
+        .post(format!("{}/api/threads/{}/evolve", base, sid))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "dry_run": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evolve_resp.status(), StatusCode::OK);
+    let evolve_json: Value = evolve_resp.json().await.unwrap();
+    assert_eq!(evolve_json["ok"], json!(true));
+    assert_eq!(evolve_json["proposal"]["status"], json!("PENDING"));
+
+    // 4. Golden Eval Suite list, run, and reports + Orchestrator jobs list + Sandbox env probe
+    let suites_json: Value = client
+        .get(format!("{}/api/eval/suites", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(suites_json["suites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == "builtin_ade_smoke"));
+
+    let run_eval_resp = client
+        .post(format!("{}/api/eval/run", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "suite_id": "builtin_ade_smoke" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_eval_resp.status(), StatusCode::OK);
+    let run_eval_json: Value = run_eval_resp.json().await.unwrap();
+    assert_eq!(run_eval_json["report"]["passed_cases"], run_eval_json["report"]["total_cases"]);
+
+    let reports_json: Value = client
+        .get(format!("{}/api/eval/reports", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!reports_json["reports"].as_array().unwrap().is_empty());
+
+    let jobs_json: Value = client
+        .get(format!("{}/api/orchestrator/jobs", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(jobs_json["ok"], json!(true));
+
+    let settings_json: Value = client
+        .get(format!("{}/api/settings", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(settings_json["cli_probe"]["sandbox"]["sandbox_level"]
+        .as_str()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false));
+
+    handle.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bg_tasks_http_lifecycle_and_auth_providers_refresh() {
+    let dir = make_temp_repo();
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let token = "tok-bg-tasks-test".to_string();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some(token.clone()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let auth_hdr = format!("Bearer {}", token);
+
+    // 1. Spawn a short managed command and confirm logs & completion
+    let short_cmd = if cfg!(target_os = "windows") {
+        "Write-Output 'bg-http-ok'"
+    } else {
+        "echo bg-http-ok"
+    };
+    let spawn_resp: Value = client
+        .post(format!("{}/api/bg-tasks", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "command": short_cmd,
+            "title": "HTTP short build",
+            "session_id": "thr_demo_bg"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(spawn_resp["ok"], json!(true));
+    let tid = spawn_resp["task"]["task_id"].as_str().unwrap().to_string();
+
+    let mut finished = false;
+    for _ in 0..40 {
+        let list_resp: Value = client
+            .get(format!("{}/api/bg-tasks?session_id=thr_demo_bg", base))
+            .header("Authorization", &auth_hdr)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(arr) = list_resp["tasks"].as_array() {
+            if arr
+                .iter()
+                .any(|t| t["task_id"] == tid && t["status"] == "completed")
+            {
+                finished = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(finished, "expected short bg task to complete");
+
+    let logs_resp: Value = client
+        .get(format!("{}/api/bg-tasks/{}/logs?tail=50", base, tid))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(logs_resp["text"].as_str().unwrap_or("").contains("bg-http-ok"));
+
+    // 2. Spawn a long daemon task, verify stop & clear
+    let long_cmd = if cfg!(target_os = "windows") {
+        "Start-Sleep -Seconds 30"
+    } else {
+        "sleep 30"
+    };
+    let d_resp: Value = client
+        .post(format!("{}/api/bg-tasks", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "command": long_cmd,
+            "title": "Demo daemon server",
+            "session_id": "thr_demo_bg",
+            "is_daemon": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let d_id = d_resp["task"]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(d_resp["task"]["is_daemon"], json!(true));
+
+    let stop_resp: Value = client
+        .post(format!("{}/api/bg-tasks/{}/stop", base, d_id))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stop_resp["task"]["status"], json!("stopped"));
+
+    let clear_resp: Value = client
+        .post(format!("{}/api/bg-tasks/clear", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "session_id": "thr_demo_bg" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clear_resp["removed_count"], json!(2));
+
+    // 3. /api/auth/providers supports refresh query cleanly
+    let auth_resp = client
+        .get(format!("{}/api/auth/providers?refresh=true", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_resp.status(), StatusCode::OK);
+
+    handle.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn delegations_api_enriches_model_and_activity_from_persisted_and_live_state() {
+    let cfg = json!([
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "deepseek-v4.1-flash",
+            "options": [
+                { "value": "deepseek-v4.1-flash", "name": "DeepSeek-V4.1-Flash" },
+                { "value": "mock-fast", "name": "Mock Fast" }
+            ]
+        }
+    ]);
+    assert_eq!(
+        orlo_core::supervisor::extract_model_label_from_config(&cfg).as_deref(),
+        Some("DeepSeek-V4.1-Flash")
+    );
+
+    let dir = make_temp_repo();
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let token = "tok-delegations-test".to_string();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some(token.clone()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let auth_hdr = format!("Bearer {}", token);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Seed a parent thread + child sub-session + persisted delegation_event rows
+    let mut parent = orlo_core::store::SupervisorSessionRow {
+        session_id: "thr_dlg_parent".to_string(),
+        run_id: None,
+        step_id: None,
+        scope_kind: "thread".to_string(),
+        title: "Delegation Parent".to_string(),
+        project_id: None,
+        cwd: Some(dir.to_string_lossy().to_string()),
+        worktree_path: None,
+        provider_id: "mock-acp".to_string(),
+        acp_session_id: None,
+        status: "READY".to_string(),
+        permission_policy: "auto_safe_all".to_string(),
+        supervision_mode: "dev".to_string(),
+        agent_info: json!({}),
+        config_options: json!([]),
+        usage: json!({}),
+        error: None,
+        created_at: "2026-12-25T04:00:00Z".to_string(),
+        updated_at: "2026-12-25T04:00:00Z".to_string(),
+        closed_at: None,
+    };
+    orlo_core::store::save_supervisor_session(&dir, &mut parent).unwrap();
+
+    let mut sub = parent.clone();
+    sub.session_id = "sub_dlg_child_1".to_string();
+    sub.scope_kind = "bot".to_string();
+    sub.title = "[委派:researcher] Check README".to_string();
+    sub.config_options = cfg;
+    orlo_core::store::save_supervisor_session(&dir, &mut sub).unwrap();
+
+    orlo_core::store::append_supervisor_event(
+        &dir,
+        "thr_dlg_parent",
+        None,
+        None,
+        "delegation_event",
+        &json!({
+            "delegation_id": "dlg_test_1",
+            "sub_session_id": "sub_dlg_child_1",
+            "role": "researcher",
+            "provider_id": "mock-acp",
+            "status": "running",
+            "prompt_preview": "查看 README.md 摘要"
+        }),
+    )
+    .unwrap();
+    orlo_core::store::append_supervisor_event(
+        &dir,
+        "thr_dlg_parent",
+        None,
+        None,
+        "delegation_event",
+        &json!({
+            "delegation_id": "dlg_test_1",
+            "sub_session_id": "sub_dlg_child_1",
+            "role": "researcher",
+            "provider_id": "mock-acp",
+            "status": "completed",
+            "prompt_preview": "查看 README.md 摘要",
+            "result_text": "已核对仓库结构并完成汇总。",
+            "duration_ms": 1820
+        }),
+    )
+    .unwrap();
+
+    let evs = orlo_core::store::list_recent_delegation_events(&dir, Some("thr_dlg_parent"), 10)
+        .unwrap();
+    assert_eq!(evs.len(), 2);
+
+    let resp: Value = client
+        .get(format!("{}/api/delegations?parent_session_id=thr_dlg_parent", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["ok"], json!(true));
+    assert_eq!(resp["total_count"], json!(1));
+    assert_eq!(resp["running_count"], json!(0));
+    let item = &resp["delegations"][0];
+    assert_eq!(item["delegation_id"], json!("dlg_test_1"));
+    assert_eq!(item["sub_session_id"], json!("sub_dlg_child_1"));
+    assert_eq!(item["role"], json!("researcher"));
+    assert_eq!(item["model"], json!("DeepSeek-V4.1-Flash"));
+    assert_eq!(item["status"], json!("completed"));
+    assert_eq!(item["duration_ms"], json!(1820));
+    assert!(item["current_activity"]
+        .as_str()
+        .unwrap_or("")
+        .contains("已核对仓库结构"));
 
     handle.signal_shutdown();
     let _ = fs::remove_dir_all(&dir);

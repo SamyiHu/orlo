@@ -2,14 +2,17 @@
 
 pub mod acp;
 pub mod auth;
+pub mod background_tasks;
 pub mod batch_tools;
 pub mod bots;
 pub mod cli_bridge;
 pub mod copilot;
 pub mod engine;
+pub mod eval;
 pub mod evolution;
 pub mod git;
 pub mod harness_evo;
+pub mod hooks;
 pub mod ir;
 pub mod mcp;
 pub mod mcp_stdio;

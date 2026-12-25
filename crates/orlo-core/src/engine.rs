@@ -3307,54 +3307,194 @@ impl RunEngine {
         prompt.push_str("请返回 ```wf_node_outputs JSON 代码块。");
 
         let agent_cwd = ws.agent_cwd(&step_out_dir);
-        match self
-            .supervisor
-            .run_graph_node_task(run_id, workflow_id, &node.id, &prompt, provider_id, &agent_cwd)
-            .await
-        {
-            Ok((outputs, reply)) => {
-                let mut artifacts = Vec::new();
-                if let Some(omap) = outputs.as_object() {
-                    if let Some(cmap) = contract.as_object() {
-                        for (k, spec) in cmap {
-                            let req = spec.get("required").and_then(|v| v.as_bool()).unwrap_or(false);
-                            if req && !omap.contains_key(k) {
-                                return NodeExecOutput::failed(format!(
-                                    "agent_skill '{}' missing required output key '{}'",
-                                    node.id, k
-                                ));
-                            }
-                            if let Some(val_str) = omap.get(k).and_then(|v| v.as_str()) {
-                                let p = PathBuf::from(val_str);
-                                if p.is_file() {
-                                    if let Ok(rel) = p.strip_prefix(self.runs_dir()) {
-                                        artifacts.push(ArtifactRecord {
-                                            artifact_id: new_artifact_id(),
-                                            run_id: run_id.to_string(),
-                                            step_id: node.id.clone(),
-                                            name: p.file_name().and_then(|s| s.to_str()).unwrap_or(k).to_string(),
-                                            kind: spec.get("type").and_then(|v| v.as_str()).unwrap_or("file").to_string(),
-                                            path: rel.to_string_lossy().replace('\\', "/"),
-                                            cloud_safe: true,
-                                            summary: format!("Produced by agent_skill '{}'", node.id),
-                                            parent_ids: Vec::new(),
-                                            created_at: utc_now_iso(),
-                                        });
-                                    }
+        let node_packs: Vec<String> = cfg
+            .get("tool_packs")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let reuse_pool = cfg
+            .get("reuse_pool")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let verify_cmd_opt = cfg
+            .get("verify_cmd")
+            .map(|v| resolve_value(v, scope))
+            .and_then(|v| v.as_str().map(String::from))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let max_verify_retries = cfg
+            .get("max_verify_retries")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2)
+            .clamp(0, 4) as usize;
+        let suspend_on_verify_fail = cfg
+            .get("suspend_on_verify_fail")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut retry_feedback: Option<String> = None;
+        let max_attempts = 1 + max_verify_retries;
+        let mut last_err = String::new();
+
+        for attempt in 1..=max_attempts {
+            let attempt_prompt = if let Some(ref fb) = retry_feedback {
+                format!(
+                    "{}\n\n[AUTO_VERIFY_RETRY {}/{}]\n上一次产出未通过校验，请严格修复后重新返回 ```wf_node_outputs JSON 代码块：\n{}",
+                    prompt, attempt, max_attempts, fb
+                )
+            } else {
+                prompt.clone()
+            };
+
+            let (outputs, reply) = match self
+                .supervisor
+                .run_graph_node_task_with_options(
+                    run_id,
+                    workflow_id,
+                    &node.id,
+                    &attempt_prompt,
+                    provider_id,
+                    &agent_cwd,
+                    &node_packs,
+                    ws.is_bound_workspace_writable(),
+                    reuse_pool,
+                )
+                .await
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    last_err = format!("agent_skill failed: {}", e.message);
+                    if attempt < max_attempts {
+                        retry_feedback = Some(last_err.clone());
+                        continue;
+                    }
+                    return NodeExecOutput::failed(last_err);
+                }
+            };
+
+            // 1. Automatic Output Contract schema validation + self-repair feedback
+            let mut missing_keys = Vec::new();
+            let mut artifacts = Vec::new();
+            if let Some(omap) = outputs.as_object() {
+                if let Some(cmap) = contract.as_object() {
+                    for (k, spec) in cmap {
+                        let req = spec.get("required").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if req && !omap.contains_key(k) {
+                            missing_keys.push(k.clone());
+                            continue;
+                        }
+                        if let Some(val_str) = omap.get(k).and_then(|v| v.as_str()) {
+                            let p = PathBuf::from(val_str);
+                            if p.is_file() {
+                                if let Ok(rel) = p.strip_prefix(self.runs_dir()) {
+                                    artifacts.push(ArtifactRecord {
+                                        artifact_id: new_artifact_id(),
+                                        run_id: run_id.to_string(),
+                                        step_id: node.id.clone(),
+                                        name: p.file_name().and_then(|s| s.to_str()).unwrap_or(k).to_string(),
+                                        kind: spec.get("type").and_then(|v| v.as_str()).unwrap_or("file").to_string(),
+                                        path: rel.to_string_lossy().replace('\\', "/"),
+                                        cloud_safe: true,
+                                        summary: format!("Produced by agent_skill '{}'", node.id),
+                                        parent_ids: Vec::new(),
+                                        created_at: utc_now_iso(),
+                                    });
                                 }
                             }
                         }
                     }
                 }
-                let mut out = NodeExecOutput::ok(json!({
-                    "summary": reply.chars().take(180).collect::<String>(),
-                    "outputs": outputs,
-                }));
-                out.artifacts = artifacts;
-                out
             }
-            Err(e) => NodeExecOutput::failed(format!("agent_skill failed: {}", e.message)),
+            if !missing_keys.is_empty() {
+                last_err = format!(
+                    "agent_skill '{}' missing required output key(s): {}",
+                    node.id,
+                    missing_keys.join(", ")
+                );
+                if attempt < max_attempts {
+                    retry_feedback = Some(last_err.clone());
+                    continue;
+                }
+                if suspend_on_verify_fail {
+                    return NodeExecOutput::waiting_ai(
+                        "schema_validation_failed",
+                        json!({ "missing_keys": missing_keys, "attempts": attempt }),
+                        &last_err,
+                    );
+                }
+                return NodeExecOutput::failed(last_err);
+            }
+
+            // 2. Optional deterministic `verify_cmd` Completion Gate with auto-retry feedback
+            let mut verify_passed = None;
+            if let Some(ref vcmd) = verify_cmd_opt {
+                let vcwd = ws.shell_cwd(cfg, scope).unwrap_or_else(|_| step_out_dir.clone());
+                let (prog, pargs) = if cfg!(windows) {
+                    (
+                        "powershell",
+                        vec!["-NoProfile".to_string(), "-Command".to_string(), vcmd.clone()],
+                    )
+                } else {
+                    ("sh", vec!["-c".to_string(), vcmd.clone()])
+                };
+                match crate::process_guard::run_sandboxed_command(
+                    prog,
+                    &pargs,
+                    &vcwd,
+                    &[("CI", "1".to_string())],
+                    30,
+                    512,
+                )
+                .await
+                {
+                    Ok(vout) if !vout.timed_out && vout.exit_code == Some(0) => {
+                        verify_passed = Some(true);
+                    }
+                    Ok(vout) => {
+                        let diag: String = format!("{}\n{}", vout.stderr.trim(), vout.stdout.trim())
+                            .trim()
+                            .chars()
+                            .take(600)
+                            .collect();
+                        last_err = format!(
+                            "verify_cmd failed (exit={:?}): {}",
+                            vout.exit_code, diag
+                        );
+                        if attempt < max_attempts {
+                            retry_feedback = Some(last_err.clone());
+                            continue;
+                        }
+                        if suspend_on_verify_fail {
+                            return NodeExecOutput::waiting_ai(
+                                "verify_cmd_failed",
+                                json!({ "verify_cmd": vcmd, "attempts": attempt, "error": last_err }),
+                                &last_err,
+                            );
+                        }
+                        return NodeExecOutput::failed(last_err);
+                    }
+                    Err(e) => {
+                        last_err = format!("verify_cmd spawn failed: {}", e);
+                        if attempt < max_attempts {
+                            retry_feedback = Some(last_err.clone());
+                            continue;
+                        }
+                        return NodeExecOutput::failed(last_err);
+                    }
+                }
+            }
+
+            let mut out = NodeExecOutput::ok(json!({
+                "summary": reply.chars().take(180).collect::<String>(),
+                "outputs": outputs,
+                "attempts_used": attempt,
+                "verify_passed": verify_passed,
+                "pooled": reuse_pool,
+            }));
+            out.artifacts = artifacts;
+            return out;
         }
+        NodeExecOutput::failed(last_err)
     }
 
     async fn exec_agent_router(
@@ -3606,7 +3746,7 @@ impl RunEngine {
             &ResolveToolPacksInput {
                 canvas_pack_ids: graph.default_tool_packs.clone(),
                 group_pack_ids: group_packs,
-                bot_pack_ids: bot_packs,
+                bot_pack_ids: bot_packs.clone(),
                 inheritance_mode: cfg
                     .get("inheritance_mode")
                     .and_then(|v| v.as_str())
@@ -3717,7 +3857,17 @@ impl RunEngine {
             let bot_cwd = ws.agent_cwd(&step_dir);
             match self
                 .supervisor
-                .run_graph_node_task(run_id, workflow_id, &node.id, &prompt, Some(pid), &bot_cwd)
+                .run_graph_node_task_with_options(
+                    run_id,
+                    workflow_id,
+                    &node.id,
+                    &prompt,
+                    Some(pid),
+                    &bot_cwd,
+                    &bot_packs,
+                    ws.is_bound_workspace_writable(),
+                    true,
+                )
                 .await
             {
                 Ok((outputs_val, reply)) => {
@@ -4047,6 +4197,71 @@ mod tests {
         assert_eq!(saved.artifacts[0].artifact_id, art.artifact_id);
         let (resolved, _) = engine.resolve_artifact_file("run_upl_1", &art.artifact_id).unwrap();
         assert_eq!(fs::read(resolved).unwrap(), payload);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn agent_skill_pooled_execution_and_verify_cmd_retry_gate() {
+        let tmp = std::env::temp_dir().join(format!("ade_eng_ver_{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(tmp.join("runs")).unwrap();
+        fs::create_dir_all(tmp.join("registry")).unwrap();
+        fs::write(
+            tmp.join("registry").join("harnesses.json"),
+            crate::acp::default_harnesses_registry_json().to_string(),
+        )
+        .unwrap();
+        let (tx, _) = broadcast::channel(32);
+        let sup = SupervisorManager::new(tmp.clone(), tx.clone());
+        let swarm = Arc::new(SwarmEngine::new());
+        let engine = RunEngine::new(tmp.clone(), Arc::clone(&sup), swarm, tx);
+
+        let mut cfg = Map::new();
+        cfg.insert("provider_id".to_string(), json!("mock-acp"));
+        cfg.insert("prompt_template".to_string(), json!("generate check output"));
+        cfg.insert("verify_cmd".to_string(), json!("echo VERIFY_OK"));
+        cfg.insert("max_verify_retries".to_string(), json!(1));
+
+        let node = GraphNode {
+            id: "ai_verify_step".to_string(),
+            kind: NodeKind::AgentSkill,
+            name: "Verified AI Step".to_string(),
+            description: String::new(),
+            risk: crate::ir::RiskLevel::L0,
+            inputs: Map::new(),
+            input_ports: Vec::new(),
+            outputs: Vec::new(),
+            config: cfg,
+            extra: Default::default(),
+        };
+        let run_dir = tmp.join("runs").join("run_v1");
+        fs::create_dir_all(&run_dir).unwrap();
+        let ws = EffectiveWorkspace::resolve(
+            &tmp,
+            &crate::ir::WorkspacePolicy::default(),
+            &json!({}),
+            &run_dir,
+            &[],
+        );
+
+        let out = engine
+            .exec_agent_skill("run_v1", "wf_v", &node, &json!({}), &run_dir, &ws, None)
+            .await;
+        assert_eq!(out.status, "SUCCEEDED");
+        assert_eq!(out.output["pooled"], true);
+        assert_eq!(out.output["verify_passed"], true);
+        assert_eq!(out.output["attempts_used"], 1);
+
+        // Failing verify_cmd with suspend_on_verify_fail=true retries then suspends into WAITING_AI
+        let mut fail_node = node.clone();
+        fail_node.config.insert("verify_cmd".to_string(), json!("exit 1"));
+        fail_node.config.insert("suspend_on_verify_fail".to_string(), json!(true));
+        let fail_out = engine
+            .exec_agent_skill("run_v1", "wf_v", &fail_node, &json!({}), &run_dir, &ws, None)
+            .await;
+        assert_eq!(fail_out.status, "WAITING_AI");
+        assert_eq!(fail_out.suspend_payload["attempts"], 2);
+
+        sup.shutdown_all_blocking();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -400,10 +400,18 @@ pub async fn probe_cli_provider(spec: &ResolvedAcpProvider, data_dir: &Path) -> 
         .unwrap_or_default()
         .into_iter()
         .map(|o| {
+            let id = o.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let cat = o.get("category").and_then(|v| v.as_str());
+            if id == "model" || cat == Some("model") {
+                crate::acp::record_provider_model_option(&spec.provider_id, o.clone());
+            }
             json!({
                 "id": o.get("id"),
                 "name": o.get("name"),
+                "category": o.get("category"),
+                "type": o.get("type"),
                 "currentValue": o.get("currentValue"),
+                "options": o.get("options"),
             })
         })
         .collect();

@@ -16,7 +16,7 @@ import { useWorkbenchStore } from "../stores/workbenchStore";
 import type { InboxItem, ProposalRecord } from "../types";
 import { BotsMonitorView } from "./BotsMonitorView";
 import { DailyWorkbench } from "./DailyWorkbench";
-import { HarnessProbeCard } from "./HarnessProbeCard";
+import { ProposalPreviewBody } from "./ProposalPreviewBody";
 import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
 import { useI18n } from "../i18n";
 
@@ -321,11 +321,17 @@ export const InboxView: React.FC = () => {
                   </time>
                 </div>
 
-                {item.summary && (
-                  <p className="ade-inbox-summary">
-                    {item.summary}
-                  </p>
-                )}
+                {item.summary &&
+                  !(
+                    item.kind === "pending_proposal" &&
+                    item.proposal_id &&
+                    proposalMap[item.proposal_id] &&
+                    item.summary.includes("->")
+                  ) && (
+                    <p className="ade-inbox-summary">
+                      {item.summary}
+                    </p>
+                  )}
 
                 {item.kind === "pending_permission" && item.target_preview && (
                   <div className="ade-perm-dock-target-wrap" title={item.target_preview}>
@@ -342,32 +348,7 @@ export const InboxView: React.FC = () => {
                 {item.kind === "pending_proposal" && item.proposal_id && (() => {
                   const full = proposalMap[item.proposal_id];
                   if (!full) return null;
-                  const comparison = full.payload?.comparison;
-                  const rawDiff =
-                    full.diff_preview ||
-                    (typeof full.payload?.diff_preview === "string" ? full.payload.diff_preview : "") ||
-                    (full.payload && !comparison ? JSON.stringify(full.payload, null, 2) : "");
-                  return (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      {full.target_file && (
-                        <div className="ade-perm-dock-target-wrap" title={full.target_file}>
-                          <code className="mono ade-perm-dock-target">{full.target_file}</code>
-                        </div>
-                      )}
-                      {comparison ? (
-                        <HarnessProbeCard comparison={comparison} keptBase={false} compact />
-                      ) : rawDiff ? (
-                        <pre
-                          className="mono ade-inbox-diff-pre"
-                          tabIndex={0}
-                          role="region"
-                          aria-label={pick("提案变更预览", "Proposal diff preview")}
-                        >
-                          {rawDiff}
-                        </pre>
-                      ) : null}
-                    </div>
-                  );
+                  return <ProposalPreviewBody proposal={full} />;
                 })()}
 
                 <div className="ade-card-actions">

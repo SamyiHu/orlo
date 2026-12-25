@@ -301,6 +301,38 @@ fn is_binary_ext(rel_path: &str) -> bool {
     BINARY_EXTS.contains(&ext.as_str())
 }
 
+/// Decodes arbitrary text bytes into UTF-8, preserving UTF-8/UTF-16 BOM files,
+/// handling truncated multi-byte UTF-8 tails safely, and falling back to GB18030/GBK
+/// for legacy C/header/embedded source files.
+pub fn decode_text_bytes_with_encoding(bytes: &[u8], truncated: bool) -> (String, &'static str) {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return (
+            String::from_utf8_lossy(&bytes[3..]).into_owned(),
+            "UTF-8",
+        );
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let (cow, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(&bytes[2..]);
+        return (cow.into_owned(), "UTF-16LE");
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let (cow, _) = encoding_rs::UTF_16BE.decode_without_bom_handling(&bytes[2..]);
+        return (cow.into_owned(), "UTF-16BE");
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => (s.to_string(), "UTF-8"),
+        Err(e) => {
+            if truncated && e.error_len().is_none() {
+                if let Ok(prefix) = std::str::from_utf8(&bytes[..e.valid_up_to()]) {
+                    return (prefix.to_string(), "UTF-8");
+                }
+            }
+            let (cow, _) = encoding_rs::GB18030.decode_without_bom_handling(bytes);
+            (cow.into_owned(), "GBK")
+        }
+    }
+}
+
 fn is_binary_file(file_path: &Path) -> bool {
     if is_binary_ext(&file_path.to_string_lossy()) {
         return true;
@@ -312,6 +344,9 @@ fn is_binary_file(file_path: &Path) -> bool {
     let Ok(n) = fh.read(&mut buf) else {
         return false;
     };
+    if n >= 2 && (buf[..2] == [0xFF, 0xFE] || buf[..2] == [0xFE, 0xFF]) {
+        return false;
+    }
     buf[..n].contains(&0)
 }
 
@@ -338,7 +373,7 @@ fn safe_rel_target(cwd: &Path, rel_path: &str) -> Result<(String, PathBuf), GitE
     Ok((clean_rel, target))
 }
 
-async fn run_git(cwd: &Path, args: &[&str], timeout_secs: u64) -> (i32, String, String) {
+async fn run_git_bytes(cwd: &Path, args: &[&str], timeout_secs: u64) -> (i32, Vec<u8>, String) {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(cwd)
@@ -356,16 +391,21 @@ async fn run_git(cwd: &Path, args: &[&str], timeout_secs: u64) -> (i32, String, 
     match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
         Ok(Ok(out)) => (
             out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stdout).to_string(),
+            out.stdout,
             String::from_utf8_lossy(&out.stderr).to_string(),
         ),
-        Ok(Err(e)) => (124, String::new(), e.to_string()),
+        Ok(Err(e)) => (124, Vec::new(), e.to_string()),
         Err(_) => (
             124,
-            String::new(),
+            Vec::new(),
             format!("git command timed out after {}s", timeout_secs),
         ),
     }
+}
+
+async fn run_git(cwd: &Path, args: &[&str], timeout_secs: u64) -> (i32, String, String) {
+    let (rc, stdout, stderr) = run_git_bytes(cwd, args, timeout_secs).await;
+    (rc, String::from_utf8_lossy(&stdout).to_string(), stderr)
 }
 
 fn clean_string_list(items: &[String]) -> Vec<String> {
@@ -1778,7 +1818,7 @@ pub async fn list_diff_files(
                 untracked_counted += 1;
                 total_read_bytes = total_read_bytes.saturating_add(file_size);
                 if let Ok(bytes) = fs::read(&full_path) {
-                    let text = String::from_utf8_lossy(&bytes);
+                    let (text, _) = decode_text_bytes_with_encoding(&bytes, false);
                     add_n = text.lines().count() as u64;
                 }
             }
@@ -1907,15 +1947,15 @@ pub async fn get_file_diff(
     let mut old_content = String::new();
     if status != "?" {
         let spec = format!("HEAD:{}", clean_rel);
-        let (rc, out, _) = run_git(&cwd, &["show", &spec], 8).await;
+        let (rc, out_bytes, _) = run_git_bytes(&cwd, &["show", &spec], 8).await;
         if rc == 0 {
-            old_content = out;
+            old_content = decode_text_bytes_with_encoding(&out_bytes, false).0;
         }
     }
 
     let new_content = if status != "D" && target.is_file() {
         fs::read(&target)
-            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .map(|b| decode_text_bytes_with_encoding(&b, false).0)
             .unwrap_or_default()
     } else {
         String::new()
@@ -1936,11 +1976,12 @@ pub async fn get_file_diff(
         );
         (p, lines.len() as u64, 0u64)
     } else {
-        let (rc, mut out, _) = run_git(&cwd, &["diff", "HEAD", "--", &clean_rel], 8).await;
+        let (rc, mut out_bytes, _) = run_git_bytes(&cwd, &["diff", "HEAD", "--", &clean_rel], 8).await;
         if rc != 0 {
-            let (_, fb, _) = run_git(&cwd, &["diff", "--", &clean_rel], 8).await;
-            out = fb;
+            let (_, fb, _) = run_git_bytes(&cwd, &["diff", "--", &clean_rel], 8).await;
+            out_bytes = fb;
         }
+        let out = decode_text_bytes_with_encoding(&out_bytes, false).0;
         let a = out
             .lines()
             .filter(|ln| ln.starts_with('+') && !ln.starts_with("+++"))
@@ -2539,6 +2580,11 @@ pub async fn merge_worktree(
             )));
         }
         return Err(GitError::bad_request(msg));
+    }
+
+    // Deterministic PreMerge Hook gate inside the worktree prior to merging
+    if let Err(hook_err) = crate::hooks::run_pre_merge_hooks(data_dir, project_id, &c_wt).await {
+        return Err(GitError::conflict(hook_err));
     }
 
     // Ensure main repo is on target_branch before merging
@@ -3147,7 +3193,8 @@ pub fn preview_local_file(
     fh.take(cap as u64)
         .read_to_end(&mut buf)
         .map_err(|e| GitError::bad_request(format!("读取文件失败：{}", e)))?;
-    let raw_text = String::from_utf8_lossy(&buf).into_owned();
+    let is_truncated = size_bytes > cap as u64;
+    let (raw_text, encoding_label) = decode_text_bytes_with_encoding(&buf, is_truncated);
     let redacted = crate::privacy::PrivacyGate::from_data_dir(data_dir)
         .with_source("文件预览")
         .redact_with_limit(&raw_text, 260_000);
@@ -3162,9 +3209,10 @@ pub fn preview_local_file(
         "path": norm_slash(&canon_target),
         "name": name,
         "language": detect_language(&name),
+        "encoding": encoding_label,
         "size_bytes": size_bytes,
         "is_binary": false,
-        "is_truncated": size_bytes > cap as u64,
+        "is_truncated": is_truncated,
         "total_lines": total_lines,
         "content": redacted,
     }))
@@ -3632,6 +3680,35 @@ mod tests {
         fs::write(&outside, "secret outside").unwrap();
         let out_err = preview_local_file(&data_dir, &norm_slash(&outside), 65536).unwrap_err();
         assert_eq!(out_err.status_code, 403);
+
+        // 4. GBK C header preview decodes cleanly with encoding="GBK" and zero replacement chars
+        let gbk_bytes = b"#define CFG_TEST 1 // \xD6\xD0\xCE\xC4\xD7\xA2\xCA\xCD\r\n";
+        let gbk_file = repo.join("Config.h");
+        fs::write(&gbk_file, gbk_bytes).unwrap();
+        let gbk_prev = preview_local_file(&data_dir, &norm_slash(&gbk_file), 65536).unwrap();
+        assert_eq!(gbk_prev["encoding"], "GBK");
+        assert_eq!(gbk_prev["is_binary"], false);
+        assert!(gbk_prev["content"].as_str().unwrap().contains("中文注释"));
+        assert!(!gbk_prev["content"].as_str().unwrap().contains('\u{FFFD}'));
+
+        // 5. UTF-16LE BOM text file previews as text, not binary
+        let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+        for ch in "// 测试\n".encode_utf16() {
+            utf16_bytes.extend_from_slice(&ch.to_le_bytes());
+        }
+        let u16_file = repo.join("u16.h");
+        fs::write(&u16_file, &utf16_bytes).unwrap();
+        let u16_prev = preview_local_file(&data_dir, &norm_slash(&u16_file), 65536).unwrap();
+        assert_eq!(u16_prev["encoding"], "UTF-16LE");
+        assert_eq!(u16_prev["is_binary"], false);
+        assert!(u16_prev["content"].as_str().unwrap().contains("测试"));
+
+        // 6. Truncated multi-byte UTF-8 boundary stays UTF-8 instead of falling back to GBK
+        let mut trunc_utf8 = "hello ".as_bytes().to_vec();
+        trunc_utf8.extend_from_slice("中".as_bytes()[..2].as_ref());
+        let (t_str, t_enc) = decode_text_bytes_with_encoding(&trunc_utf8, true);
+        assert_eq!(t_enc, "UTF-8");
+        assert_eq!(t_str, "hello ");
 
         let _ = fs::remove_dir_all(&base);
     }

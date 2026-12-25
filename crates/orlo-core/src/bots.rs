@@ -1031,7 +1031,7 @@ impl BotManager {
             let p = expand_dir(sf, &self.data_dir);
             if p.is_file() { Some(p) } else { None }
         } else if sample_text.is_none() {
-            let fallback = self.data_dir.join("fixtures").join("ft_lot_f407_51core_sample.csv");
+            let fallback = self.data_dir.join("fixtures").join("sample.csv");
             if fallback.is_file() { Some(fallback) } else { None }
         } else {
             None
@@ -1328,6 +1328,18 @@ impl BotManager {
                         .replace("{bot_id}", &bot.id)
                         .replace("{trigger_kind}", trigger_kind)
                         .replace("{trigger_detail}", trigger_detail);
+                    let bot_wt = if bot.target.use_worktree {
+                        if let Some(ref pid) = bot.target.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            crate::git::create_worktree(&self.data_dir, pid, &format!("bot-{}", bot.id), None)
+                                .await
+                                .ok()
+                                .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(String::from))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let created = self
                         .supervisor
                         .create_thread_session(crate::supervisor::CreateThreadOpts {
@@ -1335,10 +1347,17 @@ impl BotManager {
                             provider_id: bot.target.provider_id.clone(),
                             title: Some(format!("[Bot] {}", bot.name)),
                             project_id: bot.target.project_id.clone(),
-                            cwd: None,
-                            worktree_path: None,
+                            cwd: bot_wt.clone(),
+                            worktree_path: bot_wt,
                             permission_policy: Some(perm.to_string()),
-                            supervision_mode: Some("triage".to_string()),
+                            supervision_mode: Some(
+                                if bot.policy.tool_scope == "read_only" {
+                                    "triage"
+                                } else {
+                                    "dev"
+                                }
+                                .to_string(),
+                            ),
                             scope_kind: Some("bot".to_string()),
                             initial_prompt: Some(prompt),
                             inject_memory: Some(true),
@@ -1346,6 +1365,8 @@ impl BotManager {
                             disabled_mcp_servers: None,
                             attachments: Vec::new(),
                             auto_title: Some(false),
+                            tool_packs: Vec::new(),
+                            allowed_tools: Vec::new(),
                         })
                         .await
                         .map_err(|e| e.message)?;
@@ -1396,6 +1417,23 @@ impl BotManager {
             } else {
                 bot.delivery.session_prompt_template.clone()
             };
+            let delivery_pid = bot
+                .delivery
+                .session_project_id
+                .clone()
+                .or_else(|| bot.target.project_id.clone());
+            let delivery_wt = if bot.target.use_worktree {
+                if let Some(ref pid) = delivery_pid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    crate::git::create_worktree(&self.data_dir, pid, &format!("bot-{}", bot.id), None)
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(String::from))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if let Ok(created) = self
                 .supervisor
                 .create_thread_session(crate::supervisor::CreateThreadOpts {
@@ -1406,13 +1444,9 @@ impl BotManager {
                         .clone()
                         .or_else(|| bot.target.provider_id.clone()),
                     title: Some(format!("[哨兵] {}", bot.name)),
-                    project_id: bot
-                        .delivery
-                        .session_project_id
-                        .clone()
-                        .or_else(|| bot.target.project_id.clone()),
-                    cwd: None,
-                    worktree_path: None,
+                    project_id: delivery_pid,
+                    cwd: delivery_wt.clone(),
+                    worktree_path: delivery_wt,
                     permission_policy: Some(
                         if bot.policy.tool_scope == "read_only" {
                             "auto_wf_read"
@@ -1429,6 +1463,8 @@ impl BotManager {
                     disabled_mcp_servers: None,
                     attachments: Vec::new(),
                     auto_title: Some(false),
+                    tool_packs: Vec::new(),
+                    allowed_tools: Vec::new(),
                 })
                 .await
             {

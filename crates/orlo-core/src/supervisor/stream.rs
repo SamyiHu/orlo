@@ -480,6 +480,8 @@ pub(super) fn extract_nested_cache_read(obj: &serde_json::Map<String, Value>) ->
             "cached_tokens",
             "prompt_cache_hit_tokens",
             "promptCacheHitTokens",
+            "cachedContentTokenCount",
+            "cached_content_token_count",
         ],
     ) {
         return Some(v);
@@ -500,6 +502,37 @@ pub(super) fn extract_nested_cache_read(obj: &serde_json::Map<String, Value>) ->
         }
     }
     None
+}
+
+pub(super) fn infer_input_excludes_cache(
+    in_tok: u64,
+    cache_read: u64,
+    cache_write: u64,
+    out_tok: Option<u64>,
+    thought_tok: Option<u64>,
+    total_tok: Option<u64>,
+) -> bool {
+    if cache_read == 0 && cache_write == 0 {
+        return false;
+    }
+    if cache_read > in_tok {
+        return true;
+    }
+    if let Some(tot) = total_tok.filter(|&t| t > 0) {
+        let out = out_tok.unwrap_or(0);
+        let th = thought_tok.unwrap_or(0);
+        let diff_incl = in_tok
+            .saturating_add(out)
+            .abs_diff(tot)
+            .min(in_tok.saturating_add(out).saturating_add(th).abs_diff(tot));
+        let add_in = in_tok.saturating_add(cache_read).saturating_add(cache_write);
+        let diff_excl = add_in
+            .saturating_add(out)
+            .abs_diff(tot)
+            .min(add_in.saturating_add(out).saturating_add(th).abs_diff(tot));
+        return diff_excl < diff_incl;
+    }
+    false
 }
 
 pub(super) fn compute_cache_hit_pct(input: u64, cache_read: u64, cache_write: u64) -> Option<f64> {
@@ -541,6 +574,229 @@ pub(crate) fn estimate_chunk_tokens(text: &str) -> f64 {
     cjk * 1.45 + other / 4.0
 }
 
+pub(crate) const MAX_STREAM_INTERVAL_GAP_SECS: f64 = 2.5;
+pub(crate) const MIN_MID_MSG_STALL_GAP_SECS: f64 = 5.0;
+
+fn is_terminal_tool_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed" | "failed" | "error" | "cancelled" | "canceled" | "denied" | "rejected"
+    )
+}
+
+/// Measures effective token generation throughput (`t/s`) per LLM step:
+/// - Includes silent reasoning / tool-call JSON generation inside active LLM steps
+/// - Excludes tool execution waits, human permission approval waits, per-step TTFT (bounded),
+///   and genuine mid-message network stalls (`> 5s`)
+/// - Keeps fencepost-safe interval-only fallback metrics (Chunk 1 never inflates numerator)
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ActiveStreamSpeedMeter {
+    llm_step_started_at: Option<Instant>,
+    first_chunk_in_step_at: Option<Instant>,
+    active_tools: HashSet<String>,
+    in_permission_wait: bool,
+    llm_gen_secs: f64,
+    step_stall_secs: f64,
+    last_chunk_at: Option<Instant>,
+    last_chunk_is_thought: bool,
+    stream_interval_secs: f64,
+    stream_interval_tokens: f64,
+    pub(crate) thought_tokens_est: f64,
+    pub(crate) msg_tokens_est: f64,
+    pub(crate) chunk_count: u32,
+}
+
+impl ActiveStreamSpeedMeter {
+    pub(crate) fn start_turn_at(&mut self, now: Instant) {
+        self.reset();
+        self.llm_step_started_at = Some(now);
+    }
+
+    pub(crate) fn record_chunk_at(&mut self, text: &str, is_thought: bool, now: Instant) {
+        if text.is_empty() {
+            return;
+        }
+        if self.llm_step_started_at.is_none()
+            && self.active_tools.is_empty()
+            && !self.in_permission_wait
+        {
+            self.llm_step_started_at = Some(now);
+        }
+        if self.first_chunk_in_step_at.is_none() {
+            self.first_chunk_in_step_at = Some(now);
+        }
+        let est = estimate_chunk_tokens(text);
+        if is_thought {
+            self.thought_tokens_est += est;
+        } else {
+            self.msg_tokens_est += est;
+        }
+        if let Some(prev) = self.last_chunk_at {
+            let gap = now.saturating_duration_since(prev).as_secs_f64();
+            if gap <= MAX_STREAM_INTERVAL_GAP_SECS {
+                self.stream_interval_secs += gap;
+                self.stream_interval_tokens += est;
+            } else if !is_thought
+                && !self.last_chunk_is_thought
+                && gap > MIN_MID_MSG_STALL_GAP_SECS
+            {
+                self.step_stall_secs += gap - 1.0;
+            }
+        }
+        self.last_chunk_at = Some(now);
+        self.last_chunk_is_thought = is_thought;
+        self.chunk_count += 1;
+    }
+
+    fn close_llm_step_at(&mut self, now: Instant) {
+        if let Some(started) = self.llm_step_started_at.take() {
+            let raw_wall = now.saturating_duration_since(started).as_secs_f64();
+            let ttft = if let Some(first) = self.first_chunk_in_step_at.take() {
+                first.saturating_duration_since(started).as_secs_f64().min(1.2)
+            } else {
+                (raw_wall * 0.2).min(1.0)
+            };
+            let stall = std::mem::take(&mut self.step_stall_secs);
+            self.llm_gen_secs += (raw_wall - ttft - stall).max(0.0);
+        }
+        self.first_chunk_in_step_at = None;
+        self.step_stall_secs = 0.0;
+        self.last_chunk_at = None;
+    }
+
+    pub(crate) fn on_tool_start_at(&mut self, tool_call_id: &str, status: &str, now: Instant) {
+        if is_terminal_tool_status(status) {
+            self.close_llm_step_at(now);
+            if !tool_call_id.is_empty() {
+                self.active_tools.remove(tool_call_id);
+            }
+            if self.active_tools.is_empty()
+                && !self.in_permission_wait
+                && self.llm_step_started_at.is_none()
+            {
+                self.llm_step_started_at = Some(now);
+            }
+            return;
+        }
+        self.close_llm_step_at(now);
+        if !tool_call_id.is_empty() {
+            self.active_tools.insert(tool_call_id.to_string());
+        }
+    }
+
+    pub(crate) fn on_tool_update_at(&mut self, tool_call_id: &str, status: &str, now: Instant) {
+        if is_terminal_tool_status(status) {
+            if !tool_call_id.is_empty() {
+                self.active_tools.remove(tool_call_id);
+            }
+            if self.active_tools.is_empty()
+                && !self.in_permission_wait
+                && self.llm_step_started_at.is_none()
+            {
+                self.llm_step_started_at = Some(now);
+            }
+        } else {
+            self.close_llm_step_at(now);
+            if !tool_call_id.is_empty() {
+                self.active_tools.insert(tool_call_id.to_string());
+            }
+        }
+    }
+
+    pub(crate) fn on_permission_start_at(&mut self, now: Instant) {
+        self.close_llm_step_at(now);
+        self.in_permission_wait = true;
+    }
+
+    pub(crate) fn on_permission_end_at(&mut self, now: Instant) {
+        self.in_permission_wait = false;
+        if self.active_tools.is_empty() && self.llm_step_started_at.is_none() {
+            self.llm_step_started_at = Some(now);
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn total_streamed_est(&self) -> f64 {
+        self.thought_tokens_est + self.msg_tokens_est
+    }
+
+    pub(crate) fn effective_output_tokens(
+        &self,
+        reported_out: Option<u64>,
+        reported_thought: Option<u64>,
+        thought_included_in_out: bool,
+        reported_in: Option<u64>,
+        reported_total: Option<u64>,
+    ) -> u64 {
+        let streamed_total = self.total_streamed_est().round().max(0.0) as u64;
+        let streamed_thought = self.thought_tokens_est.round().max(0.0) as u64;
+        match (reported_out, reported_thought) {
+            (Some(o), Some(th)) if o > 0 || th > 0 => {
+                if thought_included_in_out {
+                    o
+                } else if let (Some(i), Some(tot)) = (reported_in, reported_total.filter(|&t| t > 0)) {
+                    let diff_incl = i.saturating_add(o).abs_diff(tot);
+                    let diff_sep = i.saturating_add(o).saturating_add(th).abs_diff(tot);
+                    let tol = (tot / 20).max(16);
+                    if diff_sep < diff_incl && diff_sep <= tol {
+                        o.saturating_add(th)
+                    } else if diff_incl <= 4 && diff_sep > diff_incl {
+                        o
+                    } else if o < th
+                        || (streamed_total > 0 && (o as f64) < (streamed_total as f64) * 0.78)
+                    {
+                        o.saturating_add(th)
+                    } else {
+                        o.max(th)
+                    }
+                } else if o < th
+                    || (streamed_total > 0 && (o as f64) < (streamed_total as f64) * 0.78)
+                {
+                    o.saturating_add(th)
+                } else {
+                    o.max(th)
+                }
+            }
+            (Some(o), None) if o > 0 => {
+                if streamed_thought >= 20 && (o as f64) < (streamed_total as f64) * 0.72 {
+                    o.saturating_add(streamed_thought)
+                } else {
+                    o
+                }
+            }
+            (None, Some(th)) if th > 0 => {
+                th.saturating_add(self.msg_tokens_est.round().max(0.0) as u64)
+            }
+            _ => streamed_total,
+        }
+    }
+
+    pub(crate) fn finalize_tps_at(
+        &mut self,
+        reported_effective_tokens: Option<u64>,
+        now: Instant,
+    ) -> Option<f64> {
+        self.close_llm_step_at(now);
+        if let Some(tok) = reported_effective_tokens.filter(|&t| t >= 4) {
+            let denom = self.llm_gen_secs.max(self.stream_interval_secs);
+            if denom < 0.25 {
+                return None;
+            }
+            return compute_tokens_per_sec(tok, denom);
+        }
+        if self.stream_interval_secs < 0.4 || self.stream_interval_tokens < 8.0 {
+            return None;
+        }
+        compute_tokens_per_sec(
+            self.stream_interval_tokens.round() as u64,
+            self.stream_interval_secs,
+        )
+    }
+}
+
 pub(crate) fn compute_tokens_per_sec(output_tokens: u64, duration_secs: f64) -> Option<f64> {
     if output_tokens == 0 || !duration_secs.is_finite() || duration_secs <= 0.05 {
         return None;
@@ -553,10 +809,20 @@ pub(crate) fn compute_tokens_per_sec(output_tokens: u64, duration_secs: f64) -> 
     Some((clamped * 10.0).round() / 10.0)
 }
 
+#[cfg(test)]
 pub(crate) fn merge_acp_usage(
     next: &mut serde_json::Map<String, Value>,
     raw: &Value,
     is_turn_result: bool,
+) -> bool {
+    merge_acp_usage_with_step_delta(next, raw, is_turn_result, &mut None)
+}
+
+pub(crate) fn merge_acp_usage_with_step_delta(
+    next: &mut serde_json::Map<String, Value>,
+    raw: &Value,
+    is_turn_result: bool,
+    prev_turn_snap: &mut Option<(u64, u64, u64)>,
 ) -> bool {
     let Some(obj) = raw.as_object() else {
         return false;
@@ -594,7 +860,17 @@ pub(crate) fn merge_acp_usage(
             "cache_creation_input_tokens",
         ],
     );
-    let thought_tok = extract_u64_keys(obj, &["thoughtTokens", "thought_tokens"]);
+    let direct_thought_tok = extract_u64_keys(
+        obj,
+        &["thoughtTokens", "thought_tokens", "thoughtsTokenCount", "reasoningTokens", "reasoning_tokens"],
+    );
+    let nested_thought_tok = obj
+        .get("completion_tokens_details")
+        .or_else(|| obj.get("output_tokens_details"))
+        .and_then(|v| v.as_object())
+        .and_then(|d| extract_u64_keys(d, &["reasoning_tokens", "reasoningTokens", "thought_tokens"]));
+    let thought_included_in_out = direct_thought_tok.is_none() && nested_thought_tok.is_some();
+    let thought_tok = direct_thought_tok.or(nested_thought_tok);
     let total_tok = extract_u64_keys(obj, &["totalTokens", "total_tokens"]);
 
     if let Some(tps) = obj
@@ -618,16 +894,67 @@ pub(crate) fn merge_acp_usage(
         }
     }
 
+    let norm_in_pair = in_tok.map(|in_val| {
+        let cr = cache_read.unwrap_or(0);
+        let cw = cache_write.unwrap_or(0);
+        let excludes_cache =
+            infer_input_excludes_cache(in_val, cr, cw, out_tok, thought_tok, total_tok);
+        let norm_total_in = if excludes_cache {
+            in_val.saturating_add(cr).saturating_add(cw)
+        } else {
+            in_val
+        };
+        let norm_uncached_in = if excludes_cache {
+            in_val
+        } else {
+            in_val.saturating_sub(cr).saturating_sub(cw)
+        };
+        (norm_total_in, norm_uncached_in)
+    });
+
     if is_turn_result {
-        if let Some(v) = in_tok {
-            let cum = next
+        if let Some((norm_total_in, norm_uncached_in)) = norm_in_pair {
+            let existing_cum_in = next
                 .get("cum_input_tokens")
                 .and_then(|x| x.as_u64())
-                .unwrap_or(0)
-                .saturating_add(v);
-            next.insert("last_turn_input_tokens".to_string(), json!(v));
-            next.insert("cum_input_tokens".to_string(), json!(cum));
-            next.insert("input_tokens".to_string(), json!(cum));
+                .unwrap_or(0);
+            let existing_cum_cr = next
+                .get("cum_cache_read_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let existing_cum_cw = next
+                .get("cum_cache_write_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            // Repair legacy pre-normalization cumulative rows where cum_input omitted cached tokens.
+            let repaired_base_in = if existing_cum_cr > existing_cum_in {
+                existing_cum_in
+                    .saturating_add(existing_cum_cr)
+                    .saturating_add(existing_cum_cw)
+            } else {
+                existing_cum_in
+            };
+            let cum_in = repaired_base_in.saturating_add(norm_total_in);
+            let cum_uncached = next
+                .get("cum_uncached_input_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(if existing_cum_cr > existing_cum_in {
+                    existing_cum_in
+                } else {
+                    repaired_base_in
+                        .saturating_sub(existing_cum_cr)
+                        .saturating_sub(existing_cum_cw)
+                })
+                .saturating_add(norm_uncached_in);
+            next.insert("last_turn_input_tokens".to_string(), json!(norm_total_in));
+            next.insert(
+                "last_turn_uncached_input_tokens".to_string(),
+                json!(norm_uncached_in),
+            );
+            next.insert("cum_input_tokens".to_string(), json!(cum_in));
+            next.insert("input_tokens".to_string(), json!(cum_in));
+            next.insert("cum_uncached_input_tokens".to_string(), json!(cum_uncached));
+            next.insert("uncached_input_tokens".to_string(), json!(cum_uncached));
             changed = true;
         }
         if let Some(v) = out_tok {
@@ -666,10 +993,16 @@ pub(crate) fn merge_acp_usage(
         }
         if let Some(v) = thought_tok {
             let cum = next
-                .get("thought_tokens")
+                .get("cum_thought_tokens")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0)
                 .saturating_add(v);
+            next.insert("last_turn_thought_tokens".to_string(), json!(v));
+            next.insert(
+                "last_turn_thought_included_in_output".to_string(),
+                json!(thought_included_in_out),
+            );
+            next.insert("cum_thought_tokens".to_string(), json!(cum));
             next.insert("thought_tokens".to_string(), json!(cum));
             changed = true;
         }
@@ -679,34 +1012,85 @@ pub(crate) fn merge_acp_usage(
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0)
                 .saturating_add(v);
+            next.insert("last_turn_total_tokens".to_string(), json!(v));
             next.insert("cum_total_tokens".to_string(), json!(cum));
             next.insert("total_tokens".to_string(), json!(cum));
             changed = true;
         }
     } else {
-        if let Some(v) = in_tok {
-            next.insert("input_tokens".to_string(), json!(v));
+        let has_cum_history = next.get("cum_input_tokens").is_some();
+        if let Some((norm_total_in, norm_uncached_in)) = norm_in_pair {
+            next.insert("last_turn_input_tokens".to_string(), json!(norm_total_in));
+            next.insert(
+                "last_turn_uncached_input_tokens".to_string(),
+                json!(norm_uncached_in),
+            );
+            if !has_cum_history {
+                next.insert("input_tokens".to_string(), json!(norm_total_in));
+                next.insert("uncached_input_tokens".to_string(), json!(norm_uncached_in));
+            }
             changed = true;
         }
         if let Some(v) = out_tok {
-            next.insert("output_tokens".to_string(), json!(v));
+            next.insert("last_turn_output_tokens".to_string(), json!(v));
+            if !has_cum_history {
+                next.insert("output_tokens".to_string(), json!(v));
+            }
             changed = true;
         }
         if let Some(v) = cache_read {
-            next.insert("cache_read_tokens".to_string(), json!(v));
-            next.insert("cached_tokens".to_string(), json!(v));
+            next.insert("last_turn_cache_read_tokens".to_string(), json!(v));
+            if !has_cum_history {
+                next.insert("cache_read_tokens".to_string(), json!(v));
+                next.insert("cached_tokens".to_string(), json!(v));
+            }
             changed = true;
         }
         if let Some(v) = cache_write {
-            next.insert("cache_write_tokens".to_string(), json!(v));
+            next.insert("last_turn_cache_write_tokens".to_string(), json!(v));
+            if !has_cum_history {
+                next.insert("cache_write_tokens".to_string(), json!(v));
+            }
             changed = true;
         }
         if let Some(v) = thought_tok {
-            next.insert("thought_tokens".to_string(), json!(v));
+            next.insert("last_turn_thought_tokens".to_string(), json!(v));
+            if !has_cum_history {
+                next.insert("thought_tokens".to_string(), json!(v));
+            }
             changed = true;
         }
         if let Some(v) = total_tok {
-            next.insert("total_tokens".to_string(), json!(v));
+            if !has_cum_history {
+                next.insert("total_tokens".to_string(), json!(v));
+            }
+            changed = true;
+        }
+    }
+
+    // Track per-step cache delta for turn-cumulative providers (e.g. Gemini/ACP turnUsage).
+    if let (Some((norm_total_in, norm_uncached_in)), Some(cr)) = (norm_in_pair, cache_read) {
+        let cw = cache_write.unwrap_or(0);
+        let step_tuple = match *prev_turn_snap {
+            Some((p_in, p_cr, p_cw)) if norm_total_in == p_in && cr == p_cr && cw == p_cw => None,
+            Some((p_in, p_cr, p_cw)) if norm_total_in > p_in && cr >= p_cr && cw >= p_cw => {
+                let d_in = norm_total_in - p_in;
+                let d_cr = cr - p_cr;
+                let d_cw = cw - p_cw;
+                let d_uncached = d_in.saturating_sub(d_cr).saturating_sub(d_cw);
+                Some((d_in, d_cr, d_cw, d_uncached))
+            }
+            _ => Some((norm_total_in, cr, cw, norm_uncached_in)),
+        };
+        if let Some((s_in, s_cr, s_cw, s_uncached)) = step_tuple {
+            next.insert("last_step_input_tokens".to_string(), json!(s_in));
+            next.insert("last_step_cache_read_tokens".to_string(), json!(s_cr));
+            next.insert("last_step_cache_write_tokens".to_string(), json!(s_cw));
+            next.insert("last_step_uncached_input_tokens".to_string(), json!(s_uncached));
+            if let Some(spct) = compute_cache_hit_pct(s_in, s_cr, s_cw) {
+                next.insert("last_step_cache_hit_pct".to_string(), json!(spct));
+            }
+            *prev_turn_snap = Some((norm_total_in, cr, cw));
             changed = true;
         }
     }
@@ -868,10 +1252,16 @@ pub(super) fn enrich_dsh_projcache_usage_from_path(
         let l_in = l_uncached.saturating_add(l_cr).saturating_add(l_cw);
         if l_in > 0 {
             next.insert("last_turn_input_tokens".to_string(), json!(l_in));
+            next.insert("last_turn_uncached_input_tokens".to_string(), json!(l_uncached));
             next.insert("last_turn_cache_read_tokens".to_string(), json!(l_cr));
             next.insert("last_turn_cache_write_tokens".to_string(), json!(l_cw));
+            next.insert("last_step_input_tokens".to_string(), json!(l_in));
+            next.insert("last_step_uncached_input_tokens".to_string(), json!(l_uncached));
+            next.insert("last_step_cache_read_tokens".to_string(), json!(l_cr));
+            next.insert("last_step_cache_write_tokens".to_string(), json!(l_cw));
             if let Some(lpct) = compute_cache_hit_pct(l_in, l_cr, l_cw) {
                 next.insert("last_turn_cache_hit_pct".to_string(), json!(lpct));
+                next.insert("last_step_cache_hit_pct".to_string(), json!(lpct));
             }
         }
     }
@@ -922,6 +1312,12 @@ impl SupervisorManager {
             })
             .unwrap_or_default();
 
+        let queued_count = live_state.map(|st| st.prompt_queue.len()).unwrap_or(0);
+        let queue_rev = live_state.map(|st| st.queue_rev).unwrap_or(0);
+        let queued_prompts = live_state
+            .map(|st| Self::serialize_queued_prompts(&st.prompt_queue))
+            .unwrap_or_default();
+
         json!({
             "session_id": rec.session_id,
             "run_id": rec.run_id,
@@ -949,8 +1345,26 @@ impl SupervisorManager {
             "auto_track": false,
             "shared_run_thread": rec.step_id.as_deref() == Some(RUN_TRACKER_STEP_ID),
             "pending_permissions": pending_perms,
+            "queued_count": queued_count,
+            "queued_prompts": queued_prompts,
+            "queue_rev": queue_rev,
             "_engine": "rust-native",
         })
+    }
+
+    pub(super) fn serialize_queued_prompts(queue: &VecDeque<QueuedPrompt>) -> Vec<Value> {
+        queue
+            .iter()
+            .map(|q| {
+                json!({
+                    "id": q.id,
+                    "text": q.text,
+                    "preview": q.text.chars().take(160).collect::<String>(),
+                    "attachments_count": q.attachments.len(),
+                    "queued_at": q.queued_at,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn publish_global_status(&self, rec: &SupervisorSessionRow) {
@@ -1103,10 +1517,7 @@ impl SupervisorManager {
                 if !text.is_empty() {
                     let now = Instant::now();
                     st.last_activity = now;
-                    if st.turn_first_output_at.is_none() {
-                        st.turn_first_output_at = Some(now);
-                    }
-                    st.turn_streamed_tokens_est += estimate_chunk_tokens(&text);
+                    st.speed_meter.record_chunk_at(&text, true, now);
                     if !st.msg_buf.is_empty() {
                         self.flush_message_buf(&live, &mut st);
                     }
@@ -1123,10 +1534,7 @@ impl SupervisorManager {
                 if !text.is_empty() {
                     let now = Instant::now();
                     st.last_activity = now;
-                    if st.turn_first_output_at.is_none() {
-                        st.turn_first_output_at = Some(now);
-                    }
-                    st.turn_streamed_tokens_est += estimate_chunk_tokens(&text);
+                    st.speed_meter.record_chunk_at(&text, false, now);
                     if !st.thought_buf.is_empty() {
                         self.flush_thought_buf(&live, &mut st);
                     }
@@ -1145,29 +1553,62 @@ impl SupervisorManager {
                     .and_then(|v| v.as_str())
                     .map(String::from)
                     .unwrap_or_else(|| format!("tc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+                let tc_status = update.get("status").and_then(|v| v.as_str()).unwrap_or("in_progress");
+                let now = Instant::now();
+                st.speed_meter.on_tool_start_at(&tc_id, tc_status, now);
                 let payload = json!({
                     "tool_call_id": tc_id,
                     "title": update.get("title").and_then(|v| v.as_str()).unwrap_or("tool"),
                     "kind": update.get("kind").and_then(|v| v.as_str()).unwrap_or("other"),
                     "raw_input": update.get("rawInput").cloned().unwrap_or(Value::Null),
-                    "status": update.get("status").and_then(|v| v.as_str()).unwrap_or("in_progress"),
+                    "status": tc_status,
                 });
-                st.last_activity = Instant::now();
+                st.last_activity = now;
                 if st.tool_calls.len() >= 120 {
                     st.tool_calls.retain(|_, v| {
                         v.get("status").and_then(|s| s.as_str()) == Some("in_progress")
                     });
                 }
-                st.tool_calls.insert(tc_id, payload.clone());
-                self.persist_and_emit(&live, &st.record, "tool_call", payload);
+                st.tool_calls.insert(tc_id.clone(), payload.clone());
+                self.persist_and_emit(&live, &st.record, "tool_call", payload.clone());
+                if st.record.scope_kind == "bot" || st.record.session_id.starts_with("sub_") {
+                    self.publish_delegation_updated(
+                        None,
+                        Some(&st.record.session_id),
+                        None,
+                        Some("running"),
+                        payload.get("title").and_then(|v| v.as_str()),
+                    );
+                }
+                if let Some(bg) = self.bg_tasks.get() {
+                    if let Some(task_rec) = bg.upsert_acp_tool_task(
+                        &st.record.session_id,
+                        st.record.project_id.as_deref(),
+                        st.record.cwd.as_deref(),
+                        &tc_id,
+                        payload.get("title").and_then(|v| v.as_str()).unwrap_or("tool"),
+                        payload.get("kind").and_then(|v| v.as_str()).unwrap_or("other"),
+                        payload.get("raw_input").unwrap_or(&Value::Null),
+                        payload.get("status").and_then(|v| v.as_str()).unwrap_or("in_progress"),
+                        "",
+                    ) {
+                        let _ = live.stream_tx.send(json!({
+                            "type": "bg_task_update",
+                            "task": task_rec,
+                        }));
+                    }
+                }
             }
             "tool_call_update" => {
-                st.last_activity = Instant::now();
+                let now = Instant::now();
+                st.last_activity = now;
                 let tc_id = update
                     .get("toolCallId")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                let next_status = update.get("status").and_then(|v| v.as_str()).unwrap_or("completed");
+                st.speed_meter.on_tool_update_at(&tc_id, next_status, now);
                 let mut existing = st
                     .tool_calls
                     .get(&tc_id)
@@ -1198,7 +1639,34 @@ impl SupervisorManager {
                     "status": existing.get("status").cloned().unwrap_or(json!("completed")),
                     "result_text": result_text,
                 });
-                self.persist_and_emit(&live, &st.record, "tool_call_update", payload);
+                self.persist_and_emit(&live, &st.record, "tool_call_update", payload.clone());
+                if st.record.scope_kind == "bot" || st.record.session_id.starts_with("sub_") {
+                    self.publish_delegation_updated(
+                        None,
+                        Some(&st.record.session_id),
+                        None,
+                        Some("running"),
+                        payload.get("title").and_then(|v| v.as_str()),
+                    );
+                }
+                if let Some(bg) = self.bg_tasks.get() {
+                    if let Some(task_rec) = bg.upsert_acp_tool_task(
+                        &st.record.session_id,
+                        st.record.project_id.as_deref(),
+                        st.record.cwd.as_deref(),
+                        &tc_id,
+                        payload.get("title").and_then(|v| v.as_str()).unwrap_or("tool"),
+                        payload.get("kind").and_then(|v| v.as_str()).unwrap_or("other"),
+                        payload.get("raw_input").unwrap_or(&Value::Null),
+                        payload.get("status").and_then(|v| v.as_str()).unwrap_or("completed"),
+                        &result_text,
+                    ) {
+                        let _ = live.stream_tx.send(json!({
+                            "type": "bg_task_update",
+                            "task": task_rec,
+                        }));
+                    }
+                }
             }
             "config_option_update" => {
                 if let Some(opts) = update.get("configOptions").filter(|v| v.is_array()) {
@@ -1212,9 +1680,32 @@ impl SupervisorManager {
             }
             "usage_update" => {
                 let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
-                let mut changed = merge_acp_usage(&mut next, update, false);
+                let mut changed = merge_acp_usage_with_step_delta(
+                    &mut next,
+                    update,
+                    false,
+                    &mut st.prev_turn_usage_snapshot,
+                );
                 if let Some(nested) = update.get("usage") {
-                    changed |= merge_acp_usage(&mut next, nested, false);
+                    changed |= merge_acp_usage_with_step_delta(
+                        &mut next,
+                        nested,
+                        false,
+                        &mut st.prev_turn_usage_snapshot,
+                    );
+                }
+                if let Some(turn_usage) = update
+                    .get("_meta")
+                    .and_then(|m| m.get("antigravity"))
+                    .and_then(|a| a.get("turnUsage"))
+                    .filter(|v| v.is_object())
+                {
+                    changed |= merge_acp_usage_with_step_delta(
+                        &mut next,
+                        turn_usage,
+                        false,
+                        &mut st.prev_turn_usage_snapshot,
+                    );
                 }
                 changed |= enrich_dsh_projcache_usage(
                     &mut next,
@@ -1305,6 +1796,43 @@ impl SupervisorManager {
 
                 let tool_kind = infer_effective_tool_kind(&raw_kind, &tool_title);
                 let perm_key = permission_approval_key(&tool_kind, &tool_title);
+
+                // 0. Deterministic PreToolUse Hook gate (hard block before auto-approve)
+                let session_project_id = live.state.lock().await.record.project_id.clone();
+                if let Some(hook_blk) = crate::hooks::evaluate_pre_tool_hooks(
+                    &self.data_dir,
+                    session_project_id.as_deref(),
+                    &tool_title,
+                    &tool_kind,
+                    &raw_input,
+                ) {
+                    let st = live.state.lock().await;
+                    let reject_id = options.iter().find_map(|o| {
+                        let k = o.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        if k == "reject_once" || k == "reject_always" {
+                            o.get("optionId").and_then(|v| v.as_str()).map(String::from)
+                        } else {
+                            None
+                        }
+                    });
+                    self.persist_and_emit(
+                        &live,
+                        &st.record,
+                        "hook_blocked",
+                        json!({
+                            "hook_id": hook_blk.hook_id,
+                            "hook_name": hook_blk.hook_name,
+                            "tool_title": tool_title,
+                            "tool_kind": tool_kind,
+                            "reason": hook_blk.reason,
+                        }),
+                    );
+                    return match reject_id {
+                        Some(oid) => Ok(json!({ "outcome": { "outcome": "selected", "optionId": oid } })),
+                        None => Ok(json!({ "outcome": { "outcome": "cancelled" } })),
+                    };
+                }
+
                 let (is_safe_wf_read, privacy_warning) = assess_permission_privacy_for_policy(
                     &tool_title,
                     &raw_input,
@@ -1458,6 +1986,11 @@ impl SupervisorManager {
                 }
 
                 let tc_content = extract_tool_call_content_text(&tc_param);
+                live.state
+                    .lock()
+                    .await
+                    .speed_meter
+                    .on_permission_start_at(Instant::now());
                 let res = self
                     .wait_for_human_permission(
                         &live,
@@ -1471,6 +2004,11 @@ impl SupervisorManager {
                         tc_content,
                     )
                     .await;
+                live.state
+                    .lock()
+                    .await
+                    .speed_meter
+                    .on_permission_end_at(Instant::now());
                 Ok(res)
             }
             "fs/read_text_file" => {

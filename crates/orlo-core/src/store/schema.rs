@@ -409,6 +409,10 @@ pub fn ensure_runtime_tables(data_dir: &Path) -> Result<Connection, String> {
              PRAGMA foreign_keys=ON;",
         );
     }
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sup_sessions_scope ON supervisor_sessions(scope_kind, updated_at DESC)",
+        [],
+    );
 
     let ev_cols = table_columns(&conn, "supervisor_events");
     if ev_cols.iter().any(|(n, nn)| n == "run_id" && *nn == 1) {

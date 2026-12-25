@@ -352,11 +352,22 @@ async fn contract_07_mcp_stdio_all_19_tools_privacy_and_l2_guard() {
         .await
         .unwrap();
     let tools = list_res["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 20, "tools: {:?}", tools);
-    for req_batch in ["orlo_batch_search", "orlo_batch_read", "orlo_batch_edit", "orlo_run_checks", "orlo_theme"] {
+    assert_eq!(tools.len(), 25, "tools: {:?}", tools);
+    for req_batch in [
+        "orlo_batch_search",
+        "orlo_batch_read",
+        "orlo_batch_edit",
+        "orlo_run_checks",
+        "orlo_code_exec",
+        "orlo_theme",
+        "orlo_acp_status",
+        "orlo_acp_steer",
+        "orlo_bg_run",
+        "orlo_bg_tasks",
+    ] {
         assert!(
             tools.iter().any(|t| t["name"].as_str() == Some(req_batch)),
-            "missing batch tool: {}",
+            "missing tool: {}",
             req_batch
         );
     }

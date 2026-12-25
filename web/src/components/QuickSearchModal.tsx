@@ -366,6 +366,30 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         },
       })),
       {
+        id: "act:toggle-trace-mode",
+        group: "actions",
+        title:
+          (loadUiPrefs().traceDisplayMode || "segmented") === "unified"
+            ? pick("执行过程切换为分段流式", "Switch Trace Style to Interleaved")
+            : pick("执行过程切换为聚合折叠", "Switch Trace Style to Unified Fold"),
+        subtitle: pick(
+          "在多步流式直出与顶部聚合折叠两种风格间切换",
+          "Toggle between interleaved steps and one folded top trace"
+        ),
+        keywords: "trace style fold interleaved unified 过程 思考 折叠 分段 聚合 流式",
+        badge:
+          (loadUiPrefs().traceDisplayMode || "segmented") === "unified"
+            ? pick("当前：聚合", "Unified")
+            : pick("当前：流式", "Interleaved"),
+        badgeTone: "muted",
+        icon: <Layers size={14} />,
+        onSelect: () => {
+          const cur = loadUiPrefs().traceDisplayMode || "segmented";
+          saveUiPrefs({ traceDisplayMode: cur === "unified" ? "segmented" : "unified" });
+          onClose();
+        },
+      },
+      {
         id: "act:toggle-language",
         group: "actions",
         title: isEn ? "Switch Language to 简体中文" : "切换语言为 English",

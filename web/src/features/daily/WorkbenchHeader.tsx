@@ -2,30 +2,35 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   Brain,
   Check,
-  ChevronDown,
   Edit3,
   GitFork,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
-  Play,
   RefreshCw,
-  SquareTerminal,
 } from "lucide-react";
 import { api } from "../../api/client";
 import { BranchWorktreePopover } from "../../components/BranchWorktreePopover";
 import { MorphActionButton, type MorphButtonStatus } from "../../components/MorphActionButton";
 import { ProjectPickerPopover } from "../../components/ProjectPickerPopover";
 import { SelectPopover } from "../../components/SelectPopover";
+import { SessionOverviewPopover } from "../../components/SessionOverviewPopover";
 import { NO_PROJECT_ID } from "../../stores/workbenchStore";
 import {
   getHomeLayoutOptions,
   saveUiPrefs,
   type ChatWidthPreset,
   type HomeLayoutPreset,
+  type TraceDisplayMode,
 } from "../../utils/uiPrefs";
 import { useI18n } from "../../i18n";
-import type { OrchestratorProfile, ProjectInfo, SupervisorSessionDetail } from "../../types";
+import type {
+  BackgroundTaskItem,
+  DelegationItem,
+  OrchestratorProfile,
+  ProjectInfo,
+  SupervisorSessionDetail,
+} from "../../types";
 
 export interface WorkbenchHeaderProps {
   activeThreadId: string | null;
@@ -61,6 +66,8 @@ export interface WorkbenchHeaderProps {
   setChatWidth: (w: ChatWidthPreset) => void;
   homeLayout: HomeLayoutPreset;
   setHomeLayout: (layout: HomeLayoutPreset) => void;
+  traceDisplayMode: TraceDisplayMode;
+  setTraceDisplayMode: (mode: TraceDisplayMode) => void;
   diffFilesCount: number;
   hasQaOutput: boolean;
   drawerOpen: boolean;
@@ -69,6 +76,17 @@ export interface WorkbenchHeaderProps {
   setDrawerTab: (tab: "diff" | "actions") => void;
   terminalOpen: boolean;
   onToggleTerminal: () => void;
+  overviewOpen: boolean;
+  onOverviewOpenChange: (open: boolean) => void;
+  bgTasks: BackgroundTaskItem[];
+  onSelectBgTask: (taskId: string) => void;
+  onStopBgTask: (taskId: string) => Promise<void>;
+  onRemoveBgTask: (taskId: string) => Promise<void>;
+  onClearFinishedBgTasks: (sessionId?: string) => Promise<void>;
+  delegations: DelegationItem[];
+  activeSubSessionId: string | null;
+  onOpenSubSession: (dlg: DelegationItem) => void;
+  onStopDelegation: (dlg: DelegationItem) => Promise<void>;
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
 
@@ -135,6 +153,8 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
   setChatWidth,
   homeLayout,
   setHomeLayout,
+  traceDisplayMode,
+  setTraceDisplayMode,
   diffFilesCount,
   hasQaOutput,
   drawerOpen,
@@ -143,27 +163,30 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
   setDrawerTab,
   terminalOpen,
   onToggleTerminal,
+  overviewOpen,
+  onOverviewOpenChange,
+  bgTasks,
+  onSelectBgTask,
+  onStopBgTask,
+  onRemoveBgTask,
+  onClearFinishedBgTasks,
+  delegations,
+  activeSubSessionId,
+  onOpenSubSession,
+  onStopDelegation,
   showToast,
 }) => {
   const { locale, t, pick } = useI18n();
   const homeLayoutOptions = getHomeLayoutOptions(locale);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
-  const [cmdMenuOpen, setCmdMenuOpen] = useState(false);
   const [widthMenuOpen, setWidthMenuOpen] = useState(false);
-  const [cmdHoverPill, setCmdHoverPill] = useState<{ y: number; h: number; visible: boolean; instant: boolean }>({
-    y: 0,
-    h: 36,
-    visible: false,
-    instant: true,
-  });
   const [widthHoverPill, setWidthHoverPill] = useState<{ y: number; h: number; visible: boolean; instant: boolean }>({
     y: 0,
     h: 32,
     visible: false,
     instant: true,
   });
-  const cmdMenuRef = useRef<HTMLDivElement | null>(null);
   const widthMenuRef = useRef<HTMLDivElement | null>(null);
   const [reconnectPhase, setReconnectPhase] = useState<"idle" | "done" | "exiting">("idle");
   const prevThreadLiveRef = useRef<{ id: string | null; isLive: boolean }>({
@@ -173,7 +196,6 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
 
   useEffect(() => {
     setEditingTitle(false);
-    setCmdMenuOpen(false);
     setWidthMenuOpen(false);
     setReconnectPhase("idle");
     prevThreadLiveRef.current = { id: activeThreadId, isLive };
@@ -196,24 +218,6 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
       setReconnectPhase("idle");
     }
   }, [activeThreadId, isLive]);
-
-  useEffect(() => {
-    if (!cmdMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (cmdMenuRef.current && !cmdMenuRef.current.contains(e.target as Node)) {
-        setCmdMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setCmdMenuOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [cmdMenuOpen]);
 
   useEffect(() => {
     if (!widthMenuOpen) return;
@@ -244,6 +248,13 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
     saveUiPrefs({ homeLayout: nextLayout });
     setWidthMenuOpen(false);
     showToast(pick(`已切换新会话布局：${label}`, `Home layout switched to ${label}`), "ok");
+  };
+
+  const handleSelectTraceDisplayMode = (nextMode: TraceDisplayMode, label: string) => {
+    setTraceDisplayMode(nextMode);
+    saveUiPrefs({ traceDisplayMode: nextMode });
+    setWidthMenuOpen(false);
+    showToast(pick(`已切换执行过程风格：${label}`, `Trace style switched to ${label}`), "ok");
   };
 
   return (
@@ -417,79 +428,6 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
       </div>
 
       <div className="ade-header-right">
-        {activeProject && (activeProject.quick_actions || []).length > 0 && (
-          <div className="ade-cmd-menu-wrap" ref={cmdMenuRef}>
-            <button
-              type="button"
-              className={`btn btn-xs btn-ghost ade-header-menu-btn ${cmdMenuOpen ? "ade-header-toggle-active open" : ""}`}
-              title="运行项目快捷脚本"
-              aria-expanded={cmdMenuOpen}
-              aria-haspopup="menu"
-              onClick={() => {
-                setCmdHoverPill((p) => ({ ...p, visible: false, instant: true }));
-                setCmdMenuOpen((v) => !v);
-              }}
-            >
-              <Play size={12} />
-              <span>{pick("脚本", "Scripts")}</span>
-              <ChevronDown size={11} className="sp-chevron" />
-            </button>
-            {cmdMenuOpen && (
-              <div className="ade-cmd-popover" role="menu" aria-label={pick("项目快捷脚本", "Project Scripts")}>
-                <div className="ade-cmd-popover-head">
-                  <span>{pick("快捷脚本", "Scripts")} · {activeProject.name}</span>
-                </div>
-                <div
-                  className="ade-cmd-popover-list"
-                  onMouseLeave={() => setCmdHoverPill((p) => (p.visible ? { ...p, visible: false } : p))}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={`sp-hover-pill ${cmdHoverPill.instant ? "is-instant" : ""}`}
-                    style={{
-                      opacity: cmdHoverPill.visible ? 1 : 0,
-                      height: cmdHoverPill.h,
-                      transform: `translate3d(0, ${cmdHoverPill.y}px, 0)`,
-                    }}
-                  />
-                  {(activeProject.quick_actions || []).map((act: any) => (
-                    <button
-                      key={act.id}
-                      type="button"
-                      role="menuitem"
-                      className="ade-cmd-popover-item"
-                      disabled={Boolean(runningQa)}
-                      onMouseEnter={(e) => {
-                        const el = e.currentTarget;
-                        setCmdHoverPill((prev) => ({
-                          y: el.offsetTop,
-                          h: el.offsetHeight,
-                          visible: true,
-                          instant: !prev.visible,
-                        }));
-                      }}
-                      onClick={() => {
-                        setCmdMenuOpen(false);
-                        setDrawerTab("actions");
-                        setDrawerOpen(true);
-                        onRunQuickAction(act.id, act.label);
-                      }}
-                    >
-                      <div className="ade-cmd-popover-title">
-                        <Play size={11} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                        <span>{act.label}</span>
-                      </div>
-                      {act.command && (
-                        <div className="ade-cmd-popover-cmd mono">{act.command}</div>
-                      )}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
         {activeThreadId && orchProfiles.length > 0 && (
           <SelectPopover
             size="xs"
@@ -540,17 +478,37 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
 
         <span className="ade-header-sep" aria-hidden="true" />
 
-        <button
-          type="button"
-          className={`btn btn-xs btn-ghost ade-width-trigger ${terminalOpen ? "ade-header-toggle-active" : ""}`}
-          data-testid="header-terminal-toggle-btn"
-          aria-pressed={terminalOpen}
-          aria-label={t("daily.openTerminal")}
-          title={terminalOpen ? pick("关闭终端 (Ctrl+`)", "Hide Terminal (Ctrl+`)") : pick("本地终端 (Ctrl+`)", "Terminal (Ctrl+`)")}
-          onClick={onToggleTerminal}
-        >
-          <SquareTerminal size={14} />
-        </button>
+        <SessionOverviewPopover
+          open={overviewOpen}
+          onOpenChange={(nextOpen) => {
+            if (nextOpen) setWidthMenuOpen(false);
+            onOverviewOpenChange(nextOpen);
+          }}
+          activeThreadId={activeThreadId}
+          activeProject={activeProject}
+          diffFilesCount={diffFilesCount}
+          terminalOpen={terminalOpen}
+          onOpenDiffDrawer={() => {
+            setDrawerTab("diff");
+            setDrawerOpen(true);
+          }}
+          onToggleTerminal={onToggleTerminal}
+          runningQa={runningQa}
+          onRunQuickAction={(id, label) => {
+            setDrawerTab("actions");
+            setDrawerOpen(true);
+            onRunQuickAction(id, label);
+          }}
+          delegations={delegations}
+          activeSubSessionId={activeSubSessionId}
+          onOpenSubSession={onOpenSubSession}
+          onStopDelegation={onStopDelegation}
+          bgTasks={bgTasks}
+          onSelectBgTask={onSelectBgTask}
+          onStopBgTask={onStopBgTask}
+          onRemoveBgTask={onRemoveBgTask}
+          onClearFinishedBgTasks={onClearFinishedBgTasks}
+        />
 
         <div className="ade-width-menu-wrap" ref={widthMenuRef}>
           <button
@@ -653,6 +611,48 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
                           ? pick("极简", "Minimal")
                           : pick("居中", "Center")}
                       </span>
+                      <span className="ade-width-popover-check">
+                        {active ? <Check size={12} /> : null}
+                      </span>
+                    </button>
+                  );
+                })}
+                <div className="ade-width-popover-sep" role="separator" />
+                <div className="ade-width-popover-subhead">{t("appearance.traceMode")}</div>
+                {([
+                  {
+                    id: "segmented" as TraceDisplayMode,
+                    label: t("appearance.traceSegmented"),
+                    meta: pick("流式", "Flow"),
+                  },
+                  {
+                    id: "unified" as TraceDisplayMode,
+                    label: t("appearance.traceUnified"),
+                    meta: pick("聚合", "Fold"),
+                  },
+                ]).map((opt) => {
+                  const active = traceDisplayMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={active}
+                      data-testid={`header-trace-mode-${opt.id}`}
+                      className={`ade-width-popover-item ${active ? "active" : ""}`}
+                      onMouseEnter={(e) => {
+                        const el = e.currentTarget;
+                        setWidthHoverPill((prev) => ({
+                          y: el.offsetTop,
+                          h: el.offsetHeight,
+                          visible: true,
+                          instant: !prev.visible,
+                        }));
+                      }}
+                      onClick={() => handleSelectTraceDisplayMode(opt.id, opt.label)}
+                    >
+                      <span className="ade-width-popover-label">{opt.label}</span>
+                      <span className="ade-width-popover-meta">{opt.meta}</span>
                       <span className="ade-width-popover-check">
                         {active ? <Check size={12} /> : null}
                       </span>

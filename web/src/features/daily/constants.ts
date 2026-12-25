@@ -42,6 +42,18 @@ export const THREAD_SLASH_COMMANDS: SlashCommandDef[] = [
     kind: "action",
   },
   {
+    cmd: "compact",
+    label: "语义压缩上下文",
+    desc: "提炼阶段要点写入长期记忆并重建紧凑上下文，恢复高缓存命中",
+    kind: "action",
+  },
+  {
+    cmd: "evolve",
+    label: "会话复盘演进",
+    desc: "基于本会话轨迹生成脱敏 Playbook 改进提案（送入待办 L2 人工审批）",
+    kind: "action",
+  },
+  {
     cmd: "theme",
     label: "主题定制与切换",
     desc: "选中后可选预设一键切换，或直接输入自然语言描述让 Agent 定制配色",

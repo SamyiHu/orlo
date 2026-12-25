@@ -11,6 +11,46 @@ mod auto_title;
 mod permissions;
 mod pool;
 mod stream;
+pub(super) fn format_static_session_preamble(
+    is_en: bool,
+    scope_kind: &str,
+    has_workspace_binding: bool,
+    cwd_norm: &str,
+    worktree_path: Option<&str>,
+) -> String {
+    if is_en {
+        if has_workspace_binding {
+            format!(
+                "You are running inside Personal AI Workbench (scope=`{}`).\nWorking directory: `{}`{}.\nYou may use the mounted orlo-runtime MCP to search knowledge, read/update local memory, run or inspect deterministic workflows, or submit evolution proposals, but you must never bypass L2 human approval gates.\nWhen calling any tool (shell commands, file edits, or MCP tools): if parameters include toolSummary / purpose / description, write a brief plain-English explanation of your intent (10–25 words; do not echo the raw tool name), and state your goal concisely before risky actions.",
+                scope_kind,
+                cwd_norm,
+                worktree_path
+                    .map(|wt| format!(" (isolated Git Worktree: `{}`)", wt))
+                    .unwrap_or_default()
+            )
+        } else {
+            format!(
+                "You are running inside Personal AI Workbench (scope=`{}`).\nFree-chat mode (no project repository is bound; answer the operator's question directly without assuming it is about this workbench source code).\nYou may use the mounted orlo-runtime MCP to search knowledge, read/update local memory, run or inspect deterministic workflows, or submit evolution proposals, but you must never bypass L2 human approval gates.\nWhen calling any tool (shell commands, file edits, or MCP tools): if parameters include toolSummary / purpose / description, write a brief plain-English explanation of your intent (10–25 words; do not echo the raw tool name), and state your goal concisely before risky actions.",
+                scope_kind
+            )
+        }
+    } else if has_workspace_binding {
+        format!(
+            "你正在 Personal AI Workbench 中运行（scope=`{}`）。\n当前工作目录：`{}`{}。\n你可通过挂载的 orlo-runtime MCP 查询知识库、检索或更新本地记忆库、启动/检查确定性工作流或提交进化提案，但不得绕过 L2 人工门禁。\n调用任何工具（含终端命令、文件编辑及 MCP 工具）时：若参数支持 toolSummary / purpose / description，请务必用一句简短自然的中文人话说明想做什么（15–30字，勿填英文或复读工具名）；执行命令或修改文件前也先用一句简短中文说明意图。",
+            scope_kind,
+            cwd_norm,
+            worktree_path
+                .map(|wt| format!("（独立 Git Worktree：`{}`）", wt))
+                .unwrap_or_default()
+        )
+    } else {
+        format!(
+            "你正在 Personal AI Workbench 中运行（scope=`{}`）。\n当前为无项目自由对话模式（未绑定特定代码仓库，请直接围绕操作员问题回答，切勿默认假定操作员在询问工作台本身源码）。\n你可通过挂载的 orlo-runtime MCP 查询知识库、检索或更新本地记忆库、启动/检查确定性工作流，但不得绕过 L2 人工门禁。\n调用任何工具（含终端命令、文件编辑及 MCP 工具）时：若参数支持 toolSummary / purpose / description，请务必用一句简短自然的中文人话说明想做什么（15–30字，勿填英文或复读工具名）；执行命令或修改文件前也先用一句简短中文说明意图。",
+            scope_kind
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -32,7 +72,9 @@ use permissions::{
     path_escapes_workspace,
 };
 #[allow(unused_imports)]
-pub(crate) use permissions::{build_permission_purpose, PermissionPurposeInfo};
+pub(crate) use permissions::{
+    build_permission_purpose, build_permission_purpose_for_locale, PermissionPurposeInfo,
+};
 pub use pool::SupervisorReapReport;
 #[allow(unused_imports)]
 use pool::PooledConnection;
@@ -41,10 +83,16 @@ pub use stream::extract_param_patches;
 use stream::{
     compute_tokens_per_sec, enrich_dsh_projcache_usage_from_path, estimate_chunk_tokens,
     extract_chunk_text, extract_tool_result_text, flush_handoff_tools, is_dsh_provider,
-    is_safe_session_filename, short_path_tail, summarize_handoff_tool_event, ReadFileFingerprint,
+    is_safe_session_filename, short_path_tail, summarize_handoff_tool_event,
+    ActiveStreamSpeedMeter, ReadFileFingerprint,
 };
 #[allow(unused_imports)]
-pub(crate) use stream::{build_workspace_snapshot, enrich_dsh_projcache_usage, merge_acp_usage};
+pub(crate) use stream::{
+    build_workspace_snapshot, enrich_dsh_projcache_usage,
+    merge_acp_usage_with_step_delta,
+};
+#[cfg(test)]
+pub(crate) use stream::merge_acp_usage;
 
 use crate::acp::{
     load_providers, AcpClient, AcpError, ExitHandler, NotificationHandler, RequestHandler,
@@ -55,7 +103,9 @@ use crate::store::{self, now_iso_utc, SupervisorSessionRow};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -112,6 +162,10 @@ pub struct CreateThreadOpts {
     pub attachments: Vec<PromptAttachment>,
     #[serde(default)]
     pub auto_title: Option<bool>,
+    #[serde(default)]
+    pub tool_packs: Vec<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -190,6 +244,33 @@ impl SupervisorError {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct QueuedPrompt {
+    pub id: String,
+    pub text: String,
+    pub step_id: Option<String>,
+    pub refresh_snapshot: bool,
+    pub attachments: Vec<PromptAttachment>,
+    pub queued_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PostTurnContext {
+    pub session_id: String,
+    pub scope_kind: String,
+    pub provider_id: String,
+    pub project_id: Option<String>,
+    pub cwd: Option<String>,
+    pub worktree_path: Option<String>,
+    pub supervision_mode: String,
+    pub permission_policy: String,
+    pub turn_index: u32,
+    pub last_assistant_reply: String,
+}
+
+pub type PostTurnHookCallback =
+    Arc<dyn Fn(PostTurnContext) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 struct LiveSessionState {
     pub(super) record: SupervisorSessionRow,
     pub(super) context_preamble: String,
@@ -205,8 +286,8 @@ struct LiveSessionState {
     pub(super) read_file_cache: HashMap<(PathBuf, usize, Option<usize>), ReadFileFingerprint>,
     pub(super) active_turn: Option<tokio::task::JoinHandle<()>>,
     pub(super) turn_started_at: Option<Instant>,
-    pub(super) turn_first_output_at: Option<Instant>,
-    pub(super) turn_streamed_tokens_est: f64,
+    pub(super) speed_meter: ActiveStreamSpeedMeter,
+    pub(super) prev_turn_usage_snapshot: Option<(u64, u64, u64)>,
     pub(super) cancel_requested_at: Option<Instant>,
     pub(super) suppress_autonomous_until: Option<Instant>,
     pub(super) last_activity: Instant,
@@ -217,6 +298,9 @@ struct LiveSessionState {
     pub(super) first_user_prompt: String,
     pub(super) last_assistant_reply: String,
     pub(super) last_turn_rationale: Option<String>,
+    pub(super) prompt_queue: VecDeque<QueuedPrompt>,
+    pub(super) queue_rev: u64,
+    pub(super) steering_in_flight: bool,
 }
 
 struct LiveSession {
@@ -234,6 +318,86 @@ pub struct SupervisorManager {
     live: Mutex<HashMap<String, Arc<LiveSession>>>,
     auto_track_runs: std::sync::Mutex<std::collections::HashSet<String>>,
     self_weak: Mutex<Weak<SupervisorManager>>,
+    post_turn_hook: Mutex<Option<PostTurnHookCallback>>,
+    bg_tasks: std::sync::OnceLock<Arc<crate::background_tasks::BackgroundTaskManager>>,
+}
+
+/// Extracts a human-readable model label from ACP `config_options` (supports flat and grouped options).
+pub fn extract_model_label_from_config(config_options: &Value) -> Option<String> {
+    let opts = config_options.as_array()?;
+    let model_opt = opts.iter().find(|item| {
+        item.get("id").and_then(|v| v.as_str()) == Some("model")
+            || item.get("category").and_then(|v| v.as_str()) == Some("model")
+    })?;
+    let cur = model_opt
+        .get("currentValue")
+        .or_else(|| model_opt.get("value"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let label_of = |choice: &Value| -> Option<String> {
+        choice
+            .get("name")
+            .or_else(|| choice.get("label"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    if let Some(choices) = model_opt.get("options").and_then(|v| v.as_array()) {
+        for choice in choices {
+            if let Some(sub_list) = choice.get("options").and_then(|v| v.as_array()) {
+                for sub in sub_list {
+                    let val = sub.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                    if val == cur {
+                        if let Some(name) = label_of(sub) {
+                            return Some(name);
+                        }
+                    }
+                }
+            } else {
+                let val = choice.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                if val == cur {
+                    if let Some(name) = label_of(choice) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+    }
+    Some(cur.to_string())
+}
+
+/// Extracts the `model` select option object if it contains a non-empty `options` array.
+pub fn extract_model_option_from_config(config_options: &Value) -> Option<Value> {
+    let opts = config_options.as_array()?;
+    let model_opt = opts.iter().find(|item| {
+        let is_model = item.get("id").and_then(|v| v.as_str()) == Some("model")
+            || item.get("category").and_then(|v| v.as_str()) == Some("model");
+        let has_choices = item
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        is_model && has_choices
+    })?;
+    Some(model_opt.clone())
+}
+
+fn truncate_activity_text(raw: &str, max_chars: usize) -> String {
+    let clean = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if clean.chars().count() <= max_chars {
+        clean.to_string()
+    } else {
+        let mut s: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
 }
 
 impl SupervisorManager {
@@ -248,11 +412,55 @@ impl SupervisorManager {
             live: Mutex::new(HashMap::new()),
             auto_track_runs: std::sync::Mutex::new(std::collections::HashSet::new()),
             self_weak: Mutex::new(Weak::new()),
+            post_turn_hook: Mutex::new(None),
+            bg_tasks: std::sync::OnceLock::new(),
         });
         if let Ok(mut g) = mgr.self_weak.try_lock() {
             *g = Arc::downgrade(&mgr);
         }
         mgr
+    }
+
+    pub fn set_bg_tasks(&self, mgr: Arc<crate::background_tasks::BackgroundTaskManager>) {
+        let _ = self.bg_tasks.set(mgr);
+    }
+
+    pub fn bg_tasks(&self) -> Option<Arc<crate::background_tasks::BackgroundTaskManager>> {
+        self.bg_tasks.get().cloned()
+    }
+
+    pub async fn emit_bg_task_to_session(
+        &self,
+        session_id: &str,
+        task: &crate::background_tasks::BackgroundTaskRecord,
+    ) {
+        if let Some(live) = self.live.lock().await.get(session_id).cloned() {
+            let _ = live.stream_tx.send(json!({
+                "type": "bg_task_update",
+                "task": task,
+            }));
+        }
+    }
+
+    pub async fn set_post_turn_hook(&self, cb: PostTurnHookCallback) {
+        *self.post_turn_hook.lock().await = Some(cb);
+    }
+
+    pub async fn emit_session_event(&self, session_id: &str, kind: &str, payload: Value) {
+        let live_opt = self.live.lock().await.get(session_id).cloned();
+        if let Some(live) = live_opt {
+            let st = live.state.lock().await;
+            self.persist_and_emit(&live, &st.record, kind, payload);
+        } else if let Ok(Some(rec)) = store::get_supervisor_session(&self.data_dir, session_id) {
+            let _ = store::append_supervisor_event(
+                &self.data_dir,
+                &rec.session_id,
+                rec.run_id.as_deref(),
+                rec.step_id.as_deref(),
+                kind,
+                &payload,
+            );
+        }
     }
 
     pub fn events_sender(&self) -> broadcast::Sender<Value> {
@@ -321,11 +529,223 @@ impl SupervisorManager {
         Ok(())
     }
 
+    /// Non-blocking snapshot of live `model` config options per provider_id (safe inside spawn_blocking).
+    pub fn list_live_provider_model_options(&self) -> HashMap<String, Value> {
+        let mut out = HashMap::new();
+        let Ok(live_map) = self.live.try_lock() else {
+            return out;
+        };
+        for live in live_map.values() {
+            if let Ok(st) = live.state.try_lock() {
+                if !out.contains_key(&st.record.provider_id) {
+                    if let Some(opt) = extract_model_option_from_config(&st.record.config_options) {
+                        out.insert(st.record.provider_id.clone(), opt);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn publish_delegation_updated(
+        &self,
+        parent_session_id: Option<&str>,
+        sub_session_id: Option<&str>,
+        delegation_id: Option<&str>,
+        status: Option<&str>,
+        activity: Option<&str>,
+    ) {
+        let _ = self.global_events_tx.send(json!({
+            "type": "delegation_updated",
+            "parent_session_id": parent_session_id,
+            "sub_session_id": sub_session_id,
+            "delegation_id": delegation_id,
+            "status": status,
+            "activity": activity,
+            "source": "rust-native",
+        }));
+    }
+
+    pub async fn get_sub_session_live_status(&self, sub_session_id: &str) -> Option<Value> {
+        let sid = sub_session_id.trim();
+        if sid.is_empty() {
+            return None;
+        }
+        let live_opt = self.live.lock().await.get(sid).cloned();
+        if let Some(live) = live_opt {
+            let st = live.state.lock().await;
+            let is_running = st
+                .active_turn
+                .as_ref()
+                .map(|h| !h.is_finished())
+                .unwrap_or(false)
+                || st.record.status.eq_ignore_ascii_case("RUNNING");
+            let model = extract_model_label_from_config(&st.record.config_options);
+            let active_tool_title = st
+                .tool_calls
+                .values()
+                .filter(|tc| {
+                    matches!(
+                        tc.get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "in_progress" | "running" | "pending"
+                    )
+                })
+                .filter_map(|tc| tc.get("title").and_then(|v| v.as_str()))
+                .last()
+                .map(|t| format!("正在执行：{}", truncate_activity_text(t, 88)));
+            let current_activity = if is_running {
+                active_tool_title
+                    .or_else(|| {
+                        let s = truncate_activity_text(&st.msg_buf, 88);
+                        if s.is_empty() {
+                            None
+                        } else {
+                            Some(format!("正在输出：{}", s))
+                        }
+                    })
+                    .or_else(|| {
+                        let s = truncate_activity_text(&st.thought_buf, 88);
+                        if s.is_empty() {
+                            None
+                        } else {
+                            Some(format!("思考中：{}", s))
+                        }
+                    })
+            } else {
+                None
+            };
+            return Some(json!({
+                "session_id": st.record.session_id,
+                "provider_id": st.record.provider_id,
+                "model": model,
+                "status": st.record.status,
+                "is_live": true,
+                "is_running": is_running,
+                "current_activity": current_activity,
+                "usage": st.record.usage,
+            }));
+        }
+        let rec = store::get_supervisor_session(&self.data_dir, sid)
+            .ok()
+            .flatten()?;
+        let model = extract_model_label_from_config(&rec.config_options);
+        Some(json!({
+            "session_id": rec.session_id,
+            "provider_id": rec.provider_id,
+            "model": model,
+            "status": rec.status,
+            "is_live": false,
+            "is_running": false,
+            "current_activity": Value::Null,
+            "usage": rec.usage,
+        }))
+    }
+
+    pub async fn steer_queued_prompt(
+        &self,
+        session_id: &str,
+        queue_id: &str,
+    ) -> Result<Value, SupervisorError> {
+        let live = self
+            .live
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| {
+                SupervisorError::not_found(format!(
+                    "Supervisor session '{}' is not active/connected",
+                    session_id
+                ))
+            })?;
+        let item = {
+            let mut st = live.state.lock().await;
+            let Some(idx) = st.prompt_queue.iter().position(|q| q.id == queue_id) else {
+                return Err(SupervisorError::not_found(
+                    "Queued prompt not found or already dispatched",
+                ));
+            };
+            let removed = st.prompt_queue.remove(idx).expect("checked index");
+            st.queue_rev = st.queue_rev.saturating_add(1);
+            let remaining = st.prompt_queue.len();
+            let snapshot = Self::serialize_queued_prompts(&st.prompt_queue);
+            let queue_rev = st.queue_rev;
+            self.persist_and_emit(
+                &live,
+                &st.record,
+                "prompt_dequeued",
+                json!({
+                    "queue_id": removed.id,
+                    "remaining_queue": remaining,
+                    "queued_prompts": snapshot,
+                    "queue_rev": queue_rev,
+                    "steered": true,
+                }),
+            );
+            removed
+        };
+        self.send_prompt_with_mode(
+            session_id,
+            &item.text,
+            item.step_id.as_deref(),
+            item.refresh_snapshot,
+            &item.attachments,
+            Some("steer"),
+        )
+        .await
+    }
+
+    pub async fn remove_queued_prompt(
+        &self,
+        session_id: &str,
+        queue_id: &str,
+    ) -> Result<Value, SupervisorError> {
+        let live = self
+            .live
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| {
+                SupervisorError::not_found(format!(
+                    "Supervisor session '{}' is not active/connected",
+                    session_id
+                ))
+            })?;
+        let mut st = live.state.lock().await;
+        let Some(idx) = st.prompt_queue.iter().position(|q| q.id == queue_id) else {
+            return Err(SupervisorError::not_found(
+                "Queued prompt not found or already dispatched",
+            ));
+        };
+        let removed = st.prompt_queue.remove(idx).expect("checked index");
+        st.queue_rev = st.queue_rev.saturating_add(1);
+        let queued_count = st.prompt_queue.len();
+        let snapshot = Self::serialize_queued_prompts(&st.prompt_queue);
+        let queue_rev = st.queue_rev;
+        self.persist_and_emit(
+            &live,
+            &st.record,
+            "prompt_queue_removed",
+            json!({
+                "queue_id": removed.id,
+                "queued_count": queued_count,
+                "queued_prompts": snapshot,
+                "queue_rev": queue_rev,
+            }),
+        );
+        Ok(Self::serialize_session(&st.record, Some(&live), Some(&st)))
+    }
+
     pub async fn emit_delegation_trace(&self, parent_session_id: &str, payload: Value) {
         let live_opt = self.live.lock().await.get(parent_session_id).cloned();
         if let Some(live) = live_opt {
             let st = live.state.lock().await;
-            self.persist_and_emit(&live, &st.record, "delegation_event", payload);
+            self.persist_and_emit(&live, &st.record, "delegation_event", payload.clone());
         } else if let Ok(Some(rec)) =
             store::get_supervisor_session(&self.data_dir, parent_session_id)
         {
@@ -338,6 +758,13 @@ impl SupervisorManager {
                 &payload,
             );
         }
+        self.publish_delegation_updated(
+            Some(parent_session_id),
+            payload.get("sub_session_id").and_then(|v| v.as_str()),
+            payload.get("delegation_id").and_then(|v| v.as_str()),
+            payload.get("status").and_then(|v| v.as_str()),
+            payload.get("prompt_preview").and_then(|v| v.as_str()),
+        );
     }
 
     pub async fn create_thread_session(
@@ -461,45 +888,19 @@ impl SupervisorManager {
         } else {
             String::new()
         };
-        let mut preamble = if has_workspace_binding {
-            format!(
-                "你正在 Personal AI Workbench 中运行（scope=`{}`，title=`{}`）。\n当前工作目录：`{}`{}。\n你可通过挂载的 orlo-runtime MCP 查询知识库、检索或更新本地记忆库、启动/检查确定性工作流或提交进化提案，但不得绕过 L2 人工门禁。\n执行终端命令或修改文件前，请先用一句简短中文说明操作目的。",
-                scope_kind,
-                title,
-                cwd_norm,
-                worktree_path
-                    .as_deref()
-                    .map(|wt| format!("（独立 Git Worktree：`{}`）", wt))
-                    .unwrap_or_default()
-            )
-        } else {
-            format!(
-                "你正在 Personal AI Workbench 中运行（scope=`{}`，title=`{}`）。\n当前为无项目自由对话模式（未绑定特定代码仓库，请直接围绕操作员问题回答，切勿默认假定操作员在询问工作台本身源码）。\n你可通过挂载的 orlo-runtime MCP 查询知识库、检索或更新本地记忆库、启动/检查确定性工作流，但不得绕过 L2 人工门禁。\n执行终端命令或修改文件前，请先用一句简短中文说明操作目的。",
-                scope_kind, title
-            )
-        };
-        if let Some(extra) = opts
-            .extra_preamble
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            preamble.push_str("\n\n");
-            preamble.push_str(extra);
-        }
-        if !mem_block.is_empty() {
-            preamble.push_str("\n\n");
-            preamble.push_str(&mem_block);
-        }
-        if has_workspace_binding {
-            let ws_snapshot = build_workspace_snapshot(&effective_cwd);
-            if !ws_snapshot.is_empty() {
-                let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("工作区上下文");
-                preamble.push_str("\n\n");
-                preamble.push_str(&gate.sanitize_text(&ws_snapshot));
-            }
-        }
-
+        let is_en = crate::settings::is_english_locale(&self.data_dir);
+        let mut preamble = format_static_session_preamble(
+            is_en,
+            &scope_kind,
+            has_workspace_binding,
+            &cwd_norm,
+            worktree_path.as_deref(),
+        );
+        // Cache-First Preamble Layering:
+        // 1) Stable static prefix (role, workspace, project rules, sorted disabled skills) stays first
+        //    so prompt-cache prefixes remain invariant across turns and sibling sessions.
+        // 2) Dynamic context (per-session title, memory bank, live workspace snapshot) is appended
+        //    strictly AFTER the boundary.
         let project_cfg = record
             .project_id
             .as_deref()
@@ -516,7 +917,7 @@ impl SupervisorManager {
                 preamble.push_str("\n\n[Project Rules]\n");
                 preamble.push_str(&gate.sanitize_text(rules_note));
             }
-            let disabled_skills: Vec<String> = pcfg
+            let mut disabled_skills: Vec<String> = pcfg
                 .get("disabled_skills")
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -526,9 +927,43 @@ impl SupervisorManager {
                 })
                 .unwrap_or_default();
             if !disabled_skills.is_empty() {
+                disabled_skills.sort();
+                disabled_skills.dedup();
                 preamble.push_str("\n\n[Project Disabled Skills]\nDo not activate these skills for this project: ");
                 preamble.push_str(&disabled_skills.join(", "));
             }
+        }
+        if let Some(extra) = opts
+            .extra_preamble
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            preamble.push_str("\n\n");
+            preamble.push_str(extra);
+        }
+
+        let mut dynamic_sections: Vec<String> = Vec::new();
+        if !title.trim().is_empty() {
+            dynamic_sections.push(if is_en {
+                format!("Session title: {}", title.trim())
+            } else {
+                format!("会话标题：{}", title.trim())
+            });
+        }
+        if !mem_block.is_empty() {
+            dynamic_sections.push(mem_block);
+        }
+        if has_workspace_binding {
+            let ws_snapshot = build_workspace_snapshot(&effective_cwd);
+            if !ws_snapshot.is_empty() {
+                let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("工作区上下文");
+                dynamic_sections.push(gate.sanitize_text(&ws_snapshot));
+            }
+        }
+        if !dynamic_sections.is_empty() {
+            preamble.push_str("\n\n<!-- DYNAMIC_CONTEXT_BOUNDARY -->\n");
+            preamble.push_str(&dynamic_sections.join("\n\n"));
         }
 
         let conn = match self.acquire_connection(&spec, &mode).await {
@@ -567,11 +1002,14 @@ impl SupervisorManager {
             Some(merged_disabled_mcp)
         };
         let mcp_servers = if spec.pass_mcp_servers && !spec.is_builtin_mock {
-            self.build_mcp_servers(
+            self.build_mcp_servers_with_packs(
                 Some(&effective_cwd),
                 &mode,
                 disabled_mcp_set.as_ref(),
                 Some(&record.session_id),
+                Some(&spec.provider_id),
+                &opts.tool_packs,
+                &opts.allowed_tools,
             )
             .await
         } else {
@@ -639,8 +1077,8 @@ impl SupervisorManager {
                 read_file_cache: HashMap::new(),
                 active_turn: None,
                 turn_started_at: None,
-                turn_first_output_at: None,
-                turn_streamed_tokens_est: 0.0,
+                speed_meter: ActiveStreamSpeedMeter::default(),
+                prev_turn_usage_snapshot: None,
                 cancel_requested_at: None,
                 suppress_autonomous_until: None,
                 last_activity: Instant::now(),
@@ -651,6 +1089,9 @@ impl SupervisorManager {
                 first_user_prompt: String::new(),
                 last_assistant_reply: String::new(),
                 last_turn_rationale: None,
+                prompt_queue: VecDeque::new(),
+                queue_rev: 0,
+                steering_in_flight: false,
             }),
         });
         if !acp_sid.is_empty() {
@@ -811,15 +1252,17 @@ impl SupervisorManager {
         }))
     }
 
-    /// Builds a PrivacyGate-sanitized handoff transcript from persisted SQLite history
-    /// for mid-session ACP switching or `fresh_continuation` resumes.
-    /// Keeps the opening goal + as many recent turns as fit within `HANDOFF_MAX_CHARS`.
-    pub(super) fn build_handoff_context_preamble(
+    /// Builds a structured, PrivacyGate-sanitized Semantic Compaction packet from persisted
+    /// SQLite history (`Goal / Decisions & Outcomes / Touched Files / Recent Turns`) for
+    /// mid-session compaction, ACP switching, worktree switching, or `fresh_continuation` resumes.
+    pub(super) fn build_structured_compaction_packet(
         &self,
         rec: &SupervisorSessionRow,
         effective_cwd: &Path,
         from_provider: Option<&str>,
-    ) -> (String, usize, usize, usize) {
+        keep_recent_turns: usize,
+        operator_note: Option<&str>,
+    ) -> (String, usize, usize, usize, Vec<String>, String) {
         let base_header = match from_provider {
             Some(prev) => format!(
                 "你正在接力 Personal AI Workbench 的进行中会话（scope={}，title={}，由 `{}` 切换至 `{}`）。\n工作目录：`{}`。",
@@ -841,15 +1284,23 @@ impl SupervisorManager {
             store::list_latest_supervisor_events(&self.data_dir, &rec.session_id, 600)
                 .unwrap_or_default();
 
+        let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("语义上下文压实");
+        let mut user_turns: Vec<String> = Vec::new();
+        let mut assistant_turns: Vec<String> = Vec::new();
+        let mut touched_files: Vec<String> = Vec::new();
+        let mut verified_outcomes: Vec<String> = Vec::new();
         let mut items: Vec<(String, String)> = Vec::new();
         let mut pending_tools: Vec<(String, String)> = Vec::new();
+
         for ev in &events {
             match ev.kind.as_str() {
                 "user_message" => {
                     flush_handoff_tools(&mut pending_tools, &mut items);
                     let txt = ev.payload.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
                     if !txt.is_empty() {
-                        let clipped: String = txt.chars().take(1200).collect();
+                        let safe = gate.sanitize_text(txt);
+                        user_turns.push(safe.clone());
+                        let clipped: String = safe.chars().take(900).collect();
                         items.push(("操作员".to_string(), clipped));
                     }
                 }
@@ -857,7 +1308,9 @@ impl SupervisorManager {
                     flush_handoff_tools(&mut pending_tools, &mut items);
                     let txt = ev.payload.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
                     if !txt.is_empty() {
-                        let clipped: String = txt.chars().take(1600).collect();
+                        let safe = gate.sanitize_text(txt);
+                        assistant_turns.push(safe.clone());
+                        let clipped: String = safe.chars().take(1200).collect();
                         items.push(("助手".to_string(), clipped));
                     }
                 }
@@ -865,6 +1318,29 @@ impl SupervisorManager {
                     let title = ev.payload.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
                     if !title.is_empty() {
                         pending_tools.push(summarize_handoff_tool_event(&ev.payload));
+                        let raw_input = ev.payload.get("raw_input").or_else(|| ev.payload.get("rawInput"));
+                        if let Some(ri) = raw_input {
+                            for p in crate::supervisor::permissions::extract_candidate_paths(ri) {
+                                let clean_p = gate.sanitize_text(&p);
+                                if !clean_p.is_empty() && !touched_files.contains(&clean_p) && touched_files.len() < 24 {
+                                    touched_files.push(clean_p);
+                                }
+                            }
+                        }
+                        let st = ev.payload.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                        if matches!(st, "completed" | "failed")
+                            && (title.contains("check") || title.contains("test") || title.contains("build"))
+                            && verified_outcomes.len() < 8
+                        {
+                            verified_outcomes.push(format!("[{}] {}", st, gate.sanitize_text(title)));
+                        }
+                    }
+                }
+                "hook_verification" | "auto_review_result" => {
+                    if let Some(sum) = ev.payload.get("summary").and_then(|v| v.as_str()) {
+                        if !sum.trim().is_empty() && verified_outcomes.len() < 8 {
+                            verified_outcomes.push(gate.sanitize_text(sum.trim()));
+                        }
                     }
                 }
                 _ => {}
@@ -873,53 +1349,322 @@ impl SupervisorManager {
         flush_handoff_tools(&mut pending_tools, &mut items);
 
         if items.is_empty() {
-            return (base_header, 0, 0, 0);
+            return (base_header, 0, 0, 0, Vec::new(), String::new());
         }
 
-        let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("会话交接");
-        let formatted: Vec<String> = items
-            .into_iter()
-            .map(|(role, body)| format!("【{}】{}", role, gate.sanitize_text(&body)))
-            .collect();
-
-        let mut kept_tail: Vec<String> = Vec::new();
-        let mut used_chars: usize = base_header.chars().count() + 120;
-        let first_line = formatted.first().cloned().unwrap_or_default();
-        let first_len = first_line.chars().count();
-
-        let mut tail_start = formatted.len();
-        for idx in (1..formatted.len()).rev() {
-            let line_len = formatted[idx].chars().count() + 2;
-            if used_chars + first_len + line_len > HANDOFF_MAX_CHARS && !kept_tail.is_empty() {
+        let mut decisions: Vec<String> = Vec::new();
+        for reply in &assistant_turns {
+            for line in reply.lines() {
+                let t = line.trim().trim_start_matches(['-', '*', '>', '•', ' ']);
+                let low = t.to_ascii_lowercase();
+                if t.chars().count() >= 10
+                    && (t.contains("决定")
+                        || t.contains("结论")
+                        || t.contains("已修复")
+                        || t.contains("已完成")
+                        || t.contains("根因")
+                        || low.contains("fixed")
+                        || low.contains("decision:")
+                        || low.contains("root cause"))
+                {
+                    let clipped: String = t.chars().take(180).collect();
+                    if !decisions.contains(&clipped) {
+                        decisions.push(clipped);
+                        if decisions.len() >= 8 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if decisions.len() >= 8 {
                 break;
             }
-            used_chars += line_len;
-            kept_tail.push(formatted[idx].clone());
-            tail_start = idx;
         }
-        kept_tail.reverse();
 
-        let omitted = tail_start.saturating_sub(1);
-        let mut transcript_lines: Vec<String> = Vec::new();
-        if !first_line.is_empty() {
-            transcript_lines.push(first_line);
+        let goal_text: String = user_turns
+            .first()
+            .map(|s| s.chars().take(420).collect())
+            .unwrap_or_default();
+        let keep_items = (keep_recent_turns.clamp(1, 12) * 3).max(4);
+        let tail_start = items.len().saturating_sub(keep_items);
+        let omitted = tail_start;
+
+        let mut packet = String::new();
+        packet.push_str(&base_header);
+        packet.push_str("\n<!-- DYNAMIC_CONTEXT_BOUNDARY -->\n");
+        packet.push_str("[历史上下文·语义压实快照]\n");
+        if !goal_text.is_empty() && omitted > 0 {
+            packet.push_str(&format!("核心目标：{}\n", goal_text.replace('\n', " ")));
+        }
+        if let Some(note) = operator_note.map(str::trim).filter(|s| !s.is_empty()) {
+            packet.push_str(&format!("压实备注：{}\n", gate.sanitize_text(note)));
+        }
+        if !decisions.is_empty() {
+            packet.push_str(&format!("关键决策：{}\n", decisions.join("；")));
+        }
+        if !touched_files.is_empty() {
+            packet.push_str(&format!("涉及文件：{}\n", touched_files.join(", ")));
+        }
+        if !verified_outcomes.is_empty() {
+            packet.push_str(&format!("已验证检查：{}\n", verified_outcomes.join("；")));
+        }
+
+        let mut kept_lines: Vec<String> = Vec::new();
+        let mut used_chars = packet.chars().count();
+        for (role, body) in items.iter().skip(tail_start) {
+            let line = format!("【{}】{}", role, body);
+            let len = line.chars().count() + 1;
+            if used_chars + len > HANDOFF_MAX_CHARS && !kept_lines.is_empty() {
+                break;
+            }
+            used_chars += len;
+            kept_lines.push(line);
         }
         if omitted > 0 {
-            transcript_lines.push(format!("... [中间省略 {} 条较早记录，已保留初始目标与最近上下文] ...", omitted));
+            packet.push_str(&format!(
+                "... [已压实此前 {} 条较早记录，保留最近 {} 条] ...\n",
+                omitted,
+                kept_lines.len()
+            ));
         }
-        transcript_lines.extend(kept_tail);
+        packet.push_str(&kept_lines.join("\n"));
 
-        let handoff_turns = transcript_lines
-            .iter()
-            .filter(|l| l.starts_with("【操作员】"))
-            .count();
-        let transcript = transcript_lines.join("\n");
-        let full = format!(
-            "{}\n\n[以下是本次会话此前经过隐私脱敏的历史上下文，请无缝承接并继续完成任务]\n{}\n[历史上下文结束]",
-            base_header, transcript
+        let handoff_turns = user_turns.len();
+        let chars = packet.chars().count();
+        let summary_preview: String = format!(
+            "压实 {} 轮对话（提炼 {} 条决策、{} 个涉及文件、保留最近 {} 条记录）",
+            handoff_turns,
+            decisions.len(),
+            touched_files.len(),
+            kept_lines.len()
         );
-        let chars = full.chars().count();
-        (full, handoff_turns, omitted, chars)
+        (packet, handoff_turns, omitted, chars, touched_files, summary_preview)
+    }
+
+    pub(super) fn build_handoff_context_preamble(
+        &self,
+        rec: &SupervisorSessionRow,
+        effective_cwd: &Path,
+        from_provider: Option<&str>,
+    ) -> (String, usize, usize, usize) {
+        let keep = crate::settings::load_context_compaction_config(&self.data_dir)
+            .get("keep_recent_turns")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(4) as usize;
+        let (full, turns, omitted, chars, _, _) =
+            self.build_structured_compaction_packet(rec, effective_cwd, from_provider, keep, None);
+        (full, turns, omitted, chars)
+    }
+
+    /// Semantically compacts a long-running conversation in place:
+    /// synthesizes a PrivacyGate-sanitized state packet (`Goal / Decisions / Files / Checks / Recent Turns`),
+    /// saves an episodic snapshot into Memory Bank, resets the underlying ACP session with fresh context,
+    /// and emits a `session_compacted` event so long threads stay sharp with high cache efficiency.
+    pub async fn compact_session(
+        &self,
+        session_id: &str,
+        keep_recent_turns: Option<usize>,
+        operator_note: Option<&str>,
+    ) -> Result<Value, SupervisorError> {
+        let existing_live_opt = self.live.lock().await.get(session_id).cloned();
+        let mut rec = if let Some(existing_live) = existing_live_opt.as_ref() {
+            existing_live.state.lock().await.record.clone()
+        } else {
+            store::get_supervisor_session(&self.data_dir, session_id)
+                .map_err(SupervisorError::internal)?
+                .ok_or_else(|| {
+                    SupervisorError::not_found(format!(
+                        "Supervisor session not found: {}",
+                        session_id
+                    ))
+                })?
+        };
+
+        let cfg_keep = crate::settings::load_context_compaction_config(&self.data_dir)
+            .get("keep_recent_turns")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(4) as usize;
+        let eff_keep = keep_recent_turns.unwrap_or(cfg_keep).clamp(1, 12);
+
+        let eff_raw = rec
+            .worktree_path
+            .as_deref()
+            .or(rec.cwd.as_deref())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.data_dir.clone());
+        let effective_cwd = if eff_raw.is_dir() {
+            fs::canonicalize(&eff_raw).unwrap_or(eff_raw)
+        } else {
+            self.data_dir.clone()
+        };
+
+        let (packet, before_turns, omitted_items, compacted_chars, touched_files, summary_preview) =
+            self.build_structured_compaction_packet(
+                &rec,
+                &effective_cwd,
+                None,
+                eff_keep,
+                operator_note,
+            );
+
+        if before_turns >= 1 {
+            let _ = crate::memory::add_memory(
+                &self.data_dir,
+                crate::memory::MemoryCreateInput {
+                    title: format!("上下文压实快照：{}", rec.title),
+                    content: packet.chars().take(1600).collect(),
+                    scope: Some("episode".to_string()),
+                    project_id: rec.project_id.clone(),
+                    kind: Some("episode".to_string()),
+                    tags: Some(vec!["semantic-compaction".to_string(), "episode".to_string()]),
+                    confidence: Some(0.9),
+                    importance: Some(3),
+                    source_session_id: Some(rec.session_id.clone()),
+                    auto_dedupe: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let spec = self.find_provider_spec(&rec.provider_id)?;
+        let conn = self.acquire_connection(&spec, &rec.supervision_mode).await?;
+        let mcp_servers = if spec.pass_mcp_servers && !spec.is_builtin_mock {
+            self.build_mcp_servers(
+                Some(&effective_cwd),
+                &rec.supervision_mode,
+                None,
+                Some(&rec.session_id),
+                Some(&spec.provider_id),
+            )
+            .await
+        } else {
+            json!([])
+        };
+        let timeout = Duration::from_secs(spec.startup_timeout_sec.clamp(5, 60));
+        let acp_res = conn
+            .client
+            .new_session(&effective_cwd, mcp_servers, timeout)
+            .await
+            .map_err(|e| SupervisorError::from_acp("语义压实重建会话失败", e))?;
+
+        let old_live_opt = self.live.lock().await.remove(session_id);
+        let (stream_tx, preserved_queue, preserved_queue_rev) = if let Some(old_live) = old_live_opt {
+            let mut st = old_live.state.lock().await;
+            self.flush_buffers(&old_live, &mut st);
+            if let Some(handle) = st.active_turn.take() {
+                handle.abort();
+            }
+            for (_, mut perm) in st.pending_permissions.drain() {
+                if let Some(tx) = perm.tx.take() {
+                    let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
+                }
+            }
+            if let Some(old_acp_sid) = st.record.acp_session_id.as_deref() {
+                old_live.conn.acp_to_sup.lock().await.remove(old_acp_sid);
+            }
+            rec = st.record.clone();
+            (
+                old_live.stream_tx.clone(),
+                std::mem::take(&mut st.prompt_queue),
+                st.queue_rev,
+            )
+        } else {
+            (broadcast::channel(512).0, VecDeque::new(), 0)
+        };
+
+        let acp_sid = acp_res
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_default();
+        rec.acp_session_id = if acp_sid.is_empty() {
+            None
+        } else {
+            Some(acp_sid.clone())
+        };
+        rec.usage = json!({ "compacted": true });
+        rec.status = "READY".to_string();
+        rec.error = None;
+        rec.closed_at = None;
+        store::save_supervisor_session(&self.data_dir, &mut rec)
+            .map_err(SupervisorError::internal)?;
+
+        let live = Arc::new(LiveSession {
+            conn: Arc::clone(&conn),
+            stream_tx,
+            state: Mutex::new(LiveSessionState {
+                record: rec.clone(),
+                context_preamble: packet,
+                context_sent: false,
+                thought_buf: String::new(),
+                msg_buf: String::new(),
+                tool_calls: HashMap::new(),
+                pending_permissions: HashMap::new(),
+                session_allow_always: HashSet::new(),
+                session_reject_always: HashSet::new(),
+                rejection_streak: HashMap::new(),
+                turn_index: 0,
+                read_file_cache: HashMap::new(),
+                active_turn: None,
+                turn_started_at: None,
+                speed_meter: ActiveStreamSpeedMeter::default(),
+                prev_turn_usage_snapshot: None,
+                cancel_requested_at: None,
+                suppress_autonomous_until: None,
+                last_activity: Instant::now(),
+                auto_title_enabled: false,
+                title_manually_set: false,
+                title_ai_generated: true,
+                title_auto_in_flight: false,
+                first_user_prompt: String::new(),
+                last_assistant_reply: String::new(),
+                last_turn_rationale: None,
+                prompt_queue: preserved_queue,
+                queue_rev: preserved_queue_rev,
+                steering_in_flight: false,
+            }),
+        });
+        if !acp_sid.is_empty() {
+            conn.acp_to_sup
+                .lock()
+                .await
+                .insert(acp_sid.clone(), session_id.to_string());
+        }
+        self.live
+            .lock()
+            .await
+            .insert(session_id.to_string(), Arc::clone(&live));
+
+        self.persist_and_emit(
+            &live,
+            &rec,
+            "session_compacted",
+            json!({
+                "before_turns": before_turns,
+                "kept_recent_turns": eff_keep,
+                "omitted_items": omitted_items,
+                "compacted_chars": compacted_chars,
+                "touched_files_count": touched_files.len(),
+                "summary": summary_preview,
+            }),
+        );
+        self.publish_global_status(&rec);
+        let mut detail = self.get_session_detail(session_id).await?;
+        if let Some(obj) = detail.as_object_mut() {
+            obj.insert(
+                "compaction".to_string(),
+                json!({
+                    "ok": true,
+                    "before_turns": before_turns,
+                    "kept_recent_turns": eff_keep,
+                    "omitted_items": omitted_items,
+                    "compacted_chars": compacted_chars,
+                    "touched_files_count": touched_files.len(),
+                    "summary": summary_preview,
+                }),
+            );
+        }
+        Ok(detail)
     }
 
     pub async fn resume_session(&self, session_id: &str) -> Result<Value, SupervisorError> {
@@ -955,6 +1700,7 @@ impl SupervisorManager {
                 &rec.supervision_mode,
                 None,
                 Some(&rec.session_id),
+                Some(&spec.provider_id),
             )
             .await
         } else {
@@ -1097,8 +1843,8 @@ impl SupervisorManager {
                 read_file_cache: HashMap::new(),
                 active_turn: None,
                 turn_started_at: None,
-                turn_first_output_at: None,
-                turn_streamed_tokens_est: 0.0,
+                speed_meter: ActiveStreamSpeedMeter::default(),
+                prev_turn_usage_snapshot: None,
                 cancel_requested_at: None,
                 suppress_autonomous_until: None,
                 last_activity: Instant::now(),
@@ -1109,6 +1855,9 @@ impl SupervisorManager {
                 first_user_prompt: String::new(),
                 last_assistant_reply: String::new(),
                 last_turn_rationale: None,
+                prompt_queue: VecDeque::new(),
+                queue_rev: 0,
+                steering_in_flight: false,
             }),
         });
         if !acp_sid.is_empty() {
@@ -1186,6 +1935,7 @@ impl SupervisorManager {
                 &rec.supervision_mode,
                 None,
                 Some(&rec.session_id),
+                Some(&spec.provider_id),
             )
             .await
         } else {
@@ -1267,8 +2017,8 @@ impl SupervisorManager {
                 read_file_cache: HashMap::new(),
                 active_turn: None,
                 turn_started_at: None,
-                turn_first_output_at: None,
-                turn_streamed_tokens_est: 0.0,
+                speed_meter: ActiveStreamSpeedMeter::default(),
+                prev_turn_usage_snapshot: None,
                 cancel_requested_at: None,
                 suppress_autonomous_until: None,
                 last_activity: Instant::now(),
@@ -1279,6 +2029,9 @@ impl SupervisorManager {
                 first_user_prompt: String::new(),
                 last_assistant_reply: String::new(),
                 last_turn_rationale: None,
+                prompt_queue: VecDeque::new(),
+                queue_rev: 0,
+                steering_in_flight: false,
             }),
         });
         if !acp_sid.is_empty() {
@@ -1426,6 +2179,7 @@ impl SupervisorManager {
                 &rec.supervision_mode,
                 project_disabled_mcp.as_ref(),
                 Some(&rec.session_id),
+                Some(&spec.provider_id),
             )
             .await
         } else {
@@ -1503,8 +2257,8 @@ impl SupervisorManager {
                 read_file_cache: HashMap::new(),
                 active_turn: None,
                 turn_started_at: None,
-                turn_first_output_at: None,
-                turn_streamed_tokens_est: 0.0,
+                speed_meter: ActiveStreamSpeedMeter::default(),
+                prev_turn_usage_snapshot: None,
                 cancel_requested_at: None,
                 suppress_autonomous_until: None,
                 last_activity: Instant::now(),
@@ -1515,6 +2269,9 @@ impl SupervisorManager {
                 first_user_prompt: String::new(),
                 last_assistant_reply: String::new(),
                 last_turn_rationale: None,
+                prompt_queue: VecDeque::new(),
+                queue_rev: 0,
+                steering_in_flight: false,
             }),
         });
         if !acp_sid.is_empty() {
@@ -1839,9 +2596,52 @@ impl SupervisorManager {
         session_id: &str,
         text: &str,
         step_id: Option<&str>,
-        _refresh_snapshot: bool,
+        refresh_snapshot: bool,
         attachments: &[PromptAttachment],
     ) -> Result<Value, SupervisorError> {
+        self.send_prompt_with_mode(session_id, text, step_id, refresh_snapshot, attachments, None)
+            .await
+    }
+
+    /// Sends a prompt with optional non-blocking `queue_mode` when a turn is already in flight:
+    /// - `"queue"`: appends the message to the session's FIFO queue (auto-dispatched when current turn ends).
+    /// - `"steer"`: cancels the active turn immediately and dispatches the new steering instruction.
+    /// - `None` / `"reject"`: preserves strict single-turn rejection error for compatibility.
+    pub async fn send_prompt_with_mode(
+        &self,
+        session_id: &str,
+        text: &str,
+        step_id: Option<&str>,
+        refresh_snapshot: bool,
+        attachments: &[PromptAttachment],
+        queue_mode: Option<&str>,
+    ) -> Result<Value, SupervisorError> {
+        self.send_prompt_with_mode_boxed(
+            session_id.to_string(),
+            text.to_string(),
+            step_id.map(String::from),
+            refresh_snapshot,
+            attachments.to_vec(),
+            queue_mode.map(String::from),
+        )
+        .await
+    }
+
+    fn send_prompt_with_mode_boxed(
+        &self,
+        session_id: String,
+        text: String,
+        step_id: Option<String>,
+        _refresh_snapshot: bool,
+        attachments: Vec<PromptAttachment>,
+        queue_mode: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, SupervisorError>> + Send + '_>> {
+        Box::pin(async move {
+        let session_id = session_id.as_str();
+        let text = text.as_str();
+        let step_id = step_id.as_deref();
+        let attachments = attachments.as_slice();
+        let queue_mode = queue_mode.as_deref();
         let live = self
             .live
             .lock()
@@ -1864,6 +2664,135 @@ impl SupervisorManager {
         if clean.is_empty() && attachments.is_empty() {
             return Err(SupervisorError::bad_request("Prompt text cannot be empty"));
         }
+
+        let mode_norm = queue_mode
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_busy = {
+            let st = live.state.lock().await;
+            st.active_turn
+                .as_ref()
+                .map(|h| !h.is_finished())
+                .unwrap_or(false)
+        };
+        if is_busy {
+            if mode_norm == "queue" {
+                let mut st = live.state.lock().await;
+                if st.prompt_queue.len() >= 8 {
+                    return Err(SupervisorError::bad_request(
+                        "待发送消息队列已满（最多 8 条），请等待当前任务完成。",
+                    ));
+                }
+                let qid = format!("q_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                st.prompt_queue.push_back(QueuedPrompt {
+                    id: qid.clone(),
+                    text: clean.to_string(),
+                    step_id: step_id.map(String::from),
+                    refresh_snapshot: _refresh_snapshot,
+                    attachments: attachments.to_vec(),
+                    queued_at: now_iso_utc(),
+                });
+                st.queue_rev = st.queue_rev.saturating_add(1);
+                let pos = st.prompt_queue.len();
+                let snapshot = Self::serialize_queued_prompts(&st.prompt_queue);
+                let queue_rev = st.queue_rev;
+                self.persist_and_emit(
+                    &live,
+                    &st.record,
+                    "prompt_queued",
+                    json!({
+                        "queue_id": qid,
+                        "position": pos,
+                        "queued_count": pos,
+                        "queued_prompts": snapshot,
+                        "queue_rev": queue_rev,
+                        "preview": clean.chars().take(120).collect::<String>(),
+                    }),
+                );
+                let mut out = Self::serialize_session(&st.record, Some(&live), Some(&st));
+                if let Some(m) = out.as_object_mut() {
+                    m.insert("queued".to_string(), json!(true));
+                    m.insert("queue_id".to_string(), json!(qid));
+                    m.insert("queue_position".to_string(), json!(pos));
+                }
+                return Ok(out);
+            } else if mode_norm == "steer" {
+                live.state.lock().await.steering_in_flight = true;
+                let _ = self.cancel_turn_with_options(session_id, false).await;
+                let deadline = Instant::now() + Duration::from_millis(2500);
+                loop {
+                    let busy_now = {
+                        let live_opt = self.live.lock().await.get(session_id).cloned();
+                        if let Some(la) = live_opt {
+                            let st = la.state.lock().await;
+                            st.active_turn
+                                .as_ref()
+                                .map(|h| !h.is_finished())
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        }
+                    };
+                    if !busy_now || Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                let live_opt = self.live.lock().await.get(session_id).cloned();
+                let (still_running, preserved_queue, preserved_queue_rev) = if let Some(la) = live_opt.as_ref() {
+                    let mut st = la.state.lock().await;
+                    let running = st
+                        .active_turn
+                        .as_ref()
+                        .map(|h| !h.is_finished())
+                        .unwrap_or(false);
+                    if running {
+                        st.steering_in_flight = false;
+                        (true, std::mem::take(&mut st.prompt_queue), st.queue_rev)
+                    } else {
+                        (false, VecDeque::new(), 0)
+                    }
+                } else {
+                    (false, VecDeque::new(), 0)
+                };
+                if still_running {
+                    let _ = self.cancel_turn_with_options(session_id, true).await;
+                    self.resume_session(session_id).await?;
+                    if !preserved_queue.is_empty() || preserved_queue_rev > 0 {
+                        if let Some(resumed_live) = self.live.lock().await.get(session_id).cloned()
+                        {
+                            let mut rst = resumed_live.state.lock().await;
+                            rst.prompt_queue = preserved_queue;
+                            rst.queue_rev = preserved_queue_rev;
+                        }
+                    }
+                } else if live_opt.is_none() {
+                    self.resume_session(session_id).await?;
+                }
+                if let Some(la) = self.live.lock().await.get(session_id).cloned() {
+                    let mut st = la.state.lock().await;
+                    st.steering_in_flight = false;
+                    self.persist_and_emit(
+                        &la,
+                        &st.record,
+                        "turn_steered",
+                        json!({ "preview": clean.chars().take(120).collect::<String>() }),
+                    );
+                }
+            }
+        }
+        let live = self
+            .live
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| {
+                SupervisorError::not_found(format!(
+                    "Supervisor session '{}' is not active/connected",
+                    session_id
+                ))
+            })?;
 
         let resolved_attachments: Vec<(PromptAttachment, Option<PathBuf>)> = attachments
             .iter()
@@ -1978,8 +2907,8 @@ impl SupervisorManager {
                 format!("{}{}", focus_hint, body_with_refs)
             };
             st.turn_started_at = Some(Instant::now());
-            st.turn_first_output_at = None;
-            st.turn_streamed_tokens_est = 0.0;
+            st.speed_meter.start_turn_at(Instant::now());
+            st.prev_turn_usage_snapshot = None;
             st.record.status = "RUNNING".to_string();
             let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
             let _ = live
@@ -2031,9 +2960,8 @@ impl SupervisorManager {
             mgr.flush_buffers(&live_turn, &mut st);
             match res {
                 Ok(val) => {
-                    let turn_started_at = st.turn_started_at.take();
-                    let turn_first_output_at = st.turn_first_output_at.take();
-                    let turn_streamed_est = std::mem::take(&mut st.turn_streamed_tokens_est);
+                    let _turn_started_at = st.turn_started_at.take();
+                    let mut speed_meter = std::mem::take(&mut st.speed_meter);
 
                     let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
                     let mut usage_changed = false;
@@ -2045,7 +2973,12 @@ impl SupervisorManager {
                             .and_then(|v| v.as_f64())
                             .map(|v| v.is_finite() && v > 0.0)
                             .unwrap_or(false);
-                        usage_changed |= merge_acp_usage(&mut next, usage_obj, true);
+                        usage_changed |= merge_acp_usage_with_step_delta(
+                            &mut next,
+                            usage_obj,
+                            true,
+                            &mut st.prev_turn_usage_snapshot,
+                        );
                     }
                     usage_changed |= enrich_dsh_projcache_usage(
                         &mut next,
@@ -2057,14 +2990,32 @@ impl SupervisorManager {
                             .get("last_turn_output_tokens")
                             .and_then(|v| v.as_u64())
                             .filter(|&n| n > 0);
-                        let est_out = turn_streamed_est.round().max(0.0) as u64;
-                        let out_for_speed = reported_out.unwrap_or(est_out);
-                        let gen_secs = turn_first_output_at
-                            .map(|t| t.elapsed().as_secs_f64())
-                            .filter(|&s| s >= 0.12)
-                            .or_else(|| turn_started_at.map(|t| t.elapsed().as_secs_f64()))
-                            .unwrap_or(0.0);
-                        if let Some(tps) = compute_tokens_per_sec(out_for_speed, gen_secs) {
+                        let reported_thought = next
+                            .get("last_turn_thought_tokens")
+                            .and_then(|v| v.as_u64())
+                            .filter(|&n| n > 0);
+                        let thought_included = next
+                            .get("last_turn_thought_included_in_output")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let reported_in = next
+                            .get("last_turn_input_tokens")
+                            .and_then(|v| v.as_u64());
+                        let reported_total = next
+                            .get("last_turn_total_tokens")
+                            .and_then(|v| v.as_u64());
+                        let has_reported = reported_out.is_some() || reported_thought.is_some();
+                        let effective_out = speed_meter.effective_output_tokens(
+                            reported_out,
+                            reported_thought,
+                            thought_included,
+                            reported_in,
+                            reported_total,
+                        );
+                        if let Some(tps) = speed_meter.finalize_tps_at(
+                            if has_reported { Some(effective_out) } else { None },
+                            Instant::now(),
+                        ) {
                             next.insert("tokens_per_sec".to_string(), json!(tps));
                             usage_changed = true;
                         }
@@ -2145,7 +3096,12 @@ impl SupervisorManager {
                         &live_turn,
                         &st.record,
                         "turn_end",
-                        json!({ "stop_reason": stop_reason }),
+                        json!({
+                            "stop_reason": stop_reason,
+                            "queue_rev": st.queue_rev,
+                            "queued_count": st.prompt_queue.len(),
+                            "queued_prompts": Self::serialize_queued_prompts(&st.prompt_queue),
+                        }),
                     );
                     if st.record.status != "CLOSED" {
                         st.cancel_requested_at = None;
@@ -2190,15 +3146,106 @@ impl SupervisorManager {
                     } else {
                         None
                     };
+                    let cmp_cfg = crate::settings::load_context_compaction_config(&mgr.data_dir);
+                    if cmp_cfg.get("auto_enabled").and_then(|v| v.as_bool()).unwrap_or(true) {
+                        let threshold_pct = cmp_cfg
+                            .get("threshold_pct")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(75) as f64;
+                        let used = st.record.usage.get("used").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let size = st.record.usage.get("size").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        if size > 0.0 && used > 0.0 {
+                            let pct = (used * 100.0) / size;
+                            if pct >= threshold_pct {
+                                mgr.persist_and_emit(
+                                    &live_turn,
+                                    &st.record,
+                                    "context_pressure",
+                                    json!({
+                                        "used": used as u64,
+                                        "size": size as u64,
+                                        "pct": (pct * 10.0).round() / 10.0,
+                                        "threshold_pct": threshold_pct,
+                                        "recommended_action": "compact",
+                                    }),
+                                );
+                            }
+                        }
+                    }
+
+                    let post_turn_ctx = PostTurnContext {
+                        session_id: st.record.session_id.clone(),
+                        scope_kind: st.record.scope_kind.clone(),
+                        provider_id: st.record.provider_id.clone(),
+                        project_id: st.record.project_id.clone(),
+                        cwd: st.record.cwd.clone(),
+                        worktree_path: st.record.worktree_path.clone(),
+                        supervision_mode: st.record.supervision_mode.clone(),
+                        permission_policy: st.record.permission_policy.clone(),
+                        turn_index: st.turn_index,
+                        last_assistant_reply: st.last_assistant_reply.clone(),
+                    };
+                    let stop_reason_lc = stop_reason.to_ascii_lowercase();
+                    let was_cancelled = matches!(
+                        stop_reason_lc.as_str(),
+                        "cancelled" | "canceled" | "force_cancelled" | "stopped" | "interrupted"
+                    );
+                    let next_queued = if st.record.status == "READY"
+                        && !was_cancelled
+                        && !st.steering_in_flight
+                    {
+                        st.prompt_queue.pop_front()
+                    } else {
+                        None
+                    };
+                    if let Some(ref q) = next_queued {
+                        st.queue_rev = st.queue_rev.saturating_add(1);
+                        let snapshot = Self::serialize_queued_prompts(&st.prompt_queue);
+                        mgr.persist_and_emit(
+                            &live_turn,
+                            &st.record,
+                            "prompt_dequeued",
+                            json!({
+                                "queue_id": q.id,
+                                "remaining_queue": st.prompt_queue.len(),
+                                "queued_prompts": snapshot,
+                                "queue_rev": st.queue_rev,
+                            }),
+                        );
+                    }
+                    let sid_for_queue = st.record.session_id.clone();
+
                     drop(st);
                     if let Some((sid_t, pid_t, cwd_t, proj_t, prompt_t, reply_t)) = post_title_job {
                         mgr.spawn_auto_title_task(sid_t, pid_t, cwd_t, proj_t, prompt_t, reply_t);
                     }
+                    if post_turn_ctx.scope_kind == "thread" {
+                        let hook_opt = mgr.post_turn_hook.lock().await.clone();
+                        if let Some(hook_cb) = hook_opt {
+                            tokio::spawn(async move {
+                                hook_cb(post_turn_ctx).await;
+                            });
+                        }
+                    }
+                    if let Some(queued) = next_queued {
+                        let mgr_q = Arc::clone(&mgr);
+                        tokio::spawn(async move {
+                            let _ = mgr_q
+                                .send_prompt_with_mode_boxed(
+                                    sid_for_queue,
+                                    queued.text,
+                                    queued.step_id,
+                                    queued.refresh_snapshot,
+                                    queued.attachments,
+                                    Some("queue".to_string()),
+                                )
+                                .await;
+                        });
+                    }
                 }
                 Err(err) => {
                     st.turn_started_at = None;
-                    st.turn_first_output_at = None;
-                    st.turn_streamed_tokens_est = 0.0;
+                    st.speed_meter.reset();
                     if !st.pending_permissions.is_empty() {
                         let orphaned: Vec<(String, PendingPermissionEntry)> =
                             st.pending_permissions.drain().collect();
@@ -2251,6 +3298,7 @@ impl SupervisorManager {
         });
         live.state.lock().await.active_turn = Some(handle);
         Ok(serialized)
+        })
     }
 
     pub async fn cancel_turn(&self, session_id: &str) -> Result<Value, SupervisorError> {
@@ -2346,7 +3394,13 @@ impl SupervisorManager {
                 &live,
                 &st.record,
                 "turn_end",
-                json!({ "stop_reason": "cancelled", "autonomous": true }),
+                json!({
+                    "stop_reason": "cancelled",
+                    "autonomous": true,
+                    "queue_rev": st.queue_rev,
+                    "queued_count": st.prompt_queue.len(),
+                    "queued_prompts": Self::serialize_queued_prompts(&st.prompt_queue),
+                }),
             );
             if st.record.status != "CLOSED" {
                 st.record.status = "READY".to_string();
@@ -2378,7 +3432,12 @@ impl SupervisorManager {
                     &live,
                     &st.record,
                     "turn_end",
-                    json!({ "stop_reason": "force_cancelled" }),
+                    json!({
+                        "stop_reason": "force_cancelled",
+                        "queue_rev": st.queue_rev,
+                        "queued_count": st.prompt_queue.len(),
+                        "queued_prompts": Self::serialize_queued_prompts(&st.prompt_queue),
+                    }),
                 );
                 st.record.status = "READY".to_string();
                 let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
@@ -2478,6 +3537,20 @@ impl SupervisorManager {
             })?;
         let acp_sid = {
             let st = live.state.lock().await;
+            let matches = st
+                .record
+                .config_options
+                .as_array()
+                .map(|arr| {
+                    arr.iter().any(|opt| {
+                        opt.get("id").and_then(|v| v.as_str()) == Some(config_id)
+                            && opt.get("currentValue").and_then(|v| v.as_str()) == Some(value)
+                    })
+                })
+                .unwrap_or(false);
+            if matches {
+                return Ok(Self::serialize_session(&st.record, Some(&live), Some(&st)));
+            }
             st.record.acp_session_id.clone().unwrap_or_default()
         };
         if acp_sid.is_empty() {
@@ -2851,6 +3924,8 @@ impl SupervisorManager {
                 disabled_mcp_servers: None,
                 attachments: Vec::new(),
                 auto_title: Some(false),
+                tool_packs: Vec::new(),
+                allowed_tools: Vec::new(),
             })
             .await?;
 
@@ -2912,17 +3987,116 @@ impl SupervisorManager {
 
     pub async fn run_graph_node_task(
         &self,
-        _run_id: &str,
-        _workflow_id: &str,
-        _step_id: &str,
+        run_id: &str,
+        workflow_id: &str,
+        step_id: &str,
         prompt: &str,
         provider_id: Option<&str>,
         output_dir: &Path,
     ) -> Result<(Value, String), SupervisorError> {
+        self.run_graph_node_task_with_options(
+            run_id,
+            workflow_id,
+            step_id,
+            prompt,
+            provider_id,
+            output_dir,
+            &[],
+            false,
+            true,
+        )
+        .await
+    }
+
+    /// Pooled, Tool-Pack-aware Workflow AI node execution:
+    /// reuses `SupervisorManager`'s multiplexed ACP pool and attaches narrowed `orlo-runtime`
+    /// MCP tools instead of cold-starting & killing an isolated toolless process per node.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_graph_node_task_with_options(
+        &self,
+        run_id: &str,
+        workflow_id: &str,
+        step_id: &str,
+        prompt: &str,
+        provider_id: Option<&str>,
+        output_dir: &Path,
+        tool_packs: &[String],
+        writable_workspace: bool,
+        reuse_pool: bool,
+    ) -> Result<(Value, String), SupervisorError> {
         let _ = fs::create_dir_all(output_dir);
-        let reply = self
-            .run_one_shot_acp_prompt(provider_id, prompt, output_dir, 180)
-            .await?;
+        if !reuse_pool {
+            let reply = self
+                .run_one_shot_acp_prompt(provider_id, prompt, output_dir, 180)
+                .await?;
+            let outputs = Self::extract_fenced_json_tag(&reply, "wf_node_outputs")
+                .unwrap_or_else(|| json!({ "summary": reply.chars().take(200).collect::<String>() }));
+            return Ok((outputs, reply));
+        }
+
+        let eff_pid = self
+            .resolve_default_provider(provider_id)
+            .unwrap_or_else(|_| "mock-acp".to_string());
+        let sup_mode = if writable_workspace { "dev" } else { "triage" };
+        let perm_policy = if writable_workspace {
+            "auto_workspace_edit"
+        } else {
+            "auto_safe_all"
+        };
+        let created = self
+            .create_thread_session(CreateThreadOpts {
+                session_id: None,
+                provider_id: Some(eff_pid),
+                title: Some(format!("[Node:{}/{}] {}", workflow_id, run_id, step_id)),
+                project_id: None,
+                cwd: Some(norm_slash(output_dir)),
+                worktree_path: None,
+                permission_policy: Some(perm_policy.to_string()),
+                supervision_mode: Some(sup_mode.to_string()),
+                scope_kind: Some("bot".to_string()),
+                initial_prompt: None,
+                inject_memory: Some(false),
+                extra_preamble: None,
+                disabled_mcp_servers: None,
+                attachments: Vec::new(),
+                auto_title: Some(false),
+                tool_packs: tool_packs.to_vec(),
+                allowed_tools: Vec::new(),
+            })
+            .await;
+
+        let sid = match created {
+            Ok(val) => val["session"]["session_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            Err(_) => {
+                // Graceful fallback to one-shot runner if provider lacks pooled session support
+                let reply = self
+                    .run_one_shot_acp_prompt(provider_id, prompt, output_dir, 180)
+                    .await?;
+                let outputs = Self::extract_fenced_json_tag(&reply, "wf_node_outputs")
+                    .unwrap_or_else(|| json!({ "summary": reply.chars().take(200).collect::<String>() }));
+                return Ok((outputs, reply));
+            }
+        };
+
+        let send_res = self.send_prompt(&sid, prompt, Some(step_id), false).await;
+        if let Err(e) = send_res {
+            let _ = self.close_session(&sid).await;
+            return Err(e);
+        }
+        let wait_res = self.wait_for_turn(&sid, Duration::from_secs(180)).await;
+        let events = store::list_supervisor_events(&self.data_dir, &sid, 0, 200).unwrap_or_default();
+        let _ = self.close_session(&sid).await;
+        wait_res?;
+
+        let reply = events
+            .into_iter()
+            .filter(|e| e.kind == "assistant_message")
+            .filter_map(|e| e.payload.get("text").and_then(|v| v.as_str()).map(String::from))
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let outputs = Self::extract_fenced_json_tag(&reply, "wf_node_outputs")
             .unwrap_or_else(|| json!({ "summary": reply.chars().take(200).collect::<String>() }));
         Ok((outputs, reply))

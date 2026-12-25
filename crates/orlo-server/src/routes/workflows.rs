@@ -927,6 +927,81 @@ pub(crate) async fn api_get_run_harness_ledger(
     }
 }
 
+#[derive(Deserialize, Default)]
+pub(crate) struct EvolveThreadBody {
+    #[serde(default)]
+    provider_id: Option<String>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+}
+
+pub(crate) async fn api_evolve_thread(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<String>,
+    body_opt: Option<Json<EvolveThreadBody>>,
+) -> Response {
+    let body = body_opt.map(|Json(b)| b).unwrap_or_default();
+    match orlo_core::harness_evo::evolve_thread(
+        &state.engine,
+        &session_id,
+        body.provider_id.as_deref(),
+        body.dry_run.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(val) => {
+            if let Some(pid) = val
+                .get("proposal")
+                .and_then(|p| p.get("proposal_id"))
+                .and_then(|v| v.as_str())
+            {
+                let _ = state.events_tx.send(json!({
+                    "type": "proposal_updated",
+                    "proposal_id": pid,
+                    "status": "PENDING",
+                }));
+            }
+            Json(val).into_response()
+        }
+        Err(e) if e.starts_with("NOT_FOUND") => structured_error(StatusCode::NOT_FOUND, "not_found", e),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "evolve_thread_failed", e),
+    }
+}
+
+pub(crate) async fn api_list_eval_suites(State(state): State<AppState>) -> Response {
+    let suites = orlo_core::eval::list_eval_suites(&state.data_dir);
+    Json(json!({ "ok": true, "suites": suites })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct RunEvalBody {
+    #[serde(default)]
+    suite_id: String,
+    #[serde(default)]
+    provider_id: Option<String>,
+}
+
+pub(crate) async fn api_run_eval_suite(
+    State(state): State<AppState>,
+    body_opt: Option<Json<RunEvalBody>>,
+) -> Response {
+    let body = body_opt.map(|Json(b)| b).unwrap_or_default();
+    let sid = if body.suite_id.trim().is_empty() {
+        "builtin_ade_smoke"
+    } else {
+        body.suite_id.trim()
+    };
+    match orlo_core::eval::run_eval_suite(&state.data_dir, sid, body.provider_id.as_deref()).await {
+        Ok(rep) => Json(json!({ "ok": true, "report": rep })).into_response(),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "eval_failed", e),
+    }
+}
+
+pub(crate) async fn api_list_eval_reports(State(state): State<AppState>) -> Response {
+    let reports = orlo_core::eval::list_eval_reports(&state.data_dir, 20);
+    Json(json!({ "ok": true, "reports": reports })).into_response()
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ProposalReviewBody {
     accept: bool,

@@ -322,6 +322,17 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
             <span className="ade-kv-key">日志目录</span>
             <code className="ade-kv-val mono">{settings?.runtime.log_dir || "-"}</code>
           </div>
+          {settings?.cli_probe?.sandbox && (
+            <div className="ade-kv-row" data-testid="settings-sandbox-status-row">
+              <span className="ade-kv-key">OS 轻沙箱</span>
+              <code className="ade-kv-val mono">
+                {settings.cli_probe.sandbox.sandbox_level || "env_scrubbed"}
+                {settings.cli_probe.sandbox.job_object_supported ? " · Win32 Job Object" : ""}
+                {settings.cli_probe.sandbox.restricted_token_supported ? " · RestrictedToken Ready" : ""}
+                {settings.cli_probe.sandbox.scrub_sensitive_env ? " · Env Scrub" : ""}
+              </code>
+            </div>
+          )}
         </div>
       </section>
     </div>

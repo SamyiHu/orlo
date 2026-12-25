@@ -91,6 +91,8 @@ export interface DailyHomeStageProps {
   connecting: boolean;
   composerDraft: string;
   setComposerDraft: React.Dispatch<React.SetStateAction<string>>;
+  composerDraftChips?: ContextChip[];
+  setComposerDraftChips?: React.Dispatch<React.SetStateAction<ContextChip[]>>;
   enrichedSlashCommands: SlashCommandDef[];
   onSlashCommand: (cmd: string, args: string, chips: ContextChip[]) => boolean | void | Promise<boolean | void>;
   onCreateAndSend: (
@@ -183,6 +185,8 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
   connecting,
   composerDraft,
   setComposerDraft,
+  composerDraftChips,
+  setComposerDraftChips,
   enrichedSlashCommands,
   onSlashCommand,
   onCreateAndSend,
@@ -516,10 +520,13 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
       disabled={connecting}
       draftText={composerDraft}
       onDraftTextChange={setComposerDraft}
+      draftChips={composerDraftChips}
+      onDraftChipsChange={setComposerDraftChips}
       slashCommands={enrichedSlashCommands}
       onSlashCommand={onSlashCommand}
       onSend={(composed, raw, chips, attachments) => {
         setComposerDraft("");
+        setComposerDraftChips?.([]);
         void onCreateAndSend(composed, raw, chips, undefined, attachments);
       }}
       onStop={onStop}

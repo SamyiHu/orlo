@@ -79,6 +79,7 @@ export const MemoryView: React.FC = () => {
   const [silentState, setSilentState] = useState<SilentExtractStatusResponse | null>(null);
   const [silentUpdating, setSilentUpdating] = useState(false);
   const [silentTicking, setSilentTicking] = useState(false);
+  const [consolidating, setConsolidating] = useState(false);
   const [dailyTimeDraft, setDailyTimeDraft] = useState("22:00");
 
   // Auto post-run review & optimization config (migrated from standalone Proposals view)
@@ -307,6 +308,26 @@ export const MemoryView: React.FC = () => {
       showToast(err?.message || "静默扫描失败", "error");
     } finally {
       setSilentTicking(false);
+    }
+  };
+
+  const handleConsolidateMemories = async () => {
+    setConsolidating(true);
+    try {
+      const res = await api.consolidateMemories();
+      if ((res.consolidated_count || 0) > 0) {
+        showToast(
+          `记忆合并完成：已双时态归档 ${res.consolidated_count} 条重复/过期记忆（共扫描 ${res.scanned} 条）`,
+          "ok"
+        );
+        await loadMemories();
+      } else {
+        showToast(`已扫描 ${res.scanned} 条活跃记忆，暂无重复或冲突项`, "info");
+      }
+    } catch (err: any) {
+      showToast(err?.message || "记忆合并去重失败", "error");
+    } finally {
+      setConsolidating(false);
     }
   };
 
@@ -699,6 +720,17 @@ export const MemoryView: React.FC = () => {
             </span>
           </div>
           <div className="ade-silent-bar-right">
+            <button
+              type="button"
+              className="btn btn-xs btn-secondary"
+              disabled={consolidating}
+              data-testid="memory-consolidate-btn"
+              title="自动检测近重复与新旧冲突记忆，以双时态 superseded_by 归档旧条目（保留完整审计记录）"
+              onClick={() => void handleConsolidateMemories()}
+            >
+              {consolidating ? <Loader2 size={12} className="spin" /> : <Archive size={12} />}
+              <span>{consolidating ? "整理中…" : "合并去重"}</span>
+            </button>
             <button
               type="button"
               className="btn btn-xs btn-secondary"

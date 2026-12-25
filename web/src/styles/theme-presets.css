@@ -472,7 +472,11 @@ h1, h2, h3, h4,
 .ade-cmd-popover,
 .ade-width-popover,
 .ade-branch-popover,
+.ade-bg-tasks-popover,
 .ade-mcp-popover,
+.ade-ov-popover,
+.ade-plugin-dock-mgr-popover,
+.ade-plugin-dock-popover .ade-plugin-widget-card,
 .ade-pin-picker,
 .ade-qsearch-dialog,
 .wf-switcher-popover,
@@ -504,6 +508,16 @@ h1, h2, h3, h4,
 :root[data-has-wallpaper="chat"] .ade-perm-dock-card,
 :root[data-has-wallpaper="all"] .ade-perm-dock-card {
   background: color-mix(in srgb, var(--shell-card-bg, var(--bg-panel)) 86%, transparent);
+  backdrop-filter: var(--glass-blur);
+}
+
+:root[data-has-wallpaper="chat"] .ade-plugin-dock-mgr-popover,
+:root[data-has-wallpaper="all"] .ade-plugin-dock-mgr-popover,
+:root[data-has-wallpaper="chat"] .ade-plugin-dock-popover .ade-plugin-widget-card,
+:root[data-has-wallpaper="all"] .ade-plugin-dock-popover .ade-plugin-widget-card,
+:root[data-has-wallpaper="chat"] .ade-queue-dock,
+:root[data-has-wallpaper="all"] .ade-queue-dock {
+  background: color-mix(in srgb, var(--surface-popover, var(--bg-panel)) 92%, transparent);
   backdrop-filter: var(--glass-blur);
 }
 
@@ -615,7 +629,9 @@ h1, h2, h3, h4,
 .orch-perm-chip,
 .orch-direct-badge,
 .orch-auto-tag,
-.h2-probe-chip {
+.h2-probe-chip,
+.ade-plugin-dock-chip,
+.ade-plugin-dock-mgr-btn {
   border-radius: var(--radius-chip);
 }
 
@@ -649,7 +665,10 @@ h1, h2, h3, h4,
 .ade-pin-row,
 .ade-footer-link,
 .ade-sys-chip,
-.nav-tab {
+.nav-tab,
+.ade-plugin-dock-mgr-row,
+.ade-plugin-dock-mgr-icon,
+.ade-mgr-open-btn {
   border-radius: var(--radius-control);
 }
 
@@ -685,7 +704,8 @@ h1, h2, h3, h4,
 /* G. Segmented Controls, Pill Tabs & Settings Controls */
 .ag-seg-pill,
 .seg-control,
-.ade-pill-tabs {
+.ade-pill-tabs,
+.ade-mgr-seg-group {
   border-radius: var(--radius-seg);
 }
 
@@ -693,7 +713,8 @@ h1, h2, h3, h4,
 .seg-btn,
 .ade-pill-tab,
 .dock-tab,
-.ade-drawer-tab {
+.ade-drawer-tab,
+.ade-mgr-toggle {
   border-radius: var(--radius-seg-item);
 }
 
@@ -726,6 +747,13 @@ h1, h2, h3, h4,
   color: var(--tonal-active-text);
   border-color: var(--tonal-active-border);
   box-shadow: var(--tonal-active-shadow);
+}
+
+:root[data-theme="dark"]:not([data-style="google"]) .ade-mgr-toggle.on {
+  background: var(--bg-elevated);
+  color: var(--text);
+  border-color: var(--border-elevated);
+  box-shadow: var(--inset-highlight), 0 1px 2px rgba(0, 0, 0, 0.28);
 }
 
 /* M2: Shared Sliding Pill Indicator (Segmented Controls & Pill Tabs) */
@@ -930,7 +958,9 @@ h1, h2, h3, h4,
 .ade-cmd-popover,
 .ade-width-popover,
 .ade-branch-popover,
+.ade-bg-tasks-popover,
 .ade-mcp-popover,
+.ade-ov-popover,
 .wf-switcher-popover,
 .model-picker-popover.is-below {
   border-color: color-mix(in srgb, var(--border) 82%, transparent);
@@ -941,7 +971,9 @@ h1, h2, h3, h4,
 }
 
 .composer-plus-menu.is-above,
-.model-picker-popover.is-above {
+.model-picker-popover.is-above,
+.ade-plugin-dock-mgr-popover,
+.ade-plugin-dock-popover .ade-plugin-widget-card {
   border-color: color-mix(in srgb, var(--border) 82%, transparent);
   box-shadow:
     0 0 0 1px rgba(15, 23, 42, 0.055),
@@ -954,7 +986,9 @@ h1, h2, h3, h4,
 :root[data-theme="dark"] .ade-cmd-popover,
 :root[data-theme="dark"] .ade-width-popover,
 :root[data-theme="dark"] .ade-branch-popover,
+:root[data-theme="dark"] .ade-bg-tasks-popover,
 :root[data-theme="dark"] .ade-mcp-popover,
+:root[data-theme="dark"] .ade-ov-popover,
 :root[data-theme="dark"] .wf-switcher-popover,
 :root[data-theme="dark"] .model-picker-popover.is-below {
   box-shadow:
@@ -964,7 +998,9 @@ h1, h2, h3, h4,
 }
 
 :root[data-theme="dark"] .composer-plus-menu.is-above,
-:root[data-theme="dark"] .model-picker-popover.is-above {
+:root[data-theme="dark"] .model-picker-popover.is-above,
+:root[data-theme="dark"] .ade-plugin-dock-mgr-popover,
+:root[data-theme="dark"] .ade-plugin-dock-popover .ade-plugin-widget-card {
   box-shadow:
     0 0 0 1px rgba(255, 255, 255, 0.07),
     0 -6px 20px rgba(0, 0, 0, 0.34),

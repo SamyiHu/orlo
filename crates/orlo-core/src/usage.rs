@@ -1302,20 +1302,20 @@ mod tests {
         );
         assert_eq!(first["refreshing"], json!(true));
 
-        // Wait for background task to finish and populate cache
-        let deadline = Instant::now() + Duration::from_secs(6);
+        // Wait for background task to finish (including save_disk_cache) and populate cache
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut found = false;
         while Instant::now() < deadline {
             let next = reg.collect_all_quotas(false).await;
-            if next["groups"]
+            let has_group = next["groups"]
                 .as_array()
                 .map(|arr| {
                     arr.iter().any(|g| {
                         g["provider_id"] == "slow-swr" && g["buckets"][0]["left_percent"] == 88.0
                     })
                 })
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            if has_group && next["refreshing"] == json!(false) {
                 found = true;
                 break;
             }

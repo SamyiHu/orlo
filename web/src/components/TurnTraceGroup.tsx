@@ -3,36 +3,40 @@ import {
   AlertCircle,
   Brain,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   FileCode2,
   FileEdit,
   GitFork,
+  Hash,
   Loader2,
   Plug,
   Search,
   Terminal,
   Wrench,
 } from "lucide-react";
+import { AgentMarkdown } from "./AgentMarkdown";
 import { LiveElapsedBadge } from "./LiveElapsedBadge";
 import { SmoothCollapse } from "./SmoothCollapse";
 import { useSmoothStreamText } from "../utils/useSmoothStreamText";
 import type { SupervisorMessage } from "../types";
+import type { TraceSegment } from "../utils/messageGrouping";
 export {
   groupMessagesForRender,
   type ChatRenderBlock,
   type SwitchGroupBlock,
+  type TraceDisplayMode,
   type TraceGroupBlock,
+  type TraceSegment,
 } from "../utils/messageGrouping";
 
 function formatDurationCn(sec: number | null): string {
   if (sec === null || !Number.isFinite(sec) || sec < 0) return "";
   const rounded = Math.round(sec);
-  if (rounded < 1) return "用时 <1秒";
-  if (rounded < 60) return `用时 ${rounded}秒`;
+  if (rounded < 1) return "<1s";
+  if (rounded < 60) return `${rounded}s`;
   const mins = Math.floor(rounded / 60);
   const rem = rounded % 60;
-  return rem > 0 ? `用时 ${mins}分${rem}秒` : `用时 ${mins}分`;
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
 }
 
 function computeDurationSec(startTs?: string, endTs?: string): number | null {
@@ -132,11 +136,20 @@ function describeToolCall(msg: SupervisorMessage): DescribedTool {
     lower.includes("orlo_acp_delegate") ||
     lower.includes("orlo_acp_fanout")
   ) {
-    const target = obj?.provider_id || obj?.role || "";
-    const model = obj?.model ? ` · ${obj.model}` : "";
-    const promptPreview = firstLine(obj?.prompt, 60);
-    const detail = target ? `${target}${model}${promptPreview ? ` — ${promptPreview}` : ""}` : rawTitle;
-    return { category: "delegate", verb: tc?.kind === "delegation" ? rawTitle : "委派子 ACP", detail: tc?.kind === "delegation" ? promptPreview : detail };
+    const role = typeof obj?.role === "string" && obj.role.trim() ? obj.role.trim() : "";
+    const pid =
+      typeof obj?.provider_id === "string" && obj.provider_id.trim()
+        ? obj.provider_id.trim().replace(/-acp$/i, "")
+        : "";
+    const model = typeof obj?.model === "string" && obj.model.trim() ? obj.model.trim() : "";
+    const who = [role, model || pid].filter(Boolean).join(" · ");
+    const promptPreview = firstLine(obj?.prompt_preview || obj?.prompt, 64);
+    const detail = who ? `${who}${promptPreview ? ` — ${promptPreview}` : ""}` : promptPreview || rawTitle;
+    return {
+      category: "delegate",
+      verb: tc?.kind === "delegation" ? "委派子 ACP" : "委派子 ACP",
+      detail,
+    };
   }
 
   const tcKind = String(tc?.kind || "").trim().toLowerCase();
@@ -283,6 +296,17 @@ function buildActionSummary(items: SupervisorMessage[]): string {
   return `${phrases.slice(0, -1).join("、")}并${phrases[phrases.length - 1]}`;
 }
 
+export interface DelegationOpenInfo {
+  delegationId: string;
+  subSessionId?: string;
+  title?: string;
+  providerId?: string;
+  model?: string;
+  role?: string;
+  status?: string;
+  prompt?: string;
+}
+
 const TraceToolRow: React.FC<{
   msg: SupervisorMessage;
   repeatCount?: number;
@@ -327,38 +351,40 @@ const TraceToolRow: React.FC<{
 
   return (
     <div className={`trace-step-item ${isFailed ? "failed" : isRunning ? "running" : ""}`}>
-      <button
-        type="button"
-        className="trace-step-row"
-        onClick={() => hasDetail && setOpen((v) => !v)}
-        style={{ cursor: hasDetail ? "pointer" : "default" }}
-      >
-        <span className="trace-step-ico">{renderIcon()}</span>
-        <span className="trace-step-verb">{desc.verb}</span>
-        {desc.detail && (
-          <>
-            <span className="trace-step-dot">·</span>
-            <span className="trace-step-detail mono" title={desc.detail}>
-              {desc.detail}
+      <div className="trace-step-head-bar">
+        <button
+          type="button"
+          className="trace-step-row"
+          onClick={() => hasDetail && setOpen((v) => !v)}
+          style={{ cursor: hasDetail ? "pointer" : "default" }}
+        >
+          <span className="trace-step-ico">{renderIcon()}</span>
+          <span className="trace-step-verb">{desc.verb}</span>
+          {desc.detail && (
+            <>
+              <span className="trace-step-dot">·</span>
+              <span className="trace-step-detail mono" title={desc.detail}>
+                {desc.detail}
+              </span>
+            </>
+          )}
+          {repeatCount > 1 && (
+            <span
+              className="trace-step-count-tag mono"
+              title={`连续执行了 ${repeatCount} 次相同操作（已折叠合并显示）`}
+            >
+              ×{repeatCount}
             </span>
-          </>
-        )}
-        {repeatCount > 1 && (
-          <span
-            className="trace-step-count-tag mono"
-            title={`连续执行了 ${repeatCount} 次相同操作（已折叠合并显示）`}
-          >
-            ×{repeatCount}
-          </span>
-        )}
-        {isFailed && <span className="trace-step-fail-tag">失败</span>}
-        {isRunning && <span className="trace-step-run-tag">执行中</span>}
-        {hasDetail && (
-          <span className={`trace-step-chevron ${open ? "is-open" : ""}`}>
-            <ChevronRight size={12} />
-          </span>
-        )}
-      </button>
+          )}
+          {isFailed && <span className="trace-step-fail-tag">失败</span>}
+          {isRunning && <span className="trace-step-run-tag">执行中</span>}
+          {hasDetail && (
+            <span className={`trace-step-chevron ${open ? "is-open" : ""}`}>
+              <ChevronRight size={12} />
+            </span>
+          )}
+        </button>
+      </div>
 
       {hasDetail && (
         <SmoothCollapse open={open}>
@@ -467,11 +493,194 @@ const TraceThoughtRow: React.FC<{
   );
 });
 
+type CollapsedTraceEntry =
+  | { kind: "thought"; key: string; msg: SupervisorMessage }
+  | {
+      kind: "tool";
+      key: string;
+      sig: string;
+      msg: SupervisorMessage;
+      count: number;
+    };
+
+function buildCollapsedTraceEntries(
+  items: SupervisorMessage[],
+  isLive: boolean
+): CollapsedTraceEntry[] {
+  const out: CollapsedTraceEntry[] = [];
+  for (let idx = 0; idx < items.length; idx++) {
+    const m = items[idx];
+    if (m.role === "thought" || m.kind === "thought") {
+      out.push({ kind: "thought", key: String(m.id ?? `th-${idx}`), msg: m });
+      continue;
+    }
+    const desc = describeToolCall(m);
+    const rawStatus = String(m.toolCall?.status || "completed").toLowerCase();
+    const status =
+      !isLive && (rawStatus === "in_progress" || rawStatus === "running" || rawStatus === "pending")
+        ? "completed"
+        : rawStatus;
+    const sig = `${desc.category}|${desc.verb}|${desc.detail}|${status}`;
+    const prev = out[out.length - 1];
+    if (prev && prev.kind === "tool" && prev.sig === sig) {
+      prev.count += 1;
+      prev.msg = m;
+    } else {
+      out.push({
+        kind: "tool",
+        key: String(m.toolCall?.tool_call_id || m.id || `tc-${idx}`),
+        sig,
+        msg: m,
+        count: 1,
+      });
+    }
+  }
+  return out;
+}
+
+const TraceEntriesList: React.FC<{
+  entries: CollapsedTraceEntry[];
+  itemsCount: number;
+  isLive: boolean;
+  liveThought?: string;
+  initialThoughtKeysRef: React.MutableRefObject<Set<string> | null>;
+  thoughtSeedLenMapRef: React.MutableRefObject<Map<string, number>>;
+  lastLiveProgressRef: React.MutableRefObject<{ text: string; revealedLen: number }>;
+  onLiveRevealProgress: (text: string, revealedLen: number) => void;
+}> = React.memo(({
+  entries,
+  itemsCount,
+  isLive,
+  liveThought = "",
+  initialThoughtKeysRef,
+  thoughtSeedLenMapRef,
+  lastLiveProgressRef,
+  onLiveRevealProgress,
+}) => (
+  <div className="trace-step-list">
+    {entries.map((entry) => {
+      if (entry.kind === "thought") {
+        const isNewlyFlushedLive =
+          isLive && !initialThoughtKeysRef.current?.has(entry.key);
+        let seedLen = thoughtSeedLenMapRef.current.get(entry.key);
+        if (seedLen === undefined) {
+          if (isNewlyFlushedLive) {
+            const prevLive = lastLiveProgressRef.current;
+            if (
+              prevLive.text &&
+              (entry.msg.content.startsWith(prevLive.text) ||
+                prevLive.text.startsWith(entry.msg.content))
+            ) {
+              seedLen = Math.min(prevLive.revealedLen, entry.msg.content.length);
+            } else {
+              seedLen = 0;
+            }
+          } else {
+            seedLen = entry.msg.content.length;
+          }
+          thoughtSeedLenMapRef.current.set(entry.key, seedLen);
+        }
+        return (
+          <TraceThoughtRow
+            key={entry.key}
+            content={entry.msg.content}
+            defaultOpen={itemsCount === 1 || isNewlyFlushedLive}
+            smoothReveal={isNewlyFlushedLive}
+            initialRevealLen={seedLen}
+          />
+        );
+      }
+      return (
+        <TraceToolRow
+          key={entry.key}
+          msg={entry.msg}
+          repeatCount={entry.count}
+          turnFinished={!isLive}
+        />
+      );
+    })}
+
+    {isLive && liveThought && (
+      <TraceThoughtRow
+        content={liveThought}
+        live
+        onRevealProgress={onLiveRevealProgress}
+      />
+    )}
+  </div>
+));
+
+const UnifiedTraceStep: React.FC<{
+  items: SupervisorMessage[];
+  isLive: boolean;
+  isActiveLastStep: boolean;
+  liveThought?: string;
+  initialThoughtKeysRef: React.MutableRefObject<Set<string> | null>;
+  thoughtSeedLenMapRef: React.MutableRefObject<Map<string, number>>;
+  lastLiveProgressRef: React.MutableRefObject<{ text: string; revealedLen: number }>;
+  onLiveRevealProgress: (text: string, revealedLen: number) => void;
+}> = React.memo(({
+  items,
+  isLive,
+  isActiveLastStep,
+  liveThought = "",
+  initialThoughtKeysRef,
+  thoughtSeedLenMapRef,
+  lastLiveProgressRef,
+  onLiveRevealProgress,
+}) => {
+  const [open, setOpen] = useState(Boolean(isLive && isActiveLastStep));
+
+  useEffect(() => {
+    if (isLive && isActiveLastStep) {
+      setOpen(true);
+    }
+  }, [isLive, isActiveLastStep]);
+
+  const summaryPhrase = useMemo(() => buildActionSummary(items), [items]);
+  const entries = useMemo(() => buildCollapsedTraceEntries(items, isLive), [items, isLive]);
+
+  return (
+    <div className={`trace-unified-step ${open ? "is-open" : ""}`}>
+      <button
+        type="button"
+        className="trace-unified-step-head"
+        data-testid="unified-trace-step-head"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <Hash size={12.5} className="trace-unified-step-hash" aria-hidden="true" />
+        <span className="trace-unified-step-summary">{summaryPhrase}</span>
+        <span className={`trace-unified-step-chevron ${open ? "is-open" : ""}`}>
+          <ChevronRight size={12} />
+        </span>
+      </button>
+      <SmoothCollapse open={open}>
+        <TraceEntriesList
+          entries={entries}
+          itemsCount={items.length}
+          isLive={isLive && isActiveLastStep}
+          liveThought={isActiveLastStep ? liveThought : ""}
+          initialThoughtKeysRef={initialThoughtKeysRef}
+          thoughtSeedLenMapRef={thoughtSeedLenMapRef}
+          lastLiveProgressRef={lastLiveProgressRef}
+          onLiveRevealProgress={onLiveRevealProgress}
+        />
+      </SmoothCollapse>
+    </div>
+  );
+});
+
 export interface TurnTraceGroupProps {
   items: SupervisorMessage[];
   startTs?: string;
   endTs?: string;
   isLive?: boolean;
+  isContinuation?: boolean;
+  unified?: boolean;
+  segments?: TraceSegment[];
+  hasFinalReply?: boolean;
+  wasCancelled?: boolean;
   liveThought?: string;
   elapsedSec?: number;
   providerLabel?: string;
@@ -482,12 +691,24 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
   startTs,
   endTs,
   isLive = false,
+  isContinuation = false,
+  unified = false,
+  segments,
+  hasFinalReply,
+  wasCancelled = false,
   liveThought = "",
   elapsedSec,
   providerLabel,
 }) => {
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
-  const expanded = userToggled !== null ? userToggled : isLive;
+  const hasProseSegments = Boolean(segments?.some((s) => s.kind === "prose"));
+  // In unified mode, keep tool steps expanded while running or interrupted/cancelled,
+  // and collapse ONLY the tool steps once completed (keeping intermediate prose continuous).
+  // In segmented mode, default collapsed so thoughts stay compact behind step timers.
+  const defaultExpanded = unified
+    ? Boolean(isLive || wasCancelled || hasFinalReply === false)
+    : false;
+  const expanded = userToggled !== null ? userToggled : defaultExpanded;
 
   // Snapshot initial thought keys so historical thoughts render instantly,
   // while newly flushed live thoughts continue smoothly revealing character-by-character.
@@ -524,47 +745,22 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
   }, [isLive, elapsedSec, startTs, endTs]);
 
   const summaryPhrase = useMemo(() => buildActionSummary(items), [items]);
+  const collapsedEntries = useMemo(
+    () => buildCollapsedTraceEntries(items, isLive),
+    [items, isLive]
+  );
 
-  const collapsedEntries = useMemo(() => {
-    type Entry =
-      | { kind: "thought"; key: string; msg: SupervisorMessage }
-      | {
-          kind: "tool";
-          key: string;
-          sig: string;
-          msg: SupervisorMessage;
-          count: number;
-        };
-    const out: Entry[] = [];
-    for (let idx = 0; idx < items.length; idx++) {
-      const m = items[idx];
-      if (m.role === "thought" || m.kind === "thought") {
-        out.push({ kind: "thought", key: String(m.id ?? `th-${idx}`), msg: m });
-        continue;
-      }
-      const desc = describeToolCall(m);
-      const rawStatus = String(m.toolCall?.status || "completed").toLowerCase();
-      const status =
-        !isLive && (rawStatus === "in_progress" || rawStatus === "running" || rawStatus === "pending")
-          ? "completed"
-          : rawStatus;
-      const sig = `${desc.category}|${desc.verb}|${desc.detail}|${status}`;
-      const prev = out[out.length - 1];
-      if (prev && prev.kind === "tool" && prev.sig === sig) {
-        prev.count += 1;
-        prev.msg = m;
-      } else {
-        out.push({
-          kind: "tool",
-          key: String(m.toolCall?.tool_call_id || m.id || `tc-${idx}`),
-          sig,
-          msg: m,
-          count: 1,
-        });
-      }
+  const useTimelineLayout = Boolean(
+    unified && segments && segments.length > 0 && (segments.length > 1 || hasProseSegments)
+  );
+  const lastStepSegIdx = useMemo(() => {
+    if (!segments) return -1;
+    for (let i = segments.length - 1; i >= 0; i--) {
+      if (segments[i].kind === "step") return i;
     }
-    return out;
-  }, [items, isLive]);
+    return -1;
+  }, [segments]);
+  const lastSegIsStep = Boolean(segments && segments.length > 0 && segments[segments.length - 1].kind === "step");
 
   const headerTitle = isLive
     ? liveThought
@@ -572,12 +768,29 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
       : toolCount > 0
       ? `正在执行工具…`
       : `${providerLabel || "Agent"} 正在处理…`
+    : unified
+    ? wasCancelled
+      ? durationText
+        ? `已停止，用时 ${durationText}`
+        : "已停止"
+      : durationText
+      ? `已完成，用时 ${durationText}`
+      : "已完成"
+    : wasCancelled
+    ? "已停止"
     : durationText
-    ? `已完成，${durationText}`
-    : "已完成分析";
+    ? `已工作 ${durationText}`
+    : "已分析";
 
   return (
-    <div className={`trace-group ${expanded ? "expanded" : "collapsed"} ${isLive ? "live" : ""}`}>
+    <div
+      data-testid={unified ? "unified-trace-group" : undefined}
+      className={`trace-group ${expanded ? "expanded" : "collapsed"} ${isLive ? "live" : ""} ${
+        unified ? "is-unified" : ""
+      } ${useTimelineLayout && hasProseSegments ? "has-visible-prose" : ""} ${
+        isContinuation ? "is-continuation" : ""
+      }`}
+    >
       <button
         type="button"
         className="trace-group-header"
@@ -593,70 +806,72 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
           )
         ) : null}
         <span className={`trace-group-caret ${expanded ? "is-open" : ""}`}>
-          <ChevronDown size={13} />
+          <ChevronRight size={13} />
         </span>
       </button>
 
-      <SmoothCollapse open={expanded}>
-        <div className="trace-group-body">
-          <div className="trace-section-label">
-            <CheckCircle2 size={12} style={{ color: isLive ? "var(--accent)" : "var(--text-subtle)" }} />
-            <span>{isLive ? "执行轨迹" : summaryPhrase}</span>
-          </div>
-
-          <div className="trace-step-list">
-            {collapsedEntries.map((entry) => {
-              if (entry.kind === "thought") {
-                const isNewlyFlushedLive =
-                  isLive && !initialThoughtKeysRef.current?.has(entry.key);
-                let seedLen = thoughtSeedLenMapRef.current.get(entry.key);
-                if (seedLen === undefined) {
-                  if (isNewlyFlushedLive) {
-                    const prevLive = lastLiveProgressRef.current;
-                    if (
-                      prevLive.text &&
-                      (entry.msg.content.startsWith(prevLive.text) ||
-                        prevLive.text.startsWith(entry.msg.content))
-                    ) {
-                      seedLen = Math.min(prevLive.revealedLen, entry.msg.content.length);
-                    } else {
-                      seedLen = 0;
-                    }
-                  } else {
-                    seedLen = entry.msg.content.length;
-                  }
-                  thoughtSeedLenMapRef.current.set(entry.key, seedLen);
-                }
-                return (
-                  <TraceThoughtRow
-                    key={entry.key}
-                    content={entry.msg.content}
-                    defaultOpen={items.length === 1 || isNewlyFlushedLive}
-                    smoothReveal={isNewlyFlushedLive}
-                    initialRevealLen={seedLen}
-                  />
-                );
-              }
+      {useTimelineLayout && segments ? (
+        <div className="trace-unified-timeline" data-testid="trace-unified-timeline">
+          {segments.map((seg, segIdx) => {
+            if (seg.kind === "prose") {
               return (
-                <TraceToolRow
-                  key={entry.key}
-                  msg={entry.msg}
-                  repeatCount={entry.count}
-                  turnFinished={!isLive}
-                />
+                <div
+                  key={seg.id}
+                  className="trace-unified-prose"
+                  data-testid="trace-unified-prose"
+                >
+                  <AgentMarkdown content={seg.msg.content} />
+                </div>
               );
-            })}
-
-            {isLive && liveThought && (
-              <TraceThoughtRow
-                content={liveThought}
-                live
-                onRevealProgress={handleLiveRevealProgress}
-              />
-            )}
-          </div>
+            }
+            return (
+              <SmoothCollapse
+                key={seg.id}
+                open={expanded}
+                className="trace-unified-step-collapse"
+              >
+                <UnifiedTraceStep
+                  items={seg.items}
+                  isLive={isLive}
+                  isActiveLastStep={segIdx === lastStepSegIdx}
+                  liveThought={isLive && segIdx === lastStepSegIdx ? liveThought : ""}
+                  initialThoughtKeysRef={initialThoughtKeysRef}
+                  thoughtSeedLenMapRef={thoughtSeedLenMapRef}
+                  lastLiveProgressRef={lastLiveProgressRef}
+                  onLiveRevealProgress={handleLiveRevealProgress}
+                />
+              </SmoothCollapse>
+            );
+          })}
+          {isLive && liveThought && !lastSegIsStep && (
+            <TraceThoughtRow
+              content={liveThought}
+              live
+              onRevealProgress={handleLiveRevealProgress}
+            />
+          )}
         </div>
-      </SmoothCollapse>
+      ) : (
+        <SmoothCollapse open={expanded}>
+          <div className="trace-group-body">
+            <div className="trace-section-label">
+              <CheckCircle2 size={12} style={{ color: isLive ? "var(--accent)" : "var(--text-subtle)" }} />
+              <span>{isLive ? "执行轨迹" : summaryPhrase}</span>
+            </div>
+
+            <TraceEntriesList
+              entries={collapsedEntries}
+              itemsCount={items.length}
+              isLive={isLive}
+              liveThought={liveThought}
+              initialThoughtKeysRef={initialThoughtKeysRef}
+              thoughtSeedLenMapRef={thoughtSeedLenMapRef}
+              lastLiveProgressRef={lastLiveProgressRef}
+              onLiveRevealProgress={handleLiveRevealProgress}
+            />
+          </div>
+        </SmoothCollapse>
+      )}
     </div>
   );
 });

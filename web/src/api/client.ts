@@ -625,6 +625,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body || { force: true }),
     }),
+  consolidateMemories: (projectId?: string) =>
+    apiFetch<import("../types").ConsolidateMemoriesResponse>("/api/memories/consolidate", {
+      method: "POST",
+      body: JSON.stringify(projectId ? { project_id: projectId } : {}),
+    }),
 
   // R1: Unified CLI/ACP Auth Probe & Login Launcher
   listAuthProviders: (refresh = false) =>
@@ -830,6 +835,7 @@ export const api = {
       path: string;
       name: string;
       language: string;
+      encoding?: string;
       size_bytes: number;
       is_binary: boolean;
       is_truncated: boolean;
@@ -1047,7 +1053,8 @@ export const api = {
     text: string,
     stepId?: string | null,
     refreshSnapshot = false,
-    attachments?: import("../types").ChatAttachment[]
+    attachments?: import("../types").ChatAttachment[],
+    queueMode?: "queue" | "steer" | "reject"
   ) =>
     apiFetch<any>(`/api/supervisor/sessions/${encodeURIComponent(sessionId)}/prompt`, {
       method: "POST",
@@ -1055,7 +1062,61 @@ export const api = {
         text,
         step_id: stepId,
         refresh_snapshot: refreshSnapshot,
+        ...(queueMode ? { queue_mode: queueMode } : {}),
         attachments: (attachments || []).map(({ previewUrl: _p, uploading: _u, ...rest }) => rest),
+      }),
+    }),
+  compactSession: (
+    sessionId: string,
+    body?: { keep_recent_turns?: number; note?: string }
+  ) =>
+    apiFetch<import("../types").CompactSessionResponse>(
+      `/api/supervisor/sessions/${encodeURIComponent(sessionId)}/compact`,
+      {
+        method: "POST",
+        body: JSON.stringify(body || {}),
+      }
+    ),
+  evolveThread: (
+    sessionId: string,
+    body?: { provider_id?: string; dry_run?: boolean }
+  ) =>
+    apiFetch<import("../types").EvolveThreadResponse>(
+      `/api/threads/${encodeURIComponent(sessionId)}/evolve`,
+      {
+        method: "POST",
+        body: JSON.stringify(body || {}),
+      }
+    ),
+  listHooks: () => apiFetch<import("../types").HookRegistryData>("/api/hooks"),
+  upsertHook: (rule: import("../types").HookRule) =>
+    apiFetch<{ ok: boolean; hook: import("../types").HookRule }>("/api/hooks", {
+      method: "POST",
+      body: JSON.stringify(rule),
+    }),
+  deleteHook: (hookId: string) =>
+    apiFetch<{ ok: boolean; deleted: boolean; hook_id: string }>(
+      `/api/hooks/${encodeURIComponent(hookId)}`,
+      { method: "DELETE" }
+    ),
+  listEvalSuites: () =>
+    apiFetch<{ ok: boolean; suites: import("../types").EvalSuiteSummary[] }>("/api/eval/suites"),
+  runEvalSuite: (body?: { suite_id?: string; provider_id?: string }) =>
+    apiFetch<{ ok: boolean; report: import("../types").EvalReport }>("/api/eval/run", {
+      method: "POST",
+      body: JSON.stringify(body || { suite_id: "builtin_ade_smoke" }),
+    }),
+  listEvalReports: () =>
+    apiFetch<{ ok: boolean; reports: import("../types").EvalReport[] }>("/api/eval/reports"),
+  listOrchestratorJobs: () =>
+    apiFetch<{ ok: boolean; jobs: any[] }>("/api/orchestrator/jobs"),
+  steerSubagent: (delegationId: string, text: string, cancelFirst = false) =>
+    apiFetch<any>("/api/orchestrator/steer", {
+      method: "POST",
+      body: JSON.stringify({
+        delegation_id: delegationId,
+        text,
+        cancel_first: cancelFirst,
       }),
     }),
   cancelSession: (sessionId: string, force = false) =>
@@ -1063,6 +1124,16 @@ export const api = {
       method: "POST",
       ...(force ? { body: JSON.stringify({ force: true }) } : {}),
     }),
+  steerQueuedPrompt: (sessionId: string, queueId: string) =>
+    apiFetch<any>(
+      `/api/supervisor/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(queueId)}/steer`,
+      { method: "POST" }
+    ),
+  removeQueuedPrompt: (sessionId: string, queueId: string) =>
+    apiFetch<any>(
+      `/api/supervisor/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(queueId)}`,
+      { method: "DELETE" }
+    ),
   rewindSession: (sessionId: string, fromSeq: number) =>
     apiFetch<any>(`/api/supervisor/sessions/${encodeURIComponent(sessionId)}/rewind`, {
       method: "POST",
@@ -1839,6 +1910,69 @@ export const api = {
     return apiFetch<{ ok: boolean }>("/api/logs", { method: "DELETE" });
   },
   getLogsDownloadUrl: () => appendAuthToken("/api/logs/download"),
+  listBackgroundTasks: (sessionId?: string) => {
+    const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return apiFetch<{
+      ok: boolean;
+      tasks: import("../types").BackgroundTaskItem[];
+      running_count: number;
+    }>(`/api/bg-tasks${qs}`);
+  },
+  startBackgroundTask: (body: {
+    command: string;
+    title?: string;
+    cwd?: string;
+    project_id?: string;
+    session_id?: string;
+    is_daemon?: boolean;
+  }) =>
+    apiFetch<{ ok: boolean; task: import("../types").BackgroundTaskItem }>("/api/bg-tasks", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getBackgroundTaskLogs: (taskId: string, tail = 120) =>
+    apiFetch<{
+      ok: boolean;
+      task: import("../types").BackgroundTaskItem;
+      lines: string[];
+      text: string;
+    }>(`/api/bg-tasks/${encodeURIComponent(taskId)}/logs?tail=${encodeURIComponent(String(tail))}`),
+  stopBackgroundTask: (taskId: string) =>
+    apiFetch<{ ok: boolean; task: import("../types").BackgroundTaskItem }>(
+      `/api/bg-tasks/${encodeURIComponent(taskId)}/stop`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
+  deleteBackgroundTask: (taskId: string) =>
+    apiFetch<{ ok: boolean; removed: boolean }>(
+      `/api/bg-tasks/${encodeURIComponent(taskId)}`,
+      { method: "DELETE" }
+    ),
+  clearFinishedBackgroundTasks: (sessionId?: string) =>
+    apiFetch<{ ok: boolean; removed_count: number }>("/api/bg-tasks/clear", {
+      method: "POST",
+      body: JSON.stringify({ session_id: sessionId || undefined }),
+    }),
+  listDelegations: (parentSessionId?: string, limit = 80) => {
+    const params = new URLSearchParams();
+    if (parentSessionId) params.set("parent_session_id", parentSessionId);
+    if (limit) params.set("limit", String(limit));
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return apiFetch<{
+      ok: boolean;
+      delegations: import("../types").DelegationItem[];
+      running_count: number;
+      total_count: number;
+    }>(`/api/delegations${qs}`);
+  },
+  stopDelegation: (delegationId: string, subSessionId?: string) =>
+    apiFetch<{
+      ok: boolean;
+      delegation_id: string;
+      sub_session_id?: string | null;
+    }>(`/api/delegations/${encodeURIComponent(delegationId)}/stop`, {
+      method: "POST",
+      body: JSON.stringify(subSessionId ? { sub_session_id: subSessionId } : {}),
+    }),
 };
 
 export interface AppSettingsPayload {
@@ -1890,6 +2024,7 @@ export interface AppSettingsPayload {
     platform?: string;
     added_path_dirs?: string[];
     tools: Record<string, { found?: boolean; path?: string | null } | string | null>;
+    sandbox?: import("../types").SandboxCapabilities;
   };
 }
 

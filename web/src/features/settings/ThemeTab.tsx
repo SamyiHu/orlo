@@ -24,6 +24,7 @@ import {
   type HolidayThemeChoice,
   type HomeLayoutPreset,
   type ThemeColorPalette,
+  type TraceDisplayMode,
   type UiPrefs,
 } from "../../utils/uiPrefs";
 import { useI18n } from "../../i18n";
@@ -377,6 +378,39 @@ export const ThemeTab: React.FC<ThemeTabProps> = ({
                     type="button"
                     className={`ag-seg-opt ${(uiPrefs.chatWidth || "standard") === item.id ? "active" : ""}`}
                     onClick={() => patchUiPrefs({ chatWidth: item.id })}
+                  >
+                    <span>{item.label}</span>
+                  </button>
+                ))}
+              </SlidingIndicatorTrack>
+            </div>
+
+            <div className="ade-settings-row" data-testid="settings-trace-mode-row">
+              <div className="ade-settings-label">
+                <strong>{t("appearance.traceMode")}</strong>
+                <span>
+                  {(uiPrefs.traceDisplayMode || "segmented") === "unified"
+                    ? t("appearance.traceUnifiedDesc")
+                    : t("appearance.traceSegmentedDesc")}
+                </span>
+              </div>
+              <SlidingIndicatorTrack
+                activeKey={uiPrefs.traceDisplayMode || "segmented"}
+                className="ag-seg-pill"
+                role="radiogroup"
+                ariaLabel={t("appearance.traceMode")}
+                testId="settings-trace-mode-selector"
+              >
+                {([
+                  { id: "segmented" as TraceDisplayMode, label: t("appearance.traceSegmented") },
+                  { id: "unified" as TraceDisplayMode, label: t("appearance.traceUnified") },
+                ]).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    data-testid={`settings-trace-mode-${item.id}`}
+                    className={`ag-seg-opt ${(uiPrefs.traceDisplayMode || "segmented") === item.id ? "active" : ""}`}
+                    onClick={() => patchUiPrefs({ traceDisplayMode: item.id })}
                   >
                     <span>{item.label}</span>
                   </button>

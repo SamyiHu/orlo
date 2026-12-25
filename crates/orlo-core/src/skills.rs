@@ -13,7 +13,40 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+const SKILLS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedSkillsEntry {
+    fingerprint: String,
+    cached_at: Instant,
+    skills: Vec<Value>,
+}
+
+fn skills_cache() -> &'static Mutex<HashMap<PathBuf, CachedSkillsEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSkillsEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn skills_roots_fingerprint(roots: &[PathBuf]) -> String {
+    let mut parts = Vec::with_capacity(roots.len());
+    for root in roots {
+        match fs::metadata(root) {
+            Ok(m) => {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                parts.push(format!("{}", mt));
+            }
+            Err(_) => parts.push("-".to_string()),
+        }
+    }
+    parts.join("|")
+}
 
 const SKIP_DIRS: &[&str] = &[
     "node_modules",
@@ -214,7 +247,38 @@ fn scan_skills_root(
 }
 
 pub fn discover_skills(data_dir: &Path) -> Vec<Value> {
-    discover_skills_for_workspace(data_dir, &[])
+    let home = PathBuf::from(user_home_dir());
+    let root_paths = [
+        data_dir.join("knowledge").join("skills"),
+        data_dir.join(".agents").join("skills"),
+        home.join(".agents").join("skills"),
+        home.join(".gemini").join("config").join("skills"),
+        home.join(".dsh").join("skills"),
+    ];
+    let key = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let fp = skills_roots_fingerprint(&root_paths);
+    if let Ok(guard) = skills_cache().lock() {
+        if let Some(entry) = guard.get(&key) {
+            if entry.fingerprint == fp && entry.cached_at.elapsed() < SKILLS_CACHE_TTL {
+                return entry.skills.clone();
+            }
+        }
+    }
+    let items = discover_skills_for_workspace(data_dir, &[]);
+    if let Ok(mut guard) = skills_cache().lock() {
+        if guard.len() >= 16 {
+            guard.retain(|_, v| v.cached_at.elapsed() < SKILLS_CACHE_TTL);
+        }
+        guard.insert(
+            key,
+            CachedSkillsEntry {
+                fingerprint: fp,
+                cached_at: Instant::now(),
+                skills: items.clone(),
+            },
+        );
+    }
+    items
 }
 
 pub fn discover_skills_for_workspace(data_dir: &Path, project_dirs: &[PathBuf]) -> Vec<Value> {

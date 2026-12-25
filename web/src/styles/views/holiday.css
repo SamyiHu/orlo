@@ -1,21 +1,36 @@
 /* ==========================================================================
-   Holiday Festive Effects: Scoped Snowfall Canvas + Composer Corner Santa Hat
+   Holiday Festive Effects: Scoped Composer Canopy Canvas + Corner Ornaments
    ========================================================================== */
 .ade-holiday-snow-canvas {
   position: absolute;
-  top: 48px;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  width: 100%;
-  height: calc(100% - 48px);
+  left: -14px;
+  right: -14px;
+  bottom: calc(100% - 14px);
+  width: calc(100% + 28px);
+  height: 116px;
   pointer-events: none;
-  z-index: 6;
+  z-index: 4;
+  contain: strict;
+  will-change: transform;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.72) 34%,
+    #000 62%,
+    #000 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    rgba(0, 0, 0, 0.72) 34%,
+    #000 62%,
+    #000 100%
+  );
 }
 
-/* Keep composer & header popovers cleanly above festive snow/drift canvas whenever open */
-.ade-main-column:has(.composer-plus-menu.is-open, .ade-mcp-popover, .ade-branch-popover) .ade-holiday-snow-canvas {
-  z-index: 0;
+/* Keep composer popovers cleanly above festive canopy whenever open */
+.ade-home-console:has(.composer-plus-menu.is-open, .ade-mcp-popover) .ade-holiday-snow-canvas {
+  z-index: 1;
 }
 
 .ade-active-composer-wrap {
@@ -489,6 +504,70 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
   object-fit: cover;
 }
 
+.ade-msg-user-files {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.ade-msg-user-file-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 280px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.3;
+  text-align: left;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.ade-msg-user-file-card.is-clickable {
+  cursor: pointer;
+}
+
+.ade-msg-user-file-card.is-clickable:hover {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.ade-msg-user-file-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.ade-msg-user-file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.ade-msg-user-file-ext {
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: var(--bg-input);
+  color: var(--text-muted);
+  font-size: 10px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
 .ade-msg-ai {
   display: flex;
   flex-direction: column;
@@ -512,6 +591,65 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
   color: var(--accent);
   display: grid;
   place-items: center;
+}
+
+.ade-turn-provider-eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin: 0;
+}
+
+.ade-msg-ai.is-flow .ade-msg-ai-body,
+.ade-msg-ai.is-flow .ade-msg-ai-foot,
+.ade-msg-ai.is-flow .ade-msg-diff-card-wrap,
+.ade-msg-ai.is-flow .ade-msg-bg-strip-wrap,
+.ade-msg-ai.is-flow .ade-inline-artifacts {
+  padding-left: 0;
+}
+
+.ade-msg-ai.is-intermediate {
+  margin: 0;
+  gap: 0;
+}
+
+.ade-msg-ai-body .md-root > :first-child {
+  margin-top: 0;
+}
+
+.ade-msg-ai-body .md-root > :last-child {
+  margin-bottom: 0;
+}
+
+/* Tighten intra-turn rhythm against .ade-chat-column's 22px inter-turn gap */
+.ade-chat-column > .ade-turn-provider-eyebrow + .trace-group {
+  margin-top: -16px;
+}
+
+.ade-chat-column > .trace-group + .ade-msg-ai.is-flow {
+  margin-top: -16px;
+}
+
+.ade-chat-column > .trace-group.is-unified + .ade-msg-ai.is-flow {
+  margin-top: -10px;
+}
+
+.ade-chat-column > .trace-group.is-unified.has-visible-prose + .ade-msg-ai.is-flow {
+  margin-top: -14px;
+}
+
+.ade-chat-column > .ade-msg-ai.is-intermediate + .trace-group,
+.ade-chat-column > .ade-msg-ai.is-intermediate + .ade-live-turn {
+  margin-top: -12px;
+}
+
+.ade-chat-column > .trace-group + .trace-group.is-continuation,
+.ade-chat-column > .ade-msg-ai.is-intermediate + .ade-msg-ai.is-flow,
+.ade-chat-column > .ade-live-turn + .ade-msg-ai.is-flow {
+  margin-top: -14px;
 }
 
 .ade-msg-ai-body {

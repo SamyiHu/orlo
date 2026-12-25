@@ -146,6 +146,8 @@ pub struct MemorySearchInput {
     pub top_k: usize,
     #[serde(default)]
     pub touch: bool,
+    #[serde(default)]
+    pub query_embedding: Option<Vec<f32>>,
 }
 
 impl Default for MemorySearchInput {
@@ -158,6 +160,7 @@ impl Default for MemorySearchInput {
             include_invalidated: false,
             top_k: default_top_k(),
             touch: false,
+            query_embedding: None,
         }
     }
 }
@@ -354,13 +357,20 @@ fn init_and_migrate_memory_db(data_dir: &Path) -> Result<Connection, String> {
     )
     .map_err(|e| format!("init memories schema failed: {}", e))?;
 
-    // Upgrade legacy DBs lacking `fts_tokens` WITHOUT changing PRAGMA user_version (stays 0).
+    // Upgrade legacy DBs lacking `fts_tokens` or `embedding_json` WITHOUT changing PRAGMA user_version (stays 0).
     if !has_column(&conn, "memories", "fts_tokens") {
         conn.execute(
             "ALTER TABLE memories ADD COLUMN fts_tokens TEXT NOT NULL DEFAULT ''",
             [],
         )
         .map_err(|e| format!("migrate memories.fts_tokens failed: {}", e))?;
+    }
+    if !has_column(&conn, "memories", "embedding_json") {
+        conn.execute(
+            "ALTER TABLE memories ADD COLUMN embedding_json TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|e| format!("migrate memories.embedding_json failed: {}", e))?;
     }
 
     conn.execute(
@@ -1023,6 +1033,159 @@ pub fn list_memories(
     }))
 }
 
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (x, y) in a.iter().zip(b.iter()) {
+        let xf = *x as f64;
+        let yf = *y as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom <= 1e-12 {
+        0.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0)
+    }
+}
+
+fn parse_embedding_vec(raw: &str) -> Option<Vec<f32>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('[') {
+        return None;
+    }
+    serde_json::from_str::<Vec<f32>>(trimmed)
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
+pub fn set_memory_embedding(data_dir: &Path, memory_id: &str, embedding: &[f32]) -> Result<(), String> {
+    if embedding.is_empty() {
+        return Ok(());
+    }
+    let emb_json = serde_json::to_string(embedding).map_err(|e| e.to_string())?;
+    let _guard = db_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let conn = init_and_migrate_memory_db(data_dir)?;
+    conn.execute(
+        "UPDATE memories SET embedding_json = ?1 WHERE id = ?2",
+        rusqlite::params![emb_json, memory_id],
+    )
+    .map_err(|e| format!("save memory embedding failed: {}", e))?;
+    Ok(())
+}
+
+/// Optional Local-First embedding call (Ollama `/api/embeddings` or OpenAI-compatible `/v1/embeddings`).
+/// Strictly disabled by default; degrades gracefully to `None` if unconfigured or unreachable.
+pub async fn compute_local_embedding(data_dir: &Path, text: &str) -> Option<Vec<f32>> {
+    let cfg = crate::settings::load_memory_embedding_config(data_dir);
+    if !cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    let endpoint = cfg.get("endpoint").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let model = cfg.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if endpoint.is_empty() || model.is_empty() || text.trim().is_empty() {
+        return None;
+    }
+    // Enforce Local-First loopback boundary for privacy
+    let ep_low = endpoint.to_ascii_lowercase();
+    if !(ep_low.starts_with("http://127.0.0.1")
+        || ep_low.starts_with("http://localhost")
+        || ep_low.starts_with("http://[::1]"))
+    {
+        return None;
+    }
+    let timeout_ms = cfg.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(1500);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(timeout_ms))
+        .build()
+        .ok()?;
+    let clipped = truncate_chars(text.trim(), 2000);
+    let is_openai_style = ep_low.contains("/v1/embeddings");
+    let body = if is_openai_style {
+        json!({ "model": model, "input": clipped })
+    } else {
+        json!({ "model": model, "prompt": clipped })
+    };
+    let resp = client.post(endpoint).json(&body).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val: Value = resp.json().await.ok()?;
+    let arr = val
+        .get("embedding")
+        .and_then(|v| v.as_array())
+        .or_else(|| {
+            val.get("data")
+                .and_then(|d| d.as_array())
+                .and_then(|a| a.first())
+                .and_then(|f| f.get("embedding"))
+                .and_then(|v| v.as_array())
+        })?;
+    let vec: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+    if vec.is_empty() {
+        None
+    } else {
+        Some(vec)
+    }
+}
+
+/// Async hybrid search wrapper: fetches local query embedding if enabled, then invokes RRF fusion.
+pub async fn search_memories_hybrid(
+    data_dir: &Path,
+    mut input: MemorySearchInput,
+) -> Result<Vec<Value>, String> {
+    if input.query_embedding.is_none() && !input.query.trim().is_empty() {
+        input.query_embedding = compute_local_embedding(data_dir, &input.query).await;
+    }
+    search_memories(data_dir, &input)
+}
+
+/// Backfills missing embeddings for active memories when local embedding endpoint is enabled.
+pub async fn backfill_memory_embeddings(data_dir: &Path, limit: usize) -> usize {
+    let cfg = crate::settings::load_memory_embedding_config(data_dir);
+    if !cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return 0;
+    }
+    let pending: Vec<(String, String)> = {
+        let _g = db_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+        match init_and_migrate_memory_db(data_dir) {
+            Ok(conn) => conn
+                .prepare(
+                    "SELECT id, title || '\n' || content FROM memories
+                     WHERE valid_until IS NULL AND (embedding_json IS NULL OR embedding_json = '')
+                     ORDER BY updated_at DESC LIMIT ?1",
+                )
+                .ok()
+                .and_then(|mut st| {
+                    st.query_map([limit.clamp(1, 100) as i64], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .ok()
+                    .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    };
+    let mut filled = 0usize;
+    for (id, blob) in pending {
+        if let Some(vec) = compute_local_embedding(data_dir, &blob).await {
+            if set_memory_embedding(data_dir, &id, &vec).is_ok() {
+                filled += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    filled
+}
+
 pub fn search_memories(data_dir: &Path, input: &MemorySearchInput) -> Result<Vec<Value>, String> {
     let q = input.query.trim();
     if q.is_empty() {
@@ -1059,6 +1222,7 @@ pub fn search_memories(data_dir: &Path, input: &MemorySearchInput) -> Result<Vec
     let now_unix = unix_now_f64();
 
     let mut fts_scores: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    let mut fts_ranked_ids: Vec<String> = Vec::new();
     if !q_tokens.is_empty() {
         let safe_terms: Vec<String> = q_tokens
             .iter()
@@ -1067,7 +1231,7 @@ pub fn search_memories(data_dir: &Path, input: &MemorySearchInput) -> Result<Vec
             .collect();
         let fts_q = safe_terms.join(" OR ");
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, bm25(memories_fts) AS score FROM memories_fts WHERE memories_fts MATCH ?1 LIMIT 80",
+            "SELECT id, bm25(memories_fts) AS score FROM memories_fts WHERE memories_fts MATCH ?1 ORDER BY score ASC LIMIT 120",
         ) {
             if let Ok(iter) = stmt.query_map([&fts_q], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
@@ -1078,6 +1242,7 @@ pub fn search_memories(data_dir: &Path, input: &MemorySearchInput) -> Result<Vec
                     } else {
                         (raw_score.abs() / 8.0 + 0.25).min(1.0)
                     };
+                    fts_ranked_ids.push(id.clone());
                     fts_scores.insert(id, score);
                 }
             }
@@ -1102,26 +1267,74 @@ pub fn search_memories(data_dir: &Path, input: &MemorySearchInput) -> Result<Vec
     } else {
         format!("WHERE {}", clauses.join(" AND "))
     };
+
+    // Candidate union: ALWAYS include all FTS5 hits (so older critical decisions/lessons
+    // beyond row 200 are NEVER silently truncated) PLUS top recent rows.
+    let mut rows: Vec<(Value, String, String)> = Vec::new();
+    let mut seen_row_ids: HashSet<String> = HashSet::new();
+
+    if !fts_ranked_ids.is_empty() {
+        let mut fts_clauses = clauses.clone();
+        let mut fts_params = params.clone();
+        let placeholders: Vec<String> = fts_ranked_ids
+            .iter()
+            .map(|id| {
+                fts_params.push(id.clone());
+                format!("?{}", fts_params.len())
+            })
+            .collect();
+        fts_clauses.push(format!("id IN ({})", placeholders.join(", ")));
+        let fts_sql = format!(
+            "SELECT id, scope, project_id, kind, title, content, entities_json, tags_json,
+                    confidence, importance, source_session_id, valid_from, valid_until, superseded_by,
+                    access_count, last_accessed_at, created_at, updated_at, fts_tokens, embedding_json
+             FROM memories WHERE {}",
+            fts_clauses.join(" AND ")
+        );
+        if let Ok(mut stmt) = conn.prepare(&fts_sql) {
+            if let Ok(iter) = stmt.query_map(rusqlite::params_from_iter(fts_params.iter()), |row| {
+                let val = row_to_value(row)?;
+                let fts_toks: String = row.get(18).unwrap_or_default();
+                let emb_raw: String = row.get(19).unwrap_or_default();
+                Ok((val, fts_toks, emb_raw))
+            }) {
+                for (val, toks, emb) in iter.flatten() {
+                    if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
+                        if seen_row_ids.insert(id.to_string()) {
+                            rows.push((val, toks, emb));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let recent_limit = if input.query_embedding.is_some() { 500 } else { 200 };
     let sql = format!(
         "SELECT id, scope, project_id, kind, title, content, entities_json, tags_json,
                 confidence, importance, source_session_id, valid_from, valid_until, superseded_by,
-                access_count, last_accessed_at, created_at, updated_at, fts_tokens
-         FROM memories {} ORDER BY updated_at DESC LIMIT 200",
-        where_sql
+                access_count, last_accessed_at, created_at, updated_at, fts_tokens, embedding_json
+         FROM memories {} ORDER BY updated_at DESC LIMIT {}",
+        where_sql, recent_limit
     );
 
     let mut stmt = conn
         .prepare(&sql)
         .map_err(|e| format!("prepare search failed: {}", e))?;
-    let rows: Vec<(Value, String)> = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            let val = row_to_value(row)?;
-            let fts_toks: String = row.get(18).unwrap_or_default();
-            Ok((val, fts_toks))
-        })
-        .map_err(|e| format!("query search failed: {}", e))?
-        .flatten()
-        .collect();
+    if let Ok(iter) = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+        let val = row_to_value(row)?;
+        let fts_toks: String = row.get(18).unwrap_or_default();
+        let emb_raw: String = row.get(19).unwrap_or_default();
+        Ok((val, fts_toks, emb_raw))
+    }) {
+        for (val, toks, emb) in iter.flatten() {
+            if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
+                if seen_row_ids.insert(id.to_string()) {
+                    rows.push((val, toks, emb));
+                }
+            }
+        }
+    }
 
     let proj_filter = input
         .project_id
@@ -1129,8 +1342,35 @@ pub fn search_memories(data_dir: &Path, input: &MemorySearchInput) -> Result<Vec
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    // Pre-compute semantic cosine ranks when query_embedding is provided (for RRF hybrid fusion).
+    let mut sem_scores: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    let mut sem_ranks: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if let Some(ref q_vec) = input.query_embedding {
+        let mut sem_list: Vec<(String, f64)> = Vec::new();
+        for (item, _, emb_raw) in &rows {
+            if let Some(vec) = parse_embedding_vec(emb_raw) {
+                let cos = cosine_similarity(q_vec, &vec);
+                if cos > 0.20 {
+                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                        sem_list.push((id.to_string(), cos));
+                    }
+                }
+            }
+        }
+        sem_list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (rank_idx, (id, cos)) in sem_list.into_iter().enumerate() {
+            sem_scores.insert(id.clone(), cos);
+            sem_ranks.insert(id, rank_idx + 1);
+        }
+    }
+    let fts_ranks: std::collections::HashMap<String, usize> = fts_ranked_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.clone(), i + 1))
+        .collect();
+
     let mut scored: Vec<(f64, Value)> = Vec::new();
-    for (mut item, row_fts_toks) in rows {
+    for (mut item, row_fts_toks, _) in rows {
         let scope = item["scope"].as_str().unwrap_or("global");
         let item_pid = item["project_id"].as_str().unwrap_or("");
         if let Some(pf) = proj_filter {
@@ -1174,9 +1414,25 @@ pub fn search_memories(data_dir: &Path, input: &MemorySearchInput) -> Result<Vec
             0.0
         };
 
-        if lex <= 0.01 && ent_score <= 0.01 {
+        let sem = sem_scores.get(id).copied().unwrap_or(0.0);
+        if lex <= 0.01 && ent_score <= 0.01 && sem <= 0.25 {
             continue;
         }
+
+        // Reciprocal Rank Fusion bonus when both lexical and semantic signals exist
+        let rrf_norm = if input.query_embedding.is_some() {
+            let r_fts = fts_ranks
+                .get(id)
+                .map(|r| 1.0 / (60.0 + *r as f64))
+                .unwrap_or(0.0);
+            let r_sem = sem_ranks
+                .get(id)
+                .map(|r| 1.0 / (60.0 + *r as f64))
+                .unwrap_or(0.0);
+            ((r_fts + r_sem) * 35.0).min(1.0)
+        } else {
+            0.0
+        };
 
         let scope_boost = if proj_filter.is_some() && scope == "project" && Some(item_pid) == proj_filter {
             1.25
@@ -1206,13 +1462,23 @@ pub fn search_memories(data_dir: &Path, input: &MemorySearchInput) -> Result<Vec
             0.35
         };
 
-        let final_score =
-            (0.58 * lex + 0.24 * ent_score + 0.18 * recency) * scope_boost * imp_factor * access_factor * valid_penalty;
+        let base_relevance = if input.query_embedding.is_some() {
+            0.36 * lex + 0.34 * sem + 0.16 * ent_score + 0.14 * rrf_norm.max(recency)
+        } else {
+            0.58 * lex + 0.24 * ent_score + 0.18 * recency
+        };
+        let final_score = base_relevance * scope_boost * imp_factor * access_factor * valid_penalty;
         if let Some(obj) = item.as_object_mut() {
             obj.insert(
                 "score".to_string(),
                 json!((final_score * 10_000.0).round() / 10_000.0),
             );
+            if sem > 0.0 {
+                obj.insert(
+                    "semantic_score".to_string(),
+                    json!((sem * 10_000.0).round() / 10_000.0),
+                );
+            }
         }
         scored.push((final_score, item));
     }
@@ -2209,6 +2475,17 @@ pub async fn run_silent_extraction_tick(
     metrics.last_error = last_error;
     save_silent_extract_status(data_dir, &metrics);
 
+    let auto_consolidate = config
+        .get("auto_consolidate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let consolidation = if auto_consolidate && memories_added > 0 {
+        consolidate_memories(data_dir, None).ok()
+    } else {
+        None
+    };
+    let _ = backfill_memory_embeddings(data_dir, 16).await;
+
     json!({
         "ok": true,
         "added_count": memories_added,
@@ -2216,9 +2493,153 @@ pub async fn run_silent_extraction_tick(
         "sessions_scanned": sessions_scanned,
         "sessions_extracted": sessions_extracted,
         "last_run_at": now,
+        "consolidation": consolidation,
         "config": config,
         "status": metrics,
     })
+}
+
+fn has_supersede_or_contradiction_cue(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    const CUES: &[&str] = &[
+        "改为", "改用", "不再", "废弃", "替代", "替换", "弃用", "切换为", "统一改为",
+        "禁止", "不要再", "instead of", "replace", "deprecated", "no longer", "switch to", "override",
+    ];
+    CUES.iter().any(|c| low.contains(c))
+}
+
+/// Consolidates active memories within each `(scope, project_id, kind)` bucket:
+/// detects near-duplicates (Jaccard >= 0.72 or embedding cosine >= 0.88) and subject-level
+/// contradictions (shared subject entities + superseding cue), bi-temporally marking older
+/// entries with `valid_until` and `superseded_by` while keeping full audit history.
+pub fn consolidate_memories(data_dir: &Path, project_id: Option<&str>) -> Result<Value, String> {
+    let _guard = db_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let conn = init_and_migrate_memory_db(data_dir)?;
+
+    let mut clauses = vec!["valid_until IS NULL".to_string()];
+    let mut params: Vec<String> = Vec::new();
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(pid.to_string());
+        clauses.push(format!("project_id = ?{}", params.len()));
+    }
+    let sql = format!(
+        "SELECT id, scope, project_id, kind, title, content, entities_json, tags_json,
+                confidence, importance, source_session_id, valid_from, valid_until, superseded_by,
+                access_count, last_accessed_at, created_at, updated_at, embedding_json
+         FROM memories WHERE {} ORDER BY updated_at DESC, rowid DESC LIMIT 500",
+        clauses.join(" AND ")
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("prepare consolidate failed: {}", e))?;
+    let records: Vec<(Value, Option<Vec<f32>>)> = stmt
+        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            let v = row_to_value(row)?;
+            let emb_raw: String = row.get(18).unwrap_or_default();
+            Ok((v, parse_embedding_vec(&emb_raw)))
+        })
+        .map_err(|e| format!("query consolidate failed: {}", e))?
+        .flatten()
+        .collect();
+
+    let scanned = records.len();
+    let mut retired: HashSet<String> = HashSet::new();
+    let mut superseded_pairs: Vec<Value> = Vec::new();
+    let now = now_iso_utc();
+
+    for i in 0..records.len() {
+        let (ref newer, ref newer_emb) = records[i];
+        let new_id = newer["id"].as_str().unwrap_or("");
+        if new_id.is_empty() || retired.contains(new_id) {
+            continue;
+        }
+        let new_scope = newer["scope"].as_str().unwrap_or("global");
+        let new_pid = newer["project_id"].as_str().unwrap_or("");
+        let new_kind = newer["kind"].as_str().unwrap_or("fact");
+        let new_title = newer["title"].as_str().unwrap_or("");
+        let new_content = newer["content"].as_str().unwrap_or("");
+        let new_blob = format!("{} {}", new_title, new_content);
+        let new_ents: HashSet<String> = newer["entities"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let new_has_cue = has_supersede_or_contradiction_cue(&new_blob);
+
+        for j in (i + 1)..records.len() {
+            let (ref older, ref older_emb) = records[j];
+            let old_id = older["id"].as_str().unwrap_or("");
+            if old_id.is_empty() || retired.contains(old_id) {
+                continue;
+            }
+            if older["scope"].as_str().unwrap_or("global") != new_scope
+                || older["project_id"].as_str().unwrap_or("") != new_pid
+                || older["kind"].as_str().unwrap_or("fact") != new_kind
+            {
+                continue;
+            }
+            let old_title = older["title"].as_str().unwrap_or("");
+            let old_content = older["content"].as_str().unwrap_or("");
+            let old_blob = format!("{} {}", old_title, old_content);
+
+            let sim = jaccard_similarity(&new_blob, &old_blob);
+            let title_sim = jaccard_similarity(new_title, old_title);
+            let emb_sim = match (newer_emb.as_ref(), older_emb.as_ref()) {
+                (Some(a), Some(b)) => cosine_similarity(a, b),
+                _ => 0.0,
+            };
+            let old_ents: HashSet<String> = older["entities"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let shared_ents = new_ents.intersection(&old_ents).count();
+
+            let reason = if sim >= 0.72 || emb_sim >= 0.88 {
+                Some("near_duplicate")
+            } else if new_has_cue && (title_sim >= 0.50 || (shared_ents >= 2 && sim >= 0.22)) {
+                Some("contradiction_superseded")
+            } else {
+                None
+            };
+
+            if let Some(reason_tag) = reason {
+                if conn
+                    .execute(
+                        "UPDATE memories SET valid_until = ?1, superseded_by = ?2, updated_at = ?1
+                         WHERE id = ?3 AND valid_until IS NULL",
+                        rusqlite::params![now, new_id, old_id],
+                    )
+                    .is_ok()
+                {
+                    retired.insert(old_id.to_string());
+                    if let Ok(updated_old) = read_memory_by_id(&conn, old_id) {
+                        write_markdown_mirror(data_dir, &updated_old);
+                    }
+                    superseded_pairs.push(json!({
+                        "older_id": old_id,
+                        "newer_id": new_id,
+                        "reason": reason_tag,
+                        "older_title": old_title,
+                        "newer_title": new_title,
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "scanned": scanned,
+        "consolidated_count": superseded_pairs.len(),
+        "superseded_pairs": superseded_pairs,
+    }))
 }
 
 #[cfg(test)]
@@ -2408,7 +2829,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ade_mem_r4_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("runs")).unwrap();
         fs::create_dir_all(dir.join("registry")).unwrap();
-        fs::write(dir.join(".wf-test-mode"), "1\n").unwrap();
+        fs::write(dir.join(".orlo-test-mode"), "1\n").unwrap();
 
         let (tx, _) = tokio::sync::broadcast::channel(32);
         let sup = crate::supervisor::SupervisorManager::new(dir.clone(), tx);
@@ -2552,5 +2973,129 @@ mod tests {
             "22:00",
             Some(at_2200 as f64)
         ));
+    }
+
+    #[test]
+    fn fts5_recall_survives_beyond_200_memories_and_supports_hybrid_rrf_and_consolidation() {
+        let dir = std::env::temp_dir().join(format!("ade_mem_200_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("runs")).unwrap();
+
+        // Insert target memory first (will become the oldest record)
+        let oldest = add_memory(
+            &dir,
+            MemoryCreateInput {
+                title: "关键早期架构决策".to_string(),
+                content: "芯片时钟树校准参数 KALIB_OMEGA_991 必须保持为 48MHz".to_string(),
+                scope: Some("project".to_string()),
+                project_id: Some("proj_big".to_string()),
+                kind: Some("decision".to_string()),
+                auto_dedupe: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let oldest_id = oldest["id"].as_str().unwrap().to_string();
+
+        // Insert 215 newer filler memories so oldest sits past row 200
+        for idx in 0..215 {
+            let _ = add_memory(
+                &dir,
+                MemoryCreateInput {
+                    title: format!("日常记录 #{}", idx),
+                    content: format!("普通流水日志条目编号 FILLER_ITEM_{}", idx),
+                    scope: Some("global".to_string()),
+                    kind: Some("fact".to_string()),
+                    auto_dedupe: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        // Oldest record past LIMIT 200 MUST still be recalled via FTS5 candidate union!
+        let hits = search_memories(
+            &dir,
+            &MemorySearchInput {
+                query: "KALIB_OMEGA_991".to_string(),
+                project_id: Some("proj_big".to_string()),
+                top_k: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            hits.iter().any(|h| h["id"] == oldest_id),
+            "Expected oldest FTS5 match beyond LIMIT 200 to be recalled, got: {:?}",
+            hits
+        );
+
+        // Hybrid RRF semantic recall: match via embedding even with zero lexical overlap
+        let sem_target = add_memory(
+            &dir,
+            MemoryCreateInput {
+                title: "UART 通信稳定性".to_string(),
+                content: "串口波特率漂移会导致帧尾校验失败".to_string(),
+                scope: Some("project".to_string()),
+                project_id: Some("proj_big".to_string()),
+                kind: Some("lesson".to_string()),
+                auto_dedupe: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sem_id = sem_target["id"].as_str().unwrap().to_string();
+        set_memory_embedding(&dir, &sem_id, &[0.9, 0.4, 0.1, 0.0]).unwrap();
+        let sem_hits = search_memories(
+            &dir,
+            &MemorySearchInput {
+                query: "completely different english tokens xyz".to_string(),
+                project_id: Some("proj_big".to_string()),
+                top_k: 5,
+                query_embedding: Some(vec![0.89, 0.41, 0.12, 0.0]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sem_hits.first().and_then(|h| h["id"].as_str()), Some(sem_id.as_str()));
+
+        // Consolidation: conflicting newer directive supersedes older one bi-temporally
+        let old_dir = add_memory(
+            &dir,
+            MemoryCreateInput {
+                title: "串口默认波特率规则".to_string(),
+                content: "UART_CLK 调试串口默认波特率统一设为 9600".to_string(),
+                scope: Some("project".to_string()),
+                project_id: Some("proj_cons".to_string()),
+                kind: Some("directive".to_string()),
+                auto_dedupe: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let new_dir = add_memory(
+            &dir,
+            MemoryCreateInput {
+                title: "串口默认波特率规则".to_string(),
+                content: "UART_CLK 调试串口默认波特率统一改为 115200，不再使用 9600".to_string(),
+                scope: Some("project".to_string()),
+                project_id: Some("proj_cons".to_string()),
+                kind: Some("directive".to_string()),
+                auto_dedupe: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cons = consolidate_memories(&dir, Some("proj_cons")).unwrap();
+        assert_eq!(cons["consolidated_count"].as_u64(), Some(1));
+        assert_eq!(cons["superseded_pairs"][0]["older_id"], old_dir["id"]);
+        assert_eq!(cons["superseded_pairs"][0]["newer_id"], new_dir["id"]);
+
+        let active = list_memories(&dir, Some("project"), Some("proj_cons"), None, false, 10).unwrap();
+        let active_arr = active["memories"].as_array().unwrap();
+        assert_eq!(active_arr.len(), 1);
+        assert_eq!(active_arr[0]["id"], new_dir["id"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

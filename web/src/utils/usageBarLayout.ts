@@ -33,6 +33,60 @@ export function formatTokPerSec(tps: number | null | undefined): string {
   return `${tps.toFixed(1)} t/s`;
 }
 
+export const MAX_ACTIVE_GAP_MS = 2500;
+
+/**
+ * Tracks fencepost-safe live streaming throughput (`t/s`) across thought and message chunks:
+ * - Chunk 1 of any burst only anchors the start timestamp (never inflates the numerator)
+ * - Excludes TTFT, network stalls (`> 2500ms`), tool-call/permission waits, and finish delays
+ * - Smooths live updates with a gentle EMA so bursty chunks never spike to 700+ t/s
+ */
+export class ActiveStreamSpeedMeter {
+  private lastChunkAtMs = 0;
+  private activeMs = 0;
+  private tokens = 0;
+  private smoothedTps: number | null = null;
+
+  onChunk(text: string, nowMs: number): void {
+    if (!text) return;
+    if (this.lastChunkAtMs <= 0) {
+      this.lastChunkAtMs = nowMs;
+      return;
+    }
+    const dt = nowMs - this.lastChunkAtMs;
+    if (dt < 0 || dt > MAX_ACTIVE_GAP_MS) {
+      this.lastChunkAtMs = nowMs;
+      return;
+    }
+    if (dt > 0) {
+      this.activeMs += dt;
+      this.tokens += estimateStreamTokens(text);
+    }
+    this.lastChunkAtMs = nowMs;
+  }
+
+  pauseBurst(): void {
+    this.lastChunkAtMs = 0;
+  }
+
+  getTps(): number | null {
+    if (this.activeMs < 500 || this.tokens < 10) return null;
+    const raw = this.tokens / (this.activeMs / 1000);
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    const clamped = Math.min(2000, Math.max(0.1, raw));
+    this.smoothedTps =
+      this.smoothedTps === null ? clamped : this.smoothedTps * 0.35 + clamped * 0.65;
+    return Math.round(this.smoothedTps * 10) / 10;
+  }
+
+  reset(): void {
+    this.lastChunkAtMs = 0;
+    this.activeMs = 0;
+    this.tokens = 0;
+    this.smoothedTps = null;
+  }
+}
+
 /**
  * Fast CJK-weighted token estimator for live streaming speed readout before turn usage arrives.
  */

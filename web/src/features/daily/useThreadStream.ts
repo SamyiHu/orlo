@@ -7,13 +7,58 @@ import {
   mergeSupervisorMessage,
   rawEventToMessage,
 } from "../../utils/supervisorEvents";
-import { estimateStreamTokens } from "../../utils/usageBarLayout";
+import { ActiveStreamSpeedMeter } from "../../utils/usageBarLayout";
 import type { ConfigOptionItem } from "../../components/AgentComposer";
 import type {
+  BackgroundTaskItem,
+  QueuedPromptItem,
   SupervisorMessage,
   SupervisorPermission,
   SupervisorSessionDetail,
 } from "../../types";
+
+export interface QueuedStateUpdateInput {
+  queueRev?: number;
+  queuedPrompts?: QueuedPromptItem[];
+  queuedCount?: number;
+  fallbackAdd?: QueuedPromptItem;
+  fallbackRemoveId?: string;
+}
+
+export function applyQueuedStateUpdate(
+  prev: SupervisorSessionDetail | null,
+  queueRevRef: React.MutableRefObject<number>,
+  incoming: QueuedStateUpdateInput
+): SupervisorSessionDetail | null {
+  if (!prev) return prev;
+  if (typeof incoming.queueRev === "number" && Number.isFinite(incoming.queueRev)) {
+    if (incoming.queueRev < queueRevRef.current) {
+      return prev;
+    }
+    queueRevRef.current = incoming.queueRev;
+  }
+  if (Array.isArray(incoming.queuedPrompts)) {
+    const nextList = incoming.queuedPrompts;
+    const qlen =
+      typeof incoming.queuedCount === "number" && Number.isFinite(incoming.queuedCount)
+        ? incoming.queuedCount
+        : nextList.length;
+    return { ...prev, queued_count: qlen, queued_prompts: nextList };
+  }
+  const prevList = Array.isArray(prev.queued_prompts) ? prev.queued_prompts : [];
+  let nextList = prevList;
+  if (incoming.fallbackAdd) {
+    const addItem = incoming.fallbackAdd;
+    nextList = prevList.some((x) => x.id === addItem.id) ? prevList : [...prevList, addItem];
+  } else if (incoming.fallbackRemoveId) {
+    nextList = prevList.filter((x) => x.id !== incoming.fallbackRemoveId);
+  }
+  const qlen =
+    typeof incoming.queuedCount === "number" && Number.isFinite(incoming.queuedCount)
+      ? incoming.queuedCount
+      : nextList.length;
+  return { ...prev, queued_count: qlen, queued_prompts: nextList };
+}
 
 export const threadPermissionsCache = new Map<string, SupervisorPermission[]>();
 
@@ -38,6 +83,7 @@ export function samePermissionList(a: SupervisorPermission[], b: SupervisorPermi
 export interface UseThreadStreamOpts {
   activeThreadId: string | null;
   streamNonce: number;
+  queueRevRef: React.MutableRefObject<number>;
   lastCancelAtRef: React.MutableRefObject<number>;
   thoughtPendingRef: React.MutableRefObject<string>;
   streamPendingRef: React.MutableRefObject<string>;
@@ -57,6 +103,7 @@ export interface UseThreadStreamOpts {
   setStopping: React.Dispatch<React.SetStateAction<boolean>>;
   onSnapshotMessages?: (msgs: SupervisorMessage[]) => void;
   onLiveSpeedUpdate?: (tps: number | null, streaming: boolean) => void;
+  onBgTaskUpdate?: (task: BackgroundTaskItem) => void;
   patchThreadTitle: (sessionId: string, title: string) => void;
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
@@ -65,6 +112,7 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
   const {
     activeThreadId,
     streamNonce,
+    queueRevRef,
     lastCancelAtRef,
     thoughtPendingRef,
     streamPendingRef,
@@ -84,11 +132,13 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
     setStopping,
     onSnapshotMessages,
     onLiveSpeedUpdate,
+    onBgTaskUpdate,
     patchThreadTitle,
     showToast,
   } = opts;
 
   useEffect(() => {
+    queueRevRef.current = 0;
     if (!activeThreadId) {
       setDetail(null);
       setMessages([]);
@@ -116,20 +166,13 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
     setPermissions((prev) => (samePermissionList(prev, initialPerms) ? prev : initialPerms));
 
     let disposed = false;
-    let firstDeltaAt = 0;
-    let streamedTokens = 0;
+    const speedMeter = new ActiveStreamSpeedMeter();
     let lastSpeedEmitAt = 0;
     onLiveSpeedUpdate?.(null, false);
     const finalizeSpeed = () => {
-      if (firstDeltaAt > 0 && streamedTokens > 0) {
-        const elapsedSec = Math.max(0.15, (performance.now() - firstDeltaAt) / 1000);
-        const tps = Math.round(Math.min(2000, Math.max(0.1, streamedTokens / elapsedSec)) * 10) / 10;
-        onLiveSpeedUpdate?.(tps, false);
-      } else {
-        onLiveSpeedUpdate?.(null, false);
-      }
-      firstDeltaAt = 0;
-      streamedTokens = 0;
+      const tps = speedMeter.getTps();
+      onLiveSpeedUpdate?.(tps, false);
+      speedMeter.reset();
       lastSpeedEmitAt = 0;
     };
     const es = new EventSource(
@@ -145,6 +188,7 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
             ? eventsToMessages(msg.events)
             : msg.messages || [];
           onSnapshotMessages?.(initialMsgs);
+          queueRevRef.current = typeof s.queue_rev === "number" && Number.isFinite(s.queue_rev) ? s.queue_rev : 0;
           setDetail({ ...s, live: Boolean(s.is_live ?? s.live) });
           setMessages(initialMsgs);
           setHasMoreEarlier(Boolean(msg.has_more_earlier));
@@ -164,18 +208,13 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
           }
           const deltaText = String(msg.text);
           const nowPerf = performance.now();
-          if (firstDeltaAt === 0) {
-            firstDeltaAt = nowPerf;
-            streamedTokens = 0;
-            lastSpeedEmitAt = 0;
-          }
-          streamedTokens += estimateStreamTokens(deltaText);
-          const elapsedSec = (nowPerf - firstDeltaAt) / 1000;
-          if (elapsedSec >= 0.2 && nowPerf - lastSpeedEmitAt >= 180) {
-            lastSpeedEmitAt = nowPerf;
-            const liveTps =
-              Math.round(Math.min(2000, Math.max(0.1, streamedTokens / elapsedSec)) * 10) / 10;
-            onLiveSpeedUpdate?.(liveTps, true);
+          speedMeter.onChunk(deltaText, nowPerf);
+          if (nowPerf - lastSpeedEmitAt >= 180) {
+            const liveTps = speedMeter.getTps();
+            if (liveTps !== null) {
+              lastSpeedEmitAt = nowPerf;
+              onLiveSpeedUpdate?.(liveTps, true);
+            }
           }
           if (msg.channel === "thought") {
             thoughtPendingRef.current += deltaText;
@@ -189,6 +228,10 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
         }
         if (msg.type === "event" && msg.event) {
           const parsed = rawEventToMessage(msg.event);
+          if (msg.event.kind === "user_message") {
+            speedMeter.reset();
+            lastSpeedEmitAt = 0;
+          }
           if (msg.event.kind === "assistant_message") {
             streamPendingRef.current = "";
             setStreamBuf("");
@@ -196,6 +239,13 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
           if (msg.event.kind === "assistant_thought") {
             thoughtPendingRef.current = "";
             setThoughtBuf("");
+          }
+          if (
+            msg.event.kind === "tool_call" ||
+            msg.event.kind === "tool_call_update" ||
+            msg.event.kind === "permission_request"
+          ) {
+            speedMeter.pauseBurst();
           }
           if (
             msg.event.kind === "permission_request" &&
@@ -242,7 +292,75 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
             void refreshThreadsRef.current();
             void refreshProjectContextRef.current();
           }
+          if (msg.event.kind === "prompt_queued") {
+            const payload = msg.event.payload || {};
+            const incoming = Array.isArray(payload.queued_prompts) ? payload.queued_prompts : undefined;
+            const qlen = Number(
+              incoming?.length ??
+                payload.queued_count ??
+                payload.position ??
+                payload.queue_len ??
+                1
+            );
+            const qid = String(payload.queue_id || `q_${Date.now()}`);
+            const preview = String(payload.preview || "");
+            setDetail((d) =>
+              applyQueuedStateUpdate(d, queueRevRef, {
+                queueRev: typeof payload.queue_rev === "number" ? payload.queue_rev : undefined,
+                queuedPrompts: incoming,
+                queuedCount: qlen,
+                fallbackAdd: incoming ? undefined : { id: qid, text: preview, preview },
+              })
+            );
+          }
+          if (msg.event.kind === "turn_steered") {
+            setTurning(true);
+            setStopping(false);
+          }
+          if (msg.event.kind === "prompt_dequeued" || msg.event.kind === "prompt_queue_removed") {
+            const payload = msg.event.payload || {};
+            const incoming = Array.isArray(payload.queued_prompts) ? payload.queued_prompts : undefined;
+            const qid = payload.queue_id ? String(payload.queue_id) : undefined;
+            const rem = Number(
+              incoming?.length ??
+                payload.remaining_queue ??
+                payload.queued_count ??
+                0
+            );
+            setDetail((d) =>
+              applyQueuedStateUpdate(d, queueRevRef, {
+                queueRev: typeof payload.queue_rev === "number" ? payload.queue_rev : undefined,
+                queuedPrompts: incoming,
+                queuedCount: rem,
+                fallbackRemoveId: incoming ? undefined : qid,
+              })
+            );
+          }
+          if (msg.event.kind === "delegation_event") {
+            void useWorkbenchStore.getState().refreshDelegations();
+          }
+          if (msg.event.kind === "session_compacted") {
+            setDetail((d) => (d ? { ...d, usage: { ...(d.usage || {}), used: 0 } } : d));
+          }
+          if (msg.event.kind === "context_pressure") {
+            const pct = Math.round(Number(msg.event.payload?.used_pct || 0));
+            showToast(`上下文占用已达 ${pct}%，建议输入 /compact 或在底栏上下文面板压缩`, "info");
+          }
+          if (msg.event.kind === "hook_blocked") {
+            const name = String(msg.event.payload?.hook_name || msg.event.payload?.hook_id || "Hook");
+            showToast(`确定性 Hook 已拦截：${name}`, "info");
+          }
           if (msg.event.kind === "turn_end") {
+            const payload = msg.event.payload || {};
+            if (Array.isArray(payload.queued_prompts) || typeof payload.queue_rev === "number") {
+              setDetail((d) =>
+                applyQueuedStateUpdate(d, queueRevRef, {
+                  queueRev: typeof payload.queue_rev === "number" ? payload.queue_rev : undefined,
+                  queuedPrompts: Array.isArray(payload.queued_prompts) ? payload.queued_prompts : undefined,
+                  queuedCount: typeof payload.queued_count === "number" ? payload.queued_count : undefined,
+                })
+              );
+            }
             setTurning(false);
             setStopping(false);
             finalizeSpeed();
@@ -251,7 +369,12 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
               void notifyDesktop("Orlo · 回复已完成", "Agent 已完成当前任务，点击返回查看结果。");
             }
           }
-          if (parsed && (parsed.content || (parsed.attachments && parsed.attachments.length > 0))) {
+          if (
+            parsed &&
+            (parsed.kind === "turn_cancelled" ||
+              parsed.content ||
+              (parsed.attachments && parsed.attachments.length > 0))
+          ) {
             setMessages((prev) => mergeSupervisorMessage(prev, parsed));
           }
           return;
@@ -275,6 +398,10 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
         }
         if (msg.type === "usage" && msg.usage) {
           setDetail((d) => (d ? { ...d, usage: msg.usage } : d));
+          return;
+        }
+        if (msg.type === "bg_task_update" && msg.task) {
+          onBgTaskUpdate?.(msg.task as BackgroundTaskItem);
           return;
         }
         if (msg.type === "policy" && msg.permission_policy) {
@@ -303,9 +430,12 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
         if (msg.type === "status") {
           const nextRunning = msg.status === "RUNNING";
           setTurning(nextRunning);
-          if (!nextRunning) {
+          if (nextRunning) {
+            speedMeter.reset();
+            lastSpeedEmitAt = 0;
+          } else {
             setStopping(false);
-            if (firstDeltaAt > 0) finalizeSpeed();
+            if (speedMeter.getTps() !== null) finalizeSpeed();
           }
           setDetail((d) =>
             d

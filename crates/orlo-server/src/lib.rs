@@ -151,7 +151,11 @@ pub fn build_router(state: AppState) -> Router {
             patch(api_patch_plugin).delete(api_delete_plugin),
         )
         .route("/api/plugins/{tool_id}/proxy", any(api_plugin_proxy_root))
+        .route("/api/plugins/{tool_id}/proxy/", any(api_plugin_proxy_root))
         .route("/api/plugins/{tool_id}/proxy/{*subpath}", any(api_plugin_proxy))
+        .route("/api/plugins/{tool_id}/frame/{frame_token}", any(api_plugin_frame_redirect))
+        .route("/api/plugins/{tool_id}/frame/{frame_token}/", any(api_plugin_frame_proxy_root))
+        .route("/api/plugins/{tool_id}/frame/{frame_token}/{*subpath}", any(api_plugin_frame_proxy))
         .route("/api/plugins/{tool_id}/bridge", post(api_plugin_bridge))
         .route("/api/plugins/{tool_id}/client.js", get(api_plugin_client_js))
         .route("/api/plugins/{tool_id}/dsh/config", get(api_plugin_dsh_config))
@@ -244,6 +248,10 @@ pub fn build_router(state: AppState) -> Router {
             post(api_switch_supervisor_provider),
         )
         .route(
+            "/api/supervisor/sessions/{session_id}/compact",
+            post(api_compact_supervisor_session),
+        )
+        .route(
             "/api/supervisor/sessions/{session_id}/switch-worktree",
             post(api_switch_supervisor_worktree),
         )
@@ -254,6 +262,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/supervisor/sessions/{session_id}/prompt",
             post(api_prompt_supervisor_session),
+        )
+        .route(
+            "/api/supervisor/sessions/{session_id}/queue/{queue_id}/steer",
+            post(api_steer_queued_prompt),
+        )
+        .route(
+            "/api/supervisor/sessions/{session_id}/queue/{queue_id}",
+            delete(api_remove_queued_prompt),
         )
         .route(
             "/api/supervisor/sessions/{session_id}/cancel",
@@ -333,6 +349,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/harness/tree", get(api_get_harness_tree))
         .route("/api/runs/{run_id}/evolve", post(api_evolve_run))
+        .route("/api/threads/{session_id}/evolve", post(api_evolve_thread))
+        .route("/api/eval/suites", get(api_list_eval_suites))
+        .route("/api/eval/run", post(api_run_eval_suite))
+        .route("/api/eval/reports", get(api_list_eval_reports))
         .route(
             "/api/runs/{run_id}/harness-ledger",
             get(api_get_run_harness_ledger),
@@ -414,6 +434,9 @@ pub fn build_router(state: AppState) -> Router {
             post(api_orchestrator_set_session_profile),
         )
         .route("/api/orchestrator/delegate", post(api_orchestrator_delegate))
+        .route("/api/orchestrator/jobs", get(api_orchestrator_list_jobs))
+        .route("/api/orchestrator/jobs/{delegation_id}", get(api_orchestrator_job_status))
+        .route("/api/orchestrator/steer", post(api_orchestrator_steer))
         .route("/api/orchestrator/fanout", post(api_orchestrator_fanout))
         .route("/api/orchestrator/dispatch", post(api_orchestrator_dispatch))
         // Batch 7: FTS5 Bi-temporal Memory Bank
@@ -438,6 +461,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         // R4: Active Agent & Scheduled Silent Memory Extraction
         .route("/api/memories/extract-agent", post(api_extract_memory_agent))
+        .route("/api/memories/consolidate", post(api_consolidate_memories))
+        .route("/api/hooks", get(api_list_hooks).post(api_upsert_hook))
+        .route("/api/hooks/{hook_id}", delete(api_delete_hook))
         .route(
             "/api/memories/silent-extract/status",
             get(api_silent_extract_status),
@@ -459,6 +485,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/fs/preview", get(api_fs_preview))
         .route("/api/fs/reveal", post(api_fs_reveal))
         .route("/api/logs", get(api_get_logs).delete(api_clear_logs))
+        // Managed & ACP Background Tasks
+        .route("/api/bg-tasks", get(api_list_bg_tasks).post(api_spawn_bg_task))
+        .route("/api/bg-tasks/clear", post(api_clear_bg_tasks))
+        .route("/api/bg-tasks/{task_id}", delete(api_delete_bg_task))
+        .route("/api/bg-tasks/{task_id}/logs", get(api_get_bg_task_logs))
+        .route("/api/bg-tasks/{task_id}/stop", post(api_stop_bg_task))
+        // Dedicated Sub-ACP Delegations
+        .route("/api/delegations", get(api_list_delegations))
+        .route("/api/delegations/{delegation_id}/stop", post(api_stop_delegation))
         // Global SSE
         .route("/api/events", get(api_events))
         // Transparent streaming reverse proxy for unmigrated routes (including unmigrated methods on shared paths)

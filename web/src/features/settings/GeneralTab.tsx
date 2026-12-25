@@ -18,6 +18,7 @@ import { MorphActionButton, type MorphButtonStatus } from "../../components/Morp
 import { openSectionGuide, resetAllSectionGuides, SECTION_GUIDES } from "../guide/sectionGuides";
 import { setUiLocale, useI18n, type UiLocaleChoice } from "../../i18n";
 import { getPermissionOptions, type SettingsSubTab } from "./constants";
+import { HarnessGovernanceSection } from "./HarnessGovernanceSection";
 
 export interface GeneralTabProps {
   section: "general" | "agent";
@@ -182,6 +183,8 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
             </div>
           </section>
         </div>
+
+        <HarnessGovernanceSection showToast={showToast} />
       </div>
     );
   }

@@ -41,6 +41,7 @@ pub const SAFE_WF_READ_TOOLS: &[&str] = &[
     "orlo_memory_search",
     "orlo_memory_list",
     "orlo_acp_catalog",
+    "orlo_acp_status",
     "orlo_batch_search",
     "orlo_batch_read",
 ];
@@ -58,6 +59,8 @@ pub const ALL_WF_TOOLS: &[&str] = &[
     "orlo_acp_catalog",
     "orlo_acp_delegate",
     "orlo_acp_fanout",
+    "orlo_acp_status",
+    "orlo_acp_steer",
     "orlo_start",
     "orlo_resume_retry",
     "orlo_propose_evolution",
@@ -65,6 +68,7 @@ pub const ALL_WF_TOOLS: &[&str] = &[
     "orlo_batch_read",
     "orlo_batch_edit",
     "orlo_run_checks",
+    "orlo_code_exec",
 ];
 
 pub const SAFE_ACP_READ_KINDS: &[&str] = &["read", "search", "fetch"];
@@ -150,7 +154,7 @@ pub fn infer_effective_tool_kind(raw_kind: &str, tool_title: &str) -> String {
     if EDIT_TOKENS.contains(&tail_tok) || low.starts_with("edit ") || low.starts_with("write_file ") {
         return "edit".to_string();
     }
-    if tail_tok == "orlo_run_checks" {
+    if tail_tok == "orlo_run_checks" || tail_tok == "orlo_code_exec" {
         return "execute".to_string();
     }
     if k.is_empty() {

@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   FilePlus2,
   FolderOpen,
-  Maximize2,
   RefreshCw,
   ZoomIn,
   ZoomOut,
@@ -264,15 +263,17 @@ export const VisioNativeView: React.FC<{
         >
           <FolderOpen size={12} />
         </button>
-        <button
-          type="button"
-          className="btn btn-xs btn-ghost"
-          title="新建空白 .vsdx 图纸"
-          disabled={creating}
-          onClick={() => void handleCreateBlank()}
-        >
-          <FilePlus2 size={12} />
-        </button>
+        {!compact && (
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            title="新建空白 .vsdx 图纸"
+            disabled={creating}
+            onClick={() => void handleCreateBlank()}
+          >
+            <FilePlus2 size={12} />
+          </button>
+        )}
         <button
           type="button"
           className="btn btn-xs btn-ghost"
@@ -293,7 +294,9 @@ export const VisioNativeView: React.FC<{
             {loading
               ? "正在加载 Visio 引擎与图纸…"
               : activeDir
-                ? `目录中暂无 .vsdx 文件，可点右上角新建图纸或选择其他文件夹。`
+                ? compact
+                  ? "当前目录暂无 .vsdx 图纸，可切换目录或打开完整编辑器"
+                  : `目录中暂无 .vsdx 文件，可点右上角新建图纸或选择其他文件夹。`
                 : "请先选择一个项目或文件夹以预览 .vsdx 图纸。"}
           </div>
         ) : (
@@ -310,64 +313,66 @@ export const VisioNativeView: React.FC<{
       </div>
 
       {/* Bottom strip: pages + zoom + open floating */}
-      <div className="ade-serial-foot">
-        {doc && doc.pages.length > 1 ? (
-          <div className="ade-visio-pages">
-            {doc.pages.map((pg) => (
+      {(!compact || Boolean(doc)) && (
+        <div className="ade-serial-foot">
+          {doc && doc.pages.length > 1 ? (
+            <div className="ade-visio-pages">
+              {doc.pages.map((pg) => (
+                <button
+                  key={pg.index}
+                  type="button"
+                  className={`ade-serial-fmt-btn ${doc.page === pg.index ? "active" : ""}`}
+                  onClick={() => void openDrawing(doc.path, pg.index)}
+                >
+                  {pg.name || `P${pg.index}`}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <span className="ade-serial-foot-lbl mono truncate" title={activeDir}>
+              {doc ? `${doc.shapesCount} 图形` : activeDir ? activeDir.split(/[\\/]/).pop() : "未选目录"}
+            </span>
+          )}
+          <span style={{ flex: 1 }} />
+          {doc && (
+            <div className="ade-visio-zoom">
               <button
-                key={pg.index}
                 type="button"
-                className={`ade-serial-fmt-btn ${doc.page === pg.index ? "active" : ""}`}
-                onClick={() => void openDrawing(doc.path, pg.index)}
+                className="ade-serial-fmt-btn"
+                title="缩小"
+                onClick={() =>
+                  setZoom((z) => Math.max(0.5, Number(((z === "fit" ? 1 : z) - 0.2).toFixed(2))))
+                }
               >
-                {pg.name || `P${pg.index}`}
+                <ZoomOut size={11} />
               </button>
-            ))}
-          </div>
-        ) : (
-          <span className="ade-serial-foot-lbl mono truncate" title={activeDir}>
-            {doc ? `${doc.shapesCount} 图形` : activeDir ? activeDir.split(/[\\/]/).pop() : "未选目录"}
-          </span>
-        )}
-        <span style={{ flex: 1 }} />
-        {doc && (
-          <div className="ade-visio-zoom">
-            <button
-              type="button"
-              className="ade-serial-fmt-btn"
-              title="缩小"
-              onClick={() =>
-                setZoom((z) => Math.max(0.5, Number(((z === "fit" ? 1 : z) - 0.2).toFixed(2))))
-              }
-            >
-              <ZoomOut size={11} />
+              <button
+                type="button"
+                className={`ade-serial-fmt-btn mono ${zoom === "fit" ? "active" : ""}`}
+                title="适应窗口"
+                onClick={() => setZoom("fit")}
+              >
+                {zoomPercent ? `${zoomPercent}%` : "适应"}
+              </button>
+              <button
+                type="button"
+                className="ade-serial-fmt-btn"
+                title="放大"
+                onClick={() =>
+                  setZoom((z) => Math.min(2.4, Number(((z === "fit" ? 1 : z) + 0.2).toFixed(2))))
+                }
+              >
+                <ZoomIn size={11} />
+              </button>
+            </div>
+          )}
+          {!compact && onOpenFloating && (
+            <button type="button" className="ade-serial-link-btn" onClick={onOpenFloating}>
+              完整编辑器
             </button>
-            <button
-              type="button"
-              className={`ade-serial-fmt-btn mono ${zoom === "fit" ? "active" : ""}`}
-              title="适应窗口"
-              onClick={() => setZoom("fit")}
-            >
-              {zoomPercent ? `${zoomPercent}%` : "适应"}
-            </button>
-            <button
-              type="button"
-              className="ade-serial-fmt-btn"
-              title="放大"
-              onClick={() =>
-                setZoom((z) => Math.min(2.4, Number(((z === "fit" ? 1 : z) + 0.2).toFixed(2))))
-              }
-            >
-              <ZoomIn size={11} />
-            </button>
-          </div>
-        )}
-        {onOpenFloating && (
-          <button type="button" className="ade-serial-link-btn" onClick={onOpenFloating}>
-            完整编辑器
-          </button>
-        )}
-      </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

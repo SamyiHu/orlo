@@ -45,7 +45,7 @@
   gap: 5px;
   height: 22px;
   padding: 0 7px;
-  border-radius: 6px;
+  border-radius: var(--radius-chip, 6px);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
@@ -64,8 +64,9 @@
 
 .ade-plugin-dock-chip.is-open,
 .ade-plugin-dock-chip.is-floating {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--state-active, var(--bg-hover));
+  color: var(--text);
+  border-color: var(--border);
 }
 
 .ade-plugin-dock-glyph {
@@ -95,12 +96,14 @@
   gap: 4px;
   height: 22px;
   padding: 0 5px;
-  border-radius: 6px;
+  border-radius: var(--radius-chip, 6px);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-subtle);
-  opacity: 0.6;
+  opacity: 0.72;
   font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
   flex-shrink: 0;
   transition: opacity 120ms ease, color 120ms ease, background 120ms ease;
@@ -113,64 +116,137 @@
   color: var(--text);
 }
 
-/* Upward Mini-Window Popover above Composer (Portaled via position: fixed) */
+/* Upward Mini-Window Popover above Composer (Native Top-Layer) */
 .ade-plugin-dock-popover {
   position: fixed;
-  transform: translateX(-50%);
-  width: min(440px, calc(100vw - 24px));
-  z-index: 1200;
-  filter: drop-shadow(0 14px 30px rgba(0, 0, 0, 0.24));
+  inset: auto;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  width: min(392px, calc(100vw - 24px));
+  z-index: 9999;
+  outline: none;
+  overflow: visible;
+  transform-origin: bottom center;
+  animation: adePopInUp 180ms var(--ease-swift, var(--ease-out-quint));
+}
+
+.ade-plugin-dock-popover .ade-plugin-widget-card {
+  border-radius: var(--radius-popover, 12px);
+  border: 1px solid var(--border-elevated, var(--border));
+  background: var(--surface-popover, var(--bg-panel));
+  box-shadow: var(--inset-highlight), var(--shadow-lg);
 }
 
 .ade-plugin-dock-mgr-popover {
   position: fixed;
-  transform: translateX(-50%);
-  width: min(420px, calc(100vw - 24px));
-  border-radius: 12px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated, var(--bg-card));
-  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.24);
+  inset: auto;
+  margin: 0;
+  width: min(440px, calc(100vw - 24px));
+  padding: 6px;
+  border-radius: var(--radius-popover, 12px);
+  border: 1px solid var(--border-elevated, var(--border));
+  background: var(--surface-popover, var(--bg-panel));
+  color: var(--text);
+  box-shadow: var(--inset-highlight), var(--shadow-lg);
   overflow: hidden;
-  z-index: 1202;
+  outline: none;
+  z-index: 9999;
+  transform-origin: bottom center;
+  animation: adePopInUp 180ms var(--ease-swift, var(--ease-out-quint));
 }
 
 .ade-plugin-dock-mgr-head {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 10px 12px 8px;
-  border-bottom: 1px solid var(--border);
-  font-size: 12px;
-  font-weight: 600;
+  padding: 5px 8px 8px;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+}
+
+.ade-plugin-dock-mgr-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ade-plugin-dock-mgr-title {
+  font-family: var(--font-heading, var(--font-sans));
+  font-size: 12.5px;
+  font-weight: var(--heading-weight, 600);
+  letter-spacing: var(--heading-tracking, -0.01em);
   color: var(--text);
+  line-height: 1.3;
+}
+
+.ade-plugin-dock-mgr-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-rail, var(--bg-hover));
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 560;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .ade-plugin-dock-mgr-hint {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 400;
   color: var(--text-subtle);
+  line-height: 1.35;
 }
 
 .ade-plugin-dock-mgr-list {
-  max-height: 280px;
+  max-height: min(320px, calc(100vh - 140px));
   overflow-y: auto;
-  padding: 6px;
+  scrollbar-gutter: stable;
+  padding: 5px 0 1px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
 }
 
 .ade-plugin-dock-mgr-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   padding: 6px 8px;
-  border-radius: 8px;
+  border-radius: var(--radius-control, 8px);
   border: 1px solid transparent;
+  transition: background-color 110ms ease;
 }
 
 .ade-plugin-dock-mgr-row:hover {
-  background: var(--bg-hover);
+  background: var(--surface-hover, var(--bg-hover));
+}
+
+.ade-plugin-dock-mgr-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-control, 8px);
+  border: 1px solid var(--border-subtle, var(--border));
+  background: var(--surface-rail, var(--bg-input));
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
+}
+
+.ade-plugin-dock-mgr-icon.is-active {
+  color: var(--text);
+  border-color: var(--border);
 }
 
 .ade-plugin-dock-mgr-info {
@@ -179,54 +255,108 @@
 }
 
 .ade-plugin-dock-mgr-name {
-  font-size: 12px;
-  font-weight: 550;
+  font-size: 12.5px;
+  font-weight: 540;
   color: var(--text);
+  line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .ade-plugin-dock-mgr-sub {
-  font-size: 10px;
+  font-size: 10.5px;
   color: var(--text-subtle);
+  line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  opacity: 0.88;
 }
 
 .ade-plugin-dock-mgr-acts {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ade-mgr-seg-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-seg, var(--radius-control, 8px));
+  background: var(--surface-rail, var(--bg-input));
+  border: 1px solid var(--border-subtle, var(--border));
   flex-shrink: 0;
 }
 
 .ade-mgr-toggle {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 3px;
   height: 22px;
   padding: 0 7px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
+  border-radius: var(--radius-seg-item, 6px);
+  border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
-  font-size: 10.5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
 }
 
 .ade-mgr-toggle:hover {
-  background: var(--bg-card);
   color: var(--text);
+  background: var(--surface-hover, var(--bg-hover));
 }
 
 .ade-mgr-toggle.on {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
-  color: var(--accent);
+  background: var(--tonal-active-bg, var(--bg-panel));
+  color: var(--tonal-active-text, var(--text));
+  border-color: var(--tonal-active-border, var(--border));
+  box-shadow: var(--tonal-active-shadow, var(--shadow-sm));
   font-weight: 600;
+}
+
+.ade-mgr-open-btn {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-control, 8px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ade-mgr-open-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+html[data-perf-mode="lite"] .ade-plugin-dock-mgr-popover,
+html[data-perf-mode="lite"] .ade-plugin-dock-popover,
+html[data-reduce-motion="1"] .ade-plugin-dock-mgr-popover,
+html[data-reduce-motion="1"] .ade-plugin-dock-popover {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-plugin-dock-mgr-popover,
+  .ade-plugin-dock-popover {
+    animation: none;
+  }
 }
 
 /* Unified Plugin Mini-Widget Card (Popover + In-Chat Inline) */
@@ -250,9 +380,9 @@
 }
 
 .ade-plugin-widget-card {
-  border-radius: 12px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated, var(--bg-card));
+  border-radius: var(--radius-card, 12px);
+  border: 1px solid var(--border-elevated, var(--border));
+  background: var(--surface-popover, var(--bg-panel));
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -268,8 +398,8 @@
   align-items: center;
   gap: 6px;
   padding: 6px 8px 6px 10px;
-  border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--text) 2.5%, var(--bg-card));
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+  background: color-mix(in srgb, var(--surface-rail, var(--bg-elevated)) 55%, var(--surface-popover, var(--bg-panel)));
   min-height: 34px;
 }
 
@@ -295,10 +425,79 @@
   color: var(--text);
 }
 
+.ade-plugin-widget-card.mode-popover .ade-plugin-widget-head {
+  background: transparent;
+  padding: 7px 8px 7px 12px;
+  min-height: 36px;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+}
+
+.ade-plugin-widget-card.mode-popover .ade-serial-native,
+.ade-plugin-widget-card.mode-popover .ade-visio-native {
+  background: transparent;
+}
+
+.ade-plugin-widget-card.mode-popover .ade-serial-ctrl-row,
+.ade-plugin-widget-card.mode-popover .ade-serial-connect-row,
+.ade-plugin-widget-card.mode-popover .ade-serial-tx-row,
+.ade-plugin-widget-card.mode-popover .ade-visio-bar,
+.ade-plugin-widget-card.mode-popover .ade-serial-foot {
+  background: transparent;
+  border-color: var(--border-subtle, var(--border));
+}
+
+.ade-plugin-widget-card.mode-popover .ade-serial-frames,
+.ade-plugin-widget-card.mode-popover .ade-visio-stage {
+  background: var(--surface-rail, var(--bg-canvas));
+}
+
+.ade-serial-offline-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 24px 20px;
+}
+
+.ade-serial-offline-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--text);
+  line-height: 1.3;
+}
+
+.ade-serial-offline-hint {
+  font-size: 11.5px;
+  color: var(--text-subtle);
+  line-height: 1.45;
+  max-width: 280px;
+}
+
+.ade-serial-offline-err {
+  font-size: 11px;
+  color: var(--danger);
+  background: var(--danger-soft);
+  padding: 4px 10px;
+  border-radius: var(--radius-control, 6px);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.ade-serial-start-btn {
+  margin-top: 4px;
+  padding: 0 12px;
+  height: 28px;
+}
+
 .ade-plugin-widget-glyph {
   display: inline-flex;
   align-items: center;
-  color: var(--accent);
+  color: var(--text-secondary);
   flex-shrink: 0;
 }
 
@@ -567,9 +766,9 @@
 }
 
 .ade-serial-fmt-btn.active {
-  color: var(--accent);
+  color: var(--text);
   font-weight: 600;
-  background: var(--accent-soft);
+  background: var(--state-active, var(--bg-hover));
 }
 
 .ade-serial-link-btn {
@@ -624,10 +823,10 @@
   width: 42px;
   padding: 0;
   border-radius: 999px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-elevated, var(--bg-card));
+  border: 1px solid var(--border-elevated, var(--border));
+  background: var(--surface-popover, var(--bg-panel));
   color: var(--text);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+  box-shadow: var(--inset-highlight), var(--shadow-md);
   cursor: pointer;
   overflow: hidden;
   user-select: none;
@@ -646,7 +845,7 @@
   width: 196px;
   padding-right: 10px;
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.26);
+  box-shadow: var(--inset-highlight), var(--shadow-lg);
 }
 
 .ade-plugin-orb.is-dragging {
@@ -736,7 +935,7 @@
   align-items: center;
   justify-content: center;
   border: none;
-  border-radius: 5px;
+  border-radius: var(--radius-control, 6px);
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
@@ -749,8 +948,8 @@
 }
 
 .ade-widget-ico-btn.active {
-  color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--text);
+  background: var(--bg-hover);
 }
 
 .ade-surface-toggle-group {

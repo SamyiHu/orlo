@@ -155,6 +155,10 @@ pub(crate) struct CreateThreadBody {
     attachments: Vec<orlo_core::supervisor::PromptAttachment>,
     #[serde(default)]
     auto_title: Option<bool>,
+    #[serde(default)]
+    tool_packs: Vec<String>,
+    #[serde(default)]
+    allowed_tools: Vec<String>,
 }
 
 pub(crate) async fn api_create_thread(State(state): State<AppState>, req: Request) -> Response {
@@ -240,6 +244,8 @@ pub(crate) async fn api_create_thread(State(state): State<AppState>, req: Reques
             disabled_mcp_servers: parsed.disabled_mcp_servers,
             attachments: parsed.attachments,
             auto_title: parsed.auto_title,
+            tool_packs: parsed.tool_packs,
+            allowed_tools: parsed.allowed_tools,
         })
         .await
     {
@@ -590,6 +596,37 @@ pub(crate) struct SupervisorPromptBody {
     refresh_snapshot: Option<bool>,
     #[serde(default)]
     attachments: Vec<orlo_core::supervisor::PromptAttachment>,
+    #[serde(default)]
+    queue_mode: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct CompactSessionBody {
+    #[serde(default)]
+    keep_recent_turns: Option<usize>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+pub(crate) async fn api_compact_supervisor_session(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let raw = to_bytes(req.into_body(), 256 * 1024).await.unwrap_or_default();
+    let body: CompactSessionBody = if raw.is_empty() {
+        CompactSessionBody::default()
+    } else {
+        serde_json::from_slice(&raw).unwrap_or_default()
+    };
+    match state
+        .supervisor
+        .compact_session(&session_id, body.keep_recent_turns, body.note.as_deref())
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => supervisor_err_resp(e),
+    }
 }
 
 pub(crate) async fn api_prompt_supervisor_session(
@@ -623,13 +660,42 @@ pub(crate) async fn api_prompt_supervisor_session(
     };
     match state
         .supervisor
-        .send_prompt_with_attachments(
+        .send_prompt_with_mode(
             &session_id,
             &body.text,
             body.step_id.as_deref(),
             body.refresh_snapshot.unwrap_or(false),
             &body.attachments,
+            body.queue_mode.as_deref(),
         )
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => supervisor_err_resp(e),
+    }
+}
+
+pub(crate) async fn api_steer_queued_prompt(
+    State(state): State<AppState>,
+    AxumPath((session_id, queue_id)): AxumPath<(String, String)>,
+) -> Response {
+    match state
+        .supervisor
+        .steer_queued_prompt(&session_id, &queue_id)
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => supervisor_err_resp(e),
+    }
+}
+
+pub(crate) async fn api_remove_queued_prompt(
+    State(state): State<AppState>,
+    AxumPath((session_id, queue_id)): AxumPath<(String, String)>,
+) -> Response {
+    match state
+        .supervisor
+        .remove_queued_prompt(&session_id, &queue_id)
         .await
     {
         Ok(val) => Json(val).into_response(),
@@ -1433,6 +1499,41 @@ pub(crate) async fn api_orchestrator_delegate(
     Json(req): Json<DelegateRequest>,
 ) -> Response {
     match state.orchestrator.delegate(req).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => orch_err_resp(e),
+    }
+}
+
+pub(crate) async fn api_orchestrator_list_jobs(State(state): State<AppState>) -> Response {
+    let jobs = state.orchestrator.list_async_jobs().await;
+    Json(json!({ "ok": true, "jobs": jobs })).into_response()
+}
+
+pub(crate) async fn api_orchestrator_job_status(
+    State(state): State<AppState>,
+    AxumPath(delegation_id): AxumPath<String>,
+) -> Response {
+    let val = state.orchestrator.get_delegation_status(&delegation_id).await;
+    Json(val).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct OrchSteerBody {
+    sub_session_id: String,
+    message: String,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+pub(crate) async fn api_orchestrator_steer(
+    State(state): State<AppState>,
+    Json(body): Json<OrchSteerBody>,
+) -> Response {
+    match state
+        .orchestrator
+        .steer_subagent(&body.sub_session_id, &body.message, body.mode.as_deref())
+        .await
+    {
         Ok(val) => Json(val).into_response(),
         Err(e) => orch_err_resp(e),
     }

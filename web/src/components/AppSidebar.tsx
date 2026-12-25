@@ -24,6 +24,7 @@ import {
   FolderX,
   Focus,
   GitBranch,
+  GitFork,
   HelpCircle,
   History,
   Inbox,
@@ -68,7 +69,7 @@ import { resolveWorkbenchVisible, usePluginUiStore } from "../stores/pluginUiSto
 import { useRunStore } from "../stores/runStore";
 import { NO_PROJECT_ID, useWorkbenchStore } from "../stores/workbenchStore";
 import { useWindowStore } from "../stores/windowStore";
-import type { BotInfo, PluginNavPlacement, ProjectInfo, SupervisorSessionSummary, WorkflowMeta } from "../types";
+import type { BotInfo, DelegationItem, PluginNavPlacement, ProjectInfo, SupervisorSessionSummary, WorkflowMeta } from "../types";
 
 interface AppSidebarProps {
   theme: "dark" | "light";
@@ -79,7 +80,7 @@ interface AppSidebarProps {
 type PinnedKey = string; // "bot:<id>" | "wf:<id>"
 
 const PINNED_ITEMS_KEY = "wf_sidebar_pinned_items_v1";
-const PREFERRED_WF_ORDER = ["ft_defect_triage", "svd_agentic_pipeline", "wechat_oa_pipeline"];
+const PREFERRED_WF_ORDER = ["quickstart_demo", "pr_code_audit", "research_swarm_report"];
 
 function getFoldableTabLabel(tab: string, isEn: boolean): string | null {
   switch (tab) {
@@ -372,6 +373,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
 
   const projects = useWorkbenchStore((s) => s.projects);
   const threads = useWorkbenchStore((s) => s.threads);
+  const delegations = useWorkbenchStore((s) => s.delegations);
   const pinnedThreadIds = useWorkbenchStore((s) => s.pinnedThreadIds);
   const archivedThreadIds = useWorkbenchStore((s) => s.archivedThreadIds);
   const selectedProjectId = useWorkbenchStore((s) => s.selectedProjectId);
@@ -688,7 +690,20 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
     setAddProjectOpen(true);
   };
 
+  const delegationsByParent = useMemo(() => {
+    const map = new Map<string, DelegationItem[]>();
+    for (const d of delegations) {
+      if (!d.parent_session_id || !d.sub_session_id) continue;
+      const list = map.get(d.parent_session_id);
+      if (list) list.push(d);
+      else map.set(d.parent_session_id, [d]);
+    }
+    return map;
+  }, [delegations]);
+
   const renderThreadRow = (thread: SupervisorSessionSummary, archived = false) => {
+    const childDelegations = !archived ? delegationsByParent.get(thread.session_id) || [] : [];
+    const runningChildren = childDelegations.filter((d) => d.status === "running").length;
     const isActive = activeTab === "threads" && activeThreadId === thread.session_id;
     const isPinned = groupedThreads.pinnedSet.has(thread.session_id);
     const isMenuOpen = menuState?.thread.session_id === thread.session_id;
@@ -775,6 +790,24 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
               <span className="ade-wt-tag" title={thread.worktree_path}>
                 <GitBranch size={10} />
                 <span>WT</span>
+              </span>
+            )}
+            {childDelegations.length > 0 && (
+              <span
+                className={`ade-thread-dlg-pill ${runningChildren > 0 ? "is-running" : ""}`}
+                data-testid={`sidebar-thread-delegations-badge-${thread.session_id}`}
+                title={
+                  runningChildren > 0
+                    ? `${runningChildren}/${childDelegations.length} 个子智能体运行中（在右上角概览面板中查看）`
+                    : `${childDelegations.length} 个委派子智能体（在右上角概览面板中查看）`
+                }
+              >
+                <GitFork size={9.5} aria-hidden="true" />
+                <span>
+                  {runningChildren > 0
+                    ? `${runningChildren}/${childDelegations.length}`
+                    : childDelegations.length}
+                </span>
               </span>
             )}
             <span className="ade-thread-meta-dot" aria-hidden="true">·</span>
@@ -1038,25 +1071,34 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
               </svg>
             </span>
             <span className="ade-brand-title">Workflow</span>
-            <span
-              className={`ade-brand-badge mono ${overviewError ? "is-error" : ""}`}
-              title={overviewError ? `加载概览失败：${overviewError}（点击重试）` : `${availableProviders} 个 ACP 引擎可用`}
+            <span className="ade-brand-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className={`ade-brand-engine-chip mono ${overviewError ? "is-error" : ""}`}
+              data-testid="sidebar-brand-engines"
+              title={
+                overviewError
+                  ? `加载概览失败：${overviewError}（点击重试）`
+                  : `${availableProviders} 个本地引擎就绪 · 点击管理引擎与环境`
+              }
               onClick={(e) => {
+                e.stopPropagation();
                 if (overviewError) {
-                  e.stopPropagation();
                   void refreshOverview();
+                } else {
+                  setActiveTab("settings");
                 }
               }}
             >
               {overviewError ? (
-                "重试"
+                <span>重试</span>
               ) : (
                 <>
-                  {availableProviders > 0 && <span className="ade-brand-badge-dot" aria-hidden="true" />}
-                  <span>{availableProviders} ACP</span>
+                  <Cpu size={11} aria-hidden="true" />
+                  <span>{availableProviders}</span>
                 </>
               )}
-            </span>
+            </button>
           </div>
           <div className="ade-top-actions">
             <button

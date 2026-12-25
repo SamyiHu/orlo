@@ -127,6 +127,8 @@ pub struct EffectiveToolSet {
     pub blocked_escalations: Vec<String>,
     #[serde(default = "default_risk")]
     pub max_risk: String,
+    #[serde(default)]
+    pub rate_limit_per_min: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -451,12 +453,19 @@ pub fn resolve_effective_tools(
     let mut workflows: Vec<String> = Vec::new();
     let mut pinned_params = Map::new();
     let mut max_risk_num = 0i32;
+    let mut min_rate_limit: Option<i64> = parent_effective.and_then(|p| p.rate_limit_per_min);
 
     for pid in &effective_pack_ids {
         let Some(pack) = pack_map.get(pid) else {
             continue;
         };
         max_risk_num = max_risk_num.max(risk_val(&pack.risk));
+        if pack.rate_limit_per_min > 0 {
+            min_rate_limit = Some(match min_rate_limit {
+                Some(cur) => cur.min(pack.rate_limit_per_min),
+                None => pack.rate_limit_per_min,
+            });
+        }
         mcp_refs.extend(pack.mcp_tools.clone());
         for s in &pack.skills {
             if !denied.contains(s) {
@@ -507,6 +516,7 @@ pub fn resolve_effective_tools(
         denied_tools: denied_sorted,
         blocked_escalations,
         max_risk: risk_label(max_risk_num).to_string(),
+        rate_limit_per_min: min_rate_limit,
     }
 }
 

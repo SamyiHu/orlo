@@ -14,7 +14,7 @@ import { useRunStore } from "../stores/runStore";
 import type { PluginInfo } from "../types";
 import { DshPluginHost, invalidateDshPluginCache } from "./DshPluginHost";
 import { openPluginFloatingWindow } from "./PluginDockBar";
-import { getPluginProxyUrl, PluginGlyph } from "./PluginMiniWidget";
+import { PluginGlyph, resolvePluginIframeUrl } from "./PluginMiniWidget";
 import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
 
 export const PluginWorkbenchView: React.FC<{ pluginId: string }> = ({ pluginId }) => {
@@ -319,7 +319,7 @@ export const PluginWorkbenchView: React.FC<{ pluginId: string }> = ({ pluginId }
         ) : hasLocalWeb ? (
           <iframe
             key={`${pluginId}-web-${reloadKey}`}
-            src={getPluginProxyUrl(pluginId, "")}
+            src={resolvePluginIframeUrl(plugin, plugin.web_url)}
             title={displayTitle}
             style={{
               width: "100%",

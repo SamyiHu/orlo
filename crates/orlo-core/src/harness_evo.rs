@@ -1519,6 +1519,8 @@ pub fn extract_probe_metrics(run: &RunRecord) -> ProbeMetrics {
 
 /// Deterministic behavioral contrast score (higher is better).
 /// Reaching `WAITING_HUMAN` at a preserved L2 gate is treated as healthy arrival (never penalized).
+/// Heavily favors objective `verifier_passed` and clean step completion while tightly capping
+/// proxy rule/artifact counts to prevent Reward Hacking.
 pub fn score_probe_metrics(m: &ProbeMetrics) -> f64 {
     let status_pts = match m.status.as_str() {
         "SUCCEEDED" => 100.0,
@@ -1533,15 +1535,15 @@ pub fn score_probe_metrics(m: &ProbeMetrics) -> f64 {
         0.0
     };
     let fail_penalty = m.failed_steps as f64 * 25.0;
-    let rule_bonus = (m.rule_hits as f64 * 3.0).min(30.0);
-    let art_bonus = (m.artifact_count as f64 * 2.0).min(16.0);
-    let latency_penalty = (m.duration_ms as f64 / 5000.0).min(10.0);
+    let rule_bonus = (m.rule_hits.min(4) as f64) * 1.5;
+    let art_bonus = (m.artifact_count.min(3) as f64) * 1.0;
+    let latency_penalty = (m.duration_ms as f64 / 5000.0).min(12.0);
     let verifier_delta = match m.verifier_passed {
-        Some(true) => 80.0,
-        Some(false) => -50.0,
+        Some(true) => 100.0,
+        Some(false) => -60.0,
         None => 0.0,
     };
-    ((status_pts + step_ratio * 20.0 + rule_bonus + art_bonus + verifier_delta - fail_penalty - latency_penalty) * 100.0)
+    ((status_pts + step_ratio * 25.0 + rule_bonus + art_bonus + verifier_delta - fail_penalty - latency_penalty) * 100.0)
         .round()
         / 100.0
 }
@@ -1915,17 +1917,20 @@ fn compose_patches(
     best_dom: Option<&HarnessPatch>,
 ) -> Option<HarnessPatch> {
     let mut ops = Vec::new();
+    let mut seen_sigs = std::collections::HashSet::new();
     let mut titles = Vec::new();
     let mut rationales = Vec::new();
-    if let Some(p) = best_inv {
-        ops.extend(p.ops.clone());
-        titles.push(p.title.clone());
-        rationales.push(p.rationale.clone());
-    }
-    if let Some(p) = best_dom {
-        ops.extend(p.ops.clone());
-        titles.push(p.title.clone());
-        rationales.push(p.rationale.clone());
+    for p_opt in [best_inv, best_dom] {
+        if let Some(p) = p_opt {
+            titles.push(p.title.clone());
+            rationales.push(p.rationale.clone());
+            for op in &p.ops {
+                let sig = serde_json::to_string(op).unwrap_or_default();
+                if seen_sigs.insert(sig) {
+                    ops.push(op.clone());
+                }
+            }
+        }
     }
     if ops.is_empty() {
         return None;
@@ -1936,6 +1941,90 @@ fn compose_patches(
         dim: "compose".to_string(),
         ops,
     })
+}
+
+/// Real LLM Composer: compares Base / Invariant / Domain behavioral evidence & diffs
+/// to reconcile conflicts, remove redundant ops, and synthesize a minimal Composed patch.
+#[allow(clippy::too_many_arguments)]
+async fn acp_compose_patches(
+    supervisor: &Arc<SupervisorManager>,
+    data_dir: &Path,
+    provider_id: &str,
+    workflow_id: &str,
+    base_metrics: &ProbeMetrics,
+    best_inv_entry: Option<&EvoLedgerEntry>,
+    best_inv_patch: Option<&HarnessPatch>,
+    best_dom_entry: Option<&EvoLedgerEntry>,
+    best_dom_patch: Option<&HarnessPatch>,
+) -> Result<(HarnessPatch, u64), String> {
+    let evidence = json!({
+        "workflow_id": workflow_id,
+        "base": { "score": score_probe_metrics(base_metrics), "metrics": base_metrics },
+        "invariant": best_inv_entry.map(|e| json!({
+            "score": e.score, "metrics": e.metrics, "diff": e.diff_summary, "patch": best_inv_patch
+        })),
+        "domain": best_dom_entry.map(|e| json!({
+            "score": e.score, "metrics": e.metrics, "diff": e.diff_summary, "patch": best_dom_patch
+        })),
+    });
+    let prompt = format!(
+        "You are a Harness² Composer for workflow '{}'.\n\
+         Compare the Base, Invariant, and Domain candidate probe metrics and patches below.\n\
+         Synthesize a single minimal, conflict-free HarnessPatch JSON (dim=\"compose\") keeping ONLY changes supported by improved metrics/verification and removing bloat or conflicting rules.\n\
+         Strict guardrails: never weaken privacy.json, workspace_policy, or L2 gates.\n\
+         Return ONLY valid JSON matching HarnessPatch (title, rationale, dim, ops).\n\n{}",
+        workflow_id,
+        serde_json::to_string_pretty(&evidence).unwrap_or_default()
+    );
+
+    let created = supervisor
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some(provider_id.to_string()),
+            cwd: Some(norm_slash(data_dir)),
+            title: Some(format!("Harness² Composer · {}", workflow_id)),
+            supervision_mode: Some("triage".to_string()),
+            permission_policy: Some("auto_wf_read".to_string()),
+            scope_kind: Some("bot".to_string()),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| e.message)?;
+    let sid = created
+        .get("session")
+        .and_then(|s| s.get("session_id"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing composer session_id".to_string())?
+        .to_string();
+
+    if let Err(e) = supervisor.send_prompt(&sid, &prompt, None, false).await {
+        let _ = supervisor.close_session(&sid).await;
+        return Err(e.message);
+    }
+    let wait_res = supervisor.wait_for_turn(&sid, Duration::from_secs(60)).await;
+    let events = store::list_supervisor_events(data_dir, &sid, 0, 200).unwrap_or_default();
+    let detail = supervisor.get_session_detail(&sid).await.ok();
+    let _ = supervisor.close_session(&sid).await;
+    wait_res.map_err(|e| e.message)?;
+
+    let token_cost = detail
+        .as_ref()
+        .and_then(|d| d.get("usage"))
+        .and_then(|u| u.get("total_tokens").or_else(|| u.get("used")))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let reply = events
+        .into_iter()
+        .filter(|e| e.kind == "assistant_message")
+        .filter_map(|e| e.payload.get("text").and_then(|v| v.as_str()).map(String::from))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let json_text = extract_json_object_slice(&reply)
+        .ok_or_else(|| "Composer reply did not contain JSON".to_string())?;
+    let mut patch: HarnessPatch = serde_json::from_str(json_text)
+        .map_err(|e| format!("Failed to parse Composed HarnessPatch JSON: {}", e))?;
+    patch.dim = "compose".to_string();
+    validate_harness_patch(data_dir, Some(workflow_id), &patch)?;
+    Ok((patch, token_cost))
 }
 
 // ============================================================================
@@ -2326,12 +2415,46 @@ pub async fn evolve_run(
         }
     }
 
-    // Compose stage
-    let composed_patch = compose_patches(
-        &workflow_id,
-        best_inv_patch.as_ref(),
-        best_dom_patch.as_ref(),
-    );
+    // Compose stage: use real LLM Composer when running live ACP (reconciling behavioral diffs);
+    // gracefully fall back to deduplicated deterministic composition for mock/dry-run or validation error.
+    let use_live_composer = !opts.dry_run
+        && opts.custom_proposer.is_none()
+        && provider_id != "mock-acp"
+        && provider_id != "deterministic"
+        && best_inv_patch.is_some()
+        && best_dom_patch.is_some();
+    let composed_patch = if use_live_composer {
+        model_calls += 1;
+        match acp_compose_patches(
+            &engine.supervisor,
+            &engine.data_dir,
+            &provider_id,
+            &workflow_id,
+            &base_metrics,
+            best_inv_entry.as_ref(),
+            best_inv_patch.as_ref(),
+            best_dom_entry.as_ref(),
+            best_dom_patch.as_ref(),
+        )
+        .await
+        {
+            Ok((p, tok)) => {
+                total_token_cost = total_token_cost.saturating_add(tok);
+                Some(p)
+            }
+            Err(_) => compose_patches(
+                &workflow_id,
+                best_inv_patch.as_ref(),
+                best_dom_patch.as_ref(),
+            ),
+        }
+    } else {
+        compose_patches(
+            &workflow_id,
+            best_inv_patch.as_ref(),
+            best_dom_patch.as_ref(),
+        )
+    };
 
     let (composed_entry, final_tree, kept_base, winning_patch): (
         EvoLedgerEntry,
@@ -2408,9 +2531,7 @@ pub async fn evolve_run(
                     Ok((ct, metrics, probe_run_id, dur_ms)) => {
                         let diff = HarnessTree::diff(&base_tree, &ct);
                         let score = score_probe_metrics(&metrics);
-                        // Allow 0.5pt wall-clock latency jitter tolerance (especially on shared CI runners)
-                        // while still rejecting any real functional regression (step/verifier failure drops >=25pts).
-                        let kept = diff.changed_components.is_empty() || score + 0.5 < base_score;
+                        let kept = diff.changed_components.is_empty() || score + 0.01 < base_score;
                         (
                             EvoLedgerEntry {
                                 stage_label: "compose".to_string(),
@@ -2650,6 +2771,160 @@ pub fn load_run_harness_ledger(data_dir: &Path, run_id: &str) -> Result<Option<E
     Ok(Some(parsed))
 }
 
+/// Thread-level Harness Evolution: analyzes a daily conversation thread (`session_id`)
+/// through `PrivacyGate` to detect repeated tool/hook failures, context pressure, or lessons,
+/// and submits a structured L2 `EvolutionProposal` (never mutates files without human approval).
+pub async fn evolve_thread(
+    engine: &Arc<RunEngine>,
+    session_id: &str,
+    provider_id: Option<&str>,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let sess = store::get_supervisor_session(&engine.data_dir, session_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("NOT_FOUND: Thread session '{}' not found", session_id))?;
+    let (events, _, _) = store::list_latest_supervisor_events(&engine.data_dir, session_id, 400)
+        .unwrap_or_default();
+    let gate = PrivacyGate::from_data_dir(&engine.data_dir).with_source("Thread Evolution");
+
+    let mut error_events: Vec<String> = Vec::new();
+    let mut hook_failures: Vec<String> = Vec::new();
+    let mut blocked_tools: Vec<String> = Vec::new();
+    let mut user_turns = 0usize;
+    let mut tool_calls = 0usize;
+    let mut context_pressures = 0usize;
+
+    for ev in &events {
+        match ev.kind.as_str() {
+            "user_message" => user_turns += 1,
+            "tool_call" => tool_calls += 1,
+            "error" => {
+                if let Some(msg) = ev.payload.get("error").and_then(|v| v.as_str()) {
+                    error_events.push(gate.sanitize_text(&msg.chars().take(240).collect::<String>()));
+                }
+            }
+            "hook_verification" => {
+                if ev.payload.get("passed").and_then(|v| v.as_bool()) == Some(false) {
+                    let sum = ev.payload.get("summary").and_then(|v| v.as_str()).unwrap_or("hook failed");
+                    hook_failures.push(gate.sanitize_text(sum));
+                }
+            }
+            "hook_blocked" => {
+                let tt = ev.payload.get("tool_title").and_then(|v| v.as_str()).unwrap_or("tool");
+                blocked_tools.push(gate.sanitize_text(tt));
+            }
+            "context_pressure" => context_pressures += 1,
+            _ => {}
+        }
+    }
+
+    let proj_tag = sess
+        .project_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("general");
+    let target_file = format!(
+        "knowledge/playbooks/thread_{}_lessons.md",
+        proj_tag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect::<String>()
+    );
+    let mut bullets: Vec<String> = Vec::new();
+    if !error_events.is_empty() {
+        bullets.push(format!("运行时异常 ({} 次)：{}", error_events.len(), error_events.iter().take(3).cloned().collect::<Vec<_>>().join("；")));
+    }
+    if !hook_failures.is_empty() {
+        bullets.push(format!("验证 Hook 未通过 ({} 次)：{}", hook_failures.len(), hook_failures.iter().take(3).cloned().collect::<Vec<_>>().join("；")));
+    }
+    if !blocked_tools.is_empty() {
+        bullets.push(format!("高危操作拦截 ({} 次)：{}", blocked_tools.len(), blocked_tools.iter().take(3).cloned().collect::<Vec<_>>().join("、")));
+    }
+    if context_pressures > 0 {
+        bullets.push(format!("触发上下文压力告警 {} 次：建议在长任务中拆分阶段并及时语义压实", context_pressures));
+    }
+    if bullets.is_empty() {
+        bullets.push(format!(
+            "会话「{}」共 {} 轮对话、{} 次工具调用，无显著阻断错误，沉淀为最佳实践基线。",
+            gate.sanitize_text(&sess.title),
+            user_turns,
+            tool_calls
+        ));
+    }
+
+    let eff_pid = provider_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mock-acp");
+    let note_md = format!(
+        "- 源会话：`{}`（引擎 `{}`，项目 `{}`）\n- 指标：{} 轮对话 · {} 次工具调用 · {} 异常 · {} 校验失败\n- 提炼建议：\n  - {}\n",
+        session_id,
+        sess.provider_id,
+        proj_tag,
+        user_turns,
+        tool_calls,
+        error_events.len(),
+        hook_failures.len(),
+        bullets.join("\n  - ")
+    );
+    let title = format!("日常会话演进提案 · {}", gate.sanitize_text(&sess.title));
+    let rationale = format!(
+        "基于日常会话 {} 的脱敏执行轨迹（{} 轮、{} 异常、{} Hook 失败，分析引擎 {}）自动提炼，待人工 L2 审批。",
+        session_id,
+        user_turns,
+        error_events.len(),
+        hook_failures.len(),
+        eff_pid
+    );
+    let payload = json!({
+        "id": format!("THR_EVO_{}", &session_id[session_id.len().saturating_sub(6)..]),
+        "title": title,
+        "markdown": note_md,
+    });
+
+    if dry_run {
+        return Ok(json!({
+            "ok": true,
+            "dry_run": true,
+            "session_id": session_id,
+            "target_file": target_file,
+            "title": title,
+            "rationale": rationale,
+            "payload": payload,
+            "metrics": {
+                "user_turns": user_turns,
+                "tool_calls": tool_calls,
+                "errors": error_events.len(),
+                "hook_failures": hook_failures.len(),
+                "context_pressures": context_pressures,
+            }
+        }));
+    }
+
+    let prop = engine.evolution.create_proposal(
+        "playbook_note",
+        &title,
+        &rationale,
+        &target_file,
+        payload,
+        None,
+    )?;
+
+    Ok(json!({
+        "ok": true,
+        "dry_run": false,
+        "session_id": session_id,
+        "proposal": prop,
+        "metrics": {
+            "user_turns": user_turns,
+            "tool_calls": tool_calls,
+            "errors": error_events.len(),
+            "hook_failures": hook_failures.len(),
+            "context_pressures": context_pressures,
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2734,6 +3009,74 @@ mod tests {
             }],
         };
         assert!(validate_harness_patch(&dir, None, &bad_secret).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thread_level_evolution_sanitizes_events_and_creates_pending_l2_proposal() {
+        let dir = std::env::temp_dir().join(format!("ade_h2_thr_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("runs")).unwrap();
+        fs::create_dir_all(dir.join("registry")).unwrap();
+        fs::write(
+            dir.join("registry/privacy.json"),
+            json!({ "enabled": true, "redact_keywords": ["TOPSECRET_BOARD"] }).to_string(),
+        )
+        .unwrap();
+
+        let mut sess = crate::store::SupervisorSessionRow {
+            session_id: "thr_evo_test".to_string(),
+            run_id: None,
+            step_id: None,
+            scope_kind: "thread".to_string(),
+            title: "排查 TOPSECRET_BOARD 异常".to_string(),
+            project_id: Some("proj_hw".to_string()),
+            cwd: None,
+            worktree_path: None,
+            provider_id: "mock-acp".to_string(),
+            acp_session_id: None,
+            status: "READY".to_string(),
+            permission_policy: "auto_safe_all".to_string(),
+            supervision_mode: "dev".to_string(),
+            agent_info: json!({}),
+            config_options: json!([]),
+            usage: json!({}),
+            error: None,
+            created_at: crate::store::now_iso_utc(),
+            updated_at: crate::store::now_iso_utc(),
+            closed_at: None,
+        };
+        crate::store::save_supervisor_session(&dir, &mut sess).unwrap();
+        let _ = crate::store::append_supervisor_event(
+            &dir,
+            "thr_evo_test",
+            None,
+            None,
+            "user_message",
+            &json!({ "text": "帮我排查 TOPSECRET_BOARD 编译失败" }),
+        );
+        let _ = crate::store::append_supervisor_event(
+            &dir,
+            "thr_evo_test",
+            None,
+            None,
+            "hook_verification",
+            &json!({ "passed": false, "summary": "PostTurn 验证「cargo check」未通过" }),
+        );
+
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let sup = SupervisorManager::new(dir.clone(), tx.clone());
+        let swarm = Arc::new(SwarmEngine::new());
+        let eng = RunEngine::new(dir.clone(), sup, swarm, tx);
+
+        let res = evolve_thread(&eng, "thr_evo_test", Some("mock-acp"), false)
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["proposal"]["status"], "PENDING");
+        assert_eq!(res["metrics"]["hook_failures"], 1);
+        let prop_str = res["proposal"].to_string();
+        assert!(!prop_str.contains("TOPSECRET_BOARD"), "PrivacyGate failed: {}", prop_str);
 
         let _ = fs::remove_dir_all(&dir);
     }

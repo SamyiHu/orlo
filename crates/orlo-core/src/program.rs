@@ -1183,6 +1183,7 @@ pub async fn dispatch_program(
                         inherit_memory: false,
                         warm_pool: None,
                         timeout_sec: 45.0,
+                        ..Default::default()
                     })
                     .await;
 

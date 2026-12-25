@@ -20,11 +20,66 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::task::JoinSet;
 
 const PROBE_TIMEOUT_MS: u64 = 2500;
+const AUTH_CACHE_TTL: Duration = Duration::from_secs(180);
+
+struct CachedAuthEntry {
+    fingerprint: String,
+    cached_at: Instant,
+    value: Value,
+}
+
+fn auth_cache() -> &'static Mutex<HashMap<PathBuf, CachedAuthEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedAuthEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn auth_config_fingerprint(data_dir: &Path) -> String {
+    let reg = data_dir.join("registry");
+    let files = [
+        reg.join("harnesses.json"),
+        reg.join("local.overrides.json"),
+        reg.join("env.overrides.json"),
+        reg.join("custom_providers.json"),
+    ];
+    let mut parts = Vec::with_capacity(files.len() + 1);
+    for p in &files {
+        match fs::metadata(p) {
+            Ok(m) => {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                parts.push(format!("{}:{}", m.len(), mt));
+            }
+            Err(_) => parts.push("-".to_string()),
+        }
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        parts.push(path_env.len().to_string());
+    }
+    parts.join("|")
+}
+
+/// Clears cached host auth probe results for `data_dir` (or all dirs when `None`).
+pub fn invalidate_auth_cache(data_dir: Option<&Path>) {
+    if let Ok(mut guard) = auth_cache().lock() {
+        if let Some(dir) = data_dir {
+            guard.remove(dir);
+            if let Ok(canon) = fs::canonicalize(dir) {
+                guard.remove(&canon);
+            }
+        } else {
+            guard.clear();
+        }
+    }
+}
 
 fn mock_auth_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -755,6 +810,40 @@ pub async fn list_auth_providers(data_dir: &Path) -> Value {
     })
 }
 
+/// Returns cached auth provider probe status when fresh, bypassing cache in `--test-mode`
+/// or when `force_refresh` is true.
+pub async fn list_auth_providers_cached(data_dir: &Path, force_refresh: bool) -> Value {
+    if is_test_mode(data_dir) {
+        return list_auth_providers(data_dir).await;
+    }
+    let key = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let fp = auth_config_fingerprint(data_dir);
+    if !force_refresh {
+        if let Ok(guard) = auth_cache().lock() {
+            if let Some(entry) = guard.get(&key) {
+                if entry.fingerprint == fp && entry.cached_at.elapsed() < AUTH_CACHE_TTL {
+                    return entry.value.clone();
+                }
+            }
+        }
+    }
+    let value = list_auth_providers(data_dir).await;
+    if let Ok(mut guard) = auth_cache().lock() {
+        if guard.len() >= 16 {
+            guard.retain(|_, v| v.cached_at.elapsed() < AUTH_CACHE_TTL);
+        }
+        guard.insert(
+            key,
+            CachedAuthEntry {
+                fingerprint: fp,
+                cached_at: Instant::now(),
+                value: value.clone(),
+            },
+        );
+    }
+    value
+}
+
 /// Probes a single target by `provider_id` or `cli_tool` name.
 pub async fn check_target_auth(
     data_dir: &Path,
@@ -762,7 +851,9 @@ pub async fn check_target_auth(
 ) -> Result<AuthProviderStatus, AuthError> {
     let target = resolve_target(data_dir, target_id)
         .ok_or_else(|| AuthError::NotFound(format!("Unknown auth target: {}", target_id)))?;
-    Ok(probe_single_target(data_dir, target).await)
+    let status = probe_single_target(data_dir, target).await;
+    invalidate_auth_cache(Some(data_dir));
+    Ok(status)
 }
 
 fn spawn_interactive_login_terminal(binary: &Path, login_args: &[&str]) -> Result<String, String> {
@@ -897,6 +988,7 @@ pub async fn launch_login(
 
     let preview = spawn_interactive_login_terminal(&binary, login_args)
         .map_err(AuthError::LaunchFailed)?;
+    invalidate_auth_cache(Some(data_dir));
 
     Ok(LoginLaunchResult {
         ok: true,

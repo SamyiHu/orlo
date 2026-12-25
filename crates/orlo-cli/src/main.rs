@@ -1308,10 +1308,99 @@ async fn main() {
                 }
             }
         }
+        "eval" => {
+            let sub = &args[1..];
+            let as_json = sub.iter().any(|a| a == "--json");
+            let subcmd = sub.first().map(|s| s.as_str()).unwrap_or("list");
+            match subcmd {
+                "list" => {
+                    let suites = orlo_core::eval::list_eval_suites(&data_dir);
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&suites).unwrap_or_default());
+                    } else {
+                        for s in suites {
+                            println!("- {} ({} cases): {}", s.id, s.cases.len(), s.name);
+                        }
+                    }
+                }
+                "reports" => {
+                    let reps = orlo_core::eval::list_eval_reports(&data_dir, 20);
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&reps).unwrap_or_default());
+                    } else {
+                        for r in reps {
+                            println!(
+                                "- {} [{}] pass={}/{} ({:.1}%) avg={}ms cost/pass={:.1}tok",
+                                r.report_id, r.suite_id, r.passed_cases, r.total_cases, r.pass_rate_pct, r.avg_duration_ms, r.cost_per_success_tokens
+                            );
+                        }
+                    }
+                }
+                "run" => {
+                    let suite_id = sub
+                        .get(1)
+                        .filter(|s| !s.starts_with("--"))
+                        .map(|s| s.as_str())
+                        .unwrap_or("builtin_ade_smoke");
+                    let mut provider_override: Option<String> = None;
+                    let mut i = 1;
+                    while i < sub.len() {
+                        if sub[i] == "--provider" {
+                            provider_override = Some(next_flag_val(sub, &mut i, "--provider"));
+                        }
+                        i += 1;
+                    }
+                    match orlo_core::eval::run_eval_suite(&data_dir, suite_id, provider_override.as_deref()).await {
+                        Ok(rep) => {
+                            if as_json {
+                                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+                            } else {
+                                println!(
+                                    "Eval Report {} ({}) -> {}/{} passed ({:.1}%), avg={}ms, cost/success={:.1} tokens, tool_acc={:.1}%",
+                                    rep.report_id,
+                                    rep.suite_id,
+                                    rep.passed_cases,
+                                    rep.total_cases,
+                                    rep.pass_rate_pct,
+                                    rep.avg_duration_ms,
+                                    rep.cost_per_success_tokens,
+                                    rep.tool_accuracy_pct
+                                );
+                                for c in &rep.results {
+                                    println!(
+                                        "  - [{}] {} ({}ms, {} tok): {}",
+                                        if c.passed { "PASS" } else { "FAIL" },
+                                        c.case_id,
+                                        c.duration_ms,
+                                        c.tokens_used,
+                                        if c.failure_reasons.is_empty() {
+                                            c.observed_status.clone()
+                                        } else {
+                                            c.failure_reasons.join("; ")
+                                        }
+                                    );
+                                }
+                            }
+                            if rep.passed_cases < rep.total_cases {
+                                std::process::exit(1);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Eval failed: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("Usage: orlo eval <list|run [suite_id]|reports> [--provider <id>] [--json]");
+                    std::process::exit(2);
+                }
+            }
+        }
         _ => {
             println!("Orlo Pure-Rust CLI (orlo)");
             println!("Usage: orlo [--root <dir>] <command> [args]");
-            println!("Commands: health | workspace | list | new | run | runs | inspect | evolve | program | approve | retry | locks | proposals | proposal-review | bots | doctor | sync | serve | mcp | mock-acp");
+            println!("Commands: health | workspace | list | new | run | runs | inspect | evolve | eval | program | approve | retry | locks | proposals | proposal-review | bots | doctor | sync | serve | mcp | mock-acp");
         }
     }
 }

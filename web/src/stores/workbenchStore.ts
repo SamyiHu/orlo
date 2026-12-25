@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { api, appendAuthToken } from "../api/client";
-import type { ProjectInfo, SupervisorSessionSummary } from "../types";
+import type { DelegationItem, ProjectInfo, SupervisorSessionSummary } from "../types";
 
 export type DrawerTab = "diff" | "actions";
 export type GuideModalTab = "current" | "all" | "shortcuts";
@@ -77,10 +77,12 @@ const INITIAL_META = typeof window !== "undefined" ? loadThreadMeta() : { pinned
 interface WorkbenchState {
   projects: ProjectInfo[];
   threads: SupervisorSessionSummary[];
+  delegations: DelegationItem[];
   pinnedThreadIds: string[];
   archivedThreadIds: string[];
   selectedProjectId: string;
   activeThreadId: string | null;
+  activeSubSessionId: string | null;
   loading: boolean;
   sidebarCollapsed: boolean;
   drawerOpen: boolean;
@@ -99,6 +101,9 @@ interface WorkbenchState {
 
   refreshAll: () => Promise<void>;
   refreshThreads: () => Promise<void>;
+  refreshDelegations: () => Promise<void>;
+  openSubSession: (parentSessionId: string | null, subSessionId: string) => void;
+  closeSubSession: () => void;
   patchThreadStatus: (sessionId: string, status: string, title?: string) => void;
   patchThreadTitle: (sessionId: string, title: string) => void;
   setSelectedProjectId: (id: string) => void;
@@ -147,10 +152,12 @@ interface WorkbenchState {
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   projects: [],
   threads: [],
+  delegations: [],
   pinnedThreadIds: INITIAL_META.pinned,
   archivedThreadIds: INITIAL_META.archived,
   selectedProjectId: "",
   activeThreadId: null,
+  activeSubSessionId: null,
   loading: false,
   sidebarCollapsed: false,
   drawerOpen: false,
@@ -165,10 +172,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   refreshAll: async () => {
     set({ loading: true });
     try {
-      const [pRes, tRes] = await Promise.all([api.listProjects(), api.listThreads("thread")]);
+      const [pRes, tRes, dRes] = await Promise.all([
+        api.listProjects(),
+        api.listThreads("thread"),
+        api.listDelegations().catch(() => ({ delegations: [] as DelegationItem[] })),
+      ]);
       const projects = pRes.projects || [];
       const hiddenId = pendingThreadDelete?.thread.session_id;
       const threads = (tRes.threads || []).filter((t) => t.session_id !== hiddenId);
+      const delegations = Array.isArray(dRes?.delegations) ? dRes.delegations : [];
       const curProj = get().selectedProjectId;
       const validProj =
         curProj === NO_PROJECT_ID
@@ -176,7 +188,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           : projects.some((p) => p.id === curProj)
             ? curProj
             : projects[0]?.id || NO_PROJECT_ID;
-      set({ projects, threads, selectedProjectId: validProj, loading: false });
+      set({ projects, threads, delegations, selectedProjectId: validProj, loading: false });
     } catch {
       set({ loading: false });
     }
@@ -192,6 +204,33 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       // non-fatal
     }
   },
+
+  refreshDelegations: async () => {
+    try {
+      const dRes = await api.listDelegations();
+      if (Array.isArray(dRes?.delegations)) {
+        set({ delegations: dRes.delegations });
+      }
+    } catch {
+      // non-fatal
+    }
+  },
+
+  openSubSession: (parentSessionId, subSessionId) => {
+    const cleanSub = (subSessionId || "").trim();
+    if (!cleanSub) return;
+    set((s) => {
+      const nextParent = parentSessionId || s.activeThreadId;
+      const t = nextParent ? s.threads.find((item) => item.session_id === nextParent) : null;
+      return {
+        activeSubSessionId: cleanSub,
+        ...(nextParent ? { activeThreadId: nextParent } : {}),
+        ...(t ? { selectedProjectId: t.project_id || NO_PROJECT_ID } : {}),
+      };
+    });
+  },
+
+  closeSubSession: () => set({ activeSubSessionId: null }),
 
   patchThreadStatus: (sessionId, status, title) => {
     const up = String(status || "").toUpperCase();
@@ -236,6 +275,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const t = sessionId ? get().threads.find((item) => item.session_id === sessionId) : null;
     set((s) => ({
       activeThreadId: sessionId,
+      activeSubSessionId: null,
       selectedProjectId: t ? (t.project_id || NO_PROJECT_ID) : s.selectedProjectId,
     }));
   },
@@ -246,6 +286,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const targetProj = s.projects.find((p) => p.id === nextProjectId);
       return {
         activeThreadId: null,
+        activeSubSessionId: null,
         selectedProjectId: nextProjectId,
         useWorktreeForNew:
           nextProjectId !== NO_PROJECT_ID && Boolean(targetProj?.is_git) && s.useWorktreeForNew,

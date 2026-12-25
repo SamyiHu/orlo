@@ -540,7 +540,7 @@ pub(crate) async fn proxy_plugin_request(state: &AppState, tool_id: String, subp
         base_url,
         token: None,
     };
-    forward_to_upstream(state, &target, method, &forward_path, query.as_deref(), &headers, body).await
+    forward_to_plugin_upstream(state, &target, method, &forward_path, query.as_deref(), &headers, body).await
 }
 
 pub(crate) async fn api_plugin_proxy_root(
@@ -554,6 +554,38 @@ pub(crate) async fn api_plugin_proxy_root(
 pub(crate) async fn api_plugin_proxy(
     State(state): State<AppState>,
     AxumPath((tool_id, subpath)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    proxy_plugin_request(&state, tool_id, subpath, req).await
+}
+
+pub(crate) async fn api_plugin_frame_redirect(
+    AxumPath((tool_id, frame_token)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    let mut loc = format!("/api/plugins/{}/frame/{}/", tool_id, frame_token);
+    if let Some(q) = req.uri().query().filter(|s| !s.is_empty()) {
+        loc.push('?');
+        loc.push_str(q);
+    }
+    Response::builder()
+        .status(StatusCode::TEMPORARY_REDIRECT)
+        .header(header::LOCATION, loc)
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+pub(crate) async fn api_plugin_frame_proxy_root(
+    State(state): State<AppState>,
+    AxumPath((tool_id, _frame_token)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    proxy_plugin_request(&state, tool_id, String::new(), req).await
+}
+
+pub(crate) async fn api_plugin_frame_proxy(
+    State(state): State<AppState>,
+    AxumPath((tool_id, _frame_token, subpath)): AxumPath<(String, String, String)>,
     req: Request,
 ) -> Response {
     proxy_plugin_request(&state, tool_id, subpath, req).await
@@ -1261,6 +1293,7 @@ pub(crate) async fn api_fs_pick(
     Json(body): Json<FsPickBody>,
 ) -> Response {
     let _ = &state;
+
     let mode = body
         .mode
         .as_deref()
@@ -1504,9 +1537,13 @@ pub(crate) async fn api_clear_logs(State(state): State<AppState>) -> Response {
 
 pub(crate) async fn api_auth_providers(
     State(state): State<AppState>,
-    Query(_q): Query<HashMap<String, String>>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let val = auth::list_auth_providers(&state.data_dir).await;
+    let force_refresh = q
+        .get("refresh")
+        .map(|v| matches!(v.as_str(), "true" | "1"))
+        .unwrap_or(false);
+    let val = auth::list_auth_providers_cached(&state.data_dir, force_refresh).await;
     Json(val).into_response()
 }
 
@@ -1869,6 +1906,857 @@ pub(crate) async fn api_delete_theme_wallpaper(
             structured_error(status, "wallpaper_delete_failed", e)
         }
     }
+}
+
+pub(crate) async fn api_list_hooks(State(state): State<AppState>) -> Response {
+    let reg = orlo_core::hooks::load_hooks(&state.data_dir);
+    Json(reg).into_response()
+}
+
+pub(crate) async fn api_upsert_hook(
+    State(state): State<AppState>,
+    Json(rule): Json<orlo_core::hooks::HookRule>,
+) -> Response {
+    match orlo_core::hooks::upsert_hook(&state.data_dir, rule) {
+        Ok(saved) => Json(json!({ "ok": true, "hook": saved })).into_response(),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "invalid_hook", e),
+    }
+}
+
+pub(crate) async fn api_delete_hook(
+    State(state): State<AppState>,
+    AxumPath(hook_id): AxumPath<String>,
+) -> Response {
+    match orlo_core::hooks::delete_hook(&state.data_dir, &hook_id) {
+        Ok(deleted) => Json(json!({ "ok": true, "deleted": deleted, "hook_id": hook_id })).into_response(),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "delete_hook_failed", e),
+    }
+}
+
+pub(crate) async fn api_consolidate_memories(
+    State(state): State<AppState>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let pid = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("project_id").and_then(|s| s.as_str()))
+        .map(String::from);
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || memory::consolidate_memories(&dir, pid.as_deref())).await {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => structured_error(StatusCode::BAD_REQUEST, "memory_consolidate_failed", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct BgTasksQuery {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+pub(crate) async fn api_list_bg_tasks(
+    State(state): State<AppState>,
+    Query(q): Query<BgTasksQuery>,
+) -> Response {
+    let filter = q
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut items: Vec<Value> = state
+        .bg_tasks
+        .list_tasks(filter)
+        .into_iter()
+        .filter_map(|t| serde_json::to_value(t).ok())
+        .collect();
+    let seen_ids: std::collections::HashSet<String> = items
+        .iter()
+        .filter_map(|x| x.get("task_id").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+
+    // Merge any async multi-agent delegation jobs not already tracked in BackgroundTaskManager
+    for job in state.orchestrator.list_async_jobs().await {
+        let parent_sid = job
+            .get("parent_session_id")
+            .or_else(|| job.get("session_id"))
+            .and_then(|v| v.as_str());
+        if let Some(sid) = filter {
+            if parent_sid != Some(sid) {
+                continue;
+            }
+        }
+        let dlg_id = job
+            .get("delegation_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("job");
+        let task_id = if dlg_id.starts_with("dlg_") {
+            dlg_id.to_string()
+        } else {
+            format!("dlg_{}", dlg_id)
+        };
+        if seen_ids.contains(&task_id) || seen_ids.contains(dlg_id) {
+            continue;
+        }
+        let raw_st = job
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("running")
+            .to_ascii_lowercase();
+        let status = match raw_st.as_str() {
+            "completed" | "done" | "ok" | "succeeded" => "completed",
+            "failed" | "error" => "failed",
+            "cancelled" | "canceled" | "stopped" => "stopped",
+            _ => "running",
+        };
+        let role = job
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("specialist");
+        let pid_str = job
+            .get("provider_id")
+            .or_else(|| job.get("target_provider"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("subagent");
+        let prompt_prev = job
+            .get("prompt_preview")
+            .or_else(|| job.get("task"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("异步委派子任务");
+        let summary = job
+            .get("reply_text")
+            .or_else(|| job.get("summary"))
+            .or_else(|| job.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        items.push(json!({
+            "task_id": task_id,
+            "session_id": parent_sid,
+            "sub_session_id": job.get("sub_session_id").cloned().unwrap_or(Value::Null),
+            "provider_id": pid_str,
+            "model": job.get("model").cloned().unwrap_or(Value::Null),
+            "role": role,
+            "project_id": job.get("project_id").cloned().unwrap_or(Value::Null),
+            "title": format!("[{}] {} · {}", role, pid_str, prompt_prev).chars().take(64).collect::<String>(),
+            "command": prompt_prev.chars().take(400).collect::<String>(),
+            "cwd": "",
+            "kind": "delegation",
+            "is_daemon": false,
+            "status": status,
+            "source": "delegation",
+            "pid": Value::Null,
+            "exit_code": Value::Null,
+            "started_at": job.get("started_at").cloned().unwrap_or_else(|| json!("")),
+            "started_at_ms": job.get("started_at_ms").and_then(|v| v.as_i64()).unwrap_or(0),
+            "finished_at": job.get("finished_at").cloned().unwrap_or(Value::Null),
+            "log_path": Value::Null,
+            "last_output": summary.chars().take(180).collect::<String>(),
+            "can_stop": status == "running",
+        }));
+    }
+
+    items.sort_by(|a, b| {
+        let ra = if a.get("status").and_then(|v| v.as_str()) == Some("running") { 0 } else { 1 };
+        let rb = if b.get("status").and_then(|v| v.as_str()) == Some("running") { 0 } else { 1 };
+        let ta = a.get("started_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        let tb = b.get("started_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        (ra, std::cmp::Reverse(ta)).cmp(&(rb, std::cmp::Reverse(tb)))
+    });
+
+    let running_count = items
+        .iter()
+        .filter(|x| x.get("status").and_then(|v| v.as_str()) == Some("running"))
+        .count();
+    Json(json!({
+        "ok": true,
+        "tasks": items,
+        "running_count": running_count,
+    }))
+    .into_response()
+}
+
+pub(crate) async fn api_spawn_bg_task(
+    State(state): State<AppState>,
+    Json(req): Json<orlo_core::background_tasks::SpawnBgTaskRequest>,
+) -> Response {
+    match state.bg_tasks.spawn_command(req) {
+        Ok(rec) => Json(json!({ "ok": true, "task": rec })).into_response(),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "bg_task_spawn_failed", e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct BgLogsQuery {
+    tail: Option<usize>,
+}
+
+pub(crate) async fn api_get_bg_task_logs(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+    Query(q): Query<BgLogsQuery>,
+) -> Response {
+    let mut sub_sid_opt = state.bg_tasks.get_sub_session_id(&task_id);
+    let mut fallback_job: Option<Value> = None;
+    if sub_sid_opt.is_none() && task_id.starts_with("dlg_") {
+        let job = state.orchestrator.get_delegation_status(&task_id).await;
+        sub_sid_opt = job
+            .get("sub_session_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from);
+        fallback_job = Some(job);
+    }
+    if let Some(sub_sid) = sub_sid_opt {
+        let evs = orlo_core::store::list_supervisor_events(&state.data_dir, &sub_sid, 0, 400)
+            .unwrap_or_default();
+        let mut lines: Vec<String> = Vec::new();
+        for ev in evs {
+            match ev.kind.as_str() {
+                "assistant_thought" => {
+                    let txt = ev.payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if !txt.trim().is_empty() {
+                        lines.push(format!("[思考] {}", txt.trim().replace('\n', " ")));
+                    }
+                }
+                "tool_call" | "tool_call_update" => {
+                    let title = ev.payload.get("title").and_then(|v| v.as_str()).unwrap_or("tool");
+                    let st = ev.payload.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    lines.push(format!("[工具] {} ({})", title, st));
+                }
+                "assistant_message" => {
+                    let txt = ev.payload.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if !txt.trim().is_empty() {
+                        for ln in txt.lines() {
+                            lines.push(format!("[输出] {}", ln));
+                        }
+                    }
+                }
+                "error" => {
+                    let err = ev.payload.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                    if !err.trim().is_empty() {
+                        lines.push(format!("[异常] {}", err));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let lim = q.tail.unwrap_or(200).clamp(10, 400);
+        let start = lines.len().saturating_sub(lim);
+        let tail = lines[start..].to_vec();
+        let text = tail.join("\n");
+        let task_val = state
+            .bg_tasks
+            .list_tasks(None)
+            .into_iter()
+            .find(|t| t.task_id == task_id)
+            .and_then(|t| serde_json::to_value(t).ok())
+            .unwrap_or_else(|| {
+                let sess_opt = orlo_core::store::get_supervisor_session(&state.data_dir, &sub_sid)
+                    .ok()
+                    .flatten();
+                let (title, pid, status, created_at) = match sess_opt {
+                    Some(s) => {
+                        let st = match s.status.to_ascii_uppercase().as_str() {
+                            "RUNNING" => "running",
+                            "ERROR" | "FAILED" => "failed",
+                            "STOPPED" | "CANCELLED" => "stopped",
+                            _ => "completed",
+                        };
+                        (s.title, s.provider_id, st, s.created_at)
+                    }
+                    None => (
+                        format!("子 ACP · {}", sub_sid),
+                        "subagent".to_string(),
+                        "completed",
+                        String::new(),
+                    ),
+                };
+                json!({
+                    "task_id": task_id,
+                    "sub_session_id": sub_sid,
+                    "provider_id": pid,
+                    "title": title,
+                    "command": title,
+                    "cwd": "",
+                    "kind": "delegation",
+                    "is_daemon": false,
+                    "source": "delegation",
+                    "status": status,
+                    "started_at": created_at,
+                    "started_at_ms": 0,
+                    "last_output": "",
+                    "can_stop": status == "running",
+                })
+            });
+        return Json(json!({
+            "ok": true,
+            "task": task_val,
+            "lines": tail,
+            "text": text,
+        }))
+        .into_response();
+    }
+    if let Some(job) = fallback_job {
+        let text = serde_json::to_string_pretty(&job).unwrap_or_default();
+        let status = job.get("status").and_then(|v| v.as_str()).unwrap_or("running");
+        if status == "not_found" {
+            return Json(json!({
+                "ok": true,
+                "lines": [],
+                "text": "",
+            }))
+            .into_response();
+        }
+        let title = job
+            .get("role")
+            .and_then(|v| v.as_str())
+            .map(|r| format!("[{}] {}", r, task_id))
+            .unwrap_or_else(|| task_id.clone());
+        return Json(json!({
+            "ok": true,
+            "task": {
+                "task_id": task_id,
+                "title": title,
+                "command": job.get("prompt_preview").and_then(|v| v.as_str()).unwrap_or(&title),
+                "cwd": "",
+                "kind": "delegation",
+                "is_daemon": false,
+                "source": "delegation",
+                "status": status,
+                "started_at": "",
+                "started_at_ms": 0,
+                "last_output": "",
+                "can_stop": false,
+            },
+            "lines": text.lines().map(String::from).collect::<Vec<_>>(),
+            "text": text,
+        }))
+        .into_response();
+    }
+    match state.bg_tasks.get_logs(&task_id, q.tail.unwrap_or(120)) {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => structured_error(StatusCode::NOT_FOUND, "bg_task_not_found", e),
+    }
+}
+
+pub(crate) async fn api_stop_bg_task(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+) -> Response {
+    if let Some(sub_sid) = state.bg_tasks.get_sub_session_id(&task_id) {
+        let _ = state.supervisor.cancel_turn(&sub_sid).await;
+    }
+    match state.bg_tasks.stop_task(&task_id) {
+        Ok(rec) => Json(json!({ "ok": true, "task": rec })).into_response(),
+        Err(e) => structured_error(StatusCode::NOT_FOUND, "bg_task_not_found", e),
+    }
+}
+
+pub(crate) async fn api_delete_bg_task(
+    State(state): State<AppState>,
+    AxumPath(task_id): AxumPath<String>,
+) -> Response {
+    match state.bg_tasks.remove_task(&task_id) {
+        Ok(removed) => Json(json!({ "ok": true, "removed": removed })).into_response(),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "bg_task_remove_failed", e),
+    }
+}
+
+pub(crate) async fn api_clear_bg_tasks(
+    State(state): State<AppState>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let sid = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("session_id").and_then(|s| s.as_str()));
+    let removed = state.bg_tasks.clear_finished(sid);
+    Json(json!({ "ok": true, "removed_count": removed })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct DelegationsQuery {
+    parent_session_id: Option<String>,
+    limit: Option<usize>,
+}
+
+fn normalize_delegation_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "completed" | "done" | "ok" | "succeeded" => "completed",
+        "failed" | "error" | "rejected" | "timeout" => "failed",
+        "cancelled" | "canceled" | "stopped" => "stopped",
+        _ => "running",
+    }
+}
+
+fn truncate_str(raw: &str, max_chars: usize) -> String {
+    let clean = raw.trim();
+    if clean.chars().count() <= max_chars {
+        clean.to_string()
+    } else {
+        let mut s: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+pub(crate) async fn api_list_delegations(
+    State(state): State<AppState>,
+    Query(q): Query<DelegationsQuery>,
+) -> Response {
+    let parent_filter = q
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit = q.limit.unwrap_or(80).clamp(1, 200);
+
+    #[derive(Clone)]
+    struct MergedDelegation {
+        delegation_id: String,
+        parent_session_id: Option<String>,
+        sub_session_id: Option<String>,
+        project_id: Option<String>,
+        role: String,
+        provider_id: String,
+        model: Option<String>,
+        status: String,
+        prompt_preview: String,
+        result_preview: Option<String>,
+        started_at: String,
+        started_at_ms: i64,
+        finished_at: Option<String>,
+        duration_ms: Option<u64>,
+        active_in_memory: bool,
+    }
+
+    let mut map: std::collections::HashMap<String, MergedDelegation> =
+        std::collections::HashMap::new();
+    let mut sub_to_key: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    let upsert_entry =
+        |map: &mut std::collections::HashMap<String, MergedDelegation>,
+         sub_to_key: &mut std::collections::HashMap<String, String>,
+         mut incoming: MergedDelegation,
+         is_latest: bool| {
+            let key = if let Some(ref sub) = incoming.sub_session_id {
+                sub_to_key
+                    .get(sub)
+                    .cloned()
+                    .unwrap_or_else(|| incoming.delegation_id.clone())
+            } else {
+                incoming.delegation_id.clone()
+            };
+            if let Some(ref sub) = incoming.sub_session_id {
+                sub_to_key.insert(sub.clone(), key.clone());
+            }
+            if let Some(existing) = map.get_mut(&key) {
+                if existing.parent_session_id.is_none() {
+                    existing.parent_session_id = incoming.parent_session_id.take();
+                }
+                if existing.sub_session_id.is_none() {
+                    existing.sub_session_id = incoming.sub_session_id.take();
+                }
+                if existing.project_id.is_none() {
+                    existing.project_id = incoming.project_id.take();
+                }
+                if existing.role.is_empty() || existing.role == "specialist" {
+                    if !incoming.role.is_empty() {
+                        existing.role = incoming.role;
+                    }
+                }
+                if existing.provider_id.is_empty() || existing.provider_id == "subagent" {
+                    if !incoming.provider_id.is_empty() {
+                        existing.provider_id = incoming.provider_id;
+                    }
+                }
+                if let Some(m) = incoming.model.filter(|s| !s.trim().is_empty()) {
+                    if existing.model.is_none() || is_latest {
+                        existing.model = Some(m);
+                    }
+                }
+                if !incoming.prompt_preview.trim().is_empty()
+                    && (existing.prompt_preview.trim().is_empty() || is_latest)
+                {
+                    existing.prompt_preview = incoming.prompt_preview;
+                }
+                if let Some(rp) = incoming.result_preview.filter(|s| !s.trim().is_empty()) {
+                    existing.result_preview = Some(rp);
+                }
+                if existing.started_at.is_empty()
+                    || (!incoming.started_at.is_empty() && incoming.started_at < existing.started_at)
+                {
+                    existing.started_at = incoming.started_at;
+                }
+                if incoming.started_at_ms > 0
+                    && (existing.started_at_ms == 0 || incoming.started_at_ms < existing.started_at_ms)
+                {
+                    existing.started_at_ms = incoming.started_at_ms;
+                }
+                if is_latest || incoming.status != "running" {
+                    existing.status = incoming.status;
+                }
+                if incoming.finished_at.is_some() {
+                    existing.finished_at = incoming.finished_at;
+                }
+                if incoming.duration_ms.is_some() {
+                    existing.duration_ms = incoming.duration_ms;
+                }
+                existing.active_in_memory |= incoming.active_in_memory;
+            } else {
+                map.insert(key, incoming);
+            }
+        };
+
+    // 1. Historical & live persisted `delegation_event` rows from SQLite (oldest -> newest)
+    if let Ok(events) =
+        orlo_core::store::list_recent_delegation_events(&state.data_dir, parent_filter, 300)
+    {
+        for ev in events {
+            let p = &ev.payload;
+            let dlg_id = p
+                .get("delegation_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("dlg_ev_{}", ev.seq));
+            let sub_sid = p
+                .get("sub_session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let status = normalize_delegation_status(
+                p.get("status").and_then(|v| v.as_str()).unwrap_or("running"),
+            )
+            .to_string();
+            let result_preview = p
+                .get("result_text")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_str(s, 240));
+            let finished_at = if status != "running" {
+                Some(ev.created_at.clone())
+            } else {
+                None
+            };
+            upsert_entry(
+                &mut map,
+                &mut sub_to_key,
+                MergedDelegation {
+                    delegation_id: dlg_id,
+                    parent_session_id: Some(ev.session_id),
+                    sub_session_id: sub_sid,
+                    project_id: None,
+                    role: p
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("specialist")
+                        .to_string(),
+                    provider_id: p
+                        .get("provider_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("subagent")
+                        .to_string(),
+                    model: p
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
+                    status,
+                    prompt_preview: p
+                        .get("prompt_preview")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    result_preview,
+                    started_at: ev.created_at,
+                    started_at_ms: 0,
+                    finished_at,
+                    duration_ms: p.get("duration_ms").and_then(|v| v.as_u64()),
+                    active_in_memory: false,
+                },
+                true,
+            );
+        }
+    }
+
+    // 2. Live/in-memory delegation records from BackgroundTaskManager
+    for t in state.bg_tasks.list_tasks(parent_filter) {
+        if t.kind != "delegation" && t.source != "delegation" {
+            continue;
+        }
+        let status = normalize_delegation_status(&t.status).to_string();
+        upsert_entry(
+            &mut map,
+            &mut sub_to_key,
+            MergedDelegation {
+                delegation_id: t.task_id,
+                parent_session_id: t.session_id,
+                sub_session_id: t.sub_session_id,
+                project_id: t.project_id,
+                role: t.role.unwrap_or_else(|| "specialist".to_string()),
+                provider_id: t.provider_id.unwrap_or_else(|| "subagent".to_string()),
+                model: t.model.filter(|s| !s.trim().is_empty()),
+                status: status.clone(),
+                prompt_preview: t.command,
+                result_preview: if t.last_output.trim().is_empty() {
+                    None
+                } else {
+                    Some(truncate_str(&t.last_output, 240))
+                },
+                started_at: t.started_at,
+                started_at_ms: t.started_at_ms,
+                finished_at: t.finished_at,
+                duration_ms: None,
+                active_in_memory: status == "running",
+            },
+            true,
+        );
+    }
+
+    // 3. In-memory async orchestrator jobs
+    for job in state.orchestrator.list_async_jobs().await {
+        let parent_sid = job
+            .get("parent_session_id")
+            .or_else(|| job.get("session_id"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        if let Some(pf) = parent_filter {
+            if parent_sid.as_deref() != Some(pf) {
+                continue;
+            }
+        }
+        let dlg_id = job
+            .get("delegation_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("dlg_job")
+            .to_string();
+        let status = normalize_delegation_status(
+            job.get("status").and_then(|v| v.as_str()).unwrap_or("running"),
+        )
+        .to_string();
+        let summary = job
+            .get("reply_text")
+            .or_else(|| job.get("summary"))
+            .or_else(|| job.get("error"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_str(s, 240));
+        upsert_entry(
+            &mut map,
+            &mut sub_to_key,
+            MergedDelegation {
+                delegation_id: dlg_id,
+                parent_session_id: parent_sid,
+                sub_session_id: job
+                    .get("sub_session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                project_id: job
+                    .get("project_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                role: job
+                    .get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("specialist")
+                    .to_string(),
+                provider_id: job
+                    .get("provider_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("subagent")
+                    .to_string(),
+                model: job
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                status: status.clone(),
+                prompt_preview: job
+                    .get("prompt_preview")
+                    .or_else(|| job.get("task"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                result_preview: summary,
+                started_at: job
+                    .get("started_at")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                started_at_ms: job
+                    .get("started_at_ms")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+                finished_at: job
+                    .get("finished_at")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                duration_ms: job.get("duration_ms").and_then(|v| v.as_u64()),
+                active_in_memory: status == "running",
+            },
+            true,
+        );
+    }
+
+    // 4. Enrich every entry from live / persisted sub-session state
+    let mut entries: Vec<MergedDelegation> = map.into_values().collect();
+    let mut enriched: Vec<(i32, i64, String, Value)> = Vec::with_capacity(entries.len());
+    for mut item in entries.drain(..) {
+        let mut usage_val = Value::Null;
+        let mut live_activity: Option<String> = None;
+        if let Some(ref sub_sid) = item.sub_session_id {
+            if let Some(live) = state.supervisor.get_sub_session_live_status(sub_sid).await {
+                if let Some(m) = live
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    item.model = Some(m.to_string());
+                }
+                if let Some(u) = live.get("usage").filter(|v| v.is_object()) {
+                    usage_val = u.clone();
+                }
+                let live_running = live
+                    .get("is_running")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if live_running {
+                    item.status = "running".to_string();
+                    live_activity = live
+                        .get("current_activity")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                } else if item.status == "running" && !item.active_in_memory {
+                    let row_status = live
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    item.status = if row_status == "READY" || item.result_preview.is_some() {
+                        "completed".to_string()
+                    } else if row_status == "ERROR" {
+                        "failed".to_string()
+                    } else {
+                        "stopped".to_string()
+                    };
+                }
+            } else if item.status == "running" && !item.active_in_memory {
+                item.status = "stopped".to_string();
+            }
+        } else if item.status == "running" && !item.active_in_memory {
+            item.status = "stopped".to_string();
+        }
+
+        let current_activity = if item.status == "running" {
+            live_activity.or_else(|| {
+                let p = truncate_str(&item.prompt_preview, 96);
+                if p.is_empty() {
+                    Some("执行中…".to_string())
+                } else {
+                    Some(p)
+                }
+            })
+        } else {
+            item.result_preview
+                .as_deref()
+                .map(|s| truncate_str(s, 120))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let p = truncate_str(&item.prompt_preview, 120);
+                    if p.is_empty() { None } else { Some(p) }
+                })
+        };
+
+        let is_running = item.status == "running";
+        let rank = if is_running { 0 } else { 1 };
+        let sort_ms = item.started_at_ms;
+        let sort_iso = item.started_at.clone();
+        enriched.push((
+            rank,
+            sort_ms,
+            sort_iso,
+            json!({
+                "delegation_id": item.delegation_id,
+                "parent_session_id": item.parent_session_id,
+                "sub_session_id": item.sub_session_id,
+                "project_id": item.project_id,
+                "role": item.role,
+                "provider_id": item.provider_id,
+                "model": item.model,
+                "status": item.status,
+                "prompt_preview": item.prompt_preview,
+                "current_activity": current_activity,
+                "result_preview": item.result_preview,
+                "started_at": item.started_at,
+                "started_at_ms": item.started_at_ms,
+                "finished_at": item.finished_at,
+                "duration_ms": item.duration_ms,
+                "usage": usage_val,
+                "can_stop": is_running && item.sub_session_id.is_some(),
+            }),
+        ));
+    }
+
+    enriched.sort_by(|a, b| {
+        (a.0, std::cmp::Reverse(a.1), std::cmp::Reverse(&a.2))
+            .cmp(&(b.0, std::cmp::Reverse(b.1), std::cmp::Reverse(&b.2)))
+    });
+    enriched.truncate(limit);
+    let items: Vec<Value> = enriched.into_iter().map(|(_, _, _, v)| v).collect();
+    let running_count = items
+        .iter()
+        .filter(|x| x.get("status").and_then(|v| v.as_str()) == Some("running"))
+        .count();
+    let total_count = items.len();
+    Json(json!({
+        "ok": true,
+        "delegations": items,
+        "running_count": running_count,
+        "total_count": total_count,
+    }))
+    .into_response()
+}
+
+pub(crate) async fn api_stop_delegation(
+    State(state): State<AppState>,
+    AxumPath(delegation_id): AxumPath<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let sub_from_body = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("sub_session_id").and_then(|s| s.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let sub_sid_opt = sub_from_body.or_else(|| state.bg_tasks.get_sub_session_id(&delegation_id));
+    if let Some(ref sub_sid) = sub_sid_opt {
+        let _ = state.supervisor.cancel_turn(sub_sid).await;
+    }
+    let _ = state.bg_tasks.stop_task(&delegation_id);
+    state.supervisor.publish_delegation_updated(
+        None,
+        sub_sid_opt.as_deref(),
+        Some(&delegation_id),
+        Some("stopped"),
+        None,
+    );
+    Json(json!({
+        "ok": true,
+        "delegation_id": delegation_id,
+        "sub_session_id": sub_sid_opt,
+    }))
+    .into_response()
 }
 
 pub(crate) async fn api_events(

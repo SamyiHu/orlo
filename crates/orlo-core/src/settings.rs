@@ -142,7 +142,23 @@ fn default_app_settings() -> Value {
             "idle_after_sec": 180,
             "min_new_events": 2,
             "mode": "agent",
-            "provider_id": ""
+            "provider_id": "",
+            "auto_consolidate": true
+        },
+        "memory_embedding": {
+            "enabled": false,
+            "endpoint": "http://127.0.0.1:11434/api/embeddings",
+            "model": "nomic-embed-text",
+            "timeout_ms": 1500
+        },
+        "context_compaction": {
+            "auto_enabled": true,
+            "threshold_pct": 75,
+            "keep_recent_turns": 4
+        },
+        "sandbox": {
+            "os_restricted_triage": true,
+            "scrub_sensitive_env": true
         },
         "harness_evolution": {
             "auto_enabled": false,
@@ -317,6 +333,10 @@ fn normalize_app_settings(mut val: Value) -> Value {
             .map(str::trim)
             .unwrap_or("")
             .to_string();
+        let auto_consolidate = mem_obj
+            .get("auto_consolidate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         mem_obj.insert("silent_enabled".to_string(), json!(silent_enabled));
         mem_obj.insert("schedule_mode".to_string(), json!(schedule_mode));
         mem_obj.insert("daily_time".to_string(), json!(daily_time));
@@ -325,6 +345,82 @@ fn normalize_app_settings(mut val: Value) -> Value {
         mem_obj.insert("min_new_events".to_string(), json!(min_new_events));
         mem_obj.insert("mode".to_string(), json!(mode));
         mem_obj.insert("provider_id".to_string(), json!(provider_id));
+        mem_obj.insert("auto_consolidate".to_string(), json!(auto_consolidate));
+    }
+
+    let emb_val = obj
+        .entry("memory_embedding".to_string())
+        .or_insert_with(|| default_app_settings()["memory_embedding"].clone());
+    if !emb_val.is_object() {
+        *emb_val = default_app_settings()["memory_embedding"].clone();
+    }
+    if let Some(emb_obj) = emb_val.as_object_mut() {
+        let enabled = emb_obj.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let endpoint = emb_obj
+            .get("endpoint")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("http://127.0.0.1:11434/api/embeddings")
+            .to_string();
+        let model = emb_obj
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("nomic-embed-text")
+            .to_string();
+        let timeout_ms = emb_obj
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1500)
+            .clamp(200, 15_000);
+        emb_obj.insert("enabled".to_string(), json!(enabled));
+        emb_obj.insert("endpoint".to_string(), json!(endpoint));
+        emb_obj.insert("model".to_string(), json!(model));
+        emb_obj.insert("timeout_ms".to_string(), json!(timeout_ms));
+    }
+
+    let cmp_val = obj
+        .entry("context_compaction".to_string())
+        .or_insert_with(|| default_app_settings()["context_compaction"].clone());
+    if !cmp_val.is_object() {
+        *cmp_val = default_app_settings()["context_compaction"].clone();
+    }
+    if let Some(cmp_obj) = cmp_val.as_object_mut() {
+        let auto_enabled = cmp_obj.get("auto_enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        let threshold_pct = cmp_obj
+            .get("threshold_pct")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(75)
+            .clamp(40, 95);
+        let keep_recent_turns = cmp_obj
+            .get("keep_recent_turns")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(4)
+            .clamp(1, 20);
+        cmp_obj.insert("auto_enabled".to_string(), json!(auto_enabled));
+        cmp_obj.insert("threshold_pct".to_string(), json!(threshold_pct));
+        cmp_obj.insert("keep_recent_turns".to_string(), json!(keep_recent_turns));
+    }
+
+    let sb_val = obj
+        .entry("sandbox".to_string())
+        .or_insert_with(|| default_app_settings()["sandbox"].clone());
+    if !sb_val.is_object() {
+        *sb_val = default_app_settings()["sandbox"].clone();
+    }
+    if let Some(sb_obj) = sb_val.as_object_mut() {
+        let os_restricted_triage = sb_obj
+            .get("os_restricted_triage")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let scrub_sensitive_env = sb_obj
+            .get("scrub_sensitive_env")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        sb_obj.insert("os_restricted_triage".to_string(), json!(os_restricted_triage));
+        sb_obj.insert("scrub_sensitive_env".to_string(), json!(scrub_sensitive_env));
     }
 
     let evo_val = obj
@@ -367,6 +463,22 @@ fn normalize_app_settings(mut val: Value) -> Value {
     val
 }
 
+pub fn get_ui_locale(data_dir: &Path) -> String {
+    load_app_settings(data_dir)
+        .get("general")
+        .and_then(|g| g.get("ui_locale"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_string()
+}
+
+pub fn is_english_locale(data_dir: &Path) -> bool {
+    let loc = get_ui_locale(data_dir).to_ascii_lowercase();
+    loc == "en" || loc.starts_with("en-") || loc.starts_with("en_")
+}
+
 pub fn load_harness_evolution_config(data_dir: &Path) -> Value {
     load_app_settings(data_dir)
         .get("harness_evolution")
@@ -382,26 +494,32 @@ pub fn is_multi_agent_approval_enabled(data_dir: &Path) -> bool {
         .unwrap_or(true)
 }
 
-pub fn get_ui_locale(data_dir: &Path) -> String {
-    load_app_settings(data_dir)
-        .get("general")
-        .and_then(|g| g.get("ui_locale"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("auto")
-        .to_string()
-}
-
-pub fn is_english_locale(data_dir: &Path) -> bool {
-    get_ui_locale(data_dir).to_ascii_lowercase().starts_with("en")
-}
-
 pub fn load_memory_extraction_config(data_dir: &Path) -> Value {
     load_app_settings(data_dir)
         .get("memory_extraction")
         .cloned()
         .unwrap_or_else(|| default_app_settings()["memory_extraction"].clone())
+}
+
+pub fn load_memory_embedding_config(data_dir: &Path) -> Value {
+    load_app_settings(data_dir)
+        .get("memory_embedding")
+        .cloned()
+        .unwrap_or_else(|| default_app_settings()["memory_embedding"].clone())
+}
+
+pub fn load_context_compaction_config(data_dir: &Path) -> Value {
+    load_app_settings(data_dir)
+        .get("context_compaction")
+        .cloned()
+        .unwrap_or_else(|| default_app_settings()["context_compaction"].clone())
+}
+
+pub fn load_sandbox_config(data_dir: &Path) -> Value {
+    load_app_settings(data_dir)
+        .get("sandbox")
+        .cloned()
+        .unwrap_or_else(|| default_app_settings()["sandbox"].clone())
 }
 
 pub fn load_app_settings(data_dir: &Path) -> Value {
@@ -956,6 +1074,7 @@ pub fn probe_env(data_dir: &Path, tools: &[&str]) -> Value {
         "platform": platform,
         "added_path_dirs": added,
         "tools": probed,
+        "sandbox": crate::process_guard::probe_os_sandbox_capabilities(data_dir),
     })
 }
 

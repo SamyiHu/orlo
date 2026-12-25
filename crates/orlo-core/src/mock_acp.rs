@@ -223,7 +223,12 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
             }),
         )
         .await;
-        for _ in 0..40 {
+        let max_ticks = if lower_user.contains("slow_cancel_long") {
+            600
+        } else {
+            40
+        };
+        for _ in 0..max_ticks {
             if cancel_flag.load(Ordering::Relaxed) {
                 send_update(
                     &writer,

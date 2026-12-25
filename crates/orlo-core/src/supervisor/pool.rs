@@ -233,25 +233,98 @@ impl SupervisorManager {
         supervision_mode: &str,
         disabled_mcp: Option<&HashSet<String>>,
         parent_session_id: Option<&str>,
+        provider_id: Option<&str>,
+    ) -> Value {
+        self.build_mcp_servers_with_packs(
+            workspace_cwd,
+            supervision_mode,
+            disabled_mcp,
+            parent_session_id,
+            provider_id,
+            &[],
+            &[],
+        )
+        .await
+    }
+
+    pub(super) async fn build_mcp_servers_with_packs(
+        &self,
+        workspace_cwd: Option<&Path>,
+        supervision_mode: &str,
+        disabled_mcp: Option<&HashSet<String>>,
+        parent_session_id: Option<&str>,
+        provider_id: Option<&str>,
+        tool_pack_ids: &[String],
+        explicit_allowed_tools: &[String],
     ) -> Value {
         let root_str = self.data_dir.to_string_lossy().to_string();
         let (api_url, api_token) = self.api_endpoint.lock().await.clone();
         let mut servers: Vec<Value> = Vec::new();
 
-        // Action-plane `orlo-runtime` server (pure-Rust `orlo mcp`; no L2 approve tool exposed)
+        // Resolve Tool Pack narrowing rules (progressive disclosure, rate limits, pinned params)
+        let resolved_packs = if !tool_pack_ids.is_empty() {
+            Some(crate::tool_packs::resolve_effective_tools(
+                &self.data_dir,
+                &crate::tool_packs::ResolveToolPacksInput {
+                    bot_pack_ids: tool_pack_ids.to_vec(),
+                    inheritance_mode: "narrow_only".to_string(),
+                    ..Default::default()
+                },
+                None,
+            ))
+        } else {
+            None
+        };
+
+        let mut wf_allowed: Vec<String> = explicit_allowed_tools
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut wf_denied: Vec<String> = Vec::new();
+        let mut allowed_external_servers: Option<HashSet<String>> = None;
+        let mut rate_limit_per_min: Option<i64> = None;
+        let mut pinned_params_json: Option<String> = None;
+
+        if let Some(ref eff) = resolved_packs {
+            wf_denied.extend(eff.denied_tools.iter().cloned());
+            rate_limit_per_min = eff.rate_limit_per_min;
+            if !eff.pinned_params.is_empty() {
+                pinned_params_json = serde_json::to_string(&eff.pinned_params).ok();
+            }
+            if !eff.mcp_tools.is_empty() {
+                let mut ext_set = HashSet::new();
+                for r in &eff.mcp_tools {
+                    if r.server_id == "orlo-runtime" {
+                        if !r.tool_names.is_empty() {
+                            for tn in &r.tool_names {
+                                if !wf_allowed.contains(tn) {
+                                    wf_allowed.push(tn.clone());
+                                }
+                            }
+                        }
+                    } else {
+                        ext_set.insert(r.server_id.clone());
+                    }
+                }
+                allowed_external_servers = Some(ext_set);
+            }
+        }
+
+        // Action-plane `orlo-runtime` server (pure-Rust `wf mcp`; no L2 approve tool exposed)
         let wf_bin = std::env::current_exe()
             .ok()
             .and_then(|exe| {
                 let is_wf = exe
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .map(|s| s.eq_ignore_ascii_case("wf"))
+                    .map(|s| s.eq_ignore_ascii_case("orlo"))
                     .unwrap_or(false);
                 if is_wf {
                     return Some(exe);
                 }
                 let parent = exe.parent()?;
-                for name in ["orlo.exe", "wf"] {
+                for name in ["orlo.exe", "orlo"] {
                     let cand = parent.join(name);
                     if cand.is_file() {
                         return Some(cand);
@@ -260,7 +333,7 @@ impl SupervisorManager {
                 None
             })
             .or_else(|| {
-                for rel in ["target/release/orlo.exe", "target/debug/orlo.exe", "target/release/wf", "target/debug/wf"] {
+                for rel in ["target/release/orlo.exe", "target/debug/orlo.exe", "target/release/orlo", "target/debug/orlo"] {
                     let cand = self.data_dir.join(rel);
                     if cand.is_file() {
                         return Some(cand);
@@ -269,7 +342,7 @@ impl SupervisorManager {
                 None
             })
             .map(|p| norm_slash(&p))
-            .unwrap_or_else(|| "wf".to_string());
+            .unwrap_or_else(|| "orlo".to_string());
         let mut env_list = vec![json!({ "name": "ORLO_ROOT", "value": root_str })];
         if let Some(ws_cwd) = workspace_cwd {
             env_list.push(json!({
@@ -283,11 +356,35 @@ impl SupervisorManager {
                 "value": "1"
             }));
         }
+        if !wf_allowed.is_empty() {
+            env_list.push(json!({
+                "name": "ORLO_ALLOWED_TOOLS",
+                "value": wf_allowed.join(",")
+            }));
+        }
+        if !wf_denied.is_empty() {
+            env_list.push(json!({
+                "name": "ORLO_DENIED_TOOLS",
+                "value": wf_denied.join(",")
+            }));
+        }
+        if let Some(rl) = rate_limit_per_min.filter(|&n| n > 0) {
+            env_list.push(json!({
+                "name": "ORLO_RATE_LIMIT_PER_MIN",
+                "value": rl.to_string()
+            }));
+        }
+        if let Some(ref pinned) = pinned_params_json {
+            env_list.push(json!({
+                "name": "ORLO_PINNED_PARAMS_JSON",
+                "value": pinned
+            }));
+        }
         if !api_url.is_empty() {
-            env_list.push(json!({ "name": "WORKFLOW_API_URL", "value": api_url }));
+            env_list.push(json!({ "name": "ORLO_API_URL", "value": api_url }));
         }
         if !api_token.is_empty() {
-            env_list.push(json!({ "name": "WORKFLOW_API_TOKEN", "value": api_token }));
+            env_list.push(json!({ "name": "ORLO_API_TOKEN", "value": api_token }));
         }
         if let Some(psid) = parent_session_id.map(str::trim).filter(|s| !s.is_empty()) {
             env_list.push(json!({ "name": "ORLO_PARENT_SESSION_ID", "value": psid }));
@@ -299,7 +396,15 @@ impl SupervisorManager {
             "env": env_list,
         }));
 
-        // Attach all enabled MCP servers (custom mcp_servers.json + tools.json), respecting per-session disables
+        // Attach enabled external MCP servers deterministically (sorted by server name & env key),
+        // skipping servers that `agy-acp` already loads identically from `~/.gemini/config/mcp_config.json`
+        // so duplicate process spawns do not race Turn 1 and break prompt-cache prefixes.
+        let agy_global_cmds = if provider_id == Some("agy-acp") && allowed_external_servers.is_none() {
+            load_agy_global_mcp_commands()
+        } else {
+            HashMap::new()
+        };
+        let mut ext_servers: Vec<(String, Value)> = Vec::new();
         for srv in crate::mcp::load_mcp_servers(&self.data_dir) {
             let enabled = srv.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
             let builtin = srv.get("builtin").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -315,6 +420,11 @@ impl SupervisorManager {
                 || disabled_mcp
                     .map(|set| set.contains(name))
                     .unwrap_or(false)
+                || wf_denied.iter().any(|d| d == name)
+                || allowed_external_servers
+                    .as_ref()
+                    .map(|set| !set.contains(name))
+                    .unwrap_or(false)
             {
                 continue;
             }
@@ -325,6 +435,12 @@ impl SupervisorManager {
                 .replace("${ORLO_ROOT}", &root_str);
             if raw_cmd.trim().is_empty() || raw_cmd.contains("${") {
                 continue;
+            }
+            if let Some(global_cmd) = agy_global_cmds.get(name) {
+                let norm_cmd = raw_cmd.trim().replace('\\', "/").to_ascii_lowercase();
+                if *global_cmd == norm_cmd {
+                    continue;
+                }
             }
             let args: Vec<Value> = srv
                 .get("args")
@@ -338,7 +454,7 @@ impl SupervisorManager {
                         .collect()
                 })
                 .unwrap_or_default();
-            let mut env_list = Vec::new();
+            let mut env_pairs: Vec<(String, String)> = Vec::new();
             if let Some(eobj) = srv.get("env").and_then(|v| v.as_object()) {
                 for (k, v) in eobj {
                     if !k.trim().is_empty() {
@@ -346,16 +462,28 @@ impl SupervisorManager {
                             .as_str()
                             .unwrap_or("")
                             .replace("${ORLO_ROOT}", &root_str);
-                        env_list.push(json!({ "name": k, "value": val_str }));
+                        env_pairs.push((k.clone(), val_str));
                     }
                 }
             }
-            servers.push(json!({
-                "name": name,
-                "command": raw_cmd,
-                "args": args,
-                "env": env_list,
-            }));
+            env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            let env_list: Vec<Value> = env_pairs
+                .into_iter()
+                .map(|(k, v)| json!({ "name": k, "value": v }))
+                .collect();
+            ext_servers.push((
+                name.to_string(),
+                json!({
+                    "name": name,
+                    "command": raw_cmd,
+                    "args": args,
+                    "env": env_list,
+                }),
+            ));
+        }
+        ext_servers.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, server_val) in ext_servers {
+            servers.push(server_val);
         }
         Value::Array(servers)
     }
@@ -450,6 +578,12 @@ impl SupervisorManager {
             ));
         }
 
+        // Wait once per cold `agy-acp` process spawn so background global MCP registrations
+        // settle before Turn 1 fires (prevents mid-conversation prefix shifts that break cache).
+        if !cfg!(test) && spec.provider_id == "agy-acp" && !spec.is_builtin_mock {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+
         if multiplex {
             self.pool.lock().await.insert(pool_key, Arc::clone(&pooled));
         }
@@ -468,4 +602,33 @@ impl SupervisorManager {
             }
         }
     }
+}
+
+fn load_agy_global_mcp_commands() -> HashMap<String, String> {
+    if cfg!(test) {
+        return HashMap::new();
+    }
+    let path = PathBuf::from(crate::paths::user_home_dir())
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+        return HashMap::new();
+    };
+    let Some(servers) = root.get("mcpServers").and_then(|v| v.as_object()) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for (name, cfg) in servers {
+        if let Some(cmd) = cfg.get("command").and_then(|v| v.as_str()) {
+            let norm = cmd.trim().replace('\\', "/").to_ascii_lowercase();
+            if !norm.is_empty() {
+                map.insert(name.trim().to_string(), norm);
+            }
+        }
+    }
+    map
 }

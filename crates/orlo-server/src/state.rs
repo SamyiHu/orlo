@@ -175,6 +175,7 @@ pub struct AppState {
     pub plugin_probes: Arc<PluginProbeManager>,
     pub plugin_bridges: Arc<mcp::PluginBridgePool>,
     pub pty: Arc<orlo_core::pty::PtyManager>,
+    pub bg_tasks: Arc<orlo_core::background_tasks::BackgroundTaskManager>,
     pub usage_registry: Arc<UsageQuotaRegistry>,
     pub cli_probe_cache: Arc<StdMutex<Option<Value>>>,
 }
@@ -331,6 +332,18 @@ pub(crate) async fn auth_middleware(
 
     if !provided.is_empty() && constant_time_eq(&provided, &state.access_token) {
         return next.run(req).await;
+    }
+
+    // Capability-path iframe proxy auth (loopback listener):
+    // Allows relative sub-requests (static JS, API, EventSource) inside plugin iframes
+    // to inherit the master token from `/api/plugins/{tool_id}/frame/{token}/...`
+    // without leaking cookies or `?token=` query params across origins.
+    if provided.is_empty() && !state.access_token.is_empty() {
+        if let Some(frame_tok) = extract_plugin_frame_path_token(&path) {
+            if constant_time_eq(&frame_tok, &state.access_token) {
+                return next.run(req).await;
+            }
+        }
     }
 
     structured_error(
@@ -498,6 +511,43 @@ pub(crate) fn is_safe_proxy_path(path: &str) -> bool {
     !path.split('/').any(|seg| seg == "..")
 }
 
+pub(crate) fn is_safe_plugin_proxy_path(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    if path.contains('\\')
+        || path.contains("//")
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    if path.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    let decoded = percent_decode_simple(path);
+    if decoded.contains('\\') || decoded.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    !decoded.split('/').any(|seg| seg == "..")
+}
+
+pub(crate) fn extract_plugin_frame_path_token(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/plugins/")?;
+    let mut it = rest.splitn(4, '/');
+    let tool_id = it.next()?;
+    let segment = it.next()?;
+    let token = it.next()?;
+    if tool_id.is_empty() || segment != "frame" || token.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode_simple(token);
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
 pub(crate) fn strip_token_query(query: Option<&str>) -> Option<String> {
     let q = query?.trim();
     if q.is_empty() {
@@ -595,10 +645,15 @@ pub(crate) fn should_strip_outbound_header(name: &HeaderName) -> bool {
         return true;
     }
     let low = name.as_str().to_ascii_lowercase();
+    if low.starts_with("sec-fetch-") {
+        return true;
+    }
     matches!(
         low.as_str(),
         "authorization"
             | "cookie"
+            | "origin"
+            | "referer"
             | "forwarded"
             | "x-forwarded-for"
             | "x-forwarded-host"
@@ -615,6 +670,33 @@ pub(crate) async fn forward_to_upstream(
     req_headers: &HeaderMap,
     body: Body,
 ) -> Response {
+    forward_to_upstream_inner(state, target, method, path, query, req_headers, body, true, false).await
+}
+
+pub(crate) async fn forward_to_plugin_upstream(
+    state: &AppState,
+    target: &UpstreamTarget,
+    method: Method,
+    path: &str,
+    query: Option<&str>,
+    req_headers: &HeaderMap,
+    body: Body,
+) -> Response {
+    forward_to_upstream_inner(state, target, method, path, query, req_headers, body, false, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_to_upstream_inner(
+    state: &AppState,
+    target: &UpstreamTarget,
+    method: Method,
+    path: &str,
+    query: Option<&str>,
+    req_headers: &HeaderMap,
+    body: Body,
+    require_api_prefix: bool,
+    strip_frame_guards: bool,
+) -> Response {
     if !is_loopback_upstream(&target.base_url) {
         return structured_error(
             StatusCode::FORBIDDEN,
@@ -622,7 +704,12 @@ pub(crate) async fn forward_to_upstream(
             "Refusing to proxy to non-loopback upstream URL",
         );
     }
-    if !is_safe_proxy_path(path) {
+    let safe = if require_api_prefix {
+        is_safe_proxy_path(path)
+    } else {
+        is_safe_plugin_proxy_path(path)
+    };
+    if !safe {
         return structured_error(
             StatusCode::BAD_REQUEST,
             "bad_request",
@@ -695,6 +782,9 @@ pub(crate) async fn forward_to_upstream(
     for (name, val) in upstream_resp.headers().iter() {
         if let Ok(hn) = HeaderName::from_bytes(name.as_str().as_bytes()) {
             if is_hop_by_hop(&hn) {
+                continue;
+            }
+            if strip_frame_guards && hn == header::X_FRAME_OPTIONS {
                 continue;
             }
             if let Ok(hv) = HeaderValue::from_bytes(val.as_bytes()) {

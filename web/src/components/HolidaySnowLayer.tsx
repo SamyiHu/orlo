@@ -319,80 +319,151 @@ function createSkyLantern(w: number, h: number, randomY: boolean): SkyLantern {
   };
 }
 
+function createBokehSprite(rgb: string): HTMLCanvasElement | null {
+  if (typeof document === "undefined") return null;
+  const size = 32;
+  const off = document.createElement("canvas");
+  off.width = size;
+  off.height = size;
+  const octx = off.getContext("2d");
+  if (!octx) return null;
+  const half = size * 0.5;
+  const g = octx.createRadialGradient(half, half, 0, half, half, half);
+  g.addColorStop(0, `rgba(${rgb}, 1)`);
+  g.addColorStop(0.55, `rgba(${rgb}, 0.52)`);
+  g.addColorStop(1, `rgba(${rgb}, 0)`);
+  octx.fillStyle = g;
+  octx.fillRect(0, 0, size, size);
+  return off;
+}
+
+const STRIP_OVERHANG_X = 14;
+const STRIP_RIM_OVERLAP_Y = 14;
+
 /**
- * HolidayEffectLayer:
- * Renders restrained, distinct atmospheric canvas backdrops per festival (with zero-flicker
- * synchronous resize repaint):
- * - christmas: multi-depth snowfall + organic snowdrift hugging composer's rounded top rim
- * - new_year: graceful slow-tumbling dawn silk confetti ribbons + gentle upper-sky sparkler blooms
- * - lunar_eve: poetic distant upper-sky midnight fireworks + sparse hearth embers
- * - spring_festival: sparse slow-drifting plum blossom petals & tiny gold-leaf flecks
- * - lantern_festival: serene slow-ascending sky lanterns (孔明灯) & moonlit motes
+ * HolidayComposerStripCanvas:
+ * Ultra-lightweight, uncapped full-refresh-rate (144Hz / 120Hz / 60Hz) festival canvas
+ * scoped ONLY to the ~116px atmospheric canopy directly above `.ade-home-console`.
+ *
+ * Performance invariants:
+ * - Zero `getBoundingClientRect()` / `querySelector()` calls in `requestAnimationFrame`
+ * - Pre-rendered offscreen bokeh/glow sprites (`drawImage`) — zero per-frame radial gradients
+ * - Cached snowdrift linear gradients — rebuilt only on resize or light/dark switch
+ * - ~90% smaller pixel footprint vs full-viewport canvas, `contain: strict`, capped DPR <= 1.5
  */
-export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
-  containerRef,
-  enabled,
-  theme = "christmas",
-}) => {
+const HolidayComposerStripCanvas: React.FC<{ theme: HolidayThemeId }> = ({ theme }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
-    if (!enabled) return;
-    const container = containerRef.current;
     const canvas = canvasRef.current;
-    if (!container || !canvas) return;
-    if (typeof window === "undefined") return;
+    const host = canvas?.parentElement;
+    if (!canvas || !host || typeof window === "undefined") return;
 
     const mediaReduce = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     if (mediaReduce?.matches) return;
 
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { alpha: true });
     if (!ctx) return;
 
     let rafId = 0;
     let width = 0;
     let height = 0;
-    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    let isDark = document.documentElement.getAttribute("data-theme") !== "light";
+    let perfLite =
+      document.documentElement.getAttribute("data-perf-mode") === "lite" ||
+      document.documentElement.getAttribute("data-reduce-motion") === "1";
 
     let flakes: Snowflake[] = [];
     const drift = new Float32Array(DRIFT_BINS);
     const driftCap = new Float32Array(DRIFT_BINS);
     let ribbons: NewYearRibbon[] = [];
     let starburst: NewYearStarburst | null = null;
-    let nextStarburstIn = 1.8;
+    let nextStarburstIn = 2.0;
     let rockets: FireworkRocket[] = [];
     let sparks: FireworkSpark[] = [];
     let embers: RisingEmber[] = [];
-    let nextFireworkIn = 0.8;
+    let nextFireworkIn = 0.9;
     let petals: SpringPetal[] = [];
     let lanterns: SkyLantern[] = [];
+
+    let shelfRect: ShelfGeom | null = null;
+    let flakeSprite: HTMLCanvasElement | null = null;
+    let emberSprite: HTMLCanvasElement | null = null;
+    let cachedDriftFill: CanvasGradient | null = null;
+    let cachedDriftStroke: CanvasGradient | null = null;
 
     if (theme === "christmas") {
       seedInitialDrift(drift, driftCap);
     }
 
-    let shelfRect: ShelfGeom | null = null;
-    let cachedTarget: HTMLElement | null = null;
-    let cachedRadiusL = 20;
-    let cachedRadiusR = 20;
-    let isDark = document.documentElement.getAttribute("data-theme") !== "light";
+    const rebuildSpritesAndGradients = () => {
+      flakeSprite = createBokehSprite(isDark ? "226, 239, 255" : "126, 178, 246");
+      emberSprite = createBokehSprite(isDark ? "253, 212, 138" : "234, 138, 44");
+      if (shelfRect && shelfRect.right > shelfRect.left + 40) {
+        const fillGrad = ctx.createLinearGradient(shelfRect.left, 0, shelfRect.right, 0);
+        if (isDark) {
+          fillGrad.addColorStop(0, "rgba(226, 239, 255, 0)");
+          fillGrad.addColorStop(0.11, "rgba(226, 239, 255, 0.34)");
+          fillGrad.addColorStop(0.5, "rgba(232, 242, 255, 0.38)");
+          fillGrad.addColorStop(0.88, "rgba(226, 239, 255, 0.32)");
+          fillGrad.addColorStop(1, "rgba(226, 239, 255, 0)");
+        } else {
+          fillGrad.addColorStop(0, "rgba(191, 219, 254, 0)");
+          fillGrad.addColorStop(0.11, "rgba(191, 219, 254, 0.68)");
+          fillGrad.addColorStop(0.5, "rgba(205, 227, 254, 0.74)");
+          fillGrad.addColorStop(0.88, "rgba(191, 219, 254, 0.64)");
+          fillGrad.addColorStop(1, "rgba(191, 219, 254, 0)");
+        }
+        cachedDriftFill = fillGrad;
+
+        const strokeGrad = ctx.createLinearGradient(shelfRect.left, 0, shelfRect.right, 0);
+        if (isDark) {
+          strokeGrad.addColorStop(0, "rgba(232, 243, 255, 0)");
+          strokeGrad.addColorStop(0.12, "rgba(232, 243, 255, 0.52)");
+          strokeGrad.addColorStop(0.88, "rgba(232, 243, 255, 0.50)");
+          strokeGrad.addColorStop(1, "rgba(232, 243, 255, 0)");
+        } else {
+          strokeGrad.addColorStop(0, "rgba(122, 174, 246, 0)");
+          strokeGrad.addColorStop(0.12, "rgba(122, 174, 246, 0.64)");
+          strokeGrad.addColorStop(0.88, "rgba(122, 174, 246, 0.60)");
+          strokeGrad.addColorStop(1, "rgba(122, 174, 246, 0)");
+        }
+        cachedDriftStroke = strokeGrad;
+      } else {
+        cachedDriftFill = null;
+        cachedDriftStroke = null;
+      }
+    };
 
     const rescaleXY = (arr: Array<{ x: number; y: number }>, sx: number, sy: number) => {
       for (let i = 0; i < arr.length; i += 1) {
         arr[i].x = Math.max(0, Math.min(width, arr[i].x * sx));
         if (Math.abs(sy - 1) > 0.02) {
-          arr[i].y = Math.max(-24, Math.min(height + 24, arr[i].y * sy));
+          arr[i].y = Math.max(-16, Math.min(height + 16, arr[i].y * sy));
         }
       }
     };
 
-    const syncCanvasBackingSize = () => {
-      const rect = canvas.getBoundingClientRect();
-      const nextW = Math.max(0, Math.round(rect.width));
-      const nextH = Math.max(0, Math.round(rect.height));
-      const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const syncGeometry = () => {
+      const hostW = host.clientWidth;
+      const nextW = Math.max(0, Math.round(hostW + STRIP_OVERHANG_X * 2));
+      const nextH = Math.max(0, Math.round(canvas.clientHeight || 116));
+      const nextDpr = Math.min(window.devicePixelRatio || 1, 1.5);
       const pixelW = Math.max(1, Math.round(nextW * nextDpr));
       const pixelH = Math.max(1, Math.round(nextH * nextDpr));
+
+      const cs = window.getComputedStyle(host);
+      const radiusL = Math.min(Math.max(0, Math.min(32, parseFloat(cs.borderTopLeftRadius) || 18)), hostW * 0.25);
+      const radiusR = Math.min(Math.max(0, Math.min(32, parseFloat(cs.borderTopRightRadius) || 18)), hostW * 0.25);
+      const boxLeft = STRIP_OVERHANG_X;
+      const boxRight = boxLeft + hostW;
+      const insetL = Math.max(8, Math.round(radiusL * 0.45));
+      const insetR = Math.max(26, Math.round(radiusR * 1.2));
+      const left = boxLeft + insetL;
+      const right = boxRight - insetR;
+      const top = Math.max(24, nextH - STRIP_RIM_OVERLAP_Y);
+      shelfRect = right > left + 40 ? { boxLeft, boxRight, left, right, top, radiusL, radiusR } : null;
 
       if (nextW !== width || nextH !== height || nextDpr !== dpr) {
         const prevW = width;
@@ -408,18 +479,17 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
 
         const sx = prevW > 0 && width > 0 ? width / prevW : 1;
         const sy = prevH > 0 && height > 0 ? height / prevH : 1;
-        const area = width * height;
 
         if (theme === "christmas") {
           if (prevW > 0 && flakes.length > 0) rescaleXY(flakes, sx, sy);
-          const count = Math.max(24, Math.min(54, Math.round(area / 17000)));
+          const count = Math.max(16, Math.min(34, Math.round(width / 24)));
           if (width > 0 && height > 0) {
             while (flakes.length < count) flakes.push(createFlake(width, height, true));
             if (flakes.length > count) flakes.length = count;
           }
         } else if (theme === "new_year") {
           if (prevW > 0 && ribbons.length > 0) rescaleXY(ribbons, sx, sy);
-          const count = Math.max(12, Math.min(22, Math.round(area / 44000)));
+          const count = Math.max(8, Math.min(16, Math.round(width / 52)));
           if (width > 0 && height > 0) {
             while (ribbons.length < count) ribbons.push(createNewYearRibbon(width, height, true));
             if (ribbons.length > count) ribbons.length = count;
@@ -428,15 +498,14 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
           if (prevW > 0 && embers.length > 0) rescaleXY(embers, sx, sy);
           if (prevW > 0 && rockets.length > 0) rescaleXY(rockets, sx, sy);
           if (prevW > 0 && sparks.length > 0) rescaleXY(sparks, sx, sy);
-          const count = Math.max(8, Math.min(16, Math.round(area / 56000)));
+          const count = Math.max(6, Math.min(12, Math.round(width / 68)));
           if (width > 0 && height > 0) {
             while (embers.length < count) embers.push(createRisingEmber(width, height, true));
             if (embers.length > count) embers.length = count;
           }
         } else if (theme === "spring_festival") {
           if (prevW > 0 && petals.length > 0) rescaleXY(petals, sx, sy);
-          // Deliberately sparse & poetic (unlike denser snowfall)
-          const count = Math.max(10, Math.min(18, Math.round(area / 52000)));
+          const count = Math.max(7, Math.min(14, Math.round(width / 58)));
           if (width > 0 && height > 0) {
             while (petals.length < count) petals.push(createSpringPetal(width, height, true));
             if (petals.length > count) petals.length = count;
@@ -444,8 +513,8 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
         } else if (theme === "lantern_festival") {
           if (prevW > 0 && lanterns.length > 0) rescaleXY(lanterns, sx, sy);
           if (prevW > 0 && embers.length > 0) rescaleXY(embers, sx, sy);
-          const lCount = Math.max(5, Math.min(10, Math.round(area / 92000)));
-          const eCount = Math.max(8, Math.min(14, Math.round(area / 64000)));
+          const lCount = Math.max(3, Math.min(6, Math.round(width / 145)));
+          const eCount = Math.max(6, Math.min(11, Math.round(width / 74)));
           if (width > 0 && height > 0) {
             while (lanterns.length < lCount) lanterns.push(createSkyLantern(width, height, true));
             if (lanterns.length > lCount) lanterns.length = lCount;
@@ -454,68 +523,25 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
           }
         }
       }
-    };
-
-    const measureShelf = () => {
-      const target = container.querySelector<HTMLElement>(
-        ".ade-home-console, .ade-composer-dock .composer-card"
-      );
-      if (!target) {
-        shelfRect = null;
-        cachedTarget = null;
-        return;
-      }
-      if (target !== cachedTarget) {
-        cachedTarget = target;
-        const cs = window.getComputedStyle(target);
-        cachedRadiusL = Math.max(0, Math.min(32, parseFloat(cs.borderTopLeftRadius) || 18));
-        cachedRadiusR = Math.max(0, Math.min(32, parseFloat(cs.borderTopRightRadius) || 18));
-      }
-
-      const cRect = canvas.getBoundingClientRect();
-      const tRect = target.getBoundingClientRect();
-      if (tRect.width < 80 || tRect.height < 20) {
-        shelfRect = null;
-        return;
-      }
-
-      const boxLeft = tRect.left - cRect.left;
-      const boxRight = tRect.right - cRect.left;
-      const radiusL = Math.min(cachedRadiusL, tRect.width * 0.25);
-      const radiusR = Math.min(cachedRadiusR, tRect.width * 0.25);
-      const insetL = Math.max(8, Math.round(radiusL * 0.45));
-      const insetR = Math.max(26, Math.round(radiusR * 1.2));
-      const left = boxLeft + insetL;
-      const right = boxRight - insetR;
-      const top = tRect.top - cRect.top;
-
-      if (right <= left + 40 || top < 8 || top > height + 40) {
-        shelfRect = null;
-        return;
-      }
-
-      if (!shelfRect && theme === "christmas") {
-        seedInitialDrift(drift, driftCap);
-      }
-      shelfRect = { boxLeft, boxRight, left, right, top, radiusL, radiusR };
+      rebuildSpritesAndGradients();
     };
 
     const spawnFireworkBurst = (x: number, y: number, colorIdx: number) => {
-      const count = 18 + Math.floor(Math.random() * 8);
+      const count = 14 + Math.floor(Math.random() * 6);
       for (let i = 0; i < count; i += 1) {
         const angle = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.22;
-        const speed = 28 + Math.random() * 52;
-        const maxLife = 1.15 + Math.random() * 0.65;
+        const speed = 22 + Math.random() * 34;
+        const maxLife = 0.95 + Math.random() * 0.55;
         sparks.push({
           x,
           y,
           px: x,
           py: y,
           vx: Math.cos(angle) * speed,
-          vy: Math.sin(angle) * speed - 8,
+          vy: Math.sin(angle) * speed - 6,
           life: 0,
           maxLife,
-          size: 1.05 + Math.random() * 1.05,
+          size: 1.0 + Math.random() * 0.95,
           colorIdx: Math.random() < 0.25 ? (colorIdx + 1) % 3 : colorIdx,
         });
       }
@@ -549,14 +575,14 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
             const frac = (f.x - shelf.left) / shelfSpan;
             const binIdx = Math.max(0, Math.min(DRIFT_BINS - 1, Math.round(frac * (DRIFT_BINS - 1))));
             const localTop = rimYAt(shelf, f.x) - drift[binIdx];
-            if (f.y + f.r >= localTop && f.y <= shelf.top + 16) {
-              depositSnow(drift, driftCap, frac, 0.42 + f.r * 0.22);
+            if (f.y + f.r >= localTop && f.y <= shelf.top + 14) {
+              depositSnow(drift, driftCap, frac, 0.36 + f.r * 0.18);
               flakes[i] = createFlake(width, height, false);
               continue;
             }
           }
 
-          if (f.y > height + 8) {
+          if (f.y > height + 6) {
             flakes[i] = createFlake(width, height, false);
             continue;
           }
@@ -564,29 +590,25 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
 
         let fade = 1;
         if (shelf && f.y > shelf.top) {
-          fade = Math.max(0.15, 1 - (f.y - shelf.top) / Math.max(60, height - shelf.top));
+          fade = Math.max(0.15, 1 - (f.y - shelf.top) / 14);
         }
 
         const effectiveAlpha = f.alpha * fade;
-        if (f.r >= 2.2) {
-          // Soft bokeh glow on larger foreground snowflakes for realistic depth of field
-          const bokeh = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.r * 1.45);
-          bokeh.addColorStop(0, `rgba(${flakeColorBase}, ${effectiveAlpha.toFixed(3)})`);
-          bokeh.addColorStop(0.58, `rgba(${flakeColorBase}, ${(effectiveAlpha * 0.52).toFixed(3)})`);
-          bokeh.addColorStop(1, `rgba(${flakeColorBase}, 0)`);
-          ctx.beginPath();
-          ctx.arc(f.x, f.y, f.r * 1.45, 0, Math.PI * 2);
-          ctx.fillStyle = bokeh;
-          ctx.fill();
+        if (f.r >= 2.1 && flakeSprite) {
+          const rad = f.r * 1.48;
+          ctx.globalAlpha = effectiveAlpha;
+          ctx.drawImage(flakeSprite, f.x - rad, f.y - rad, rad * 2, rad * 2);
         } else {
+          ctx.globalAlpha = effectiveAlpha;
+          ctx.fillStyle = `rgb(${flakeColorBase})`;
           ctx.beginPath();
           ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
-          ctx.fillStyle = `rgba(${flakeColorBase}, ${effectiveAlpha.toFixed(3)})`;
           ctx.fill();
         }
       }
+      ctx.globalAlpha = 1;
 
-      if (shelf && shelfSpan > 40) {
+      if (shelf && shelfSpan > 40 && cachedDriftFill && cachedDriftStroke) {
         const step = shelfSpan / (DRIFT_BINS - 1);
         ctx.beginPath();
         const x0 = shelf.left;
@@ -614,21 +636,7 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
         }
         ctx.closePath();
 
-        const fillGrad = ctx.createLinearGradient(shelf.left, 0, shelf.right, 0);
-        if (isDark) {
-          fillGrad.addColorStop(0, "rgba(226, 239, 255, 0)");
-          fillGrad.addColorStop(0.11, "rgba(226, 239, 255, 0.34)");
-          fillGrad.addColorStop(0.5, "rgba(232, 242, 255, 0.38)");
-          fillGrad.addColorStop(0.88, "rgba(226, 239, 255, 0.32)");
-          fillGrad.addColorStop(1, "rgba(226, 239, 255, 0)");
-        } else {
-          fillGrad.addColorStop(0, "rgba(191, 219, 254, 0)");
-          fillGrad.addColorStop(0.11, "rgba(191, 219, 254, 0.68)");
-          fillGrad.addColorStop(0.5, "rgba(205, 227, 254, 0.74)");
-          fillGrad.addColorStop(0.88, "rgba(191, 219, 254, 0.64)");
-          fillGrad.addColorStop(1, "rgba(191, 219, 254, 0)");
-        }
-        ctx.fillStyle = fillGrad;
+        ctx.fillStyle = cachedDriftFill;
         ctx.fill();
 
         ctx.beginPath();
@@ -646,19 +654,7 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
         }
         ctx.lineTo(xLast, yLastBase);
 
-        const strokeGrad = ctx.createLinearGradient(shelf.left, 0, shelf.right, 0);
-        if (isDark) {
-          strokeGrad.addColorStop(0, "rgba(232, 243, 255, 0)");
-          strokeGrad.addColorStop(0.12, "rgba(232, 243, 255, 0.52)");
-          strokeGrad.addColorStop(0.88, "rgba(232, 243, 255, 0.50)");
-          strokeGrad.addColorStop(1, "rgba(232, 243, 255, 0)");
-        } else {
-          strokeGrad.addColorStop(0, "rgba(122, 174, 246, 0)");
-          strokeGrad.addColorStop(0.12, "rgba(122, 174, 246, 0.64)");
-          strokeGrad.addColorStop(0.88, "rgba(122, 174, 246, 0.60)");
-          strokeGrad.addColorStop(1, "rgba(122, 174, 246, 0)");
-        }
-        ctx.strokeStyle = strokeGrad;
+        ctx.strokeStyle = cachedDriftStroke;
         ctx.lineWidth = 1.15;
         ctx.lineCap = "round";
         ctx.stroke();
@@ -689,8 +685,8 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
           else if (r.x > width + 16) r.x = -14;
         }
 
-        const fadeTop = smoothstep((r.y + 12) / 52);
-        const fadeBot = smoothstep((height - r.y) / 96);
+        const fadeTop = smoothstep((r.y + 10) / 30);
+        const fadeBot = smoothstep((height - r.y) / 26);
         const rgb = palette[r.colorIdx % palette.length];
         const a = r.alpha * fadeTop * fadeBot;
         if (a <= 0.01) continue;
@@ -730,15 +726,15 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
       if (advancePhysics && dt > 0) {
         if (!starburst) {
           nextStarburstIn -= dt;
-          if (nextStarburstIn <= 0 && width > 280 && height > 200) {
+          if (nextStarburstIn <= 0 && width > 240 && height >= 72) {
             nextStarburstIn = 4.2 + Math.random() * 3.2;
             const onLeft = Math.random() < 0.5;
             starburst = {
               x: onLeft
                 ? width * (0.12 + Math.random() * 0.16)
                 : width * (0.72 + Math.random() * 0.16),
-              y: Math.max(48, height * (0.14 + Math.random() * 0.18)),
-              radius: 24 + Math.random() * 14,
+              y: Math.max(24, height * (0.24 + Math.random() * 0.28)),
+              radius: 18 + Math.random() * 10,
               rays: 10,
               rot: Math.random() * Math.PI,
               life: 0,
@@ -815,17 +811,17 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
 
       if (advancePhysics && dt > 0) {
         nextFireworkIn -= dt;
-        const maxY = shelf ? Math.max(90, shelf.top * 0.58) : height * 0.50;
-        if (nextFireworkIn <= 0 && rockets.length < 2 && sparks.length < 52 && width > 160 && maxY > 70) {
+        const maxY = shelf ? Math.max(42, shelf.top * 0.58) : height * 0.50;
+        if (nextFireworkIn <= 0 && rockets.length < 2 && sparks.length < 44 && width > 160 && maxY > 36) {
           nextFireworkIn = 2.8 + Math.random() * 2.0;
           const startX = width * (0.14 + Math.random() * 0.72);
-          const targetY = 36 + Math.random() * Math.max(40, maxY - 40);
+          const targetY = 20 + Math.random() * Math.max(20, maxY - 22);
           rockets.push({
             x: startX,
-            y: Math.min(height - 30, shelf ? shelf.top - 14 : height * 0.74),
+            y: Math.min(height - 16, shelf ? shelf.top - 6 : height * 0.82),
             targetY,
-            vy: -(162 + Math.random() * 52),
-            vx: -14 + Math.random() * 28,
+            vy: -(96 + Math.random() * 36),
+            vx: -10 + Math.random() * 20,
             colorIdx: Math.floor(Math.random() * 3),
             trail: [],
           });
@@ -1007,8 +1003,8 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
           }
         }
 
-        const topFade = Math.min(1, Math.max(0, (l.y + 18) / 72));
-        const bottomFade = Math.min(1, Math.max(0.2, (height - l.y + 12) / 90));
+        const topFade = Math.min(1, Math.max(0, (l.y + 14) / 36));
+        const bottomFade = Math.min(1, Math.max(0.25, (height - l.y + 10) / 36));
         const alpha = l.alpha * topFade * bottomFade;
         if (alpha <= 0.02) continue;
 
@@ -1021,18 +1017,12 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
         ctx.translate(l.x, l.y);
         ctx.rotate(Math.sin(l.phase) * 0.055);
 
-        const halo = ctx.createRadialGradient(0, lh * 0.15, 1, 0, lh * 0.15, wTop * 1.85);
-        if (isDark) {
-          halo.addColorStop(0, `rgba(253, 186, 116, ${(alpha * 0.30 * flicker).toFixed(3)})`);
-          halo.addColorStop(1, "rgba(245, 158, 11, 0)");
-        } else {
-          halo.addColorStop(0, `rgba(234, 138, 44, ${(alpha * 0.22 * flicker).toFixed(3)})`);
-          halo.addColorStop(1, "rgba(234, 138, 44, 0)");
+        if (emberSprite) {
+          const hr = wTop * 1.85;
+          ctx.globalAlpha = alpha * (isDark ? 0.32 : 0.24) * flicker;
+          ctx.drawImage(emberSprite, -hr, lh * 0.15 - hr, hr * 2, hr * 2);
+          ctx.globalAlpha = 1;
         }
-        ctx.fillStyle = halo;
-        ctx.beginPath();
-        ctx.arc(0, lh * 0.15, wTop * 1.85, 0, Math.PI * 2);
-        ctx.fill();
 
         ctx.beginPath();
         ctx.moveTo(-wTop * 0.5, -lh * 0.45);
@@ -1064,9 +1054,7 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
     };
 
     const paintFrame = (dt: number, advancePhysics: boolean) => {
-      syncCanvasBackingSize();
-      if (width <= 0 || height <= 0) return;
-      measureShelf();
+      if (width <= 0 || height <= 0 || perfLite) return;
 
       if (advancePhysics) {
         elapsedTotal += dt;
@@ -1083,30 +1071,37 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
       else if (theme === "lantern_festival") paintLanternFestival(dt, advancePhysics);
     };
 
+    syncGeometry();
     paintFrame(0, false);
 
     const themeObs = new MutationObserver(() => {
       const nextDark = document.documentElement.getAttribute("data-theme") !== "light";
+      const nextLite =
+        document.documentElement.getAttribute("data-perf-mode") === "lite" ||
+        document.documentElement.getAttribute("data-reduce-motion") === "1";
+      perfLite = nextLite;
       if (nextDark !== isDark) {
         isDark = nextDark;
-        if (!document.hidden) paintFrame(0, false);
+        rebuildSpritesAndGradients();
+        if (!document.hidden && !perfLite) paintFrame(0, false);
       }
     });
     themeObs.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-theme"],
+      attributeFilter: ["data-theme", "data-perf-mode", "data-reduce-motion"],
     });
 
     const ro = new ResizeObserver(() => {
-      if (!document.hidden) {
+      syncGeometry();
+      if (!document.hidden && !perfLite) {
         paintFrame(0, false);
       }
     });
-    ro.observe(container);
+    ro.observe(host);
 
     const render = (now: number) => {
       rafId = window.requestAnimationFrame(render);
-      if (document.hidden) {
+      if (document.hidden || perfLite) {
         lastTime = now;
         return;
       }
@@ -1122,9 +1117,7 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
       ro.disconnect();
       themeObs.disconnect();
     };
-  }, [containerRef, enabled, theme]);
-
-  if (!enabled) return null;
+  }, [theme]);
 
   return (
     <canvas
@@ -1136,6 +1129,13 @@ export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = ({
     />
   );
 };
+
+/**
+ * Legacy export retained for backwards compatibility.
+ * Atmospheric rendering is now scoped directly onto `.ade-home-console` inside
+ * `HolidayComposerDecor` for ~90% lower pixel fill-rate at full native refresh rate.
+ */
+export const HolidayEffectLayer: React.FC<HolidaySnowLayerProps> = () => null;
 
 export const HolidaySnowLayer = HolidayEffectLayer;
 
@@ -1540,11 +1540,22 @@ const HolidayLanternFestivalDecor: React.FC = () => {
 };
 
 export const HolidayComposerDecor: React.FC<{ theme: HolidayThemeId }> = ({ theme }) => {
-  if (theme === "new_year") return <HolidayNewYearDecor />;
-  if (theme === "lunar_eve") return <HolidayLunarEveDecor />;
-  if (theme === "spring_festival") return <HolidaySpringFestivalDecor />;
-  if (theme === "lantern_festival") return <HolidayLanternFestivalDecor />;
-  return <HolidaySantaHat />;
+  return (
+    <>
+      <HolidayComposerStripCanvas theme={theme} />
+      {theme === "new_year" ? (
+        <HolidayNewYearDecor />
+      ) : theme === "lunar_eve" ? (
+        <HolidayLunarEveDecor />
+      ) : theme === "spring_festival" ? (
+        <HolidaySpringFestivalDecor />
+      ) : theme === "lantern_festival" ? (
+        <HolidayLanternFestivalDecor />
+      ) : (
+        <HolidaySantaHat />
+      )}
+    </>
+  );
 };
 
 export const HolidayCornerOrnament = HolidayComposerDecor;

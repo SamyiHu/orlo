@@ -119,6 +119,73 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
       meta: payload,
     };
   }
+  if (kind === "session_compacted") {
+    const before = Number(payload.before_turns || 0);
+    const kept = Number(payload.kept_recent_turns || 0);
+    const files = Number(payload.touched_files_count || 0);
+    return {
+      id: ev.seq,
+      role: "system",
+      kind: "session_compacted",
+      content: `上下文已语义压缩：保留最近 ${kept} 轮（原 ${before} 轮）${files > 0 ? ` · 追踪 ${files} 个文件` : ""} · 已归档要点至记忆库`,
+      created_at: ev.created_at,
+      meta: payload,
+    };
+  }
+  if (kind === "context_pressure") {
+    const pct = Math.round(Number(payload.used_pct || 0));
+    return {
+      id: ev.seq,
+      role: "system",
+      kind: "context_pressure",
+      content: `上下文窗口占用已达 ${pct}%，可在底栏上下文面板点击「压缩上下文」或输入 /compact 保持高缓存命中`,
+      created_at: ev.created_at,
+      meta: payload,
+    };
+  }
+  if (kind === "prompt_queued") {
+    return null;
+  }
+  if (kind === "turn_steered") {
+    return null;
+  }
+  if (kind === "hook_blocked") {
+    const name = String(payload.hook_name || payload.hook_id || "Hook");
+    const reason = String(payload.reason || "命中确定性安全护栏");
+    return {
+      id: ev.seq,
+      role: "system",
+      kind: "hook_blocked",
+      content: `确定性 Hook 拦截（${name}）：${reason}`,
+      created_at: ev.created_at,
+      meta: payload,
+    };
+  }
+  if (kind === "hook_verification") {
+    const ok = Boolean(payload.ok);
+    const name = String(payload.hook_name || payload.hook_id || "PostTurn Hook");
+    const preview = payload.output_preview ? ` · ${String(payload.output_preview).slice(0, 120)}` : "";
+    return {
+      id: ev.seq,
+      role: "system",
+      kind: "hook_verification",
+      content: `确定性验证（${name}）：${ok ? "通过" : "未通过"}${preview}`,
+      created_at: ev.created_at,
+      meta: payload,
+    };
+  }
+  if (kind === "auto_review_result") {
+    const verdict = String(payload.verdict || "INFO").toUpperCase();
+    const sum = payload.summary ? ` — ${String(payload.summary).slice(0, 140)}` : "";
+    return {
+      id: ev.seq,
+      role: "system",
+      kind: "auto_review_result",
+      content: `自动 Diff 审阅（${verdict}）${sum}`,
+      created_at: ev.created_at,
+      meta: payload,
+    };
+  }
   if (kind === "workflow_milestone") {
     const wfId = String(payload.workflow_id || "workflow");
     const rid = String(payload.run_id || "");
@@ -133,6 +200,42 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
       created_at: ev.created_at,
       meta: payload,
     };
+  }
+  if (kind === "delegation_event") {
+    const dlgId = String(payload.delegation_id || ev.seq || "dlg");
+    const role = String(payload.role || "specialist");
+    const pid = String(payload.provider_id || "subagent");
+    const status = String(payload.status || "running");
+    return {
+      id: ev.seq,
+      role: "tool",
+      kind: "tool_call",
+      content: `委派子 ACP · ${role} (${pid})`,
+      created_at: ev.created_at,
+      meta: payload,
+      toolCall: {
+        tool_call_id: dlgId,
+        title: `委派子 ACP · ${role} (${pid})`,
+        kind: "delegation",
+        status,
+        raw_input: payload,
+        result_text: payload.result_text ? String(payload.result_text) : undefined,
+      },
+    };
+  }
+  if (kind === "turn_end") {
+    const sr = String(payload.stop_reason || "").toLowerCase();
+    if (sr === "cancelled" || sr === "force_cancelled" || sr === "stopped" || sr === "interrupted") {
+      return {
+        id: ev.seq,
+        role: "system",
+        kind: "turn_cancelled",
+        content: "",
+        created_at: ev.created_at,
+        meta: payload,
+      };
+    }
+    return null;
   }
   if (kind === "error") {
     return {
@@ -178,7 +281,14 @@ export function eventsToMessages(events: RawSupervisorEvent[] | undefined): Supe
   let out: SupervisorMessage[] = [];
   for (const ev of events) {
     const m = rawEventToMessage(ev);
-    if (m && (m.content || (m.attachments && m.attachments.length > 0))) out = mergeSupervisorMessage(out, m);
+    if (
+      m &&
+      (m.kind === "turn_cancelled" ||
+        m.content ||
+        (m.attachments && m.attachments.length > 0))
+    ) {
+      out = mergeSupervisorMessage(out, m);
+    }
   }
   return out;
 }

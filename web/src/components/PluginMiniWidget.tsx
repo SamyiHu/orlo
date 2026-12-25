@@ -18,8 +18,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { api, appendAuthToken } from "../api/client";
-import { usePluginUiStore } from "../stores/pluginUiStore";
+import { api, appendAuthToken, getAuthToken, resolveApiUrl } from "../api/client";
+import { isLocalHttpUrl, usePluginUiStore } from "../stores/pluginUiStore";
 import type { PluginInfo } from "../types";
 import { SelectPopover } from "./SelectPopover";
 import { VisioNativeView } from "./VisioNativeView";
@@ -27,6 +27,32 @@ import { VisioNativeView } from "./VisioNativeView";
 export function getPluginProxyUrl(toolId: string, subpath: string): string {
   const clean = subpath.replace(/^\/+/, "");
   return appendAuthToken(`/api/plugins/${encodeURIComponent(toolId)}/proxy/${clean}`);
+}
+
+export function getPluginFrameProxyUrl(toolId: string): string {
+  const tid = encodeURIComponent(toolId.trim());
+  const token = getAuthToken();
+  if (token) {
+    return resolveApiUrl(`/api/plugins/${tid}/frame/${encodeURIComponent(token)}/`);
+  }
+  return resolveApiUrl(`/api/plugins/${tid}/proxy/`);
+}
+
+export function resolvePluginIframeUrl(
+  plugin?: PluginInfo | null,
+  fallbackUrl?: string | null
+): string {
+  const rawUrl = (fallbackUrl || plugin?.web_url || "").trim();
+  const pid = (plugin?.tool_id || plugin?.id || "").trim();
+  if (
+    pid &&
+    rawUrl &&
+    isLocalHttpUrl(rawUrl) &&
+    (plugin?.ui?.iframe_via_proxy === true || getNativePluginRenderer(plugin) === "serialkit")
+  ) {
+    return getPluginFrameProxyUrl(pid);
+  }
+  return rawUrl;
 }
 
 export type NativePluginRendererKind = "serialkit" | "visio";
@@ -242,7 +268,13 @@ export const SerialkitNativeView: React.FC<{
     if (document.hidden) return;
     try {
       const resp = await fetch(getPluginProxyUrl(pluginId, "api/status"));
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          setError(`代理访问受限 (HTTP ${resp.status})`);
+        }
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      setError((cur) => (cur.startsWith("代理访问受限") ? "" : cur));
       const data = await resp.json();
       const active = data?.active ?? null;
       const seq = Number(data?.seq ?? 0);
@@ -408,44 +440,72 @@ export const SerialkitNativeView: React.FC<{
     }
   };
 
-  return (
-    <div className={`ade-serial-native ${compact ? "is-compact" : ""}`}>
-      {/* Connection / Hub control row */}
-      <div className="ade-serial-ctrl-row">
-        <span className={`dot ${connected ? "online" : hubOnline ? "" : "error"}`} />
-        <span className="ade-serial-status-txt mono">{statusLabel}</span>
-        {connected && rate > 0 && <span className="ade-serial-rate mono">{rate}/s</span>}
-        <span style={{ flex: 1 }} />
-        {!hubOnline ? (
+  if (compact && !hubOnline) {
+    return (
+      <div className="ade-serial-native is-compact">
+        <div className="ade-serial-offline-card">
+          <div className="ade-serial-offline-title">
+            <span className="dot error" />
+            <span>本地串口 Hub 未启动</span>
+          </div>
+          <div className="ade-serial-offline-hint">
+            启动后即可在此快速连接并收发串口数据
+          </div>
+          {error && <div className="ade-serial-offline-err">{error}</div>}
           <button
             type="button"
-            className="btn btn-xs btn-primary"
+            className="btn btn-xs btn-secondary ade-serial-start-btn"
             disabled={startingHub}
             onClick={() => void handleStartHub()}
           >
             <Play size={11} />
             <span>{startingHub ? "启动中…" : "启动 Hub"}</span>
           </button>
-        ) : connected ? (
-          <button
-            type="button"
-            className="btn btn-xs btn-ghost ade-serial-disconnect"
-            disabled={busy}
-            onClick={() => void handleDisconnect()}
-          >
-            {busy ? "断开中…" : "断开"}
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="btn btn-xs btn-ghost"
-            title="刷新可用串口"
-            onClick={() => void loadPorts()}
-          >
-            <RefreshCw size={11} />
-          </button>
-        )}
+        </div>
       </div>
+    );
+  }
+
+  return (
+    <div className={`ade-serial-native ${compact ? "is-compact" : ""}`}>
+      {/* Connection / Hub control row (hidden when compact & disconnected to keep single toolbar) */}
+      {!(compact && hubOnline && !connected) && (
+        <div className="ade-serial-ctrl-row">
+          <span className={`dot ${connected ? "online" : hubOnline ? "" : "error"}`} />
+          <span className="ade-serial-status-txt mono">{statusLabel}</span>
+          {connected && rate > 0 && <span className="ade-serial-rate mono">{rate}/s</span>}
+          <span style={{ flex: 1 }} />
+          {!hubOnline ? (
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              disabled={startingHub}
+              onClick={() => void handleStartHub()}
+            >
+              <Play size={11} />
+              <span>{startingHub ? "启动中…" : "启动 Hub"}</span>
+            </button>
+          ) : connected ? (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost ade-serial-disconnect"
+              disabled={busy}
+              onClick={() => void handleDisconnect()}
+            >
+              {busy ? "断开中…" : "断开"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              title="刷新可用串口"
+              onClick={() => void loadPorts()}
+            >
+              <RefreshCw size={11} />
+            </button>
+          )}
+        </div>
+      )}
 
       {hubOnline && !connected && (
         <div className="ade-serial-connect-row">
@@ -483,12 +543,22 @@ export const SerialkitNativeView: React.FC<{
           />
           <button
             type="button"
-            className="btn btn-xs btn-primary"
+            className={`btn btn-xs ${compact ? "btn-secondary" : "btn-primary"}`}
             disabled={busy || !selectedPort}
             onClick={() => void handleConnect()}
           >
             {busy ? "连接中…" : "连接"}
           </button>
+          {compact && (
+            <button
+              type="button"
+              className="ade-widget-ico-btn"
+              title="刷新可用串口"
+              onClick={() => void loadPorts()}
+            >
+              <RefreshCw size={11} />
+            </button>
+          )}
         </div>
       )}
 
@@ -515,7 +585,13 @@ export const SerialkitNativeView: React.FC<{
           </div>
         ) : frames.length === 0 ? (
           <div className="ade-serial-empty">
-            {connected ? "串口已连接，等待收发数据…" : "选择串口并点击连接，或等待 Agent 打开串口。"}
+            {compact
+              ? connected
+                ? "等待收发数据…"
+                : "选择串口后点击连接"
+              : connected
+                ? "串口已连接，等待收发数据…"
+                : "选择串口并点击连接，或等待 Agent 打开串口。"}
           </div>
         ) : (
           frames.map((frame, i) => {
@@ -581,42 +657,62 @@ export const SerialkitNativeView: React.FC<{
       )}
 
       {/* Footer decode & follow controls */}
-      <div className="ade-serial-foot">
-        <span className="ade-serial-foot-lbl">解码</span>
-        {(["auto", "text", "hex"] as const).map((fmt) => (
+      {compact ? (
+        (connected || frames.length > 0) && (
+          <div className="ade-serial-foot">
+            <div className="ade-mgr-seg-group" role="group" aria-label="解码格式">
+              {(["auto", "text", "hex"] as const).map((fmt) => (
+                <button
+                  key={fmt}
+                  type="button"
+                  className={`ade-mgr-toggle ${serialDecode.format === fmt ? "on" : ""}`}
+                  aria-pressed={serialDecode.format === fmt}
+                  onClick={() => setSerialDecode({ format: fmt })}
+                >
+                  {fmt === "auto" ? "自动" : fmt === "text" ? "文本" : "HEX"}
+                </button>
+              ))}
+            </div>
+          </div>
+        )
+      ) : (
+        <div className="ade-serial-foot">
+          <span className="ade-serial-foot-lbl">解码</span>
+          {(["auto", "text", "hex"] as const).map((fmt) => (
+            <button
+              key={fmt}
+              type="button"
+              className={`ade-serial-fmt-btn ${serialDecode.format === fmt ? "active" : ""}`}
+              onClick={() => setSerialDecode({ format: fmt })}
+            >
+              {fmt === "auto" ? "自动" : fmt === "text" ? "文本" : "HEX"}
+            </button>
+          ))}
           <button
-            key={fmt}
             type="button"
-            className={`ade-serial-fmt-btn ${serialDecode.format === fmt ? "active" : ""}`}
-            onClick={() => setSerialDecode({ format: fmt })}
+            className={`ade-serial-fmt-btn ${serialDecode.follow ? "active" : ""}`}
+            title="收到新帧时自动滚到底部"
+            onClick={() => setSerialDecode({ follow: !serialDecode.follow })}
           >
-            {fmt === "auto" ? "自动" : fmt === "text" ? "文本" : "HEX"}
+            自动滚底
           </button>
-        ))}
-        <button
-          type="button"
-          className={`ade-serial-fmt-btn ${serialDecode.follow ? "active" : ""}`}
-          title="收到新帧时自动滚到底部"
-          onClick={() => setSerialDecode({ follow: !serialDecode.follow })}
-        >
-          自动滚底
-        </button>
-        <span style={{ flex: 1 }} />
-        {onSwitchToWeb && (
-          <button type="button" className="ade-serial-fmt-btn" onClick={onSwitchToWeb}>
-            网页版
-          </button>
-        )}
-        {onOpenFloating && (
-          <button
-            type="button"
-            className="ade-serial-link-btn"
-            onClick={onOpenFloating}
-          >
-            完整控制台
-          </button>
-        )}
-      </div>
+          <span style={{ flex: 1 }} />
+          {onSwitchToWeb && (
+            <button type="button" className="ade-serial-fmt-btn" onClick={onSwitchToWeb}>
+              网页版
+            </button>
+          )}
+          {onOpenFloating && (
+            <button
+              type="button"
+              className="ade-serial-link-btn"
+              onClick={onOpenFloating}
+            >
+              完整控制台
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 };
@@ -626,9 +722,19 @@ export const IframeMiniView: React.FC<{
   title: string;
   height?: number;
   initialZoom?: number;
+  compact?: boolean;
+  externalReloadKey?: number;
   onZoomChange?: (zoom: number) => void;
-}> = ({ url, title, height = 280, initialZoom = 0.85, onZoomChange }) => {
-  const [zoom, setZoom] = useState(initialZoom);
+}> = ({
+  url,
+  title,
+  height = 280,
+  initialZoom = 0.85,
+  compact = false,
+  externalReloadKey = 0,
+  onZoomChange,
+}) => {
+  const [zoom, setZoom] = useState(compact ? 1 : initialZoom);
   const [reloadKey, setReloadKey] = useState(0);
 
   const changeZoom = (next: number) => {
@@ -639,55 +745,57 @@ export const IframeMiniView: React.FC<{
 
   return (
     <div className="ade-plugin-mini-iframe-wrap">
-      <div className="ade-plugin-mini-toolbar">
-        <span className="mono truncate" style={{ flex: 1, fontSize: 10.5, color: "var(--text-subtle)" }}>
-          {url}
-        </span>
-        <button
-          type="button"
-          className="btn btn-xs btn-ghost"
-          title="缩小"
-          onClick={() => changeZoom(zoom - 0.1)}
-        >
-          <ZoomOut size={11} />
-        </button>
-        <button
-          type="button"
-          className="btn btn-xs btn-ghost mono"
-          title="重置 100%"
-          onClick={() => changeZoom(1)}
-        >
-          {Math.round(zoom * 100)}%
-        </button>
-        <button
-          type="button"
-          className="btn btn-xs btn-ghost"
-          title="放大"
-          onClick={() => changeZoom(zoom + 0.1)}
-        >
-          <ZoomIn size={11} />
-        </button>
-        <button
-          type="button"
-          className="btn btn-xs btn-ghost"
-          title="刷新"
-          onClick={() => setReloadKey((k) => k + 1)}
-        >
-          <RefreshCw size={11} />
-        </button>
-        <a
-          href={url}
-          target="_blank"
-          rel="noreferrer"
-          className="btn btn-xs btn-ghost"
-          title="在外部浏览器打开"
-        >
-          <ExternalLink size={11} />
-        </a>
-      </div>
+      {!compact && (
+        <div className="ade-plugin-mini-toolbar">
+          <span className="mono truncate" style={{ flex: 1, fontSize: 10.5, color: "var(--text-subtle)" }}>
+            {url}
+          </span>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            title="缩小"
+            onClick={() => changeZoom(zoom - 0.1)}
+          >
+            <ZoomOut size={11} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost mono"
+            title="重置 100%"
+            onClick={() => changeZoom(1)}
+          >
+            {Math.round(zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            title="放大"
+            onClick={() => changeZoom(zoom + 0.1)}
+          >
+            <ZoomIn size={11} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            title="刷新"
+            onClick={() => setReloadKey((k) => k + 1)}
+          >
+            <RefreshCw size={11} />
+          </button>
+          <a
+            href={url}
+            target="_blank"
+            rel="noreferrer"
+            className="btn btn-xs btn-ghost"
+            title="在外部浏览器打开"
+          >
+            <ExternalLink size={11} />
+          </a>
+        </div>
+      )}
       <div className="ade-plugin-mini-frame-box" style={{ height }}>
         <iframe
-          key={reloadKey}
+          key={`${reloadKey}-${externalReloadKey}`}
           src={url}
           title={title}
           style={{
@@ -762,6 +870,7 @@ export const PluginWidgetCard: React.FC<PluginWidgetCardProps> = ({
   const isNative = hasNativePluginRenderer(plugin);
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [renderMode, setRenderMode] = useState<"native" | "web">(isNative ? "native" : "web");
+  const [iframeRefreshKey, setIframeRefreshKey] = useState(0);
 
   return (
     <div className={`ade-plugin-widget-card mode-${mode} ${collapsed ? "is-collapsed" : ""}`}>
@@ -791,7 +900,7 @@ export const PluginWidgetCard: React.FC<PluginWidgetCardProps> = ({
             切原生
           </button>
         )}
-        {onTogglePin && (
+        {mode === "inline" && onTogglePin && (
           <button
             type="button"
             className={`ade-widget-ico-btn ${isPinned ? "active" : ""}`}
@@ -801,7 +910,7 @@ export const PluginWidgetCard: React.FC<PluginWidgetCardProps> = ({
             {isPinned ? <PinOff size={12} /> : <Pin size={12} />}
           </button>
         )}
-        {onToggleBubble && (
+        {mode === "inline" && onToggleBubble && (
           <button
             type="button"
             className={`ade-widget-ico-btn ${isBubbleOn ? "active" : ""}`}
@@ -811,10 +920,20 @@ export const PluginWidgetCard: React.FC<PluginWidgetCardProps> = ({
             <CircleDot size={12} />
           </button>
         )}
+        {mode === "popover" && (!isNative || renderMode === "web") && (
+          <button
+            type="button"
+            className="ade-widget-ico-btn"
+            title="刷新"
+            onClick={() => setIframeRefreshKey((k) => k + 1)}
+          >
+            <RefreshCw size={11.5} />
+          </button>
+        )}
         <button
           type="button"
           className="ade-widget-ico-btn"
-          title="弹出独立悬浮窗"
+          title="打开完整窗口"
           onClick={onOpenFloating}
         >
           <Maximize2 size={11.5} />
@@ -837,15 +956,20 @@ export const PluginWidgetCard: React.FC<PluginWidgetCardProps> = ({
             <NativePluginView
               plugin={plugin}
               compact={mode === "popover"}
-              onOpenFloating={onOpenFloating}
-              onSwitchToWeb={plugin.web_url ? () => setRenderMode("web") : undefined}
+              onOpenFloating={mode === "popover" ? undefined : onOpenFloating}
+              onSwitchToWeb={
+                mode === "popover" || !plugin.web_url ? undefined : () => setRenderMode("web")
+              }
               onShowToast={onShowToast}
             />
           ) : plugin.web_url ? (
             <IframeMiniView
-              url={plugin.web_url}
+              url={resolvePluginIframeUrl(plugin, plugin.web_url)}
               title={plugin.label || pluginId}
               height={mode === "popover" ? 290 : 320}
+              compact={mode === "popover"}
+              initialZoom={mode === "popover" ? 1 : 0.85}
+              externalReloadKey={iframeRefreshKey}
             />
           ) : (
             <div className="ade-serial-empty">

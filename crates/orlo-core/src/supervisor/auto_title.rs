@@ -176,11 +176,62 @@ pub(super) fn is_substantive_title_prompt(text: &str) -> bool {
     non_ws >= 6
 }
 
+fn strip_attached_context_for_title(user_text: &str) -> String {
+    let trimmed = user_text.trim();
+    if !trimmed.starts_with("【附加聚焦上下文】") {
+        return trimmed.to_string();
+    }
+    let mut lines = trimmed.lines();
+    let _ = lines.next(); // skip header
+    let mut files: Vec<String> = Vec::new();
+    let mut rest_lines: Vec<&str> = Vec::new();
+    let mut in_bullets = true;
+    for line in lines {
+        let lt = line.trim();
+        if in_bullets && lt.starts_with("- ") {
+            if let (Some(a), Some(b)) = (lt.find('`'), lt.rfind('`')) {
+                if b > a + 1 {
+                    let raw_path = &lt[a + 1..b];
+                    let base = raw_path
+                        .trim_end_matches(|c| c == '/' || c == '\\')
+                        .rsplit(|c| c == '/' || c == '\\')
+                        .next()
+                        .unwrap_or(raw_path);
+                    if !base.is_empty() {
+                        files.push(base.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        if in_bullets && lt.is_empty() {
+            in_bullets = false;
+            continue;
+        }
+        in_bullets = false;
+        rest_lines.push(line);
+    }
+    let body = rest_lines.join("\n").trim().to_string();
+    let is_sentinel = body == "（用户发送了上述文件，请读取并结合上下文进行分析）";
+    if !body.is_empty() && !is_sentinel {
+        if files.is_empty() {
+            body
+        } else {
+            format!("{}（附带文件：{}）", body, files.join(", "))
+        }
+    } else if !files.is_empty() {
+        format!("分析文件 {}", files.join(", "))
+    } else {
+        "文件对话".to_string()
+    }
+}
+
 pub(super) fn build_auto_title_prompt(
     project_name: Option<&str>,
     user_text: &str,
     assistant_excerpt: Option<&str>,
 ) -> String {
+    let clean_user = strip_attached_context_for_title(user_text);
     let mut prompt = String::from(
         "WF_AUTO_TITLE_V1\n\
 请根据以下对话任务内容，概括生成一个简洁、准确的任务标题，用于在侧边栏快速识别该会话。\n\
@@ -192,7 +243,7 @@ pub(super) fn build_auto_title_prompt(
     if let Some(proj) = project_name.map(str::trim).filter(|s| !s.is_empty()) {
         prompt.push_str(&format!("项目：{}\n", truncate_clean(proj, 60)));
     }
-    prompt.push_str(&format!("用户任务：{}\n", truncate_clean(user_text, 600)));
+    prompt.push_str(&format!("用户任务：{}\n", truncate_clean(&clean_user, 600)));
     if let Some(reply) = assistant_excerpt.map(str::trim).filter(|s| !s.is_empty()) {
         prompt.push_str(&format!("助手首轮要点：{}\n", truncate_clean(reply, 360)));
     }

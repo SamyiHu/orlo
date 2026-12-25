@@ -4,13 +4,14 @@
 
 use crate::store;
 use crate::supervisor::{CreateThreadOpts, SupervisorManager};
+use crate::swarm::{SpawnParams, SwarmEngine};
 use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
@@ -135,6 +136,14 @@ pub struct DelegateRequest {
     pub warm_pool: Option<bool>,
     #[serde(default = "default_timeout_sec")]
     pub timeout_sec: f64,
+    #[serde(default)]
+    pub async_mode: bool,
+    #[serde(default)]
+    pub resume_session_id: Option<String>,
+    #[serde(default)]
+    pub isolate_worktree: Option<bool>,
+    #[serde(default)]
+    pub tool_packs: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -156,21 +165,88 @@ pub struct OrchestratorManager {
     config_path: PathBuf,
     data_dir: PathBuf,
     supervisor: Arc<SupervisorManager>,
+    swarm: Arc<SwarmEngine>,
     state: StdMutex<OrchState>,
     warm_pool: AsyncMutex<HashMap<String, Vec<(String, Instant)>>>,
+    async_jobs: AsyncMutex<HashMap<String, Value>>,
+    self_weak: StdMutex<Weak<OrchestratorManager>>,
 }
 
 impl OrchestratorManager {
     pub fn new(data_dir: PathBuf, supervisor: Arc<SupervisorManager>) -> Arc<Self> {
+        Self::new_with_swarm(data_dir, supervisor, Arc::new(SwarmEngine::new()))
+    }
+
+    pub fn new_with_swarm(
+        data_dir: PathBuf,
+        supervisor: Arc<SupervisorManager>,
+        swarm: Arc<SwarmEngine>,
+    ) -> Arc<Self> {
         let mgr = Arc::new(Self {
             config_path: data_dir.join("registry").join("orchestrator_profiles.json"),
             data_dir,
             supervisor,
+            swarm,
             state: StdMutex::new(OrchState::default()),
             warm_pool: AsyncMutex::new(HashMap::new()),
+            async_jobs: AsyncMutex::new(HashMap::new()),
+            self_weak: StdMutex::new(Weak::new()),
         });
+        if let Ok(mut g) = mgr.self_weak.lock() {
+            *g = Arc::downgrade(&mgr);
+        }
         mgr.ensure_config_exists();
         mgr
+    }
+
+    pub async fn get_delegation_status(&self, delegation_id: &str) -> Value {
+        let jobs = self.async_jobs.lock().await;
+        if let Some(v) = jobs.get(delegation_id) {
+            return v.clone();
+        }
+        json!({
+            "ok": false,
+            "delegation_id": delegation_id,
+            "status": "not_found",
+            "error": format!("Delegation job '{}' not found", delegation_id),
+        })
+    }
+
+    pub async fn list_async_jobs(&self) -> Vec<Value> {
+        self.async_jobs.lock().await.values().cloned().collect()
+    }
+
+    pub async fn steer_subagent(
+        &self,
+        sub_session_id: &str,
+        message: &str,
+        mode: Option<&str>,
+    ) -> Result<Value, OrchestratorError> {
+        let clean_sid = sub_session_id.trim();
+        let clean_msg = message.trim();
+        if clean_sid.is_empty() || clean_msg.is_empty() {
+            return Err(OrchestratorError::bad_request(
+                "sub_session_id and message are required",
+            ));
+        }
+        if !self.supervisor.is_session_live(clean_sid).await {
+            let _ = self.supervisor.resume_session(clean_sid).await;
+        }
+        let eff_mode = match mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("queue") => "queue",
+            _ => "steer",
+        };
+        let sent = self
+            .supervisor
+            .send_prompt_with_mode(clean_sid, clean_msg, None, false, &[], Some(eff_mode))
+            .await
+            .map_err(|e| OrchestratorError::bad_request(e.message))?;
+        Ok(json!({
+            "ok": true,
+            "sub_session_id": clean_sid,
+            "mode": eff_mode,
+            "session": sent,
+        }))
     }
 
     async fn acquire_warm_worker(&self, pool_key: &str) -> Option<String> {
@@ -515,6 +591,8 @@ impl OrchestratorManager {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
+        let live_models = self.supervisor.list_live_provider_model_options();
+        let db_models = store::list_latest_provider_config_options(&self.data_dir);
         let providers_out: Vec<Value> = raw_providers
             .into_iter()
             .map(|p| {
@@ -522,11 +600,67 @@ impl OrchestratorManager {
                     .get("provider_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let default_model = p
+                    .get("default_model")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let is_mock = p
+                    .get("builtin_mock")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let model_config_option = live_models
+                    .get(pid)
+                    .cloned()
+                    .or_else(|| crate::acp::get_cached_provider_model_option(pid))
+                    .or_else(|| db_models.get(pid).cloned())
+                    .or_else(|| {
+                        if is_mock {
+                            Some(json!({
+                                "id": "model",
+                                "name": "Model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": default_model.clone().unwrap_or_else(|| "mock-fast".to_string()),
+                                "options": [
+                                    { "value": "mock-fast", "name": "Mock Fast (Rust Built-in Zero-LLM)" },
+                                    { "value": "mock-deep", "name": "Mock Deep Diagnostic (Rust)" }
+                                ]
+                            }))
+                        } else {
+                            let models: Vec<Value> = p
+                                .get("models")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|m| m.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                                        .map(|m| json!({ "value": m, "name": m }))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if models.is_empty() {
+                                None
+                            } else {
+                                Some(json!({
+                                    "id": "model",
+                                    "name": "Model",
+                                    "category": "model",
+                                    "type": "select",
+                                    "currentValue": default_model.clone().unwrap_or_default(),
+                                    "options": models,
+                                }))
+                            }
+                        }
+                    })
+                    .unwrap_or(Value::Null);
                 json!({
                     "provider_id": pid,
                     "label": p.get("label").and_then(|v| v.as_str()).unwrap_or(pid),
                     "available": p.get("available").and_then(|v| v.as_bool()).unwrap_or(true),
                     "is_default": p.get("is_default").and_then(|v| v.as_bool()).unwrap_or(false),
+                    "default_model": default_model,
+                    "model_config_option": model_config_option,
                     "modes": ["triage", "dev"],
                 })
             })
@@ -661,6 +795,20 @@ impl OrchestratorManager {
 
     pub async fn delegate(&self, req: DelegateRequest) -> Result<Value, OrchestratorError> {
         self.delegate_inner(req, false).await
+    }
+
+    /// Strictly read-only (`triage` + `auto_wf_read`) internal hook delegation used by
+    /// user-configured deterministic PostTurn completion gates (e.g., `auto_review_on_diff`).
+    /// Skips interactive multi-agent approval prompts because the user explicitly enabled
+    /// the hook/profile policy and the reviewer cannot write files or run mutating tools.
+    pub async fn delegate_readonly_hook(
+        &self,
+        mut req: DelegateRequest,
+    ) -> Result<Value, OrchestratorError> {
+        req.supervision_mode = Some("triage".to_string());
+        req.permission_policy = Some("auto_wf_read".to_string());
+        req.isolate_worktree = Some(false);
+        self.delegate_inner(req, true).await
     }
 
     async fn delegate_inner(
@@ -976,6 +1124,25 @@ impl OrchestratorManager {
                 .await;
         }
 
+        // Auto-isolate Git Worktree when explicitly requested (or auto-enabled by multi-writer fanout)
+        let mut isolated_wt_path: Option<String> = None;
+        let mut isolated_wt_branch: Option<String> = None;
+        if req.isolate_worktree.unwrap_or(false) && eff_mode == "dev" {
+            if let Some(ref pid) = eff_project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let wt_task = format!(
+                    "sub-{}-{}",
+                    role_label.chars().take(12).collect::<String>(),
+                    &dlg_id[dlg_id.len().saturating_sub(6)..]
+                );
+                if let Ok(wt_res) = crate::git::create_worktree(&self.data_dir, pid, &wt_task, None).await {
+                    isolated_wt_path = wt_res.get("path").and_then(|v| v.as_str()).map(String::from);
+                    isolated_wt_branch = wt_res.get("branch").and_then(|v| v.as_str()).map(String::from);
+                }
+            }
+        }
+        let worker_cwd = isolated_wt_path.clone().or(eff_cwd);
+        let eff_warm_pool = use_warm_pool && isolated_wt_path.is_none() && req.resume_session_id.is_none();
+
         let pool_key = format!(
             "{}|{}|{}|{}|{}|{}|{}",
             parent_sid.unwrap_or("global"),
@@ -984,11 +1151,27 @@ impl OrchestratorManager {
             target_model.as_deref().unwrap_or(""),
             eff_mode,
             eff_policy,
-            eff_cwd.as_deref().unwrap_or("")
+            worker_cwd.as_deref().unwrap_or("")
         );
 
         let mut reused_warm = false;
-        let sub_sid = if use_warm_pool {
+        let mut resumed_existing = false;
+        let sub_sid = if let Some(ref existing_sid) = req
+            .resume_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !self.supervisor.is_session_live(existing_sid).await {
+                let _ = self.supervisor.resume_session(existing_sid).await;
+            }
+            if self.supervisor.is_session_live(existing_sid).await {
+                resumed_existing = true;
+                existing_sid.to_string()
+            } else {
+                String::new()
+            }
+        } else if eff_warm_pool {
             if let Some(warm_sid) = self.acquire_warm_worker(&pool_key).await {
                 reused_warm = true;
                 warm_sid
@@ -999,6 +1182,7 @@ impl OrchestratorManager {
             String::new()
         };
 
+        let sub_project_id = eff_project_id.clone();
         let sub_sid = if !sub_sid.is_empty() {
             sub_sid
         } else {
@@ -1018,8 +1202,8 @@ impl OrchestratorManager {
                         title_snippet
                     )),
                     project_id: eff_project_id,
-                    cwd: eff_cwd,
-                    worktree_path: None,
+                    cwd: worker_cwd,
+                    worktree_path: isolated_wt_path.clone(),
                     permission_policy: Some(eff_policy.clone()),
                     supervision_mode: Some(eff_mode.clone()),
                     scope_kind: Some("bot".to_string()),
@@ -1033,6 +1217,8 @@ impl OrchestratorManager {
                     disabled_mcp_servers: None,
                     attachments: Vec::new(),
                     auto_title: Some(false),
+                    tool_packs: req.tool_packs.clone(),
+                    allowed_tools: Vec::new(),
                 })
                 .await
             {
@@ -1114,18 +1300,115 @@ impl OrchestratorManager {
             clean_prompt.to_string()
         };
 
+        let swarm_scope = format!("orch:{}", parent_sid.unwrap_or("global"));
+        self.swarm.ensure_run(&swarm_scope, "orchestrator", None);
+        let (_, _, swarm_rec) = self.swarm.spawn_bot(
+            &swarm_scope,
+            SpawnParams {
+                name: format!("{} ({})", role_label, target_pid),
+                blueprint_id: resolved_group_id
+                    .clone()
+                    .unwrap_or_else(|| role_label.to_string()),
+                bot_type: if eff_mode == "triage" {
+                    "scout".to_string()
+                } else {
+                    "worker".to_string()
+                },
+                mode: if req.async_mode {
+                    "async_delegate".to_string()
+                } else {
+                    "delegate".to_string()
+                },
+                task: prompt_preview.clone(),
+                group_id: resolved_group_id.clone(),
+                dedup_key: dlg_id.clone(),
+                ..Default::default()
+            },
+        );
+        let swarm_instance_id = swarm_rec.map(|r| r.envelope.instance_id);
+        let resolved_live_model = self
+            .supervisor
+            .get_sub_session_live_status(&sub_sid)
+            .await
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+            .filter(|s| !s.trim().is_empty());
+        let model_str = resolved_live_model
+            .or_else(|| target_model.clone())
+            .unwrap_or_default();
+
+        if let Some(bg) = self.supervisor.bg_tasks() {
+            let rec = bg.upsert_delegation_task(
+                &dlg_id,
+                parent_sid,
+                Some(&sub_sid),
+                sub_project_id.as_deref(),
+                role_label,
+                &target_pid,
+                &model_str,
+                &prompt_preview,
+                "running",
+                "",
+            );
+            if let Some(psid) = parent_sid {
+                self.supervisor.emit_bg_task_to_session(psid, &rec).await;
+            }
+        }
+        if let Some(psid) = parent_sid {
+            self.supervisor
+                .emit_delegation_trace(
+                    psid,
+                    json!({
+                        "delegation_id": dlg_id,
+                        "sub_session_id": sub_sid,
+                        "status": "running",
+                        "approval_mode": approval_mode,
+                        "role": role_label,
+                        "group_id": resolved_group_id,
+                        "provider_id": target_pid,
+                        "model": model_str,
+                        "supervision_mode": eff_mode,
+                        "prompt_preview": prompt_preview,
+                    }),
+                )
+                .await;
+        }
+
         if let Err(err) = self
             .supervisor
             .send_prompt(&sub_sid, &effective_worker_prompt, None, false)
             .await
         {
             let dur_ms = t0.elapsed().as_millis() as u64;
+            if let Some(ref iid) = swarm_instance_id {
+                self.swarm
+                    .set_instance_result(&swarm_scope, iid, "failed", &err.message);
+            }
+            if let Some(bg) = self.supervisor.bg_tasks() {
+                let rec = bg.upsert_delegation_task(
+                    &dlg_id,
+                    parent_sid,
+                    Some(&sub_sid),
+                    sub_project_id.as_deref(),
+                    role_label,
+                    &target_pid,
+                    &model_str,
+                    &prompt_preview,
+                    "failed",
+                    &err.message,
+                );
+                if let Some(psid) = parent_sid {
+                    self.supervisor.emit_bg_task_to_session(psid, &rec).await;
+                }
+            }
             return Ok(json!({
                 "ok": false,
                 "delegation_id": dlg_id,
                 "sub_session_id": sub_sid,
                 "group_id": resolved_group_id,
                 "reused_warm": reused_warm,
+                "resumed_existing": resumed_existing,
+                "worktree_path": isolated_wt_path,
+                "worktree_branch": isolated_wt_branch,
                 "provider_id": target_pid,
                 "status": "failed",
                 "duration_ms": dur_ms,
@@ -1134,12 +1417,226 @@ impl OrchestratorManager {
         }
 
         let clamped_sec = req.timeout_sec.clamp(10.0, 600.0);
+
+        if req.async_mode {
+            let started_at = store::now_iso_utc();
+            let started_at_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let initial_job = json!({
+                "ok": true,
+                "async": true,
+                "delegation_id": dlg_id,
+                "parent_session_id": parent_sid,
+                "sub_session_id": sub_sid,
+                "project_id": sub_project_id,
+                "role": role_label,
+                "group_id": resolved_group_id,
+                "reused_warm": reused_warm,
+                "resumed_existing": resumed_existing,
+                "worktree_path": isolated_wt_path,
+                "worktree_branch": isolated_wt_branch,
+                "provider_id": target_pid,
+                "model": model_str,
+                "supervision_mode": eff_mode,
+                "permission_policy": eff_policy,
+                "approval_mode": approval_mode,
+                "status": "running",
+                "prompt_preview": prompt_preview,
+                "started_at": started_at,
+                "started_at_ms": started_at_ms,
+            });
+            {
+                let mut jobs = self.async_jobs.lock().await;
+                if jobs.len() >= 128 {
+                    jobs.clear();
+                }
+                jobs.insert(dlg_id.clone(), initial_job.clone());
+            }
+            if let Some(weak_orch) = self.self_weak.lock().ok().map(|g| g.clone()) {
+                let dlg_bg = dlg_id.clone();
+                let sub_bg = sub_sid.clone();
+                let parent_bg = parent_sid.map(String::from);
+                let role_bg = role_label.to_string();
+                let group_bg = resolved_group_id.clone();
+                let pid_bg = target_pid.clone();
+                let model_bg = model_str.clone();
+                let mode_bg = eff_mode.clone();
+                let prompt_prev_bg = prompt_preview.clone();
+                let wt_bg = isolated_wt_path.clone();
+                let wtb_bg = isolated_wt_branch.clone();
+                let proj_bg = sub_project_id.clone();
+                let swarm_scope_bg = swarm_scope.clone();
+                let swarm_iid_bg = swarm_instance_id.clone();
+                tokio::spawn(async move {
+                    let Some(orch) = weak_orch.upgrade() else {
+                        return;
+                    };
+                    let wait_res = orch
+                        .supervisor
+                        .wait_for_turn(&sub_bg, Duration::from_secs_f64(clamped_sec))
+                        .await;
+                    let dur_ms = t0.elapsed().as_millis() as u64;
+                    let final_job = match wait_res {
+                        Ok(()) => {
+                            let new_events = store::list_supervisor_events(
+                                &orch.data_dir,
+                                &sub_bg,
+                                prev_max_seq,
+                                300,
+                            )
+                            .unwrap_or_default();
+                            let reply_text = new_events
+                                .into_iter()
+                                .filter(|e| e.kind == "assistant_message")
+                                .filter_map(|e| {
+                                    e.payload.get("text").and_then(|v| v.as_str()).map(String::from)
+                                })
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n\n")
+                                .trim()
+                                .to_string();
+                            let reply_preview: String = reply_text.chars().take(2400).collect();
+                            if let Some(ref iid) = swarm_iid_bg {
+                                orch.swarm.set_instance_result(
+                                    &swarm_scope_bg,
+                                    iid,
+                                    "succeeded",
+                                    &reply_preview.chars().take(200).collect::<String>(),
+                                );
+                            }
+                            if let Some(bg) = orch.supervisor.bg_tasks() {
+                                let rec = bg.upsert_delegation_task(
+                                    &dlg_bg,
+                                    parent_bg.as_deref(),
+                                    Some(&sub_bg),
+                                    proj_bg.as_deref(),
+                                    &role_bg,
+                                    &pid_bg,
+                                    &model_bg,
+                                    &prompt_prev_bg,
+                                    "completed",
+                                    &reply_preview,
+                                );
+                                if let Some(ref psid) = parent_bg {
+                                    orch.supervisor.emit_bg_task_to_session(psid, &rec).await;
+                                }
+                            }
+                            if let Some(ref psid) = parent_bg {
+                                orch.supervisor
+                                    .emit_delegation_trace(
+                                        psid,
+                                        json!({
+                                            "delegation_id": dlg_bg,
+                                            "status": "completed",
+                                            "async": true,
+                                            "role": role_bg,
+                                            "group_id": group_bg,
+                                            "provider_id": pid_bg,
+                                            "model": model_bg,
+                                            "supervision_mode": mode_bg,
+                                            "worktree_path": wt_bg,
+                                            "worktree_branch": wtb_bg,
+                                            "prompt_preview": prompt_prev_bg,
+                                            "result_text": reply_preview,
+                                            "duration_ms": dur_ms,
+                                            "sub_session_id": sub_bg,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            json!({
+                                "ok": true,
+                                "async": true,
+                                "delegation_id": dlg_bg,
+                                "sub_session_id": sub_bg,
+                                "role": role_bg,
+                                "group_id": group_bg,
+                                "provider_id": pid_bg,
+                                "model": model_bg,
+                                "worktree_path": wt_bg,
+                                "worktree_branch": wtb_bg,
+                                "status": "completed",
+                                "duration_ms": dur_ms,
+                                "reply_text": reply_text,
+                            })
+                        }
+                        Err(err) => {
+                            if let Some(ref iid) = swarm_iid_bg {
+                                orch.swarm.set_instance_result(
+                                    &swarm_scope_bg,
+                                    iid,
+                                    "failed",
+                                    &err.message,
+                                );
+                            }
+                            if let Some(bg) = orch.supervisor.bg_tasks() {
+                                let rec = bg.upsert_delegation_task(
+                                    &dlg_bg,
+                                    parent_bg.as_deref(),
+                                    Some(&sub_bg),
+                                    proj_bg.as_deref(),
+                                    &role_bg,
+                                    &pid_bg,
+                                    &model_bg,
+                                    &prompt_prev_bg,
+                                    "failed",
+                                    &err.message,
+                                );
+                                if let Some(ref psid) = parent_bg {
+                                    orch.supervisor.emit_bg_task_to_session(psid, &rec).await;
+                                }
+                            }
+                            json!({
+                                "ok": false,
+                                "async": true,
+                                "delegation_id": dlg_bg,
+                                "sub_session_id": sub_bg,
+                                "role": role_bg,
+                                "provider_id": pid_bg,
+                                "worktree_path": wt_bg,
+                                "worktree_branch": wtb_bg,
+                                "status": "timeout",
+                                "duration_ms": dur_ms,
+                                "error": err.message,
+                            })
+                        }
+                    };
+                    orch.async_jobs.lock().await.insert(dlg_bg, final_job);
+                });
+            }
+            return Ok(initial_job);
+        }
+
         if let Err(err) = self
             .supervisor
             .wait_for_turn(&sub_sid, Duration::from_secs_f64(clamped_sec))
             .await
         {
             let dur_ms = t0.elapsed().as_millis() as u64;
+            if let Some(ref iid) = swarm_instance_id {
+                self.swarm
+                    .set_instance_result(&swarm_scope, iid, "failed", &err.message);
+            }
+            if let Some(bg) = self.supervisor.bg_tasks() {
+                let rec = bg.upsert_delegation_task(
+                    &dlg_id,
+                    parent_sid,
+                    Some(&sub_sid),
+                    sub_project_id.as_deref(),
+                    role_label,
+                    &target_pid,
+                    &model_str,
+                    &prompt_preview,
+                    "failed",
+                    &err.message,
+                );
+                if let Some(psid) = parent_sid {
+                    self.supervisor.emit_bg_task_to_session(psid, &rec).await;
+                }
+            }
             if let Some(psid) = parent_sid {
                 self.supervisor
                     .emit_delegation_trace(
@@ -1149,8 +1646,10 @@ impl OrchestratorManager {
                             "status": "failed",
                             "role": role_label,
                             "provider_id": target_pid,
-                            "model": target_model.clone().unwrap_or_default(),
+                            "model": model_str,
                             "supervision_mode": eff_mode,
+                            "worktree_path": isolated_wt_path,
+                            "worktree_branch": isolated_wt_branch,
                             "prompt_preview": prompt_preview,
                             "result_text": err.message,
                             "duration_ms": dur_ms,
@@ -1163,6 +1662,8 @@ impl OrchestratorManager {
                 "ok": false,
                 "delegation_id": dlg_id,
                 "sub_session_id": sub_sid,
+                "worktree_path": isolated_wt_path,
+                "worktree_branch": isolated_wt_branch,
                 "provider_id": target_pid,
                 "status": "timeout",
                 "duration_ms": dur_ms,
@@ -1185,11 +1686,47 @@ impl OrchestratorManager {
         let dur_ms = t0.elapsed().as_millis() as u64;
         let reply_preview: String = reply_text.chars().take(2400).collect();
 
-        if use_warm_pool {
+        if let Some(ref iid) = swarm_instance_id {
+            self.swarm.set_instance_result(
+                &swarm_scope,
+                iid,
+                "succeeded",
+                &reply_preview.chars().take(200).collect::<String>(),
+            );
+            self.swarm.update_blackboard(
+                &swarm_scope,
+                &dlg_id,
+                json!({
+                    "sub_session_id": sub_sid,
+                    "role": role_label,
+                    "worktree_branch": isolated_wt_branch,
+                    "summary": reply_preview.chars().take(200).collect::<String>(),
+                }),
+            );
+        }
+
+        if eff_warm_pool {
             self.release_warm_worker(&pool_key, sub_sid.clone(), warm_slot_cap)
                 .await;
         }
 
+        if let Some(bg) = self.supervisor.bg_tasks() {
+            let rec = bg.upsert_delegation_task(
+                &dlg_id,
+                parent_sid,
+                Some(&sub_sid),
+                sub_project_id.as_deref(),
+                role_label,
+                &target_pid,
+                &model_str,
+                &prompt_preview,
+                "completed",
+                &reply_preview,
+            );
+            if let Some(psid) = parent_sid {
+                self.supervisor.emit_bg_task_to_session(psid, &rec).await;
+            }
+        }
         if let Some(psid) = parent_sid {
             self.supervisor
                 .emit_delegation_trace(
@@ -1200,8 +1737,11 @@ impl OrchestratorManager {
                         "role": role_label,
                         "group_id": resolved_group_id,
                         "reused_warm": reused_warm,
+                        "resumed_existing": resumed_existing,
+                        "worktree_path": isolated_wt_path,
+                        "worktree_branch": isolated_wt_branch,
                         "provider_id": target_pid,
-                        "model": target_model.clone().unwrap_or_default(),
+                        "model": model_str,
                         "supervision_mode": eff_mode,
                         "prompt_preview": prompt_preview,
                         "result_text": reply_preview,
@@ -1219,6 +1759,9 @@ impl OrchestratorManager {
             "role": role_label,
             "group_id": resolved_group_id,
             "reused_warm": reused_warm,
+            "resumed_existing": resumed_existing,
+            "worktree_path": isolated_wt_path,
+            "worktree_branch": isolated_wt_branch,
             "provider_id": target_pid,
             "model": target_model.unwrap_or_default(),
             "effort": target_effort.unwrap_or_default(),
@@ -1367,6 +1910,26 @@ impl OrchestratorManager {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
 
+        let parent_mode = parent_session_id
+            .as_deref()
+            .and_then(|psid| store::get_supervisor_session(&self.data_dir, psid).ok().flatten())
+            .map(|r| r.supervision_mode)
+            .unwrap_or_else(|| "dev".to_string());
+        let writable_task_count = capped_tasks
+            .iter()
+            .filter(|t| {
+                let role_s = t.get("role").and_then(|v| v.as_str());
+                let role_mode = role_s
+                    .and_then(|r| prof.get("roles").and_then(|m| m.get(r)))
+                    .and_then(|rc| rc.get("supervision_mode"))
+                    .and_then(|v| v.as_str());
+                let explicit_mode = t.get("supervision_mode").and_then(|v| v.as_str());
+                let eff = narrow_supervision_mode(Some(&parent_mode), explicit_mode.or(role_mode));
+                eff == "dev"
+            })
+            .count();
+        let auto_isolate_writers = writable_task_count >= 2;
+
         let futs = capped_tasks
             .into_iter()
             .enumerate()
@@ -1392,6 +1955,7 @@ impl OrchestratorManager {
                         .or(role.as_deref())
                         .map(String::from)
                         .unwrap_or_else(|| format!("task_{}", idx + 1));
+                    let explicit_iso = t.get("isolate_worktree").and_then(|v| v.as_bool());
                     let req = DelegateRequest {
                         prompt: t
                             .get("prompt")
@@ -1427,6 +1991,17 @@ impl OrchestratorManager {
                             .get("timeout_sec")
                             .and_then(|v| v.as_f64())
                             .unwrap_or(180.0),
+                        async_mode: false,
+                        resume_session_id: t
+                            .get("resume_session_id")
+                            .and_then(|v| v.as_str())
+                            .map(String::from),
+                        isolate_worktree: Some(explicit_iso.unwrap_or(auto_isolate_writers)),
+                        tool_packs: t
+                            .get("tool_packs")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                            .unwrap_or_default(),
                     };
                     let mut out_map: Map<String, Value> = match self.delegate_inner(req, true).await {
                         Ok(v) => v.as_object().cloned().unwrap_or_default(),
@@ -1498,6 +2073,17 @@ impl OrchestratorManager {
                 inherit_memory: true,
                 warm_pool: t.get("warm_pool").and_then(|v| v.as_bool()),
                 timeout_sec: t.get("timeout_sec").and_then(|v| v.as_f64()).unwrap_or(180.0),
+                async_mode: false,
+                resume_session_id: t
+                    .get("resume_session_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                isolate_worktree: t.get("isolate_worktree").and_then(|v| v.as_bool()),
+                tool_packs: t
+                    .get("tool_packs")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
             };
             let single = self.delegate(req).await?;
             let ok = single.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1918,6 +2504,127 @@ mod tests {
             "Expected warm pool reuse across 8 tasks with concurrency=2, got: {:?}",
             res
         );
+
+        sup.shutdown_all_blocking();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn async_delegation_resume_steer_and_parallel_worktree_isolation() {
+        let dir = std::env::temp_dir().join(format!("ade_orch_wt_{}", uuid::Uuid::new_v4()));
+        let repo = dir.join("demo_repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(dir.join("registry")).unwrap();
+        fs::create_dir_all(dir.join("runs")).unwrap();
+        fs::write(
+            dir.join("registry").join("harnesses.json"),
+            crate::acp::default_harnesses_registry_json().to_string(),
+        )
+        .unwrap();
+        crate::settings::save_app_settings(
+            &dir,
+            &json!({ "general": { "multi_agent_approval_enabled": false } }),
+        );
+
+        let run_g = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+        };
+        assert!(run_g(&["init"]).success());
+        let _ = run_g(&["config", "user.email", "test@local"]);
+        let _ = run_g(&["config", "user.name", "Test"]);
+        fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+        assert!(run_g(&["add", "."]).success());
+        assert!(run_g(&["commit", "-m", "init"]).success());
+
+        let proj = crate::git::add_project(
+            &dir,
+            crate::git::AddProjectOpts {
+                name: Some("Demo".to_string()),
+                path: repo.to_string_lossy().to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pid = proj["id"].as_str().unwrap().to_string();
+
+        let (tx, _) = broadcast::channel(128);
+        let sup = SupervisorManager::new(dir.clone(), tx);
+        let swarm = Arc::new(SwarmEngine::new());
+        let orch = OrchestratorManager::new_with_swarm(dir.clone(), Arc::clone(&sup), Arc::clone(&swarm));
+
+        let parent = sup
+            .create_thread_session(CreateThreadOpts {
+                provider_id: Some("mock-acp".to_string()),
+                project_id: Some(pid.clone()),
+                permission_policy: Some("auto_safe_all".to_string()),
+                supervision_mode: Some("dev".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let psid = parent["session"]["session_id"].as_str().unwrap().to_string();
+
+        let fan = orch
+            .fanout(
+                vec![
+                    json!({ "label": "writer_a", "provider_id": "mock-acp", "supervision_mode": "dev", "prompt": "impl A" }),
+                    json!({ "label": "writer_b", "provider_id": "mock-acp", "supervision_mode": "dev", "prompt": "impl B" }),
+                ],
+                Some(psid.clone()),
+                2,
+            )
+            .await;
+        assert_eq!(fan["succeeded"], 2);
+        let wt0 = fan["results"][0]["worktree_path"].as_str().unwrap_or("");
+        let wt1 = fan["results"][1]["worktree_path"].as_str().unwrap_or("");
+        assert!(!wt0.is_empty() && !wt1.is_empty(), "Expected auto worktrees, got: {:?}", fan);
+        assert_ne!(wt0, wt1, "Parallel writers must NOT share the same worktree!");
+
+        let bg = orch
+            .delegate(DelegateRequest {
+                prompt: "background audit task".to_string(),
+                parent_session_id: Some(psid.clone()),
+                provider_id: Some("mock-acp".to_string()),
+                supervision_mode: Some("triage".to_string()),
+                async_mode: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(bg["async"], true);
+        let bg_id = bg["delegation_id"].as_str().unwrap().to_string();
+        let sub_sid = bg["sub_session_id"].as_str().unwrap().to_string();
+
+        let mut completed = false;
+        for _ in 0..40 {
+            let st = orch.get_delegation_status(&bg_id).await;
+            if st["status"] == "completed" {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert!(completed, "Async delegation did not finish cleanly");
+
+        let cont = orch
+            .delegate(DelegateRequest {
+                prompt: "follow-up question".to_string(),
+                parent_session_id: Some(psid.clone()),
+                provider_id: Some("mock-acp".to_string()),
+                resume_session_id: Some(sub_sid.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(cont["resumed_existing"], true);
+        assert_eq!(cont["sub_session_id"], sub_sid);
+
+        let steered = orch.steer_subagent(&sub_sid, "focus on edge cases", Some("steer")).await.unwrap();
+        assert_eq!(steered["ok"], true);
 
         sup.shutdown_all_blocking();
         let _ = fs::remove_dir_all(&dir);

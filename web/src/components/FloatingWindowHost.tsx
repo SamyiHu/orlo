@@ -27,6 +27,7 @@ import {
   hasNativePluginRenderer,
   NativePluginView,
   PluginGlyph,
+  resolvePluginIframeUrl,
 } from "./PluginMiniWidget";
 import { DshPluginHost } from "./DshPluginHost";
 
@@ -163,7 +164,7 @@ const PluginConsoleWindow: React.FC<{ pluginId?: string; url?: string; title: st
         <div className="ade-plugin-console-frame-wrap">
           <iframe
             key={reloadKey}
-            src={url}
+            src={resolvePluginIframeUrl(plugin, url)}
             title={title}
             style={{
               width: `${100 / zoom}%`,

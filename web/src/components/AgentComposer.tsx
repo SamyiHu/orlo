@@ -39,7 +39,12 @@ import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
 import type { ChatAttachment } from "../types";
-import { loadUiPrefs, subscribeUiPrefs, type SendShortcutMode } from "../utils/uiPrefs";
+import {
+  loadUiPrefs,
+  subscribeUiPrefs,
+  type BusySendMode,
+  type SendShortcutMode,
+} from "../utils/uiPrefs";
 import {
   FOOTER_PILL_FLOORS,
   computePillMinWidth,
@@ -48,6 +53,7 @@ import {
   type FooterFitMetrics,
 } from "../utils/composerFooterLayout";
 import { ModelPickerPopover } from "./ModelPickerPopover";
+import { CODE_ONLY_PROMPT_SENTINEL, FILE_ONLY_PROMPT_SENTINEL } from "../utils/userMessageContext";
 
 const ACCEPTED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const MAX_ATTACHED_IMAGES = 8;
@@ -59,6 +65,8 @@ function SlashCmdIcon({ cmd, size = 15 }: { cmd: string; size?: number }) {
   if (key === "diff") return <FileDiff size={size} strokeWidth={1.7} />;
   if (key === "run") return <Play size={size} strokeWidth={1.7} />;
   if (key === "memory") return <Brain size={size} strokeWidth={1.7} />;
+  if (key === "compact") return <Layers size={size} strokeWidth={1.7} />;
+  if (key === "evolve") return <Sparkles size={size} strokeWidth={1.7} />;
   if (key === "theme") return <Palette size={size} strokeWidth={1.7} />;
   if (key === "reconnect") return <RefreshCw size={size} strokeWidth={1.7} />;
   if (key === "studio") return <Workflow size={size} strokeWidth={1.7} />;
@@ -79,9 +87,13 @@ function SlashCmdIcon({ cmd, size = 15 }: { cmd: string; size?: number }) {
 
 export interface ContextChip {
   id: string;
-  kind: "node" | "skill" | "file" | "tool" | "workflow";
+  kind: "node" | "skill" | "file" | "tool" | "workflow" | "code";
   label: string;
   value: string;
+  path?: string;
+  lineRange?: string;
+  language?: string;
+  snippet?: string;
 }
 
 export interface SlashSubOption {
@@ -146,9 +158,17 @@ interface AgentComposerProps {
   draftChips?: ContextChip[];
   onDraftChipsChange?: (chips: ContextChip[]) => void;
   onSlashCommand?: (cmd: string, args: string, chips: ContextChip[]) => boolean | void | Promise<boolean | void>;
-  onSend: (composedPrompt: string, rawText: string, chips: ContextChip[], attachments?: ChatAttachment[]) => void;
+  onSend: (
+    composedPrompt: string,
+    rawText: string,
+    chips: ContextChip[],
+    attachments?: ChatAttachment[],
+    busyMode?: BusySendMode
+  ) => void;
   onStop?: () => void;
   stopping?: boolean;
+  allowQueueWhileTurning?: boolean;
+  queuedCount?: number;
 }
 
 export const AgentComposer: React.FC<AgentComposerProps> = ({
@@ -176,6 +196,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   onSend,
   onStop,
   stopping = false,
+  allowQueueWhileTurning = false,
 }) => {
   const activeGraph = useGraphStore((s) => s.activeGraph);
   const selectedNodeId = useGraphStore((s) => s.selectedNodeId);
@@ -191,13 +212,16 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   const [dragOver, setDragOver] = useState(false);
   const text = draftText !== undefined ? draftText : innerText;
   const chips = draftChips !== undefined ? draftChips : innerChips;
+  const chipsRef = useRef<ContextChip[]>(chips);
+  chipsRef.current = chips;
   const setText = (next: string | ((prev: string) => string)) => {
     const value = typeof next === "function" ? next(text) : next;
     if (onDraftTextChange) onDraftTextChange(value);
     else setInnerText(value);
   };
   const setChips = (next: ContextChip[] | ((prev: ContextChip[]) => ContextChip[])) => {
-    const value = typeof next === "function" ? next(chips) : next;
+    const value = typeof next === "function" ? next(chipsRef.current) : next;
+    chipsRef.current = value;
     if (onDraftChipsChange) onDraftChipsChange(value);
     else setInnerChips(value);
   };
@@ -256,6 +280,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   }, [menuMode, menuQuery, projectId, worktreePath]);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const suppressNextNewlineUntilRef = useRef<number>(0);
   const plusWrapRef = useRef<HTMLDivElement>(null);
   const footerRef = useRef<HTMLDivElement>(null);
   const footerMetricsRef = useRef<FooterFitMetrics>({ fullWidth: 0, minRowWidth: 0 });
@@ -559,8 +584,14 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         return `${o.id}:${cur}:${curName}:${o.name || ""}`;
       })
       .join("|");
-    return `${variant}|${providerId}|${loadingModels ? 1 : 0}|${extraFooterLeft ? 1 : 0}|${optSig}`;
-  }, [variant, providerId, loadingModels, extraFooterLeft, configOptions]);
+    const hasFooterSendable = Boolean(
+      text.trim() ||
+        images.some((img) => !img.uploading && img.url) ||
+        chips.length > 0 ||
+        (autoAttachSelectedNode && selectedNode && dismissedAutoNode !== selectedNode.id)
+    );
+    return `${variant}|${providerId}|${loadingModels ? 1 : 0}|${extraFooterLeft ? 1 : 0}|${turning ? 1 : 0}|${hasFooterSendable ? 1 : 0}|${optSig}`;
+  }, [variant, providerId, loadingModels, extraFooterLeft, turning, text, images, chips, autoAttachSelectedNode, selectedNode, dismissedAutoNode, configOptions]);
 
   // Measure actual required full width vs. icon-only + 1.5-char readability floor dynamically:
   // only compress when display space is genuinely insufficient to fit all options in full.
@@ -946,10 +977,42 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
 
   const readyImages = images.filter((img) => !img.uploading && img.url);
   const hasUploadingImages = images.some((img) => img.uploading);
+  const hasSendableContent = Boolean(text.trim() || readyImages.length > 0 || effectiveChips.length > 0);
+
+  const buildContextLines = (chipList: ContextChip[]) =>
+    chipList.map((c) => {
+      if (c.kind === "node") {
+        return `- 聚焦画布节点: \`${c.value}\` (${c.label})`;
+      }
+      if (c.kind === "workflow") {
+        return `- 关联工作流: \`${c.value}\` (${c.label})`;
+      }
+      if (c.kind === "skill") {
+        return `- 挂载/参考本地 Skill: \`${c.value}\``;
+      }
+      if (c.kind === "file") {
+        return `- 关联本地路径: \`${c.value}\``;
+      }
+      if (c.kind === "code") {
+        const header = `- 引用代码片段: \`${c.value}\` (${c.label})`;
+        const snip = (c.snippet || "").replace(/\r\n/g, "\n").trimEnd();
+        if (!snip) return header;
+        const lang = c.language && c.language !== "plaintext" ? c.language : "";
+        const indented = snip
+          .split("\n")
+          .map((ln) => `  ${ln}`)
+          .join("\n");
+        return `${header}\n  \`\`\`${lang}\n${indented}\n  \`\`\``;
+      }
+      return `- 关联插件工具: \`${c.value}\``;
+    });
 
   const submit = () => {
     const clean = text.trim();
-    if ((!clean && readyImages.length === 0) || hasUploadingImages || turning || disabled) return;
+    const blockedByTurn = turning && !allowQueueWhileTurning;
+    if ((!clean && readyImages.length === 0 && effectiveChips.length === 0) || hasUploadingImages || blockedByTurn || disabled) {
+      return;
+    }
 
     // Direct /command execution or template expansion on Enter
     const slashMatch = clean.match(/^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/);
@@ -969,50 +1032,48 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
       }
       if (matched?.template) {
         const expanded = cmdArgs ? `${matched.template}\n\n补充说明：${cmdArgs}` : matched.template;
+        const sentChips = [...effectiveChips];
         let composed = expanded;
-        if (effectiveChips.length > 0) {
-          const ctxLines = effectiveChips.map((c) =>
-            c.kind === "node"
-              ? `- 聚焦画布节点: \`${c.value}\` (${c.label})`
-              : c.kind === "workflow"
-              ? `- 关联工作流: \`${c.value}\` (${c.label})`
-              : c.kind === "skill"
-              ? `- 挂载/参考本地 Skill: \`${c.value}\``
-              : c.kind === "file"
-              ? `- 关联本地路径: \`${c.value}\``
-              : `- 关联插件工具: \`${c.value}\``
-          );
+        if (sentChips.length > 0) {
+          const ctxLines = buildContextLines(sentChips);
           composed = `【附加聚焦上下文】\n${ctxLines.join("\n")}\n\n${expanded}`;
         }
         const sentImages = [...readyImages];
         setText("");
+        setChips([]);
         setImages([]);
         setMenuMode("none");
-        onSend(composed, expanded, effectiveChips, sentImages.length > 0 ? sentImages : undefined);
+        onSend(
+          composed,
+          expanded,
+          sentChips,
+          sentImages.length > 0 ? sentImages : undefined,
+          turning && allowQueueWhileTurning ? "queue" : undefined
+        );
         return;
       }
     }
 
+    const sentChips = [...effectiveChips];
     let composed = clean;
-    if (effectiveChips.length > 0 && clean) {
-      const ctxLines = effectiveChips.map((c) =>
-        c.kind === "node"
-          ? `- 聚焦画布节点: \`${c.value}\` (${c.label})`
-          : c.kind === "workflow"
-          ? `- 关联工作流: \`${c.value}\` (${c.label})`
-          : c.kind === "skill"
-          ? `- 挂载/参考本地 Skill: \`${c.value}\``
-          : c.kind === "file"
-          ? `- 关联本地路径: \`${c.value}\``
-          : `- 关联插件工具: \`${c.value}\``
-      );
-      composed = `【附加聚焦上下文】\n${ctxLines.join("\n")}\n\n${clean}`;
+    if (sentChips.length > 0) {
+      const ctxLines = buildContextLines(sentChips);
+      const hasCodeChip = sentChips.some((c) => c.kind === "code");
+      const fallbackPrompt = hasCodeChip ? CODE_ONLY_PROMPT_SENTINEL : FILE_ONLY_PROMPT_SENTINEL;
+      composed = `【附加聚焦上下文】\n${ctxLines.join("\n")}\n\n${clean || fallbackPrompt}`;
     }
     const sentImages = [...readyImages];
     setText("");
+    setChips([]);
     setImages([]);
     setMenuMode("none");
-    onSend(composed, clean, effectiveChips, sentImages.length > 0 ? sentImages : undefined);
+    onSend(
+      composed,
+      clean,
+      sentChips,
+      sentImages.length > 0 ? sentImages : undefined,
+      turning && allowQueueWhileTurning ? "queue" : undefined
+    );
   };
 
   const providers = overview?.acp_providers || [];
@@ -1217,28 +1278,44 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         {/* Attached Context Pills */}
         {effectiveChips.length > 0 && (
           <div className="composer-chips">
-            {effectiveChips.map((chip) => (
+            {effectiveChips.map((chip) => {
+              const snippetTip =
+                chip.kind === "code" && chip.snippet
+                  ? `\n${chip.snippet.split(/\r?\n/).slice(0, 4).join("\n")}`
+                  : "";
+              const chipTitle = chip.kind === "code" ? `${chip.value}${snippetTip}` : chip.label;
+              return (
               <span
                 key={chip.id}
-                className={`ctx-chip ${chip.kind === "skill" ? "ctx-skill" : chip.kind === "file" ? "ctx-file" : ""}`}
-                title={chip.label}
+                className={`ctx-chip ${
+                  chip.kind === "skill"
+                    ? "ctx-skill"
+                    : chip.kind === "file"
+                      ? "ctx-file"
+                      : chip.kind === "code"
+                        ? "ctx-code"
+                        : ""
+                }`}
+                data-testid={chip.kind === "code" ? "composer-code-chip" : undefined}
+                title={chipTitle}
               >
                 {chip.kind === "skill" ? (
                   <Sparkles size={10} style={{ flexShrink: 0 }} />
-                ) : chip.kind === "file" ? (
-                  <FileCode2 size={10} style={{ flexShrink: 0 }} />
+                ) : chip.kind === "file" || chip.kind === "code" ? (
+                  <FileCode2 size={10.5} style={{ flexShrink: 0 }} />
                 ) : (
                   <Workflow size={10} style={{ flexShrink: 0 }} />
                 )}
                 <span
                   className="mono"
-                  style={{ maxWidth: 200, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", display: "inline-block" }}
+                  style={{ maxWidth: 220, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", display: "inline-block" }}
                 >
                   {chip.kind === "node" ? `@${chip.value}` : chip.label}
                 </span>
                 <button
                   type="button"
                   className="ctx-chip-x"
+                  aria-label={`移除 ${chip.label}`}
                   onClick={() => {
                     if (chip.id.startsWith("auto:")) {
                       setDismissedAutoNode(chip.value);
@@ -1250,7 +1327,8 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                   <X size={10} />
                 </button>
               </span>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -1260,18 +1338,37 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
           rows={1}
           placeholder={placeholder}
           value={text}
-          onChange={(e) => handleInputChange(e.target.value)}
+          onBeforeInput={(e) => {
+            const native = e.nativeEvent as InputEvent;
+            if (
+              performance.now() < suppressNextNewlineUntilRef.current &&
+              (native.inputType === "insertLineBreak" || native.data === "\n" || native.data === "\r")
+            ) {
+              e.preventDefault();
+            }
+          }}
+          onChange={(e) => {
+            const v = e.target.value;
+            if (
+              performance.now() < suppressNextNewlineUntilRef.current &&
+              (v === "\n" || v === "\r" || v === "\r\n")
+            ) {
+              suppressNextNewlineUntilRef.current = 0;
+              handleInputChange("");
+              return;
+            }
+            handleInputChange(v);
+          }}
           onPaste={(e) => {
-            if (!allowImages) return;
             const items = Array.from(e.clipboardData?.items || []);
-            const imgFiles = items
-              .filter((it) => it.kind === "file" && it.type.startsWith("image/"))
+            const pastedFiles = items
+              .filter((it) => it.kind === "file")
               .map((it) => it.getAsFile())
               .filter((f): f is File => Boolean(f));
-            if (imgFiles.length > 0) {
+            if (pastedFiles.length > 0) {
               const hasPlainText = Boolean(e.clipboardData?.getData("text/plain")?.trim());
               if (!hasPlainText) e.preventDefault();
-              void attachImageFiles(imgFiles);
+              void attachDroppedFiles(pastedFiles);
             }
           }}
           onKeyDown={(e) => {
@@ -1314,10 +1411,14 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
               if (sendShortcut === "ctrl_enter") {
                 if (e.ctrlKey || e.metaKey) {
                   e.preventDefault();
+                  e.stopPropagation();
+                  suppressNextNewlineUntilRef.current = performance.now() + 80;
                   submit();
                 }
               } else if (!e.shiftKey || e.ctrlKey || e.metaKey) {
                 e.preventDefault();
+                e.stopPropagation();
+                suppressNextNewlineUntilRef.current = performance.now() + 80;
                 submit();
               }
             }
@@ -1604,10 +1705,23 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
               </div>
             )}
 
-            {turning ? (
+            {turning && allowQueueWhileTurning && hasSendableContent && !hasUploadingImages && !disabled ? (
               <button
+                key="queue-send"
+                type="button"
+                className="composer-send-btn is-queue-send"
+                data-testid="composer-queue-send-btn"
+                title="加入排队（本轮结束后自动发送；可在上方浮条右侧点发送插队）"
+                onClick={submit}
+              >
+                <ArrowUp size={isDock ? 13 : 15} strokeWidth={2.3} />
+              </button>
+            ) : turning ? (
+              <button
+                key="stop"
                 type="button"
                 className={`composer-send-btn stop${stopping ? " is-stopping" : ""}`}
+                data-testid="composer-stop-btn"
                 disabled={false}
                 title={stopping ? "正在中止… 再次点击强制中断" : "中止当前连接或生成"}
                 onClick={onStop}
@@ -1616,9 +1730,11 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
               </button>
             ) : (
               <button
+                key="send"
                 type="button"
                 className="composer-send-btn"
-                disabled={(!text.trim() && readyImages.length === 0) || hasUploadingImages || disabled}
+                data-testid="composer-send-btn"
+                disabled={!hasSendableContent || hasUploadingImages || disabled}
                 title={
                   sendShortcut === "ctrl_enter"
                     ? "发送 (Ctrl+Enter；Enter 换行；支持粘贴/拖入图片)"

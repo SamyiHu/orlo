@@ -21,12 +21,20 @@ export interface CodePreviewTarget {
   href?: string;
 }
 
+export interface QuotedCodePayload {
+  path: string;
+  fileName: string;
+  lineRange: string;
+  language: string;
+  snippet: string;
+}
+
 interface CodePreviewSplitPaneProps {
   target: CodePreviewTarget | null;
   layoutMode: "split" | "full";
   style?: React.CSSProperties;
   onToggleLayout: () => void;
-  onQuoteToChat: (markdownBlock: string) => void;
+  onQuoteToChat: (payload: QuotedCodePayload) => void;
   onClose: () => void;
 }
 
@@ -34,6 +42,7 @@ interface PreviewFileData {
   path: string;
   name: string;
   language: string;
+  encoding?: string;
   size_bytes: number;
   is_binary: boolean;
   is_truncated: boolean;
@@ -144,11 +153,14 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
       : Math.min(lines.length, 60);
     const snippet = lines.slice(start - 1, end).join("\n");
     const rangeLabel = start === end ? `L${start}` : `L${start}-L${end}`;
-    const lang = data.language && data.language !== "plaintext" ? data.language : "";
-    const fence = "```";
-    const block = `参考代码 \`${displayPath}\` (${rangeLabel})：\n${fence}${lang}\n${snippet}\n${fence}\n`;
-    onQuoteToChat(block);
-    showToast(`已引用 ${fileName} (${rangeLabel}) 到对话输入框`, "ok");
+    onQuoteToChat({
+      path: displayPath,
+      fileName,
+      lineRange: rangeLabel,
+      language: data.language || "plaintext",
+      snippet,
+    });
+    showToast(`已添加引用片段：${fileName} (${rangeLabel})`, "ok");
   };
 
   const handleReveal = async () => {
@@ -181,6 +193,15 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
       <header className="ade-diff-toolbar">
         <div className="ade-diff-controls-left">
           <span className="badge mono">{data?.language || "text"}</span>
+          {data?.encoding && !data.is_binary && (
+            <span
+              className="badge badge-muted mono"
+              data-testid="code-preview-encoding-badge"
+              title={`当前文件解码编码：${data.encoding}`}
+            >
+              {data.encoding}
+            </span>
+          )}
           {data && !data.is_binary && (
             <span className="ade-code-preview-lines-meta mono">{lines.length} 行</span>
           )}

@@ -77,6 +77,7 @@ interface RunState {
 let nextToastId = 1;
 let refreshDebounce: ReturnType<typeof setTimeout> | null = null;
 let threadRefreshDebounce: ReturnType<typeof setTimeout> | null = null;
+let delegationRefreshDebounce: ReturnType<typeof setTimeout> | null = null;
 
 export const useRunStore = create<RunState>((set, get) => ({
   overview: null,
@@ -350,14 +351,28 @@ export const useRunStore = create<RunState>((set, get) => ({
           }
           return;
         }
+        if (type === "delegation_updated") {
+          if (delegationRefreshDebounce) clearTimeout(delegationRefreshDebounce);
+          delegationRefreshDebounce = setTimeout(() => {
+            void useWorkbenchStore.getState().refreshDelegations();
+          }, 220);
+          return;
+        }
         if (type === "supervisor_updated") {
           const sid = typeof payload.session_id === "string" ? payload.session_id : "";
           const st = typeof payload.status === "string" ? payload.status : "";
+          const scopeKind = typeof payload.scope_kind === "string" ? payload.scope_kind : "";
           const title = typeof payload.title === "string" ? payload.title : undefined;
           if (sid && st) {
             useWorkbenchStore.getState().patchThreadStatus(sid, st, title);
           } else if (sid && title) {
             useWorkbenchStore.getState().patchThreadTitle(sid, title);
+          }
+          if (scopeKind === "bot" || sid.startsWith("sub_")) {
+            if (delegationRefreshDebounce) clearTimeout(delegationRefreshDebounce);
+            delegationRefreshDebounce = setTimeout(() => {
+              void useWorkbenchStore.getState().refreshDelegations();
+            }, 220);
           }
           if (threadRefreshDebounce) clearTimeout(threadRefreshDebounce);
           threadRefreshDebounce = setTimeout(() => {

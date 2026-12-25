@@ -22,8 +22,10 @@ export type UiDensity = "compact" | "default" | "comfortable";
 export type UiStylePreset = "apple" | "google" | "soft" | "graphite";
 export type UiFontPreset = "theme" | "inter" | "noto" | "harmony" | "serif" | "mono";
 export type SendShortcutMode = "enter" | "ctrl_enter";
+export type BusySendMode = "queue" | "steer";
 export type ChatWidthPreset = "narrow" | "standard" | "wide";
 export type HomeLayoutPreset = "classic" | "antigravity" | "codex" | "docked";
+export type TraceDisplayMode = "segmented" | "unified";
 export type CanvasEdgeStyle = "ortho" | "bezier";
 export type SidebarMode = "focus" | "full";
 export type HolidayEffectsMode = "auto" | "on" | "off";
@@ -133,6 +135,7 @@ export interface UiPrefs {
   uiScale: number;
   chatWidth: ChatWidthPreset;
   homeLayout: HomeLayoutPreset;
+  traceDisplayMode: TraceDisplayMode;
   reduceMotion: boolean;
   chatEffects: boolean;
   holidayEffects: HolidayEffectsMode;
@@ -143,6 +146,7 @@ export interface UiPrefs {
   canvasEdgeStyle: CanvasEdgeStyle;
   sidebarMode: SidebarMode;
   sendShortcut: SendShortcutMode;
+  busySendMode: BusySendMode;
   slowApiThresholdMs: number;
   notifyOnlyWhenHidden: boolean;
   notifyEvents: NotifyEventPrefs;
@@ -169,6 +173,7 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   uiScale: 0,
   chatWidth: "standard",
   homeLayout: "classic",
+  traceDisplayMode: "segmented",
   reduceMotion: false,
   chatEffects: true,
   holidayEffects: "auto",
@@ -179,6 +184,7 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   canvasEdgeStyle: "ortho",
   sidebarMode: "focus",
   sendShortcut: "enter",
+  busySendMode: "queue",
   slowApiThresholdMs: 200,
   notifyOnlyWhenHidden: false,
   notifyEvents: {
@@ -202,9 +208,11 @@ const VALID_FONTS = new Set<UiFontPreset>(["theme", "inter", "noto", "harmony", 
 const VALID_DENSITIES = new Set<UiDensity>(["compact", "default", "comfortable"]);
 const VALID_CHAT_WIDTHS = new Set<ChatWidthPreset>(["narrow", "standard", "wide"]);
 const VALID_HOME_LAYOUTS = new Set<HomeLayoutPreset>(["classic", "antigravity", "codex", "docked"]);
+const VALID_TRACE_DISPLAY_MODES = new Set<TraceDisplayMode>(["segmented", "unified"]);
 const VALID_EDGE_STYLES = new Set<CanvasEdgeStyle>(["ortho", "bezier"]);
 const VALID_SIDEBAR_MODES = new Set<SidebarMode>(["focus", "full"]);
 const VALID_SEND_SHORTCUTS = new Set<SendShortcutMode>(["enter", "ctrl_enter"]);
+const VALID_BUSY_SEND_MODES = new Set<BusySendMode>(["queue", "steer"]);
 const VALID_HOLIDAY_MODES = new Set<HolidayEffectsMode>(["auto", "on", "off"]);
 const VALID_HOLIDAY_THEMES = new Set<HolidayThemeChoice>([
   "auto",
@@ -283,6 +291,9 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
     homeLayout: VALID_HOME_LAYOUTS.has(parsed.homeLayout)
       ? parsed.homeLayout
       : DEFAULT_UI_PREFS.homeLayout,
+    traceDisplayMode: VALID_TRACE_DISPLAY_MODES.has(parsed.traceDisplayMode)
+      ? parsed.traceDisplayMode
+      : DEFAULT_UI_PREFS.traceDisplayMode,
     canvasEdgeStyle: VALID_EDGE_STYLES.has(parsed.canvasEdgeStyle)
       ? parsed.canvasEdgeStyle
       : DEFAULT_UI_PREFS.canvasEdgeStyle,
@@ -292,6 +303,9 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
     sendShortcut: VALID_SEND_SHORTCUTS.has(parsed.sendShortcut)
       ? parsed.sendShortcut
       : DEFAULT_UI_PREFS.sendShortcut,
+    busySendMode: VALID_BUSY_SEND_MODES.has(parsed.busySendMode)
+      ? parsed.busySendMode
+      : DEFAULT_UI_PREFS.busySendMode,
     holidayEffects: VALID_HOLIDAY_MODES.has(parsed.holidayEffects)
       ? parsed.holidayEffects
       : DEFAULT_UI_PREFS.holidayEffects,
@@ -619,6 +633,7 @@ export function applyUiPrefsToDom(prefs: UiPrefs): void {
   root.setAttribute("data-density", prefs.uiDensity || "default");
   root.setAttribute("data-chat-width", prefs.chatWidth || "standard");
   root.setAttribute("data-home-layout", prefs.homeLayout || "classic");
+  root.setAttribute("data-trace-mode", prefs.traceDisplayMode || "segmented");
   root.setAttribute("data-sidebar-mode", prefs.sidebarMode || "focus");
   if (prefs.reduceMotion) {
     root.setAttribute("data-perf-mode", "lite");

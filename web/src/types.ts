@@ -291,6 +291,7 @@ export type PluginNavPlacement =
 export interface PluginUiConfig {
   surface?: PluginSurfaceKind[];
   renderer?: "serialkit" | "iframe" | "visio" | "client_js" | string;
+  iframe_via_proxy?: boolean;
   dock_enabled?: boolean;
   bubble_enabled?: boolean;
   workbench_enabled?: boolean;
@@ -669,8 +670,18 @@ export interface SessionUsageInfo {
   cache_read_tokens?: number | null;
   cache_write_tokens?: number | null;
   cache_hit_pct?: number | null;
+  last_turn_input_tokens?: number | null;
+  last_turn_uncached_input_tokens?: number | null;
+  last_turn_cache_read_tokens?: number | null;
+  last_turn_cache_write_tokens?: number | null;
   last_turn_cache_hit_pct?: number | null;
+  last_step_input_tokens?: number | null;
+  last_step_uncached_input_tokens?: number | null;
+  last_step_cache_read_tokens?: number | null;
+  last_step_cache_write_tokens?: number | null;
+  last_step_cache_hit_pct?: number | null;
   cum_input_tokens?: number | null;
+  cum_uncached_input_tokens?: number | null;
   cum_cache_read_tokens?: number | null;
   cum_cache_write_tokens?: number | null;
   cum_output_tokens?: number | null;
@@ -722,9 +733,20 @@ export interface UsageQuotaProviderConfig {
   timeout_sec?: number;
 }
 
+export interface QueuedPromptItem {
+  id: string;
+  text: string;
+  preview?: string;
+  attachments_count?: number;
+  queued_at?: string;
+}
+
 export interface SupervisorSessionDetail extends SupervisorSessionSummary {
   live?: boolean;
   turning?: boolean;
+  queued_count?: number;
+  queued_prompts?: QueuedPromptItem[];
+  queue_rev?: number;
   usage?: SessionUsageInfo | null;
   config_options?: Array<{
     id: string;
@@ -734,6 +756,13 @@ export interface SupervisorSessionDetail extends SupervisorSessionSummary {
     options?: Array<{ value: string; name: string }>;
   }>;
   messages: SupervisorMessage[];
+  events?: Array<{
+    seq?: number;
+    kind?: string;
+    step_id?: string | null;
+    payload?: Record<string, any>;
+    created_at?: string;
+  }>;
   pending_permissions: SupervisorPermission[];
   tool_calls?: Array<Record<string, any>>;
 }
@@ -1228,6 +1257,8 @@ export interface OrchestratorCatalog {
     label: string;
     available: boolean;
     is_default: boolean;
+    default_model?: string | null;
+    model_config_option?: any;
     modes: string[];
   }>;
   default_profile: string;
@@ -1265,6 +1296,51 @@ export interface AuthProvidersResponse {
   providers: AuthProviderStatus[];
   checked_at: number;
   test_mode?: boolean;
+}
+
+export interface BackgroundTaskItem {
+  task_id: string;
+  session_id?: string | null;
+  project_id?: string | null;
+  title: string;
+  command: string;
+  cwd: string;
+  kind: "daemon" | "build" | "command" | "delegation" | "acp_tool" | string;
+  is_daemon: boolean;
+  status: "running" | "completed" | "failed" | "stopped" | string;
+  source: "managed" | "acp_tool" | "delegation" | string;
+  pid?: number | null;
+  exit_code?: number | null;
+  started_at: string;
+  started_at_ms: number;
+  finished_at?: string | null;
+  log_path?: string | null;
+  last_output: string;
+  can_stop: boolean;
+  sub_session_id?: string | null;
+  provider_id?: string | null;
+  model?: string | null;
+  role?: string | null;
+}
+
+export interface DelegationItem {
+  delegation_id: string;
+  parent_session_id: string | null;
+  sub_session_id: string | null;
+  project_id?: string | null;
+  role: string;
+  provider_id: string;
+  model?: string | null;
+  status: "running" | "completed" | "failed" | "stopped";
+  prompt_preview: string;
+  current_activity?: string | null;
+  result_preview?: string | null;
+  started_at: string;
+  started_at_ms: number;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+  usage?: Record<string, any> | null;
+  can_stop: boolean;
 }
 
 export interface LoginLaunchResult {
@@ -1417,4 +1493,115 @@ export interface ThemesListResponse {
   active: ActiveThemeConfig;
   custom_themes: CustomThemeDefinition[];
   wallpapers?: ThemeWallpaperAsset[];
+}
+
+export interface HookRule {
+  id: string;
+  name: string;
+  event: "pre_tool_use" | "post_turn" | "pre_merge" | string;
+  enabled: boolean;
+  project_id?: string | null;
+  tool_pattern?: string | null;
+  match_pattern?: string | null;
+  action: "block_if_match" | "run_command" | "auto_review_diff" | string;
+  command?: string | null;
+  timeout_sec?: number;
+  blocking?: boolean;
+  only_when_diff?: boolean;
+  reason?: string;
+}
+
+export interface HookRegistryData {
+  schema_version: string;
+  hooks: HookRule[];
+}
+
+export interface EvalCaseResult {
+  case_id: string;
+  name: string;
+  kind: string;
+  passed: boolean;
+  duration_ms: number;
+  tokens_used: number;
+  tool_accuracy_pct: number;
+  observed_status: string;
+  output_preview: string;
+  failure_reasons?: string[];
+}
+
+export interface EvalSuiteSummary {
+  id: string;
+  name: string;
+  description: string;
+  schema_version?: string;
+  cases: Array<{ id: string; name: string; kind: string }>;
+}
+
+export interface EvalReport {
+  report_id: string;
+  suite_id: string;
+  suite_name: string;
+  provider_override?: string | null;
+  created_at: string;
+  total_cases: number;
+  passed_cases: number;
+  pass_rate_pct: number;
+  avg_duration_ms: number;
+  total_tokens: number;
+  cost_per_success_tokens: number;
+  tool_accuracy_pct: number;
+  results: EvalCaseResult[];
+}
+
+export interface SandboxCapabilities {
+  platform?: string;
+  job_object_supported?: boolean;
+  ui_restrictions_supported?: boolean;
+  restricted_token_supported?: boolean;
+  os_restricted_triage?: boolean;
+  scrub_sensitive_env?: boolean;
+  sandbox_level?: string;
+}
+
+export interface ConsolidateMemoriesResponse {
+  ok: boolean;
+  scanned: number;
+  consolidated_count: number;
+  superseded_pairs?: Array<{
+    older_id: string;
+    newer_id: string;
+    reason: string;
+    older_title?: string;
+    newer_title?: string;
+  }>;
+}
+
+export interface CompactSessionResponse {
+  session?: SupervisorSessionDetail;
+  events?: any[];
+  compaction?: {
+    ok?: boolean;
+    before_turns?: number;
+    kept_recent_turns?: number;
+    omitted_items?: number;
+    compacted_chars?: number;
+    touched_files_count?: number;
+    summary?: string;
+  };
+}
+
+export interface EvolveThreadResponse {
+  ok: boolean;
+  dry_run: boolean;
+  session_id: string;
+  proposal?: ProposalRecord;
+  title?: string;
+  rationale?: string;
+  metrics?: {
+    user_turns?: number;
+    tool_calls?: number;
+    errors?: number;
+    hook_failures?: number;
+    context_pressures?: number;
+  };
 }

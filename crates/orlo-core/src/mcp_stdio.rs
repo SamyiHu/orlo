@@ -10,7 +10,8 @@
 //!   read deduplication cache, and `<= 8800`-char compact output caps.
 
 use crate::batch_tools::{
-    exec_batch_edit, exec_batch_read, exec_batch_search, exec_run_checks, BatchToolState,
+    exec_batch_edit, exec_batch_read, exec_batch_search, exec_code_mode, exec_run_checks,
+    BatchToolState,
 };
 use crate::engine::RunEngine;
 use crate::memory::{self, MemoryCreateInput, MemorySearchInput};
@@ -19,12 +20,149 @@ use crate::store;
 use crate::supervisor::SupervisorManager;
 use crate::swarm::SwarmEngine;
 use serde_json::{json, Map, Value};
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, Mutex};
+
+const READONLY_BLOCKED_TOOLS: &[&str] = &[
+    "orlo_start",
+    "orlo_resume_retry",
+    "orlo_batch_edit",
+    "orlo_run_checks",
+    "orlo_code_exec",
+];
+
+fn normalize_tool_pack_alias(raw: &str) -> String {
+    let t = raw.trim();
+    match t {
+        "list_workflows" => "orlo_list".to_string(),
+        "get_run_status" => "orlo_inspect".to_string(),
+        "start_workflow_run" => "orlo_start".to_string(),
+        "resume_workflow_run" => "orlo_resume_retry".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Runtime Tool Pack & progressive-disclosure policy enforced by `wf mcp`.
+#[derive(Debug, Clone, Default)]
+pub struct McpRuntimePolicy {
+    /// When `Some`, ONLY these tools are visible in `tools/list` and callable via `tools/call`.
+    pub allowed_tools: Option<HashSet<String>>,
+    /// Tools explicitly denied regardless of `allowed_tools`.
+    pub denied_tools: HashSet<String>,
+    /// Read-only triage mode hides/blocks mutating tools.
+    pub readonly: bool,
+    /// Optional sliding 60s tool-call rate limit derived from active Tool Packs.
+    pub rate_limit_per_min: Option<u32>,
+    /// Pinned workflow params force-merged into `orlo_start` (cannot be overridden by the agent).
+    pub pinned_params: Map<String, Value>,
+}
+
+impl McpRuntimePolicy {
+    pub fn from_env() -> Self {
+        let allowed_tools = std::env::var("ORLO_ALLOWED_TOOLS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(normalize_tool_pack_alias)
+                    .filter(|s| !s.is_empty())
+                    .collect::<HashSet<String>>()
+            })
+            .filter(|s| !s.is_empty());
+        let denied_tools = std::env::var("ORLO_DENIED_TOOLS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(normalize_tool_pack_alias)
+                    .filter(|s| !s.is_empty())
+                    .collect::<HashSet<String>>()
+            })
+            .unwrap_or_default();
+        let readonly = matches!(
+            std::env::var("ORLO_MCP_READONLY")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes"
+        );
+        let rate_limit_per_min = std::env::var("ORLO_RATE_LIMIT_PER_MIN")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0);
+        let pinned_params = std::env::var("ORLO_PINNED_PARAMS_JSON")
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        Self {
+            allowed_tools,
+            denied_tools,
+            readonly,
+            rate_limit_per_min,
+            pinned_params,
+        }
+    }
+
+    pub fn is_tool_allowed(&self, name: &str) -> Result<(), String> {
+        let canonical = normalize_tool_pack_alias(name);
+        if self.denied_tools.contains(&canonical) {
+            return Err(format!(
+                "Tool '{}' is explicitly denied by active Tool Pack policy",
+                canonical
+            ));
+        }
+        if self.readonly && READONLY_BLOCKED_TOOLS.contains(&canonical.as_str()) {
+            return Err(format!(
+                "Tool '{}' is blocked in read-only triage mode",
+                canonical
+            ));
+        }
+        if let Some(ref allow) = self.allowed_tools {
+            if !allow.contains(&canonical) {
+                return Err(format!(
+                    "Tool '{}' is not permitted by active Tool Pack allowlist",
+                    canonical
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct McpRateLimiter {
+    timestamps: VecDeque<Instant>,
+}
+
+impl McpRateLimiter {
+    pub fn check_and_record(&mut self, limit_per_min: Option<u32>) -> Result<(), String> {
+        let Some(limit) = limit_per_min.filter(|&n| n > 0) else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        while let Some(&front) = self.timestamps.front() {
+            if now.duration_since(front) >= window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.timestamps.len() >= limit as usize {
+            return Err(format!(
+                "Tool Pack rate limit exceeded ({} calls/min); retry shortly",
+                limit
+            ));
+        }
+        self.timestamps.push_back(now);
+        Ok(())
+    }
+}
 
 const SENSITIVE_TOOL_KEYS: &[&str] = &[
     "uartd_bin",
@@ -186,7 +324,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "orlo_acp_delegate",
-            "description": "Delegate a sub-task to another local ACP engine with narrow-only safety rails.",
+            "description": "Delegate a sub-task to another local ACP engine with narrow-only safety rails. Supports async_mode (background execution), resume_session_id (multi-turn continuation), isolate_worktree (dedicated Git worktree), and tool_packs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -199,9 +337,35 @@ fn tool_definitions() -> Value {
                     "supervision_mode": { "type": "string" },
                     "permission_policy": { "type": "string" },
                     "inherit_memory": { "type": "boolean" },
-                    "timeout_sec": { "type": "number" }
+                    "timeout_sec": { "type": "number" },
+                    "async_mode": { "type": "boolean" },
+                    "resume_session_id": { "type": "string" },
+                    "isolate_worktree": { "type": "boolean" },
+                    "tool_packs": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["prompt"]
+            }
+        },
+        {
+            "name": "orlo_acp_status",
+            "description": "Check status and result of a background async delegation job by delegation_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "delegation_id": { "type": "string" } },
+                "required": ["delegation_id"]
+            }
+        },
+        {
+            "name": "orlo_acp_steer",
+            "description": "Send a mid-flight steering or queued follow-up message to a delegated subagent session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sub_session_id": { "type": "string" },
+                    "message": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["steer", "queue"] }
+                },
+                "required": ["sub_session_id", "message"]
             }
         },
         {
@@ -330,6 +494,21 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "orlo_code_exec",
+            "description": "Execute a short script (powershell/sh/python/node) inside a disposable sandbox dir with scrubbed secrets and automatic large-output offloading (<= 4000 chars returned to context). Use for multi-file filtering/aggregation instead of dumping raw files into context.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "language": { "type": "string", "enum": ["powershell", "sh", "python", "node"] },
+                    "code": { "type": "string" },
+                    "label": { "type": "string" },
+                    "timeout_sec": { "type": "integer" },
+                    "max_chars": { "type": "integer" }
+                },
+                "required": ["code"]
+            }
+        },
+        {
             "name": "orlo_theme",
             "description": "Inspect, create/update, apply, or reset Orlo Studio themes via the open Theme API (live-broadcasts theme_updated SSE to connected browsers).",
             "inputSchema": {
@@ -348,6 +527,37 @@ fn tool_definitions() -> Value {
                     "tokens": { "type": "object" },
                     "wallpaper": { "type": "object" },
                     "apply": { "type": "boolean" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "orlo_bg_run",
+            "description": "Launch a shell command, build, or long-running daemon server in the background tracked by Orlo UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "title": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "project_id": { "type": "string" },
+                    "is_daemon": { "type": "boolean" }
+                },
+                "required": ["command"]
+            }
+        },
+        {
+            "name": "orlo_bg_tasks",
+            "description": "List, inspect logs, stop, or clear background tasks tracked by Orlo.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "logs", "stop", "clear"]
+                    },
+                    "task_id": { "type": "string" },
+                    "tail": { "type": "integer" }
                 },
                 "required": ["action"]
             }
@@ -478,11 +688,28 @@ async fn orchestrator_api_call(
     }
 }
 
+fn filtered_tool_definitions(policy: &McpRuntimePolicy) -> Value {
+    let all = tool_definitions();
+    let filtered: Vec<Value> = all
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|tool| {
+            let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            policy.is_tool_allowed(name).is_ok()
+        })
+        .collect();
+    Value::Array(filtered)
+}
+
 pub async fn call_mcp_tool(engine: &Arc<RunEngine>, name: &str, args: &Value) -> (Value, bool) {
     let batch_state = Arc::new(Mutex::new(BatchToolState::from_env_or_data_dir(
         &engine.data_dir,
     )));
-    call_mcp_tool_with_state(engine, &batch_state, name, args).await
+    let policy = McpRuntimePolicy::from_env();
+    let limiter = Arc::new(Mutex::new(McpRateLimiter::default()));
+    call_mcp_tool_with_policy(engine, &batch_state, &policy, &limiter, name, args).await
 }
 
 pub async fn call_mcp_tool_with_state(
@@ -491,8 +718,29 @@ pub async fn call_mcp_tool_with_state(
     name: &str,
     args: &Value,
 ) -> (Value, bool) {
+    let policy = McpRuntimePolicy::from_env();
+    let limiter = Arc::new(Mutex::new(McpRateLimiter::default()));
+    call_mcp_tool_with_policy(engine, batch_state, &policy, &limiter, name, args).await
+}
+
+pub async fn call_mcp_tool_with_policy(
+    engine: &Arc<RunEngine>,
+    batch_state: &Arc<Mutex<BatchToolState>>,
+    policy: &McpRuntimePolicy,
+    limiter: &Arc<Mutex<McpRateLimiter>>,
+    name: &str,
+    args: &Value,
+) -> (Value, bool) {
     let data_dir = &engine.data_dir;
     let gate = PrivacyGate::from_data_dir(data_dir);
+
+    if let Err(err) = policy.is_tool_allowed(name) {
+        return (gate.sanitize_json(&json!({ "error": err })), true);
+    }
+    if let Err(err) = limiter.lock().await.check_and_record(policy.rate_limit_per_min) {
+        return (gate.sanitize_json(&json!({ "error": err })), true);
+    }
+
     let a = args.as_object().cloned().unwrap_or_default();
 
     let res: Result<Value, String> = match name {
@@ -508,7 +756,20 @@ pub async fn call_mcp_tool_with_state(
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let params = a.get("params").cloned();
+            let mut merged_params = a
+                .get("params")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            // Deterministically enforce Tool Pack pinned_params (agent cannot override)
+            for (pk, pv) in &policy.pinned_params {
+                merged_params.insert(pk.clone(), pv.clone());
+            }
+            let params = if merged_params.is_empty() {
+                a.get("params").cloned()
+            } else {
+                Some(Value::Object(merged_params))
+            };
             let trigger_source = std::env::var("ORLO_PARENT_SESSION_ID")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -669,6 +930,27 @@ pub async fn call_mcp_tool_with_state(
             .await;
             Ok(gate.sanitize_json(&val))
         }
+        "orlo_acp_status" => {
+            let did = a.get("delegation_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let val = orchestrator_api_call(
+                "GET",
+                &format!("/api/orchestrator/jobs/{}", did),
+                None,
+                15.0,
+            )
+            .await;
+            Ok(gate.sanitize_json(&val))
+        }
+        "orlo_acp_steer" => {
+            let val = orchestrator_api_call(
+                "POST",
+                "/api/orchestrator/steer",
+                Some(args.clone()),
+                30.0,
+            )
+            .await;
+            Ok(gate.sanitize_json(&val))
+        }
         "orlo_acp_fanout" => {
             let val = orchestrator_api_call(
                 "POST",
@@ -691,6 +973,9 @@ pub async fn call_mcp_tool_with_state(
         "orlo_run_checks" => exec_run_checks(batch_state, &gate, args)
             .await
             .map(Value::String),
+        "orlo_code_exec" => exec_code_mode(batch_state, &gate, data_dir, args)
+            .await
+            .map(Value::String),
         "orlo_theme" => {
             let action = a
                 .get("action")
@@ -698,6 +983,14 @@ pub async fn call_mcp_tool_with_state(
                 .unwrap_or("list")
                 .trim()
                 .to_ascii_lowercase();
+            if policy.readonly && !matches!(action.as_str(), "list" | "get_active") {
+                return (
+                    gate.sanitize_json(&json!({
+                        "error": format!("orlo_theme action '{}' is blocked in read-only triage mode", action)
+                    })),
+                    true,
+                );
+            }
             let val = match action.as_str() {
                 "list" => orchestrator_api_call("GET", "/api/themes", None, 15.0).await,
                 "get_active" => orchestrator_api_call("GET", "/api/themes/active", None, 15.0).await,
@@ -742,7 +1035,113 @@ pub async fn call_mcp_tool_with_state(
                     body.insert("source".to_string(), json!("agent"));
                     orchestrator_api_call("POST", "/api/themes", Some(Value::Object(body)), 15.0).await
                 }
-                other => json!({ "ok": false, "error": format!("Unsupported wf_theme action: {}", other) }),
+                other => json!({ "ok": false, "error": format!("Unsupported orlo_theme action: {}", other) }),
+            };
+            Ok(gate.sanitize_json(&val))
+        }
+        "orlo_bg_run" => {
+            if policy.readonly {
+                return (
+                    gate.sanitize_json(&json!({
+                        "error": "orlo_bg_run is blocked in read-only triage mode"
+                    })),
+                    true,
+                );
+            }
+            let command = a.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if command.is_empty() {
+                return (gate.sanitize_json(&json!({ "error": "command is required" })), true);
+            }
+            let mut body = Map::new();
+            body.insert("command".to_string(), json!(command));
+            if let Some(t) = a.get("title").and_then(|v| v.as_str()) {
+                body.insert("title".to_string(), json!(t));
+            }
+            if let Some(c) = a.get("cwd").and_then(|v| v.as_str()) {
+                body.insert("cwd".to_string(), json!(c));
+            }
+            if let Some(p) = a.get("project_id").and_then(|v| v.as_str()) {
+                body.insert("project_id".to_string(), json!(p));
+            }
+            if let Some(d) = a.get("is_daemon").and_then(|v| v.as_bool()) {
+                body.insert("is_daemon".to_string(), json!(d));
+            }
+            if let Ok(sid) = std::env::var("ORLO_PARENT_SESSION_ID") {
+                let s = sid.trim();
+                if !s.is_empty() {
+                    body.insert("session_id".to_string(), json!(s));
+                }
+            }
+            let val = orchestrator_api_call("POST", "/api/bg-tasks", Some(Value::Object(body)), 15.0).await;
+            Ok(gate.sanitize_json(&val))
+        }
+        "orlo_bg_tasks" => {
+            let action = a
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                .trim()
+                .to_ascii_lowercase();
+            if policy.readonly && !matches!(action.as_str(), "list" | "logs") {
+                return (
+                    gate.sanitize_json(&json!({
+                        "error": format!("orlo_bg_tasks action '{}' is blocked in read-only triage mode", action)
+                    })),
+                    true,
+                );
+            }
+            let val = match action.as_str() {
+                "list" => {
+                    let qs = std::env::var("ORLO_PARENT_SESSION_ID")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("?session_id={}", s))
+                        .unwrap_or_default();
+                    orchestrator_api_call("GET", &format!("/api/bg-tasks{}", qs), None, 15.0).await
+                }
+                "logs" => {
+                    let tid = a.get("task_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let tail = a.get("tail").and_then(|v| v.as_u64()).unwrap_or(120);
+                    if tid.is_empty() {
+                        json!({ "ok": false, "error": "task_id is required for action=logs" })
+                    } else {
+                        orchestrator_api_call(
+                            "GET",
+                            &format!("/api/bg-tasks/{}/logs?tail={}", tid, tail),
+                            None,
+                            15.0,
+                        )
+                        .await
+                    }
+                }
+                "stop" => {
+                    let tid = a.get("task_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if tid.is_empty() {
+                        json!({ "ok": false, "error": "task_id is required for action=stop" })
+                    } else {
+                        orchestrator_api_call(
+                            "POST",
+                            &format!("/api/bg-tasks/{}/stop", tid),
+                            Some(json!({})),
+                            15.0,
+                        )
+                        .await
+                    }
+                }
+                "clear" => {
+                    let sid = std::env::var("ORLO_PARENT_SESSION_ID")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty());
+                    orchestrator_api_call(
+                        "POST",
+                        "/api/bg-tasks/clear",
+                        Some(json!({ "session_id": sid })),
+                        15.0,
+                    )
+                    .await
+                }
+                other => json!({ "ok": false, "error": format!("Unsupported orlo_bg_tasks action: {}", other) }),
             };
             Ok(gate.sanitize_json(&val))
         }
@@ -768,6 +1167,18 @@ pub async fn handle_rpc_message_with_state(
     batch_state: &Arc<Mutex<BatchToolState>>,
     msg: &Value,
 ) -> Option<Value> {
+    let policy = McpRuntimePolicy::from_env();
+    let limiter = Arc::new(Mutex::new(McpRateLimiter::default()));
+    handle_rpc_message_with_policy(engine, batch_state, &policy, &limiter, msg).await
+}
+
+pub async fn handle_rpc_message_with_policy(
+    engine: &Arc<RunEngine>,
+    batch_state: &Arc<Mutex<BatchToolState>>,
+    policy: &McpRuntimePolicy,
+    limiter: &Arc<Mutex<McpRateLimiter>>,
+    msg: &Value,
+) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -786,7 +1197,7 @@ pub async fn handle_rpc_message_with_state(
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": {
                     "name": "orlo-runtime",
-                    "version": "2.0.7"
+                    "version": "2.1.0"
                 }
             }
         })),
@@ -794,13 +1205,13 @@ pub async fn handle_rpc_message_with_state(
         "tools/list" => Some(json!({
             "jsonrpc": "2.0",
             "id": rpc_id,
-            "result": { "tools": tool_definitions() }
+            "result": { "tools": filtered_tool_definitions(policy) }
         })),
         "tools/call" => {
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let (payload, is_error) =
-                call_mcp_tool_with_state(engine, batch_state, name, &args).await;
+                call_mcp_tool_with_policy(engine, batch_state, policy, limiter, name, &args).await;
             let txt = match payload {
                 Value::String(s) => s,
                 other => serde_json::to_string_pretty(&other).unwrap_or_else(|_| "{}".to_string()),
@@ -826,6 +1237,8 @@ pub async fn handle_rpc_message_with_state(
 pub async fn serve_stdio(data_dir: PathBuf) {
     let (tx, _) = broadcast::channel(64);
     let batch_state = Arc::new(Mutex::new(BatchToolState::from_env_or_data_dir(&data_dir)));
+    let policy = McpRuntimePolicy::from_env();
+    let limiter = Arc::new(Mutex::new(McpRateLimiter::default()));
     let sup = SupervisorManager::new(data_dir.clone(), tx.clone());
     let swarm = Arc::new(SwarmEngine::new());
     let engine = RunEngine::new(data_dir, sup, swarm, tx);
@@ -841,7 +1254,9 @@ pub async fn serve_stdio(data_dir: PathBuf) {
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        if let Some(resp) = handle_rpc_message_with_state(&engine, &batch_state, &msg).await {
+        if let Some(resp) =
+            handle_rpc_message_with_policy(&engine, &batch_state, &policy, &limiter, &msg).await
+        {
             let out = format!("{}\n", resp);
             if stdout.write_all(out.as_bytes()).await.is_err() {
                 break;
@@ -932,6 +1347,72 @@ mod tests {
         .unwrap();
         let t2 = r2["result"]["content"][0]["text"].as_str().unwrap();
         assert!(t2.contains("未变更跳过重传"), "Expected dedup hit via JSON-RPC: {}", t2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_enforces_tool_pack_allowlist_rate_limit_readonly_and_code_mode() {
+        let dir = std::env::temp_dir().join(format!("ade_mcp_tp_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("runs")).unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let sup = SupervisorManager::new(dir.clone(), tx.clone());
+        let swarm = Arc::new(SwarmEngine::new());
+        let engine = RunEngine::new(dir.clone(), sup, swarm, tx);
+        let state = Arc::new(Mutex::new(BatchToolState::new(dir.clone())));
+
+        let mut allowed = HashSet::new();
+        allowed.insert("orlo_list".to_string());
+        allowed.insert("orlo_locks".to_string());
+        let policy = McpRuntimePolicy {
+            allowed_tools: Some(allowed),
+            denied_tools: HashSet::new(),
+            readonly: true,
+            rate_limit_per_min: Some(2),
+            pinned_params: Map::new(),
+        };
+        let limiter = Arc::new(Mutex::new(McpRateLimiter::default()));
+
+        // tools/list returns ONLY the 2 allowed tools (progressive disclosure!)
+        let list_resp = handle_rpc_message_with_policy(
+            &engine,
+            &state,
+            &policy,
+            &limiter,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        )
+        .await
+        .unwrap();
+        let names: Vec<&str> = list_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"orlo_list"));
+        assert!(names.contains(&"orlo_locks"));
+
+        // Calling a disallowed tool fails immediately
+        let (_, is_err) = call_mcp_tool_with_policy(
+            &engine,
+            &state,
+            &policy,
+            &limiter,
+            "orlo_batch_edit",
+            &json!({ "edits": [] }),
+        )
+        .await;
+        assert!(is_err);
+
+        // Rate limiter allows 2 calls then blocks the 3rd within 60s
+        let (_, err1) = call_mcp_tool_with_policy(&engine, &state, &policy, &limiter, "orlo_locks", &json!({})).await;
+        let (_, err2) = call_mcp_tool_with_policy(&engine, &state, &policy, &limiter, "orlo_locks", &json!({})).await;
+        let (p3, err3) = call_mcp_tool_with_policy(&engine, &state, &policy, &limiter, "orlo_locks", &json!({})).await;
+        assert!(!err1);
+        assert!(!err2);
+        assert!(err3);
+        assert!(p3["error"].as_str().unwrap_or("").contains("rate limit"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,4 +1,4 @@
-//! Pure-Rust batched workspace acceleration tools exposed via `orlo mcp`.
+//! Pure-Rust batched workspace acceleration tools exposed via `wf mcp`.
 //!
 //! Inspired by `agy-fast`, these 4 tools work across EVERY ACP engine (`dsh-acp`,
 //! `claude-agent-acp`, `codex`, `opencode-acp`, `agy-acp`) with zero Node/Python
@@ -359,11 +359,14 @@ fn read_text_if_not_binary(path: &Path) -> Option<String> {
         return None;
     }
     let bytes = fs::read(path).ok()?;
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return Some(crate::git::decode_text_bytes_with_encoding(&bytes, false).0);
+    }
     let probe_len = bytes.len().min(512);
     if bytes[..probe_len].contains(&0) {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    Some(crate::git::decode_text_bytes_with_encoding(&bytes, false).0)
 }
 
 fn fold_head_tail(text: &str, max_chars: usize) -> String {
@@ -855,8 +858,8 @@ pub async fn exec_batch_read(
             }
         }
 
-        let content = match fs::read_to_string(&target) {
-            Ok(c) => c,
+        let content = match fs::read(&target) {
+            Ok(bytes) => crate::git::decode_text_bytes_with_encoding(&bytes, false).0,
             Err(e) => {
                 sections.push(format!("=== {} ===\n[error] Failed to read: {}", rel, e));
                 continue;
@@ -1379,6 +1382,231 @@ pub async fn exec_run_checks(
     Ok(gate.redact_with_limit(&out_parts.join("\n"), max_chars))
 }
 
+const CODE_MODE_DEFAULT_MAX_CHARS: usize = 4_000;
+const CODE_MODE_MAX_SCRIPT_BYTES: usize = 32 * 1024;
+
+fn code_touches_sensitive_target(code: &str) -> Option<&'static str> {
+    let low = code.to_ascii_lowercase();
+    for needle in [
+        "runtime.db",
+        "memory.db",
+        "local.overrides.json",
+        "runs/",
+        "runs\\",
+        ".env.local",
+        "id_rsa",
+    ] {
+        if low.contains(needle) {
+            return Some(needle);
+        }
+    }
+    None
+}
+
+/// Controlled Sandbox Script / Code Mode (`orlo_code_exec`):
+/// executes a short script inside a disposable temp directory with scrubbed secret env vars,
+/// hard timeout, sensitive-target pre-scan, and automatic large-output offloading to
+/// `runs/_code_outputs/` so megabytes of raw logs never pollute the agent context window.
+pub async fn exec_code_mode(
+    state: &Arc<Mutex<BatchToolState>>,
+    gate: &PrivacyGate,
+    data_dir: &Path,
+    args: &Value,
+) -> Result<String, String> {
+    let code = args
+        .get("code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if code.is_empty() {
+        return Err("code is required for orlo_code_exec".to_string());
+    }
+    if code.len() > CODE_MODE_MAX_SCRIPT_BYTES {
+        return Err(format!(
+            "Script exceeds maximum size ({} bytes > {} bytes)",
+            code.len(),
+            CODE_MODE_MAX_SCRIPT_BYTES
+        ));
+    }
+    if let Some(hit) = code_touches_sensitive_target(code) {
+        return Err(format!(
+            "PrivacyGate blocked orlo_code_exec script referencing sensitive target '{}'",
+            hit
+        ));
+    }
+
+    let (workspace_root, read_only) = {
+        let st = state.lock().await;
+        (st.workspace_root.clone(), st.read_only)
+    };
+    if read_only {
+        return Err("orlo_code_exec is disabled in read-only triage mode".to_string());
+    }
+
+    let default_lang = if cfg!(windows) { "powershell" } else { "sh" };
+    let lang = args
+        .get("language")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_lang.to_string());
+
+    let timeout_sec = args
+        .get("timeout_sec")
+        .or_else(|| args.get("timeoutSec"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(20)
+        .clamp(2, 60);
+    let max_chars = args
+        .get("max_chars")
+        .or_else(|| args.get("maxChars"))
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(500, HARD_MAX_CHARS))
+        .unwrap_or(CODE_MODE_DEFAULT_MAX_CHARS);
+    let label = args
+        .get("label")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("code_exec");
+
+    let run_tag = uuid::Uuid::new_v4().simple().to_string()[..10].to_string();
+    let sandbox_dir = std::env::temp_dir().join(format!("ade_codemode_{}", run_tag));
+    fs::create_dir_all(&sandbox_dir)
+        .map_err(|e| format!("Failed to create code-mode sandbox dir: {}", e))?;
+
+    struct SandboxCleanup(PathBuf);
+    impl Drop for SandboxCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = SandboxCleanup(sandbox_dir.clone());
+
+    let (ext, program, prog_args): (&str, &str, Vec<String>) = match lang.as_str() {
+        "powershell" | "pwsh" | "ps1" => {
+            let script_path = sandbox_dir.join("script.ps1");
+            fs::write(&script_path, code).map_err(|e| format!("Write script failed: {}", e))?;
+            (
+                "ps1",
+                "powershell",
+                vec![
+                    "-NoProfile".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    "-File".to_string(),
+                    script_path.to_string_lossy().to_string(),
+                ],
+            )
+        }
+        "sh" | "bash" => {
+            let script_path = sandbox_dir.join("script.sh");
+            fs::write(&script_path, code).map_err(|e| format!("Write script failed: {}", e))?;
+            ("sh", "sh", vec![script_path.to_string_lossy().to_string()])
+        }
+        "python" | "py" => {
+            let script_path = sandbox_dir.join("script.py");
+            fs::write(&script_path, code).map_err(|e| format!("Write script failed: {}", e))?;
+            let py = if cfg!(windows) { "python" } else { "python3" };
+            (
+                "py",
+                py,
+                vec!["-I".to_string(), script_path.to_string_lossy().to_string()],
+            )
+        }
+        "node" | "js" | "javascript" => {
+            let script_path = sandbox_dir.join("script.mjs");
+            fs::write(&script_path, code).map_err(|e| format!("Write script failed: {}", e))?;
+            ("mjs", "node", vec![script_path.to_string_lossy().to_string()])
+        }
+        other => {
+            return Err(format!(
+                "Unsupported orlo_code_exec language '{}'; allowed: powershell, sh, python, node",
+                other
+            ));
+        }
+    };
+    let _ = ext;
+
+    let extra_env = vec![
+        ("CI", "1".to_string()),
+        ("ORLO_SANDBOX_MODE", "code_mode".to_string()),
+        ("ORLO_WORKSPACE_CWD", norm_slash(&workspace_root)),
+    ];
+    let exec_res = crate::process_guard::run_sandboxed_command(
+        program,
+        &prog_args,
+        &sandbox_dir,
+        &extra_env,
+        timeout_sec,
+        512,
+    )
+    .await
+    .map_err(|e| format!("orlo_code_exec sandbox failed: {}", e))?;
+
+    let elapsed_ms = exec_res.duration_ms as u128;
+    let mut raw_combined = String::new();
+    if !exec_res.stdout.trim().is_empty() {
+        raw_combined.push_str(exec_res.stdout.trim_end());
+    }
+    if !exec_res.stderr.trim().is_empty() {
+        if !raw_combined.is_empty() {
+            raw_combined.push_str("\n--- stderr ---\n");
+        }
+        raw_combined.push_str(exec_res.stderr.trim_end());
+    }
+    let exit_code = exec_res.exit_code;
+    let timed_out = exec_res.timed_out;
+    let sandbox_level = exec_res.sandbox_level;
+    // Redact secrets/PII via PrivacyGate WITHOUT premature 1200-char clamping so
+    // large outputs (> max_chars) offload completely to `runs/_code_outputs/`.
+    let sanitized = gate.redact_with_limit(&raw_combined, 256_000);
+    let total_chars = sanitized.chars().count();
+    let status_tag = if timed_out {
+        "TIMEOUT".to_string()
+    } else if exit_code == Some(0) {
+        "PASS".to_string()
+    } else {
+        format!("FAIL exit={}", exit_code.unwrap_or(-1))
+    };
+
+    // Automatic large-output offloading to `runs/_code_outputs/` so context stays compact
+    let offloaded_path = if total_chars > max_chars {
+        let out_dir = data_dir.join("runs").join("_code_outputs");
+        let _ = fs::create_dir_all(&out_dir);
+        let fname = format!("code_{}.txt", run_tag);
+        let dest = out_dir.join(&fname);
+        if fs::write(&dest, &sanitized).is_ok() {
+            Some(format!("runs/_code_outputs/{}", fname))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let body = if total_chars > max_chars {
+        fold_head_tail(&sanitized, max_chars.saturating_sub(260).max(400))
+    } else if sanitized.is_empty() {
+        "(no output)".to_string()
+    } else {
+        sanitized
+    };
+
+    let mut header = format!(
+        "[orlo_code_exec {} · {} · {} · {} · {}ms · {} chars]",
+        status_tag, label, lang, sandbox_level, elapsed_ms, total_chars
+    );
+    if let Some(ref handle) = offloaded_path {
+        header.push_str(&format!(
+            "\nFull output offloaded: {} (showing folded preview <= {} chars)",
+            handle, max_chars
+        ));
+    }
+
+    Ok(format!("{}\n{}", header, body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1508,6 +1736,30 @@ mod tests {
         )
         .await
         .unwrap();
+
+        // GBK header search + read works seamlessly without mojibake
+        fs::write(
+            ws.join("src").join("legacy.h"),
+            b"#define CFG_DEMO 1 // \xD6\xD0\xCE\xC4\xBA\xEA\r\n",
+        )
+        .unwrap();
+        let gbk_search = exec_batch_search(
+            &state,
+            &gate,
+            &json!({ "queries": [{ "type": "text", "pattern": "中文宏" }] }),
+        )
+        .await
+        .unwrap();
+        assert!(gbk_search.contains("legacy.h"), "gbk_search:\n{}", gbk_search);
+        assert!(gbk_search.contains("中文宏"));
+        let gbk_read = exec_batch_read(
+            &state,
+            &gate,
+            &json!({ "files": [{ "path": "src/legacy.h" }] }),
+        )
+        .await
+        .unwrap();
+        assert!(gbk_read.contains("中文宏"), "gbk_read:\n{}", gbk_read);
         assert!(
             r3.contains("func_01_edited") && !r3.contains("未变更跳过重传"),
             "Expected cache invalidation after edit, got:\n{}",
@@ -1533,6 +1785,45 @@ mod tests {
         assert!(checks.contains("PASS_LINE_OK"), "checks:\n{}", checks);
         assert!(checks.contains("[FAIL exit=1"), "checks:\n{}", checks);
         assert!(checks.contains("ROOT_CAUSE_FAIL"), "checks:\n{}", checks);
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn code_mode_executes_sandboxed_scrubs_secrets_blocks_sensitive_and_offloads_large_output() {
+        let ws = make_temp_ws();
+        let state = Arc::new(Mutex::new(BatchToolState::new(ws.clone())));
+        let gate = PrivacyGate::from_data_dir(&ws);
+
+        // 1. Sensitive target literal is deterministically blocked before spawning
+        let blocked = exec_code_mode(
+            &state,
+            &gate,
+            &ws,
+            &json!({ "language": "powershell", "code": "Get-Content runs/runtime.db" }),
+        )
+        .await;
+        assert!(blocked.is_err());
+        assert!(blocked.unwrap_err().contains("PrivacyGate blocked"));
+
+        // 2. Large output (> default 4000 max_chars) is automatically offloaded even when PrivacyGate.max_string_chars == 1200
+        let script = if cfg!(windows) {
+            "1..220 | ForEach-Object { Write-Output ('LINE_' + $_ + '_PAYLOAD_ABCDEFGHJKLMNPQRST') }"
+        } else {
+            "for i in $(seq 1 220); do echo \"LINE_${i}_PAYLOAD_ABCDEFGHJKLMNPQRST\"; done"
+        };
+        let lang = if cfg!(windows) { "powershell" } else { "sh" };
+        let res = exec_code_mode(
+            &state,
+            &gate,
+            &ws,
+            &json!({ "language": lang, "code": script, "max_chars": 4000, "label": "big_log_test" }),
+        )
+        .await
+        .unwrap();
+        assert!(res.contains("[orlo_code_exec PASS"), "got: {}", res);
+        assert!(res.contains("Full output offloaded: runs/_code_outputs/code_"), "got: {}", res);
+        assert!(res.chars().count() <= 4_300);
 
         let _ = fs::remove_dir_all(&ws);
     }

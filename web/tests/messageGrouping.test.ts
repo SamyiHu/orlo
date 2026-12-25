@@ -128,4 +128,155 @@ describe("groupMessagesForRender (switch coalescing & historical provider attrib
     assert.equal(blocks[0].type, "system");
     assert.equal(blocks[1].type, "system");
   });
+
+  it("marks intermediate assistant prose between traces continuously without breaking the turn", () => {
+    const msgs: SupervisorMessage[] = [
+      { id: 1, role: "user", kind: "text", content: "查下型号" },
+      { id: 2, role: "thought", kind: "thought", content: "thinking 1", created_at: "2026-12-25T10:00:00Z" },
+      { id: 3, role: "assistant", kind: "text", content: "先检索工程配置。", created_at: "2026-12-25T10:00:03Z" },
+      { id: 4, role: "tool", kind: "tool_call", content: "read Config.h", created_at: "2026-12-25T10:00:04Z" },
+      { id: 5, role: "assistant", kind: "text", content: "已找到 Config.h，继续核对。", created_at: "2026-12-25T10:00:14Z" },
+      { id: 6, role: "tool", kind: "tool_call", content: "read release/Config.h", created_at: "2026-12-25T10:00:15Z" },
+      { id: 7, role: "assistant", kind: "text", content: "最终结论：默认启用 SC92F8593。", created_at: "2026-12-25T10:00:24Z" },
+    ];
+    const blocks = groupMessagesForRender(msgs, "agy-acp");
+    assert.equal(blocks.length, 7);
+    assert.equal(blocks[1].type, "trace");
+    if (blocks[1].type === "trace") {
+      assert.equal(blocks[1].isTurnStart, true);
+      assert.equal(blocks[1].isTurnContinuation, undefined);
+    }
+    assert.equal(blocks[2].type, "assistant");
+    if (blocks[2].type === "assistant") {
+      assert.equal(blocks[2].isIntermediate, true);
+      assert.equal(blocks[2].isTurnContinuation, true);
+    }
+    assert.equal(blocks[3].type, "trace");
+    if (blocks[3].type === "trace") {
+      assert.equal(blocks[3].isTurnStart, undefined);
+      assert.equal(blocks[3].isTurnContinuation, true);
+    }
+    assert.equal(blocks[4].type, "assistant");
+    if (blocks[4].type === "assistant") {
+      assert.equal(blocks[4].isIntermediate, true);
+      assert.equal(blocks[4].isTurnContinuation, true);
+    }
+    assert.equal(blocks[6].type, "assistant");
+    if (blocks[6].type === "assistant") {
+      assert.equal(blocks[6].isIntermediate, false);
+      assert.equal(blocks[6].isTurnContinuation, true);
+    }
+  });
+
+  it("folds all intermediate traces and prose into one unified trace block above the final reply", () => {
+    const msgs: SupervisorMessage[] = [
+      { id: 1, role: "user", kind: "text", content: "提交并推送" },
+      { id: 2, role: "tool", kind: "tool_call", content: "git status", created_at: "2026-12-25T10:00:00Z" },
+      { id: 3, role: "assistant", kind: "text", content: "开始提交。", created_at: "2026-12-25T10:00:05Z" },
+      { id: 4, role: "tool", kind: "tool_call", content: "git commit", created_at: "2026-12-25T10:00:10Z" },
+      { id: 5, role: "assistant", kind: "text", content: "提交成功，准备推送。", created_at: "2026-12-25T10:00:20Z" },
+      { id: 6, role: "tool", kind: "tool_call", content: "git push", created_at: "2026-12-25T10:00:25Z" },
+      { id: 7, role: "assistant", kind: "text", content: "完成：已上传 GitHub。", created_at: "2026-12-25T10:00:41Z" },
+    ];
+    const blocks = groupMessagesForRender(msgs, "agy-acp", "unified");
+    assert.equal(blocks.length, 3);
+    assert.equal(blocks[0].type, "user");
+    assert.equal(blocks[1].type, "trace");
+    if (blocks[1].type === "trace") {
+      assert.equal(blocks[1].unified, true);
+      assert.equal(blocks[1].hasFinalReply, true);
+      assert.equal(blocks[1].items.length, 3);
+      assert.equal(blocks[1].startTs, "2026-12-25T10:00:00Z");
+      assert.equal(blocks[1].endTs, "2026-12-25T10:00:41Z");
+      assert.deepEqual(
+        blocks[1].segments?.map((s) => s.kind),
+        ["step", "prose", "step", "prose", "step"]
+      );
+    }
+    assert.equal(blocks[2].type, "assistant");
+    if (blocks[2].type === "assistant") {
+      assert.equal(blocks[2].isTurnContinuation, true);
+      assert.equal(blocks[2].isIntermediate, false);
+      assert.equal(blocks[2].msg.content, "完成：已上传 GitHub。");
+    }
+  });
+
+  it("keeps stopped mid-turn unified traces expanded-eligible with hasFinalReply=false", () => {
+    const msgs: SupervisorMessage[] = [
+      { id: 1, role: "user", kind: "text", content: "查问题" },
+      { id: 2, role: "tool", kind: "tool_call", content: "run check", created_at: "2026-12-25T10:00:00Z" },
+      { id: 3, role: "assistant", kind: "text", content: "已定位到退出逻辑。", created_at: "2026-12-25T10:00:04Z" },
+      { id: 4, role: "tool", kind: "tool_call", content: "read file", created_at: "2026-12-25T10:00:08Z" },
+    ];
+    const blocks = groupMessagesForRender(msgs, "agy-acp", "unified");
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks[1].type, "trace");
+    if (blocks[1].type === "trace") {
+      assert.equal(blocks[1].unified, true);
+      assert.equal(blocks[1].hasFinalReply, false);
+      assert.deepEqual(
+        blocks[1].segments?.map((s) => s.kind),
+        ["step", "prose", "step"]
+      );
+    }
+  });
+
+  it("folds leading prose before a trace into the unified block above the final reply", () => {
+    const msgs: SupervisorMessage[] = [
+      { id: 1, role: "user", kind: "text", content: "分析" },
+      { id: 2, role: "assistant", kind: "text", content: "先看下目录。", created_at: "2026-12-25T10:00:00Z" },
+      { id: 3, role: "tool", kind: "tool_call", content: "ls", created_at: "2026-12-25T10:00:02Z" },
+      { id: 4, role: "assistant", kind: "text", content: "结论如下。", created_at: "2026-12-25T10:00:06Z" },
+    ];
+    const blocks = groupMessagesForRender(msgs, "agy-acp", "unified");
+    assert.equal(blocks.length, 3);
+    assert.equal(blocks[1].type, "trace");
+    if (blocks[1].type === "trace") {
+      assert.equal(blocks[1].unified, true);
+      assert.equal(blocks[1].hasFinalReply, true);
+      assert.deepEqual(
+        blocks[1].segments?.map((s) => s.kind),
+        ["prose", "step"]
+      );
+    }
+    assert.equal(blocks[2].type, "assistant");
+    if (blocks[2].type === "assistant") {
+      assert.equal(blocks[2].msg.content, "结论如下。");
+    }
+  });
+
+  it("leaves pure text turns without traces unchanged in unified mode", () => {
+    const msgs: SupervisorMessage[] = [
+      { id: 1, role: "user", kind: "text", content: "你好" },
+      { id: 2, role: "assistant", kind: "text", content: "你好！" },
+    ];
+    const blocks = groupMessagesForRender(msgs, "agy-acp", "unified");
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks[0].type, "user");
+    assert.equal(blocks[1].type, "assistant");
+    if (blocks[1].type === "assistant") {
+      assert.equal(blocks[1].isIntermediate, false);
+      assert.equal(blocks[1].msg.content, "你好！");
+    }
+  });
+
+  it("consumes turn_cancelled markers and marks the unified trace block wasCancelled=true", () => {
+    const msgs: SupervisorMessage[] = [
+      { id: 1, role: "user", kind: "text", content: "修复打包" },
+      { id: 2, role: "tool", kind: "tool_call", content: "run build", created_at: "2026-12-25T10:00:00Z" },
+      { id: 3, role: "assistant", kind: "text", content: "已定位到退出异常。", created_at: "2026-12-25T10:00:04Z" },
+      { id: 4, role: "tool", kind: "tool_call", content: "read main.rs", created_at: "2026-12-25T10:00:08Z" },
+      { id: 5, role: "system", kind: "turn_cancelled", content: "", created_at: "2026-12-25T10:00:09Z" },
+      { id: 6, role: "user", kind: "text", content: "我修好了" },
+    ];
+    const blocks = groupMessagesForRender(msgs, "agy-acp", "unified");
+    assert.equal(blocks.length, 3);
+    assert.equal(blocks[1].type, "trace");
+    if (blocks[1].type === "trace") {
+      assert.equal(blocks[1].unified, true);
+      assert.equal(blocks[1].wasCancelled, true);
+      assert.equal(blocks[1].hasFinalReply, false);
+    }
+    assert.equal(blocks[2].type, "user");
+  });
 });

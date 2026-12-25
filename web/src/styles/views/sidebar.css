@@ -886,6 +886,30 @@ html[data-reduce-motion="1"] .ade-sys-memory-slot {
   font-weight: 600;
 }
 
+.ade-thread-dlg-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 15px;
+  padding: 0 4.5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 9.5px;
+  font-weight: 550;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.ade-thread-dlg-pill.is-running {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  color: var(--accent);
+}
+
 .ade-thread-del {
   width: 20px;
   height: 20px;
@@ -1291,36 +1315,41 @@ html[data-reduce-motion="1"] .ade-sys-memory-slot {
   flex-shrink: 0;
 }
 
-.ade-brand-badge {
-  height: 18px;
-  padding: 0 6px;
-  border-radius: 5px;
-  border: 1px solid transparent;
-  background: color-mix(in srgb, var(--text) 5%, transparent);
-  color: var(--text-muted);
-  font-size: 10px;
-  font-weight: 550;
+.ade-brand-divider {
+  width: 1px;
+  height: 11px;
+  background: var(--border);
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+
+.ade-brand-engine-chip {
+  height: 20px;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  border: none;
+  background: transparent;
+  color: var(--text-subtle);
+  font-size: 11px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3.5px;
   line-height: 1;
   flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 
-.ade-brand-badge-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--emerald);
-  flex-shrink: 0;
+.ade-brand-engine-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
 }
 
-.ade-brand-badge.is-error {
-  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+.ade-brand-engine-chip.is-error {
   background: var(--danger-soft);
   color: var(--danger);
-  cursor: pointer;
 }
 
 .ade-top-search-btn {

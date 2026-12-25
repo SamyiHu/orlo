@@ -24,6 +24,8 @@ export interface UseSlashCommandsOpts {
   setOpenDockPopoverId: (id: string | null) => void;
   setComposerDraft: React.Dispatch<React.SetStateAction<string>>;
   handleExtractMemory: () => Promise<unknown>;
+  handleCompactSession?: () => Promise<unknown>;
+  handleEvolveThread?: () => Promise<unknown>;
   handleSendInThread: (prompt: string, displayContent: string, chips: ContextChip[]) => Promise<unknown>;
   runExplicitMultiAgentDispatch: (
     displayPrompt: string,
@@ -54,6 +56,8 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
     setOpenDockPopoverId,
     setComposerDraft,
     handleExtractMemory,
+    handleCompactSession,
+    handleEvolveThread,
     handleSendInThread,
     runExplicitMultiAgentDispatch,
     handleResume,
@@ -148,6 +152,20 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
           return true;
         }
         void handleExtractMemory();
+        return true;
+      case "compact":
+        if (!activeThreadId || messagesCount < 2) {
+          showToast("当前会话消息不足，暂无需压缩上下文", "info");
+          return true;
+        }
+        void handleCompactSession?.();
+        return true;
+      case "evolve":
+        if (!activeThreadId || messagesCount < 2) {
+          showToast("当前会话消息不足，暂无法生成演进提案", "info");
+          return true;
+        }
+        void handleEvolveThread?.();
         return true;
       case "theme": {
         const rawArg = (args || "").trim();

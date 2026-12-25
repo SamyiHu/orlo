@@ -498,3 +498,117 @@ pub fn delete_supervisor_session_checked(
     Ok(affected > 0)
 }
 
+pub fn list_recent_delegation_events(
+    data_dir: &Path,
+    parent_session_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SupervisorEventRow>, String> {
+    let db_path = data_dir.join("runs").join("runtime.db");
+    if !db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let conn = open_readonly_db(&db_path)?;
+    let lim = limit.clamp(1, 500) as i64;
+    let parent_filter = parent_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sql = if parent_filter.is_some() {
+        "SELECT event_id, session_id, run_id, step_id, seq, kind, payload_json, created_at \
+         FROM ( \
+           SELECT event_id, session_id, run_id, step_id, seq, kind, payload_json, created_at \
+           FROM supervisor_events \
+           WHERE kind = 'delegation_event' AND session_id = ?1 \
+           ORDER BY event_id DESC LIMIT ?2 \
+         ) ORDER BY event_id ASC"
+    } else {
+        "SELECT event_id, session_id, run_id, step_id, seq, kind, payload_json, created_at \
+         FROM ( \
+           SELECT event_id, session_id, run_id, step_id, seq, kind, payload_json, created_at \
+           FROM supervisor_events \
+           WHERE kind = 'delegation_event' \
+           ORDER BY event_id DESC LIMIT ?1 \
+         ) ORDER BY event_id ASC"
+    };
+    let mut stmt = match conn.prepare(sql) {
+        Ok(s) => s,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SupervisorEventRow> {
+        let payload_raw: Option<String> = row.get(6)?;
+        Ok(SupervisorEventRow {
+            event_id: row.get(0)?,
+            session_id: row.get(1)?,
+            run_id: row.get(2)?,
+            step_id: row.get(3)?,
+            seq: row.get(4)?,
+            kind: row.get(5)?,
+            payload: parse_json_or(payload_raw, json!({})),
+            created_at: row.get(7)?,
+        })
+    };
+    let mut out = Vec::new();
+    if let Some(psid) = parent_filter {
+        let rows = stmt
+            .query_map(rusqlite::params![psid, lim], map_row)
+            .map_err(|e| format!("query delegation_events failed: {}", e))?;
+        for item in rows.flatten() {
+            out.push(item);
+        }
+    } else {
+        let rows = stmt
+            .query_map(rusqlite::params![lim], map_row)
+            .map_err(|e| format!("query delegation_events failed: {}", e))?;
+        for item in rows.flatten() {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+pub fn list_latest_provider_config_options(
+    data_dir: &Path,
+) -> std::collections::HashMap<String, Value> {
+    let mut out = std::collections::HashMap::new();
+    let db_path = data_dir.join("runs").join("runtime.db");
+    if !db_path.is_file() {
+        return out;
+    }
+    let Ok(conn) = open_readonly_db(&db_path) else {
+        return out;
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT provider_id, config_options_json \
+         FROM supervisor_sessions \
+         WHERE config_options_json IS NOT NULL AND config_options_json != '' AND config_options_json != '[]' \
+         ORDER BY updated_at DESC LIMIT 200",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    }) else {
+        return out;
+    };
+    for (pid, cfg_raw) in rows.flatten() {
+        if out.contains_key(&pid) {
+            continue;
+        }
+        let parsed = parse_json_or(cfg_raw, json!([]));
+        if let Some(opts) = parsed.as_array() {
+            if let Some(model_opt) = opts.iter().find(|item| {
+                let is_model = item.get("id").and_then(|v| v.as_str()) == Some("model")
+                    || item.get("category").and_then(|v| v.as_str()) == Some("model");
+                let has_choices = item
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+                is_model && has_choices
+            }) {
+                out.insert(pid, model_opt.clone());
+            }
+        }
+    }
+    out
+}
+

@@ -2501,6 +2501,7 @@ dependencies = [
 name = "orlo-core"
 version = "1.3.0"
 dependencies = [
+ "encoding_rs",
  "futures-util",
  "regex",
  "reqwest",
