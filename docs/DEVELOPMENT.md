@@ -16,7 +16,7 @@ orlo/
 │   │   ├── src/workspace.rs    # 外部只读工作区禁锢与系统敏感文件硬拦截
 │   │   ├── src/acp.rs          # 标准 ACP v1 协议客户端与连接复用
 │   │   ├── src/mock_acp.rs     # 内置零 LLM ACP v1 模拟桩（供测试与零配置试用）
-│   │   ├── src/supervisor.rs   # 日常多会话监督器、权限策略、图片附件与流式事件
+│   │   ├── src/supervisor/     # 日常多会话监督器、权限策略、排队/插队、连接池与流式事件
 │   │   ├── src/orchestrator.rs # 多 ACP 角色路由、主从委派与写审分离
 │   │   ├── src/bots.rs         # 四段式后台哨兵调度器、预过滤与 Webhook 恒定时间验签
 │   │   ├── src/swarm.rs        # Bot Swarm 五项硬熔断守卫（深度/扇出/并发/总量/去重）
@@ -24,12 +24,15 @@ orlo/
 │   │   ├── src/memory.rs       # SQLite WAL + FTS5 CJK 双时态记忆引擎
 │   │   ├── src/evolution.rs    # After-Run Playbook 演进提案（严格禁锢在 knowledge/）
 │   │   ├── src/privacy.rs      # Privacy Gate 关键词与正则脱敏
-│   │   ├── src/mcp_stdio.rs    # Stdio MCP Server（19 个 orlo_* 工具）
-│   │   ├── src/batch_tools.rs  # 纯 Rust 批处理加速工具（search / read / edit / checks）
+│   │   ├── src/hooks.rs        # 确定性 Hooks 护栏（PreToolUse / PostTurn / PreMerge）
+│   │   ├── src/eval.rs         # 黄金轨迹回归评测套件与指标报告
+│   │   ├── src/background_tasks.rs # 托管与 ACP 后台命令追踪、日志流与中止控制
+│   │   ├── src/mcp_stdio.rs    # Stdio MCP Server（25 个 orlo_* 工具）
+│   │   ├── src/batch_tools.rs  # 纯 Rust 批处理加速与受控代码模式工具（search / read / edit / checks / code_exec）
 │   │   ├── src/paths.rs        # data_dir 解析与全局 workspace_pointer.json 指针
-│   │   └── src/process_guard.rs# Windows Win32 Job Object 进程树清理守护
+│   │   └── src/process_guard.rs# Windows Win32 Job Object 进程树清理守护与轻量 OS 沙箱
 │   ├── orlo-server/        # 进程内 Axum HTTP/SSE 服务、Bearer Token 鉴权与 Range 206 流式预览
-│   └── orlo-cli/           # 独立二进制 `orlo`（serve / run / approve / mcp / sync / workspace）
+│   └── orlo-cli/           # 独立二进制 `orlo`（serve / run / approve / eval / mcp / sync / workspace）
 ├── desktop-tauri/          # Tauri v2 桌面宿主（内嵌 orlo-server + 系统托盘 + 静态前端）
 ├── web/                    # React 19 + TypeScript + Vite + Zustand + @xyflow/react
 │   ├── src/api/client.ts       # 单次消费响应解析器与后端 REST/SSE 客户端
