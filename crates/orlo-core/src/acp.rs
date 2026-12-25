@@ -2211,7 +2211,7 @@ impl AcpClient {
                         "fs": { "readTextFile": true, "writeTextFile": true },
                         "terminal": false
                     },
-                    "clientInfo": { "name": "orlo-rust", "version": "1.3.0" }
+                    "clientInfo": { "name": "orlo-rust", "version": "1.3.1" }
                 }),
                 Some(timeout),
             )
@@ -2594,7 +2594,7 @@ impl NativeAcpManager {
             "params": {
                 "protocolVersion": 1,
                 "clientCapabilities": {},
-                "clientInfo": { "name": "orlo-rust", "version": "1.3.0" }
+                "clientInfo": { "name": "orlo-rust", "version": "1.3.1" }
             }
         });
         stdin
