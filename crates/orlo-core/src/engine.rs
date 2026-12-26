@@ -2954,7 +2954,18 @@ impl RunEngine {
                     }
                     Ok(resp) => {
                         status = "FAILED".to_string();
-                        json!({ "ok": false, "error": format!("HTTP {}", resp.status()) })
+                        let http_status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        let (err_msg, err_code) = format_mcp_http_error(http_status, &body);
+                        let mut err_obj = json!({
+                            "ok": false,
+                            "status": http_status.as_u16(),
+                            "error": err_msg,
+                        });
+                        if let Some(code) = err_code {
+                            err_obj["code"] = json!(code);
+                        }
+                        err_obj
                     }
                     Err(e) => {
                         if cfg.get("on_unavailable").and_then(|v| v.as_str()) == Some("wait_ai") {
@@ -2984,6 +2995,8 @@ impl RunEngine {
         };
 
         let dur = t0.elapsed().as_millis() as i64;
+        let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("mcp_tool");
+        let sanitized_result = gate.sanitize_json(&result_val);
         let tc = ToolCallRecord {
             call_id: format!("tc_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
             run_id: run_id.to_string(),
@@ -2993,18 +3006,22 @@ impl RunEngine {
             risk: node.risk.as_str().to_string(),
             mode: "mcp".to_string(),
             status: status.clone(),
-            args_summary: PrivacyGate::from_data_dir(&self.data_dir).sanitize_json(&args),
-            result_summary: PrivacyGate::from_data_dir(&self.data_dir).sanitize_json(&result_val),
+            args_summary: gate.sanitize_json(&args),
+            result_summary: sanitized_result.clone(),
             duration_ms: Some(dur),
             created_at: utc_now_iso(),
         };
 
         let mut out = if status == "FAILED" {
+            let err_text = sanitized_result
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
             NodeExecOutput::failed(format!(
                 "MCP tool '{}.{}' failed: {}",
                 tool_id,
                 action,
-                result_val.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
+                err_text
             ))
         } else {
             NodeExecOutput::ok(json!({
@@ -3985,6 +4002,59 @@ pub fn find_graph(data_dir: &Path, workflow_id: &str) -> Option<GraphIR> {
     graphs.into_iter().find(|g| g.id == workflow_id)
 }
 
+/// Extracts a concise, human-readable error message (and optional structured `code`) from a
+/// non-2xx HTTP MCP plugin response body, skipping raw HTML error pages and capping length.
+fn format_mcp_http_error(status: reqwest::StatusCode, body: &str) -> (String, Option<String>) {
+    const MAX_DETAIL_CHARS: usize = 600;
+    let trimmed = body.trim();
+    let mut code: Option<String> = None;
+    let mut detail: Option<String> = None;
+
+    if !trimmed.is_empty() {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            code = val
+                .get("code")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            detail = val
+                .get("error")
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                })
+                .or_else(|| val.get("detail").and_then(|v| v.as_str()))
+                .or_else(|| val.get("message").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+        } else {
+            let low = trimmed.to_ascii_lowercase();
+            let is_markup = low.starts_with("<!doctype")
+                || low.starts_with("<html")
+                || low.starts_with("<?xml");
+            if !is_markup {
+                detail = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    match detail {
+        Some(raw) => {
+            let truncated = if raw.chars().count() > MAX_DETAIL_CHARS {
+                let mut s: String = raw.chars().take(MAX_DETAIL_CHARS).collect();
+                s.push('…');
+                s
+            } else {
+                raw
+            };
+            (format!("HTTP {}: {}", status, truncated), code)
+        }
+        None => (format!("HTTP {}", status), code),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4262,6 +4332,131 @@ mod tests {
         assert_eq!(fail_out.suspend_payload["attempts"], 2);
 
         sup.shutdown_all_blocking();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_mcp_http_error_extracts_structured_and_plain_details() {
+        let (msg, code) = format_mcp_http_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"ok":false,"code":"github_report_error","error":"missing target repos","detail":"ignored fallback"}"#,
+        );
+        assert_eq!(msg, "HTTP 400 Bad Request: missing target repos");
+        assert_eq!(code.as_deref(), Some("github_report_error"));
+
+        let (nested_msg, _) = format_mcp_http_error(
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"error":{"message":"invalid parameter 'days'"}}"#,
+        );
+        assert_eq!(nested_msg, "HTTP 422 Unprocessable Entity: invalid parameter 'days'");
+
+        let (detail_msg, _) = format_mcp_http_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"detail":"repository not found"}"#,
+        );
+        assert_eq!(detail_msg, "HTTP 400 Bad Request: repository not found");
+
+        let (plain_msg, code_none) = format_mcp_http_error(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            "  worker crashed while parsing payload  ",
+        );
+        assert_eq!(plain_msg, "HTTP 500 Internal Server Error: worker crashed while parsing payload");
+        assert!(code_none.is_none());
+
+        let (html_msg, _) = format_mcp_http_error(
+            reqwest::StatusCode::BAD_GATEWAY,
+            "<!DOCTYPE html><html><body>502 Bad Gateway</body></html>",
+        );
+        assert_eq!(html_msg, "HTTP 502 Bad Gateway");
+
+        let (empty_msg, _) = format_mcp_http_error(reqwest::StatusCode::BAD_REQUEST, "   ");
+        assert_eq!(empty_msg, "HTTP 400 Bad Request");
+    }
+
+    #[tokio::test]
+    async fn exec_mcp_tool_surfaces_http_error_body_and_redacts_secrets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secret = "ghp_1234567890abcdefghijklmnop1234567890";
+        let resp_body = json!({
+            "ok": false,
+            "code": "bad_config",
+            "error": format!("missing repo config; token={}", secret),
+        })
+        .to_string();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let http_resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ade_eng_mcp_err_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("registry")).unwrap();
+        fs::create_dir_all(tmp.join("runs")).unwrap();
+        fs::write(
+            tmp.join("registry").join("tools.json"),
+            json!({
+                "tools": {
+                    "demo-plugin": {
+                        "enabled": true,
+                        "endpoint": format!("http://{}/api/mcp_call", addr)
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (tx, _) = broadcast::channel(16);
+        let sup = SupervisorManager::new(tmp.clone(), tx.clone());
+        let swarm = Arc::new(SwarmEngine::new());
+        let engine = RunEngine::new(tmp.clone(), sup, swarm, tx);
+
+        let mut cfg = Map::new();
+        cfg.insert("tool_id".to_string(), json!("demo-plugin"));
+        cfg.insert("action".to_string(), json!("collect_activity"));
+        cfg.insert("args".to_string(), json!({}));
+        let node = GraphNode {
+            id: "collect_step".to_string(),
+            kind: NodeKind::McpTool,
+            name: "Collect Step".to_string(),
+            description: String::new(),
+            risk: crate::ir::RiskLevel::L0,
+            inputs: Map::new(),
+            input_ports: Vec::new(),
+            outputs: Vec::new(),
+            config: cfg,
+            extra: Default::default(),
+        };
+
+        let out = engine.exec_mcp_tool("run_mcp_err", &node, &json!({})).await;
+        let _ = server.await;
+        assert_eq!(out.status, "FAILED");
+        let err = out.error.unwrap_or_default();
+        assert!(err.contains("HTTP 400 Bad Request"), "err={}", err);
+        assert!(err.contains("missing repo config"), "err={}", err);
+        assert!(!err.contains(secret), "secret must be redacted from node error: {}", err);
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(
+            out.tool_calls[0].result_summary.get("code").and_then(|v| v.as_str()),
+            Some("bad_config")
+        );
+        let summary_str = out.tool_calls[0].result_summary.to_string();
+        assert!(!summary_str.contains(secret), "secret must be redacted from tool call summary");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
