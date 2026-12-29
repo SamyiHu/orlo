@@ -33,6 +33,7 @@ import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
 import type { GraphIR, GraphNode, NodeKind, StepRecord } from "../types";
 import { hasBlockingOverlay, isEditableOrTerminalTarget } from "../utils/keyboard";
+import { useI18n } from "../i18n";
 import { isRecordingShortcut, matchesShortcut } from "../utils/shortcuts";
 import { loadUiPrefs, saveUiPrefs, subscribeUiPrefs, type CanvasEdgeStyle } from "../utils/uiPrefs";
 import { StudioCopilotFloat } from "./StudioCopilotFloat";
@@ -67,6 +68,7 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
   const [dockDensity, setDockDensity] = useState<"full" | "compact" | "minimal">("full");
   const [dockMoreOpen, setDockMoreOpen] = useState(false);
   const [zoomLod, setZoomLod] = useState<"detail" | "overview">("detail");
+  const { pick } = useI18n();
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [nodeDims, setNodeDims] = useState<Record<string, { width: number; height: number }>>({});
@@ -874,12 +876,12 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
     edgeDrawKind === "data" ? "control" : edgeDrawKind;
   const edgeKindOptions = useMemo(
     () => [
-      { value: "control", label: "流转", description: "顺序控制/数据连线" },
-      { value: "handoff", label: "移交", description: "跨角色交接连线" },
-      { value: "spawn", label: "蔓延", description: "并行子任务派发连线" },
-      { value: "rework", label: "打回", description: "审核不通过打回重做" },
+      { value: "control", label: pick("流转", "Flow"), description: pick("顺序控制/数据连线", "Sequential control/data edge") },
+      { value: "handoff", label: pick("移交", "Handoff"), description: pick("跨角色交接连线", "Cross-role handoff edge") },
+      { value: "spawn", label: pick("蔓延", "Fan-out"), description: pick("并行子任务派发连线", "Parallel subtask spawn edge") },
+      { value: "rework", label: pick("打回", "Rework"), description: pick("审核不通过打回重做", "Review rejection rework loop") },
     ],
-    []
+    [pick]
   );
   const providerSelectOptions = useMemo(
     () =>
@@ -889,10 +891,10 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
           value: pid,
           label: pid,
           statusDot: (p.available ? "online" : "offline") as "online" | "offline",
-          badge: p.available ? "就绪" : "未装",
+          badge: p.available ? pick("就绪", "Ready") : pick("未装", "Missing"),
         };
       }),
-    [providers]
+    [providers, pick]
   );
 
   return (
@@ -975,7 +977,7 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
 
               <span className="canvas-dock-sep" />
 
-              <div className="seg-control" title="全画布连线风格" data-testid="canvas-edge-style-switch">
+              <div className="seg-control" title={pick("全画布连线风格", "Canvas edge style")} data-testid="canvas-edge-style-switch">
                 <button
                   type="button"
                   className={`seg-btn ${edgeStyle === "ortho" ? "active" : ""}`}
@@ -983,7 +985,7 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
                   onClick={() => handleEdgeStyleChange("ortho")}
                 >
                   <Waypoints size={11} />
-                  <span>折线</span>
+                  <span>{pick("折线", "Ortho")}</span>
                 </button>
                 <button
                   type="button"
@@ -992,7 +994,7 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
                   onClick={() => handleEdgeStyleChange("bezier")}
                 >
                   <Spline size={11} />
-                  <span>曲线</span>
+                  <span>{pick("曲线", "Bezier")}</span>
                 </button>
               </div>
 
@@ -1000,28 +1002,28 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
                 <>
                   <span className="canvas-dock-sep" />
 
-                  <div className="seg-control" title="新建连线类型" data-testid="canvas-edge-kind-switch">
+                  <div className="seg-control" title={pick("新建连线类型", "New edge type")} data-testid="canvas-edge-kind-switch">
                     <button
                       type="button"
                       className={`seg-btn ${activeEdgeDrawValue === "control" ? "active" : ""}`}
                       onClick={() => setEdgeDrawKind("control")}
                     >
                       <GitCommitHorizontal size={11} />
-                      <span>流转</span>
+                      <span>{pick("流转", "Flow")}</span>
                     </button>
                     <button
                       type="button"
                       className={`seg-btn ${activeEdgeDrawValue === "handoff" ? "active" : ""}`}
                       onClick={() => setEdgeDrawKind("handoff")}
                     >
-                      <span>移交</span>
+                      <span>{pick("移交", "Handoff")}</span>
                     </button>
                     <button
                       type="button"
                       className={`seg-btn ${activeEdgeDrawValue === "spawn" ? "active" : ""}`}
                       onClick={() => setEdgeDrawKind("spawn")}
                     >
-                      <span>蔓延</span>
+                      <span>{pick("蔓延", "Fan-out")}</span>
                     </button>
                     <button
                       type="button"
@@ -1029,7 +1031,7 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
                       onClick={() => setEdgeDrawKind("rework")}
                     >
                       <RotateCcw size={11} />
-                      <span>打回</span>
+                      <span>{pick("打回", "Rework")}</span>
                     </button>
                   </div>
 
@@ -1040,14 +1042,17 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
                         size="xs"
                         mono
                         style={{ width: 96 }}
-                        title="一键切换全图所有 AI 节点的执行引擎"
-                        placeholder="AI 引擎"
+                        title={pick("一键切换全图所有 AI 节点的执行引擎", "Switch AI engine for all AI nodes")}
+                        placeholder={pick("AI 引擎", "AI Engine")}
                         value=""
                         options={providerSelectOptions}
                         onChange={(val) => {
                           if (!val) return;
                           setAllNodesProvider(val);
-                          showToast(`已将全图 AI 节点切换为 ${val}（请点击保存）`, "ok");
+                          showToast(
+                            pick(`已将全图 AI 节点切换为 ${val}（请点击保存）`, `Switched all AI nodes to ${val} (save to apply)`),
+                            "ok"
+                          );
                         }}
                       />
                     </>
@@ -1086,11 +1091,11 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
                 type="button"
                 className="btn btn-xs btn-ghost canvas-dock-compact-btn"
                 data-testid="canvas-edge-style-switch"
-                title={`连线风格：当前为${edgeStyle === "ortho" ? "折线" : "曲线"}（点击一键切换）`}
+                title={pick(`连线风格：当前为${edgeStyle === "ortho" ? "折线" : "曲线"}（点击一键切换）`, `Edge style: ${edgeStyle === "ortho" ? "Ortho" : "Bezier"} (click to toggle)`)}
                 onClick={() => handleEdgeStyleChange(edgeStyle === "ortho" ? "bezier" : "ortho")}
               >
                 {edgeStyle === "ortho" ? <Waypoints size={12} /> : <Spline size={12} />}
-                {dockDensity === "compact" && <span>{edgeStyle === "ortho" ? "折线" : "曲线"}</span>}
+                {dockDensity === "compact" && <span>{edgeStyle === "ortho" ? pick("折线", "Ortho") : pick("曲线", "Bezier")}</span>}
               </button>
 
               {mode === "build" && activeGraph.editable && (

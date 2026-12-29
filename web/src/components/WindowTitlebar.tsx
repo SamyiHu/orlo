@@ -23,6 +23,7 @@ import { useNavHistoryStore } from "../stores/navHistoryStore";
 import {
   resolveHeaderVisible,
   resolvePluginHeaderAction,
+  resolveLocalizedPluginTitle,
   usePluginUiStore,
 } from "../stores/pluginUiStore";
 import { useRunStore } from "../stores/runStore";
@@ -114,7 +115,7 @@ export const WindowTitlebar: React.FC<WindowTitlebarProps> = ({
   onNavigateBack,
   onNavigateForward,
 }) => {
-  const { t, pick } = useI18n();
+  const { t, isEn, pick } = useI18n();
   const [maximized, setMaximized] = useState(false);
 
   const sidebarCollapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
@@ -443,11 +444,7 @@ export const WindowTitlebar: React.FC<WindowTitlebarProps> = ({
                   : action === "popover"
                     ? openDockPopoverId === pid
                     : activeTab === makePluginWorkbenchTab(pid);
-            const label =
-              (p.ui?.header_label || "").trim() ||
-              (p.ui?.split_pane_title || "").trim() ||
-              (p.label || "").trim() ||
-              pid;
+            const label = resolveLocalizedPluginTitle(p, "header", isEn);
             const iconName = p.ui?.header_icon || p.ui?.nav_icon;
             return (
               <button

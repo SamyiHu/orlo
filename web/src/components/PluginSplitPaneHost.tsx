@@ -7,7 +7,8 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
-import { isLocalHttpUrl, usePluginUiStore } from "../stores/pluginUiStore";
+import { isLocalHttpUrl, resolveLocalizedPluginTitle, usePluginUiStore } from "../stores/pluginUiStore";
+import { useI18n } from "../i18n";
 import { useWindowStore } from "../stores/windowStore";
 import type { PluginInfo } from "../types";
 import {
@@ -60,13 +61,9 @@ export const PluginSplitPaneHost: React.FC<PluginSplitPaneHostProps> = ({
   onRequestMinWidth,
   onShowToast,
 }) => {
+  const { isEn } = useI18n();
   const pid = plugin.tool_id || plugin.id || "";
-  const title =
-    (plugin.ui?.split_pane_title || "").trim() ||
-    (plugin.ui?.header_label || "").trim() ||
-    (plugin.ui?.nav_label || "").trim() ||
-    (plugin.label || "").trim() ||
-    pid;
+  const title = resolveLocalizedPluginTitle(plugin, "split", isEn);
   const iconName = plugin.ui?.header_icon || plugin.ui?.nav_icon;
   const hasClient = Boolean(plugin.has_client_bundle && pid);
   const hasLocalWeb = Boolean(plugin.web_url && isLocalHttpUrl(plugin.web_url));

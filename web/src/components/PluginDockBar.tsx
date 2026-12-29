@@ -48,7 +48,7 @@ export const PluginDockBar: React.FC<{
   triggerOnly?: boolean;
   onShowToast?: (text: string, tone?: "info" | "ok" | "error") => void;
 }> = ({ threadKey, triggerOnly = false, onShowToast }) => {
-  const { pick } = useI18n();
+  const { isEn, pick } = useI18n();
   const overview = useRunStore((s) => s.overview);
   const openWindows = useWindowStore((s) => s.windows);
   const focusWindow = useWindowStore((s) => s.focusWindow);
@@ -266,7 +266,7 @@ export const PluginDockBar: React.FC<{
             const chipText =
               pid === "serialkit" && live && live.connected
                 ? `${live.label}${live.rate ? ` ${live.rate}/s` : ""}`
-                : resolvePluginShortLabel(p);
+                : resolvePluginShortLabel(p, isEn);
 
             const statusNote =
               pid === "serialkit" && live && !live.connected
@@ -275,12 +275,12 @@ export const PluginDockBar: React.FC<{
 
             const actionHint =
               dockAction === "split_pane"
-                ? "单击切换右侧分栏 · 双击弹出悬浮窗"
+                ? pick("单击切换右侧分栏 · 双击弹出悬浮窗", "Click to toggle split pane · Double-click to pop out")
                 : dockAction === "floating"
-                  ? "单击打开悬浮窗"
+                  ? pick("单击打开悬浮窗", "Click to open floating window")
                   : dockAction === "workbench"
-                    ? "单击进入全屏工作台 · 双击弹出悬浮窗"
-                    : "单击展开小窗 · 双击弹出悬浮窗";
+                    ? pick("单击进入全屏工作台 · 双击弹出悬浮窗", "Click to open workbench · Double-click to pop out")
+                    : pick("单击展开小窗 · 双击弹出悬浮窗", "Click to toggle widget · Double-click to pop out");
 
             return (
               <button

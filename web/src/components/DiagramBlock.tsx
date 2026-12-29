@@ -2,6 +2,7 @@ import React, { useEffect, useId, useMemo, useState } from "react";
 import { Code2, Copy, Eye, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
 import { buildAsciiDiagramModel } from "../utils/asciiDiagram";
 import { MorphActionButton } from "./MorphActionButton";
+import { useI18n } from "../i18n";
 
 function useHostTheme(): "dark" | "light" {
   const read = () =>
@@ -199,6 +200,7 @@ const DiagramCardShell: React.FC<{
   onZoomChange: (next: number) => void;
   children: React.ReactNode;
 }> = ({ badge, code, testId, showSource, onToggleSource, zoom, onZoomChange, children }) => {
+  const { pick } = useI18n();
   const [copied, setCopied] = useState(false);
 
   return (
@@ -211,8 +213,8 @@ const DiagramCardShell: React.FC<{
               <button
                 type="button"
                 className="btn btn-xs btn-ghost"
-                title="缩小"
-                aria-label="缩小图形"
+                title={pick("缩小", "Zoom out")}
+                aria-label={pick("缩小图形", "Zoom out diagram")}
                 onClick={() => onZoomChange(Math.max(0.5, Number((zoom - 0.15).toFixed(2))))}
               >
                 <ZoomOut size={11} />
@@ -220,7 +222,7 @@ const DiagramCardShell: React.FC<{
               <button
                 type="button"
                 className="btn btn-xs btn-ghost mono"
-                title="重置缩放"
+                title={pick("重置缩放", "Reset zoom")}
                 onClick={() => onZoomChange(1)}
               >
                 {Math.round(zoom * 100)}%
@@ -228,8 +230,8 @@ const DiagramCardShell: React.FC<{
               <button
                 type="button"
                 className="btn btn-xs btn-ghost"
-                title="放大"
-                aria-label="放大图形"
+                title={pick("放大", "Zoom in")}
+                aria-label={pick("放大图形", "Zoom in diagram")}
                 onClick={() => onZoomChange(Math.min(2.2, Number((zoom + 0.15).toFixed(2))))}
               >
                 <ZoomIn size={11} />
@@ -238,8 +240,8 @@ const DiagramCardShell: React.FC<{
                 <button
                   type="button"
                   className="btn btn-xs btn-ghost"
-                  title="复位"
-                  aria-label="复位缩放"
+                  title={pick("复位", "Reset")}
+                  aria-label={pick("复位缩放", "Reset zoom")}
                   onClick={() => onZoomChange(1)}
                 >
                   <RotateCcw size={10.5} />
@@ -253,12 +255,12 @@ const DiagramCardShell: React.FC<{
             onClick={onToggleSource}
           >
             {showSource ? <Eye size={11} /> : <Code2 size={11} />}
-            <span>{showSource ? "图形" : "源码"}</span>
+            <span>{showSource ? pick("图形", "Diagram") : pick("源码", "Source")}</span>
           </button>
           <MorphActionButton
             status={copied ? "done" : "idle"}
-            idleLabel="复制"
-            doneLabel="已复制"
+            idleLabel={pick("复制", "Copy")}
+            doneLabel={pick("已复制", "Copied")}
             idleIcon={<Copy size={11} />}
             className="btn btn-xs btn-ghost"
             onClick={() => {

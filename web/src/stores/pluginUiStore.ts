@@ -179,15 +179,47 @@ export function resolvePluginDockAction(p: PluginInfo): PluginDockAction {
   return "popover";
 }
 
-export function resolvePluginShortLabel(p: PluginInfo): string {
-  const explicit = (p.ui?.dock_label || "").trim();
-  if (explicit) return explicit;
+export function resolveLocalizedPluginTitle(
+  p: PluginInfo,
+  kind: "dock" | "header" | "split",
+  isEn: boolean
+): string {
   const id = p.tool_id || p.id || "";
-  if (id === "serialkit") return "串口";
-  if (id === "dsh-visio") return "Visio";
-  if (id === "local-media") return "本地媒体";
-  const lbl = (p.label || id).trim();
-  return lbl.length > 10 ? `${lbl.slice(0, 10)}…` : lbl;
+  if (isEn) {
+    if (id === "computer-use") return kind === "dock" ? "Desktop" : "Computer Use";
+    if (id === "ego-browser") return "Browser";
+    if (id === "serialkit") return "SerialKit";
+    if (id === "dsh-visio") return "Visio";
+    if (id === "local-media") return "Local Media";
+  }
+  if (kind === "dock") {
+    const explicit = (p.ui?.dock_label || "").trim();
+    if (explicit) return explicit;
+    if (id === "serialkit") return "串口";
+    if (id === "dsh-visio") return "Visio";
+    if (id === "local-media") return "本地媒体";
+    const lbl = (p.label || id).trim();
+    return lbl.length > 10 ? `${lbl.slice(0, 10)}…` : lbl;
+  }
+  if (kind === "split") {
+    return (
+      (p.ui?.split_pane_title || "").trim() ||
+      (p.ui?.header_label || "").trim() ||
+      (p.ui?.nav_label || "").trim() ||
+      (p.label || "").trim() ||
+      id
+    );
+  }
+  return (
+    (p.ui?.header_label || "").trim() ||
+    (p.ui?.split_pane_title || "").trim() ||
+    (p.label || "").trim() ||
+    id
+  );
+}
+
+export function resolvePluginShortLabel(p: PluginInfo, isEn = false): string {
+  return resolveLocalizedPluginTitle(p, "dock", isEn);
 }
 
 export interface SplitWidthClampInput {

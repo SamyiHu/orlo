@@ -741,10 +741,26 @@
             }
           }
 
+          function useIsEnglish() {
+            const read = () =>
+              typeof document !== "undefined" &&
+              String(document.documentElement.lang || "").toLowerCase().startsWith("en");
+            const [isEn, setIsEn] = useState(read);
+            useEffect(() => {
+              if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+              const obs = new MutationObserver(() => setIsEn(read()));
+              obs.observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
+              return () => obs.disconnect();
+            }, []);
+            return isEn;
+          }
+
           // ================================================================
           // Compact Launcher ("main" slot: Dock popover / Inline chat card)
           // ================================================================
           function ComputerUseLauncher() {
+            const isEn = useIsEnglish();
+            const L = (zh, en) => (isEn ? en : zh);
             const [status, setStatus] = useState(null);
             const [busy, setBusy] = useState(false);
             const [err, setErr] = useState("");
@@ -804,12 +820,12 @@
                     h("span", {
                       className: `cu-dot ${stopped ? "danger" : bound ? "ok" : ""}`,
                     }),
-                    h("h3", { className: "cu-title" }, "桌面协同操控")
+                    h("h3", { className: "cu-title" }, L("桌面协同操控", "Desktop Computer Use"))
                   ),
                   h(
                     "span",
                     { className: `cu-pill ${stopped ? "danger" : bound ? "ok" : ""}` },
-                    stopped ? "已急停" : bound ? "已绑定窗口" : "待绑定"
+                    stopped ? L("已急停", "Stopped") : bound ? L("已绑定窗口", "Bound") : L("待绑定", "Unbound")
                   )
                 ),
                 h(
@@ -817,7 +833,10 @@
                   { className: "cu-desc cu-ellipsis", title: bound ? `${bound.process_name} — ${bound.title}` : undefined },
                   bound
                     ? `${bound.process_name} · ${bound.title}`
-                    : "绑定任意桌面应用窗口后，AI 将通过 UIA 语义树、文本直读与局部标尺图高效协作。"
+                    : L(
+                        "绑定任意桌面应用窗口后，AI 将通过 UIA 语义树、文本直读与局部标尺图高效协作。",
+                        "Bind any desktop window to collaborate via UIA semantic trees, zero-OCR text reads, and ROI captures."
+                      )
                 ),
                 err ? h("div", { className: "cu-banner danger" }, err) : null,
                 h(
@@ -831,7 +850,7 @@
                       "data-testid": "cu-open-split-btn",
                       onClick: () => splitPane && splitPane.open && splitPane.open(),
                     },
-                    "打开桌面操控台"
+                    L("打开桌面操控台", "Open Computer Use")
                   ),
                   h(
                     "button",
@@ -841,7 +860,7 @@
                       disabled: busy,
                       onClick: toggleStop,
                     },
-                    stopped ? "恢复操控" : "急停 (Ctrl+Alt+Esc)"
+                    stopped ? L("恢复操控", "Resume") : L("急停 (Ctrl+Alt+Esc)", "E-Stop (Ctrl+Alt+Esc)")
                   ),
                   h(
                     "button",
@@ -851,7 +870,7 @@
                       disabled: busy,
                       onClick: refreshStatus,
                     },
-                    busy ? "刷新中…" : "刷新"
+                    busy ? L("刷新中…", "Refreshing…") : L("刷新", "Refresh")
                   )
                 )
               )
@@ -862,6 +881,8 @@
           // Full Studio Panel ("split_pane" & "floating" slots)
           // ================================================================
           function ComputerUseWorkspace() {
+            const isEn = useIsEnglish();
+            const L = (zh, en) => (isEn ? en : zh);
             const [status, setStatus] = useState(null);
             const [windows, setWindows] = useState([]);
             const [winMenuOpen, setWinMenuOpen] = useState(false);
@@ -900,7 +921,7 @@
             useEffect(() => {
               if (!splitPane || typeof splitPane.setHeaderBadge !== "function") return;
               if (stopped) {
-                splitPane.setHeaderBadge("已急停");
+                splitPane.setHeaderBadge(L("已急停", "E-Stop"));
               } else if (bound?.process_name) {
                 splitPane.setHeaderBadge(bound.process_name);
               } else {
@@ -1285,9 +1306,9 @@
                         "span",
                         {
                           className: "cu-ellipsis",
-                          title: bound ? `${bound.process_name} — ${bound.title}` : "选择要绑定的目标桌面窗口",
+                          title: bound ? `${bound.process_name} — ${bound.title}` : L("选择要绑定的目标桌面窗口", "Select target desktop window"),
                         },
-                        bound ? `${bound.process_name} · ${bound.title}` : "选择目标桌面窗口…"
+                        bound ? `${bound.process_name} · ${bound.title}` : L("选择目标桌面窗口…", "Select target window…")
                       )
                     ),
                     h("span", { style: { fontSize: "10px", opacity: 0.65, flexShrink: 0 } }, winMenuOpen ? "▲" : "▼")
@@ -1302,7 +1323,7 @@
                           h("input", {
                             type: "text",
                             className: "cu-search-input",
-                            placeholder: "筛选进程名或窗口标题…",
+                            placeholder: L("筛选进程名或窗口标题…", "Filter process or title…"),
                             value: winQuery,
                             onChange: (e) => setWinQuery(e.target.value),
                             autoFocus: true,
@@ -1314,7 +1335,7 @@
                               className: "cu-btn sm",
                               onClick: refreshStatusAndWindows,
                             },
-                            "刷新"
+                            L("刷新", "Refresh")
                           ),
                           bound
                             ? h(
@@ -1324,7 +1345,7 @@
                                   className: "cu-btn sm",
                                   onClick: unbindWindow,
                                 },
-                                "解绑"
+                                L("解绑", "Unbind")
                               )
                             : null
                         ),
@@ -1335,7 +1356,7 @@
                             ? h(
                                 "div",
                                 { style: { padding: "14px 10px", textAlign: "center", color: "var(--cu-muted)", fontSize: "12px" } },
-                                "未找到可绑定的桌面窗口（已自动排除本应用与系统安全窗口）"
+                                L("未找到可绑定的桌面窗口（已自动排除本应用与系统安全窗口）", "No bindable windows found (Orlo and OS security windows are excluded)")
                               )
                             : filteredWindows.map((w) =>
                                 h(
@@ -1349,15 +1370,15 @@
                                   h(
                                     "div",
                                     { className: "cu-popover-item-main" },
-                                    h("div", { className: "cu-popover-item-title", title: w.title }, w.title || "(无标题)"),
+                                    h("div", { className: "cu-popover-item-title", title: w.title }, w.title || L("(无标题)", "(Untitled)")),
                                     h(
                                       "div",
                                       { className: "cu-popover-item-meta" },
                                       `${w.process_name || "unknown"} · ${w.rect_phys?.[2] || 0}×${w.rect_phys?.[3] || 0} @ ${w.dpi || 96}dpi`
                                     )
                                   ),
-                                  w.is_minimized ? h("span", { className: "cu-pill" }, "最小化") : null,
-                                  bound && bound.hwnd === w.hwnd ? h("span", { className: "cu-pill ok" }, "已绑定") : null
+                                  w.is_minimized ? h("span", { className: "cu-pill" }, L("最小化", "Minimized")) : null,
+                                  bound && bound.hwnd === w.hwnd ? h("span", { className: "cu-pill ok" }, L("已绑定", "Bound")) : null
                                 )
                               )
                         )
@@ -1373,14 +1394,14 @@
                     disabled: !bound || Boolean(busy),
                     onClick: () => runSnapshot({ som: somOn, grid: gridOn }),
                   },
-                  busy === "snapshot" ? "抓取中…" : "抓取快照"
+                  busy === "snapshot" ? L("抓取中…", "Capturing…") : L("抓取快照", "Snapshot")
                 ),
                 h(
                   "button",
                   {
                     type: "button",
                     className: `cu-btn sm ${somOn ? "active" : ""}`,
-                    title: "在截图上叠加 @uN 控件编号框",
+                    title: L("在截图上叠加 @uN 控件编号框", "Overlay @uN control markers on screenshot"),
                     onClick: () => setSomOn((v) => !v),
                   },
                   "SoM"
@@ -1390,10 +1411,10 @@
                   {
                     type: "button",
                     className: `cu-btn sm ${gridOn ? "active" : ""}`,
-                    title: "在截图上叠加 0..1000 归一化坐标标尺网格",
+                    title: L("在截图上叠加 0..1000 归一化坐标标尺网格", "Overlay 0..1000 normalized coordinate grid"),
                     onClick: () => setGridOn((v) => !v),
                   },
-                  "网格"
+                  L("网格", "Grid")
                 ),
                 h(
                   "button",
@@ -1401,10 +1422,10 @@
                     type: "button",
                     className: `cu-btn sm ${stopped ? "danger-solid" : "danger-outline"}`,
                     "data-testid": "cu-emergency-stop-btn",
-                    title: "全局急停开关（快捷键 Ctrl+Alt+Esc）",
+                    title: L("全局急停开关（快捷键 Ctrl+Alt+Esc）", "Global emergency stop (Ctrl+Alt+Esc)"),
                     onClick: toggleEmergencyStop,
                   },
-                  stopped ? "已急停 · 恢复" : "急停"
+                  stopped ? L("已急停 · 恢复", "Stopped · Resume") : L("急停", "E-Stop")
                 )
               ),
 
@@ -1415,25 +1436,25 @@
                 h(
                   "div",
                   { className: "cu-metric" },
-                  h("span", { className: "cu-metric-k" }, "引擎"),
+                  h("span", { className: "cu-metric-k" }, L("引擎", "Engine")),
                   h("span", { className: "cu-metric-v" }, status?.engine || "rust-win32-uia")
                 ),
                 h(
                   "div",
                   { className: "cu-metric" },
-                  h("span", { className: "cu-metric-k" }, "UIA 控件"),
+                  h("span", { className: "cu-metric-k" }, L("UIA 控件", "UIA Nodes")),
                   h("span", { className: "cu-metric-v" }, String(nodes.length))
                 ),
                 h(
                   "div",
                   { className: "cu-metric" },
-                  h("span", { className: "cu-metric-k" }, "弹窗"),
+                  h("span", { className: "cu-metric-k" }, L("弹窗", "Dialogs")),
                   h("span", { className: "cu-metric-v" }, String(dialogs.length))
                 ),
                 h(
                   "div",
                   { className: "cu-metric" },
-                  h("span", { className: "cu-metric-k" }, "高危护栏"),
+                  h("span", { className: "cu-metric-k" }, L("高危护栏", "Guards")),
                   h("span", { className: "cu-metric-v" }, String(highRiskCount))
                 ),
                 bound
@@ -1454,9 +1475,9 @@
                   "div",
                   { className: "cu-tabs", role: "tablist" },
                   [
-                    { id: "preview", label: "画面与点选" },
-                    { id: "controls", label: `控件树 (${nodes.length})` },
-                    { id: "log", label: "文本/日志直读" },
+                    { id: "preview", label: L("画面与点选", "Preview & Pick") },
+                    { id: "controls", label: L(`控件树 (${nodes.length})`, `Controls (${nodes.length})`) },
+                    { id: "log", label: L("文本/日志直读", "Direct Text") },
                   ].map((item) =>
                     h(
                       "button",
@@ -1485,7 +1506,7 @@
                               className: "cu-btn sm",
                               onClick: () => runScreenshot(null),
                             },
-                            "重置全窗"
+                            L("重置全窗", "Reset ROI")
                           )
                         : null,
                       h(
@@ -1496,7 +1517,7 @@
                           disabled: Boolean(busy),
                           onClick: () => runScreenshot(capture?.crop_norm || null),
                         },
-                        busy === "screenshot" ? "截图中…" : "刷新截图"
+                        busy === "screenshot" ? L("截图中…", "Capturing…") : L("刷新截图", "Refresh")
                       )
                     )
                   : null
@@ -1571,11 +1592,14 @@
                     ? h(
                         "div",
                         { className: "cu-empty" },
-                        h("h3", null, "尚未绑定目标桌面窗口"),
+                        h("h3", null, L("尚未绑定目标桌面窗口", "No Target Window Bound")),
                         h(
                           "p",
                           null,
-                          "请先在顶部选择目标桌面窗口（如本地 IDE、构建/测试上位机、调试工具或任意 Windows 应用）。绑定后支持后台 UIA 控件定位、文本/日志免 OCR 直读与单窗口局部高清截图。"
+                          L(
+                            "请先在顶部选择目标桌面窗口（如本地 IDE、构建/测试上位机、调试工具或任意 Windows 应用）。绑定后支持后台 UIA 控件定位、文本/日志免 OCR 直读与单窗口局部高清截图。",
+                            "Choose a desktop window above (IDE, build monitor, hardware utility, or any Windows app) to inspect its UIA control tree, read logs without OCR, and capture ROI snapshots."
+                          )
                         ),
                         h(
                           "button",
@@ -1587,7 +1611,7 @@
                               void refreshStatusAndWindows();
                             },
                           },
-                          "选择桌面窗口"
+                          L("选择桌面窗口", "Select Window")
                         )
                       )
                     : tab === "preview"
@@ -1635,8 +1659,8 @@
                               : h(
                                   "div",
                                   { className: "cu-empty" },
-                                  h("h3", null, "点击「抓取快照」或「刷新截图」获取窗口画面"),
-                                  h("p", null, "支持在预览图上点击定位 @uN / 归一化坐标，或拖拽框选示波器波形与原理图局部放大。")
+                                  h("h3", null, L("点击「抓取快照」或「刷新截图」获取窗口画面", "Click \"Snapshot\" or \"Refresh\" to Capture Window")),
+                                  h("p", null, L("支持在预览图上点击定位 @uN / 归一化坐标，或拖拽框选局部高清放大。", "Click the preview to target @uN controls or normalized coordinates, or drag to zoom an ROI."))
                                 )
                           ),
                           h(
@@ -1672,7 +1696,10 @@
                                 : h(
                                     "div",
                                     { className: "cu-node-meta" },
-                                    "单击预览图读取归一化坐标 [0..1000] 与命中控件；拖拽框选局部放大并开启坐标网格。"
+                                    L(
+                                      "单击预览图读取归一化坐标 [0..1000] 与命中控件；拖拽框选局部放大并开启坐标网格。",
+                                      "Click preview to inspect normalized [0..1000] coordinates & UIA hits; drag to zoom an ROI."
+                                    )
                                   )
                             ),
                             pickedPt
@@ -1797,14 +1824,14 @@
                               h("input", {
                                 type: "text",
                                 className: "cu-search-input",
-                                placeholder: "输入快捷键（如 Ctrl+S / F7 / F8）或待粘贴文本…",
+                                placeholder: L("输入快捷键（如 Ctrl+S / F7 / F8）或待粘贴文本…", "Enter shortcut (Ctrl+S / F7 / F8) or text to paste…"),
                                 value: quickInput,
                                 onChange: (e) => setQuickInput(e.target.value),
                                 onKeyDown: (e) => {
                                   if (e.key === "Enter" && quickInput.trim() && !busy) {
                                     void executeDirectAct(
                                       { action: "key", key: quickInput.trim() },
-                                      `已发送按键 ${quickInput.trim()}`
+                                      L(`已发送按键 ${quickInput.trim()}`, `Sent key ${quickInput.trim()}`)
                                     );
                                   }
                                 },
@@ -1818,10 +1845,10 @@
                                   onClick: () =>
                                     void executeDirectAct(
                                       { action: "key", key: quickInput.trim() },
-                                      `已发送按键 ${quickInput.trim()}`
+                                      L(`已发送按键 ${quickInput.trim()}`, `Sent key ${quickInput.trim()}`)
                                     ),
                                 },
-                                "发按键"
+                                L("发按键", "Send Key")
                               ),
                               h(
                                 "button",
@@ -1838,10 +1865,10 @@
                                         x: pickedPt ? pickedPt.nx : undefined,
                                         y: pickedPt ? pickedPt.ny : undefined,
                                       },
-                                      "已通过 IME 安全剪贴板粘贴文本"
+                                      L("已通过 IME 安全剪贴板粘贴文本", "Pasted text via IME-safe clipboard")
                                     ),
                                 },
-                                "粘贴文本"
+                                L("粘贴文本", "Paste Text")
                               )
                             ),
                             h(

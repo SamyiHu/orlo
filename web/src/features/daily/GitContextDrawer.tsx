@@ -15,6 +15,7 @@ import {
 import { VirtualizedDiffNavList, type DiffNavFileItem } from "../../components/VirtualizedDiffNavList";
 import type { DiffInlineComment } from "../../utils/diffComments";
 import type { ProjectInfo } from "../../types";
+import { useI18n } from "../../i18n";
 
 export interface GitContextDrawerProps {
   drawerRef: React.RefObject<HTMLElement | null>;
@@ -105,6 +106,7 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = React.memo(({
   onCreateWorktree,
   onRunQuickAction,
 }) => {
+  const { pick } = useI18n();
   const [commitFlashing, setCommitFlashing] = useState(false);
 
   useEffect(() => {
@@ -152,7 +154,7 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = React.memo(({
                 onClick={() => setDrawerTab("diff")}
               >
                 <FileDiff size={13} />
-                <span>变更</span>
+                <span>{pick("变更", "Changes")}</span>
                 {diffFiles.length > 0 && <span className="ade-nav-count">{diffFiles.length}</span>}
               </button>
             )}
@@ -163,14 +165,14 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = React.memo(({
                 onClick={() => setDrawerTab("actions")}
               >
                 <Terminal size={13} />
-                <span>输出</span>
+                <span>{pick("输出", "Output")}</span>
               </button>
             )}
           </div>
           <button
             type="button"
             className="ade-icon-btn sm"
-            title="关闭侧边抽屉"
+            title={pick("关闭侧边抽屉", "Close drawer")}
             onClick={() => setDrawerOpen(false)}
           >
             <X size={14} />
@@ -182,7 +184,7 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = React.memo(({
             <div className="ade-drawer-stack">
               <div className="ade-drawer-sec-head">
                 <div className="ade-drawer-sec-title">
-                  <span>Git 变更</span>
+                  <span>{pick("Git 变更", "Git Changes")}</span>
                   <span className="ade-drawer-sec-count mono">{diffFiles.length}</span>
                 </div>
                 <div className="ade-drawer-sec-actions">
@@ -191,11 +193,11 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = React.memo(({
                       type="button"
                       className="btn btn-xs btn-ghost"
                       disabled={stagingBusy}
-                      title="暂存全部变更文件"
+                      title={pick("暂存全部变更文件", "Stage all changed files")}
                       onClick={() => onToggleStageAll(true)}
                     >
                       <Plus size={11} />
-                      <span>全部暂存</span>
+                      <span>{pick("全部暂存", "Stage All")}</span>
                     </button>
                   )}
                   <button
@@ -205,7 +207,7 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = React.memo(({
                     onClick={onRefreshProjectContext}
                   >
                     <RefreshCw size={11} className={loadingDiff ? "spin" : ""} />
-                    <span>刷新</span>
+                    <span>{pick("刷新", "Refresh")}</span>
                   </button>
                 </div>
               </div>
@@ -270,8 +272,8 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = React.memo(({
                       disabled={suggestingCommit || committing}
                       placeholder={
                         stagedFilesCount > 0
-                          ? `提交 ${stagedFilesCount} 个已暂存文件…`
-                          : `输入 Commit 说明（将自动暂存 ${diffFiles.length} 个文件）…`
+                          ? pick(`提交 ${stagedFilesCount} 个已暂存文件…`, `Commit ${stagedFilesCount} staged files…`)
+                          : pick(`输入 Commit 说明（将自动暂存 ${diffFiles.length} 个文件）…`, `Commit message (auto-stages ${diffFiles.length} files)…`)
                       }
                       value={commitMsg}
                       onChange={(e) => setCommitMsg(e.target.value)}
@@ -308,7 +310,7 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = React.memo(({
                       onClick={onGitCommit}
                     >
                       {committing ? <Loader2 size={11} className="spin" /> : <GitCommitHorizontal size={12} />}
-                      <span>{committing ? "提交中…" : "提交"}</span>
+                      <span>{committing ? pick("提交中…", "Committing…") : pick("提交", "Commit")}</span>
                     </button>
                   </div>
                 </div>
@@ -341,7 +343,7 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = React.memo(({
               {/* Worktree Manager */}
               <div className="ade-drawer-divider" />
               <div className="ade-drawer-sec-head">
-                <span>Git Worktrees（{worktrees.length}）</span>
+                <span>{pick(`Git Worktrees（${worktrees.length}）`, `Git Worktrees (${worktrees.length})`)}</span>
               </div>
               <div className="ade-wt-list">
                 {worktrees.map((w) => {
@@ -380,7 +382,7 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = React.memo(({
                   <input
                     className="input"
                     style={{ height: 28, fontSize: 12 }}
-                    placeholder="新分支任务名（如 fix-spi-clk）"
+                    placeholder={pick("新分支任务名（如 fix-spi-clk）", "New branch task (e.g. feat-auth)")}
                     value={newWtTask}
                     onChange={(e) => setNewWtTask(e.target.value)}
                     onKeyDown={(e) => {
@@ -394,7 +396,7 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = React.memo(({
                     onClick={onCreateWorktree}
                   >
                     <Plus size={12} />
-                    <span>创建</span>
+                    <span>{pick("创建", "Create")}</span>
                   </button>
                 </div>
               )}

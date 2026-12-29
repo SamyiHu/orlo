@@ -215,11 +215,26 @@ function localizePermissionOptionName(rawName: string | undefined, kind: string 
   if (norm === "allow" || norm === "approve" || norm === "yes" || norm === "accept" || trimmed === "允许") {
     return isEn ? "Allow" : "允许";
   }
-  if (norm === "allow once" || norm === "approve once" || trimmed === "仅本次允许") {
-    return isEn ? "Allow Once" : "仅本次允许";
+  if (norm === "allow once" || norm === "approve once" || trimmed === "仅本次允许" || trimmed === "允许一次") {
+    return isEn ? "Allow Once" : trimmed === "允许一次" ? "允许一次" : "仅本次允许";
   }
-  if (norm === "allow always" || norm === "always allow" || norm === "allow session" || norm === "allow for session" || trimmed === "始终允许") {
-    return isEn ? "Always Allow" : "始终允许";
+  if (
+    norm === "allow always" ||
+    norm === "always allow" ||
+    norm === "allow session" ||
+    norm === "allow for session" ||
+    trimmed === "始终允许" ||
+    trimmed === "本会话始终允许" ||
+    trimmed === "本会话始终允许写入"
+  ) {
+    if (isEn) {
+      return trimmed === "本会话始终允许写入"
+        ? "Always Allow Writes"
+        : trimmed === "本会话始终允许"
+          ? "Always Allow in Session"
+          : "Always Allow";
+    }
+    return trimmed || "始终允许";
   }
   if (norm === "deny" || norm === "reject" || norm === "reject once" || norm === "deny once" || norm === "cancel" || norm === "no" || trimmed === "拒绝") {
     return isEn ? "Reject" : "拒绝";
@@ -387,7 +402,12 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
 
   const info = useMemo(() => {
     const raw = (perm.raw_input && typeof perm.raw_input === "object" ? perm.raw_input : {}) as Record<string, any>;
-    const permTitle = perm.tool_title || perm.title || perm.tool_kind || perm.kind || (isEn ? "Sensitive Action" : "敏感操作");
+    const localizeFanout = (s: string) =>
+      isEn
+        ? s.replace(/多 Agent 并行扇出审批\s*[·・-]\s*(\d+)\s*个子任务/g, "Multi-Agent Parallel Fan-Out Approval · $1 subtasks")
+        : s;
+    const rawPermTitle = perm.tool_title || perm.title || perm.tool_kind || perm.kind || (isEn ? "Sensitive Action" : "敏感操作");
+    const permTitle = localizeFanout(String(rawPermTitle));
     const kind = String(perm.tool_kind || perm.kind || "other");
     const rawCat = perm.action_category?.trim() || inferCategoryFallback(kind, permTitle, raw, isEn);
     const category = normalizeCategoryDisplay(rawCat, isEn);
@@ -396,8 +416,9 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
     const pathVal = pickFirstString(raw, PATH_KEYS);
     const urlVal = pickFirstString(raw, URL_KEYS);
     const subagentPreview = formatSubagentTargetPreview(permTitle, raw, isEn);
-    const targetPreview =
-      perm.target_preview?.trim() || subagentPreview || cmdVal || pathVal || urlVal || "";
+    const targetPreview = localizeFanout(
+      perm.target_preview?.trim() || subagentPreview || cmdVal || pathVal || urlVal || ""
+    );
     const isSubagent = category === "子智能体协作" || category === "Subagent";
     const isCommand =
       Boolean(cmdVal) ||
@@ -407,8 +428,9 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
       category === "只读检查" ||
       category === "Read-only Check";
 
-    const purpose =
-      perm.purpose?.trim() || inferPurposeFallback(kind, permTitle, raw, targetPreview, isEn);
+    const purpose = localizeFanout(
+      perm.purpose?.trim() || inferPurposeFallback(kind, permTitle, raw, targetPreview, isEn)
+    );
     const agentRationale =
       perm.agent_rationale?.trim() &&
       !purpose.includes(perm.agent_rationale.trim()) &&

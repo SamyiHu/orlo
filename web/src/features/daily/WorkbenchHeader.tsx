@@ -21,6 +21,7 @@ import { makePluginWorkbenchTab, useGraphStore } from "../../stores/graphStore";
 import {
   resolveHeaderVisible,
   resolvePluginHeaderAction,
+  resolveLocalizedPluginTitle,
   usePluginUiStore,
 } from "../../stores/pluginUiStore";
 import { useRunStore } from "../../stores/runStore";
@@ -159,7 +160,7 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
   onTogglePluginSplit,
   showToast,
 }) => {
-  const { locale, pick } = useI18n();
+  const { locale, isEn, pick } = useI18n();
   const overview = useRunStore((s) => s.overview);
   const activeTab = useGraphStore((s) => s.activeTab);
   const setActiveTab = useGraphStore((s) => s.setActiveTab);
@@ -516,11 +517,7 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
                 : action === "popover"
                   ? openDockPopoverId === pid
                   : activeTab === makePluginWorkbenchTab(pid);
-          const label =
-            (p.ui?.header_label || "").trim() ||
-            (p.ui?.split_pane_title || "").trim() ||
-            (p.label || "").trim() ||
-            pid;
+          const label = resolveLocalizedPluginTitle(p, "header", isEn);
           const iconName = p.ui?.header_icon || p.ui?.nav_icon;
           return (
             <button

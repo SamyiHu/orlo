@@ -32,15 +32,16 @@ import { parseUserMessageContent } from "../../utils/userMessageContext";
 import { SystemSwitchDivider } from "./SystemSwitchDivider";
 import { TurnMinimap, type TurnMinimapItem } from "./TurnMinimap";
 import type { DiffFileEntry } from "./useGitDiffContext";
+import { useI18n } from "../../i18n";
 
-function formatCompactAgo(iso?: string): string {
+function formatCompactAgo(iso: string | undefined, isEn: boolean): string {
   if (!iso) return "";
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return "";
   const diff = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diff < 60) return "刚刚";
-  if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}小时前`;
+  if (diff < 60) return isEn ? "Just now" : "刚刚";
+  if (diff < 3600) return isEn ? `${Math.floor(diff / 60)}m ago` : `${Math.floor(diff / 60)}分钟前`;
+  if (diff < 86400) return isEn ? `${Math.floor(diff / 3600)}h ago` : `${Math.floor(diff / 3600)}小时前`;
   const d = new Date(ms);
   const mm = String(d.getMonth() + 1).padStart(2, "0");
   const dd = String(d.getDate()).padStart(2, "0");
@@ -174,6 +175,7 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
   onExpandArtifact,
   showToast,
 }) => {
+  const { isEn, pick } = useI18n();
   return (
     <div className="ade-chat-stage-wrap">
       <TurnMinimap
@@ -441,7 +443,10 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
                         {isEmptyCompletedTurn && (
                           <div className="ade-empty-reply-notice" data-testid="empty-reply-notice">
                             <span className="ade-empty-reply-notice-text">
-                              模型本轮未返回可见正文，可展开上方思考过程查看详情
+                              {pick(
+                                "模型本轮未返回可见正文，可展开上方思考过程查看详情",
+                                "No visible reply was returned for this turn. Expand thoughts above for details."
+                              )}
                             </span>
                             {retryPromptForTurn && (
                               <button
@@ -452,7 +457,7 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
                                 }
                               >
                                 <RotateCcw size={11} />
-                                <span>重试</span>
+                                <span>{pick("重试", "Retry")}</span>
                               </button>
                             )}
                           </div>
@@ -608,7 +613,7 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
 
                   const m = block.msg;
                   const msgKey = String(m.id ?? block.origIdx);
-                  const relTime = formatCompactAgo(m.created_at);
+                  const relTime = formatCompactAgo(m.created_at, isEn);
                   const isHistorical =
                     m.id !== undefined &&
                     m.id !== null &&

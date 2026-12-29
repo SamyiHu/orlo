@@ -16,6 +16,7 @@ import {
   Bot,
 } from "lucide-react";
 import type { GraphNode, NodeKind, StepRecord } from "../types";
+import { useI18n } from "../i18n";
 
 export interface WorkflowFlowNodeData extends Record<string, unknown> {
   node: GraphNode;
@@ -28,31 +29,32 @@ export interface WorkflowFlowNodeData extends Record<string, unknown> {
   onOpenGate?: (nodeId: string) => void;
 }
 
-const KIND_META: Record<NodeKind, { label: string; color: string; bg: string; icon: React.FC<{ size?: number }> }> = {
-  input: { label: "前置输入", color: "var(--accent)", bg: "var(--accent-soft)", icon: SlidersHorizontal },
-  script: { label: "脚本", color: "var(--cyan)", bg: "var(--cyan-soft)", icon: Terminal },
-  mcp_tool: { label: "MCP 工具", color: "var(--text-secondary)", bg: "var(--bg-elevated)", icon: Blocks },
-  agent_skill: { label: "AI / Skill", color: "var(--violet)", bg: "var(--violet-soft)", icon: Sparkles },
-  agent_router: { label: "AI 规划路由", color: "var(--rose)", bg: "var(--rose-soft)", icon: Compass },
-  gate: { label: "确认门", color: "var(--amber)", bg: "var(--amber-soft)", icon: ShieldCheck },
-  condition: { label: "条件路由", color: "var(--emerald)", bg: "var(--emerald-soft)", icon: GitBranch },
-  foreach: { label: "AI 并行扇出", color: "var(--teal)", bg: "var(--teal-soft)", icon: Layers },
-  bot_unit: { label: "Bot 单元", color: "var(--accent)", bg: "var(--accent-soft)", icon: Bot },
+const KIND_META: Record<NodeKind, { label: string; enLabel: string; color: string; bg: string; icon: React.FC<{ size?: number }> }> = {
+  input: { label: "前置输入", enLabel: "Input", color: "var(--accent)", bg: "var(--accent-soft)", icon: SlidersHorizontal },
+  script: { label: "脚本", enLabel: "Script", color: "var(--cyan)", bg: "var(--cyan-soft)", icon: Terminal },
+  mcp_tool: { label: "MCP 工具", enLabel: "MCP Tool", color: "var(--text-secondary)", bg: "var(--bg-elevated)", icon: Blocks },
+  agent_skill: { label: "AI / Skill", enLabel: "AI / Skill", color: "var(--violet)", bg: "var(--violet-soft)", icon: Sparkles },
+  agent_router: { label: "AI 规划路由", enLabel: "AI Router", color: "var(--rose)", bg: "var(--rose-soft)", icon: Compass },
+  gate: { label: "确认门", enLabel: "Gate", color: "var(--amber)", bg: "var(--amber-soft)", icon: ShieldCheck },
+  condition: { label: "条件路由", enLabel: "Condition", color: "var(--emerald)", bg: "var(--emerald-soft)", icon: GitBranch },
+  foreach: { label: "AI 并行扇出", enLabel: "AI Fan-Out", color: "var(--teal)", bg: "var(--teal-soft)", icon: Layers },
+  bot_unit: { label: "Bot 单元", enLabel: "Bot Unit", color: "var(--accent)", bg: "var(--accent-soft)", icon: Bot },
 };
 
-const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
-  PENDING: { label: "待执行", cls: "" },
-  RUNNING: { label: "运行中", cls: "badge-accent" },
-  SUCCEEDED: { label: "通过", cls: "badge-emerald" },
-  WAITING_HUMAN: { label: "待审核", cls: "badge-amber" },
-  WAITING_AI: { label: "待干预", cls: "badge-danger" },
-  FAILED: { label: "失败", cls: "badge-danger" },
-  SKIPPED: { label: "已跳过", cls: "" },
-  REJECTED: { label: "已拒绝", cls: "badge-danger" },
-  CANCELLED: { label: "已中止", cls: "" },
+const STATUS_BADGE: Record<string, { label: string; enLabel: string; cls: string }> = {
+  PENDING: { label: "待执行", enLabel: "Pending", cls: "" },
+  RUNNING: { label: "运行中", enLabel: "Running", cls: "badge-accent" },
+  SUCCEEDED: { label: "通过", enLabel: "Passed", cls: "badge-emerald" },
+  WAITING_HUMAN: { label: "待审核", enLabel: "Needs Review", cls: "badge-amber" },
+  WAITING_AI: { label: "待干预", enLabel: "Waiting AI", cls: "badge-danger" },
+  FAILED: { label: "失败", enLabel: "Failed", cls: "badge-danger" },
+  SKIPPED: { label: "已跳过", enLabel: "Skipped", cls: "" },
+  REJECTED: { label: "已拒绝", enLabel: "Rejected", cls: "badge-danger" },
+  CANCELLED: { label: "已中止", enLabel: "Cancelled", cls: "" },
 };
 
 export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
+  const { isEn, pick } = useI18n();
   const { node, step, errorCount, liveSessionId, isRunMode, recentlyPatched, onOpenAcp, onOpenGate } =
     data as WorkflowFlowNodeData;
   const meta = KIND_META[node.kind] || KIND_META.script;
@@ -122,7 +124,7 @@ export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
       <div className="wf-node-head" style={{ background: meta.bg }}>
         <div className="wf-node-kind" style={{ color: meta.color }}>
           <Icon size={13} />
-          <span>{meta.label}</span>
+          <span>{isEn ? meta.enLabel : meta.label}</span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
           {node.risk === "L2" && (
@@ -132,7 +134,7 @@ export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
           )}
           {stBadge && (
             <span className={`badge ${stBadge.cls}`} style={{ height: 18, fontSize: 10 }}>
-              {stBadge.label}
+              {isEn ? stBadge.enLabel : stBadge.label}
             </span>
           )}
         </div>
@@ -147,7 +149,7 @@ export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
           </span>
           {node.kind === "input" && (
             <span className="badge" style={{ height: 18, fontSize: 10 }}>
-              {fieldsCount} 项参数
+              {pick(`${fieldsCount} 项参数`, `${fieldsCount} params`)}
             </span>
           )}
           {(node.kind === "agent_skill" || node.kind === "agent_router") && (

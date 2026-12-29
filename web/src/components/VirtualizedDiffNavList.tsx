@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from "react";
 import { Minus, Plus, RotateCcw, Search, X } from "lucide-react";
+import { useI18n } from "../i18n";
 
 export interface DiffNavFileItem {
   path: string;
@@ -44,6 +45,7 @@ export const VirtualizedDiffNavList: React.FC<VirtualizedDiffNavListProps> = Rea
     stagingBusy,
     commentCountsByPath,
   }) => {
+    const { pick } = useI18n();
     const [query, setQuery] = useState("");
     const [scrollTop, setScrollTop] = useState(0);
     const [viewportHeight, setViewportHeight] = useState(520);
@@ -68,17 +70,17 @@ export const VirtualizedDiffNavList: React.FC<VirtualizedDiffNavListProps> = Rea
       }
 
       const rows: DisplayRow[] = [
-        { kind: "group", id: "staged", title: "已暂存", count: stagedFiles.length },
+        { kind: "group", id: "staged", title: pick("已暂存", "Staged"), count: stagedFiles.length },
         ...stagedFiles.map((file) => ({ kind: "file" as const, group: "staged" as const, file })),
       ];
       if (unstagedFiles.length > 0) {
-        rows.push({ kind: "group", id: "unstaged", title: "更改", count: unstagedFiles.length });
+        rows.push({ kind: "group", id: "unstaged", title: pick("更改", "Changes"), count: unstagedFiles.length });
         rows.push(
           ...unstagedFiles.map((file) => ({ kind: "file" as const, group: "unstaged" as const, file }))
         );
       }
       return rows;
-    }, [filtered, onToggleStage]);
+    }, [filtered, onToggleStage, pick]);
 
     const useVirtual = displayRows.length >= VIRTUALIZE_THRESHOLD;
 
@@ -117,7 +119,7 @@ export const VirtualizedDiffNavList: React.FC<VirtualizedDiffNavListProps> = Rea
                 setScrollTop(0);
                 if (viewportRef.current) viewportRef.current.scrollTop = 0;
               }}
-              placeholder={`筛选 ${files.length} 个变更文件...`}
+              placeholder={pick(`筛选 ${files.length} 个变更文件...`, `Filter ${files.length} changed files…`)}
             />
             {query && (
               <button
@@ -125,7 +127,7 @@ export const VirtualizedDiffNavList: React.FC<VirtualizedDiffNavListProps> = Rea
                 className="btn btn-xs btn-ghost"
                 style={{ width: 18, height: 18, padding: 0 }}
                 onClick={() => setQuery("")}
-                title="清空筛选"
+                title={pick("清空筛选", "Clear filter")}
               >
                 <X size={11} />
               </button>
@@ -134,7 +136,7 @@ export const VirtualizedDiffNavList: React.FC<VirtualizedDiffNavListProps> = Rea
         )}
 
         {displayRows.length === 0 ? (
-          <div className="ade-diff-empty-nav">没有匹配的变更文件</div>
+          <div className="ade-diff-empty-nav">{pick("没有匹配的变更文件", "No matching changed files")}</div>
         ) : (
           <div
             ref={viewportRef}
@@ -165,7 +167,7 @@ export const VirtualizedDiffNavList: React.FC<VirtualizedDiffNavListProps> = Rea
                         onClick={() => onToggleStageAll(!isStagedGroup)}
                       >
                         {isStagedGroup ? <Minus size={11} /> : <Plus size={11} />}
-                        <span>{isStagedGroup ? "全部撤回" : "全部暂存"}</span>
+                        <span>{isStagedGroup ? pick("全部撤回", "Unstage All") : pick("全部暂存", "Stage All")}</span>
                       </button>
                     )}
                   </div>

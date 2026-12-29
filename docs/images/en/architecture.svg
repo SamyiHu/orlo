@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 610" width="1160" height="610" fill="none">
+  <defs>
+    <marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 7 4 L 0 7 z" fill="#52525b"/>
+    </marker>
+    <marker id="arr-acc" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 7 4 L 0 7 z" fill="#18181b"/>
+    </marker>
+    <style>
+      .s { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", sans-serif; }
+      .m { font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Consolas, monospace; }
+      .idx { font-size: 11px; font-weight: 600; fill: #a1a1aa; letter-spacing: 0.08em; }
+      .layer-lbl { font-size: 11px; font-weight: 600; fill: #71717a; letter-spacing: 0.05em; }
+      .h1 { font-size: 15px; font-weight: 650; fill: #18181b; letter-spacing: -0.015em; }
+      .h2 { font-size: 13px; font-weight: 600; fill: #18181b; }
+      .sub { font-size: 11.5px; font-weight: 450; fill: #52525b; }
+      .code { font-size: 10.5px; font-weight: 500; fill: #71717a; }
+      .wire { font-size: 10px; font-weight: 500; fill: #52525b; }
+      .guard { font-size: 10.5px; font-weight: 600; fill: #9a3412; letter-spacing: 0.04em; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1159" height="609" rx="10" fill="#ffffff" stroke="#e4e4e7"/>
+
+  <text x="32" y="34" class="m idx">ORLO / SYSTEM ARCHITECTURE</text>
+  <text x="1128" y="34" text-anchor="end" class="m code">SINGLE RUST RUNTIME · ZERO DOCKER · ZERO PYTHON</text>
+  <line x1="32" y1="48" x2="1128" y2="48" stroke="#e4e4e7"/>
+
+  <line x1="138" y1="64" x2="138" y2="578" stroke="#f4f4f5"/>
+
+  <!-- 01 SURFACE -->
+  <text x="32" y="92" class="m idx">01</text>
+  <text x="32" y="109" class="m layer-lbl">SURFACE</text>
+
+  <rect x="158" y="68" width="548" height="84" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
+  <text x="176" y="94" class="s h1">Orlo Studio</text>
+  <text x="688" y="94" text-anchor="end" class="m code">Tauri v2 · React 19 · TypeScript</text>
+  <line x1="176" y1="106" x2="688" y2="106" stroke="#ececef"/>
+  <text x="176" y="129" class="s sub">Multi-ACP Workbench  /  Parallel DAG Canvas  /  L2 Approval &amp; Diff  /  Plugin Split-Pane</text>
+
+  <rect x="726" y="68" width="402" height="84" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
+  <text x="744" y="94" class="s h1">orlo CLI &amp; Stdio MCP</text>
+  <text x="1110" y="94" text-anchor="end" class="m code">orlo-cli</text>
+  <line x1="744" y1="106" x2="1110" y2="106" stroke="#ececef"/>
+  <text x="744" y="129" class="m code" fill="#3f3f46">serve · run · approve · eval · mcp (41 tools) · sync</text>
+
+  <line x1="432" y1="152" x2="432" y2="188" stroke="#18181b" stroke-width="1.25" marker-start="url(#arr-acc)" marker-end="url(#arr-acc)"/>
+  <rect x="444" y="160" width="170" height="18" fill="#ffffff"/>
+  <text x="448" y="173" class="m wire">HTTP / SSE · Bearer Token</text>
+
+  <line x1="927" y1="152" x2="927" y2="262" stroke="#52525b" stroke-width="1.25" stroke-dasharray="3 3" marker-end="url(#arr)"/>
+  <rect x="936" y="198" width="124" height="18" fill="#ffffff"/>
+  <text x="940" y="211" class="m wire">Direct In-Process</text>
+
+  <!-- 02 SERVER -->
+  <text x="32" y="213" class="m idx">02</text>
+  <text x="32" y="230" class="m layer-lbl">SERVER</text>
+
+  <rect x="158" y="192" width="548" height="44" rx="6" fill="#ffffff" stroke="#a1a1aa"/>
+  <rect x="168" y="203" width="90" height="22" rx="4" fill="#18181b"/>
+  <text x="213" y="218" text-anchor="middle" class="m" style="font-size:10.5px;font-weight:600;fill:#ffffff;">orlo-server</text>
+  <text x="272" y="218" class="s sub">In-process Axum · Loopback Auth · Range 206 Streaming · Win32 Job Guard</text>
+
+  <line x1="432" y1="236" x2="432" y2="262" stroke="#18181b" stroke-width="1.25" marker-end="url(#arr-acc)"/>
+
+  <!-- 03 KERNEL -->
+  <text x="32" y="294" class="m idx">03</text>
+  <text x="32" y="311" class="m layer-lbl">KERNEL</text>
+
+  <rect x="158" y="266" width="970" height="148" rx="6" fill="#fafafa" stroke="#18181b" stroke-width="1.35"/>
+  <text x="176" y="290" class="m" style="font-size:11.5px;font-weight:700;fill:#18181b;letter-spacing:0.04em;">orlo-core</text>
+  <text x="256" y="290" class="s sub">Pure Rust Local Orchestration Kernel (Zero Tauri Dependency)</text>
+  <text x="1110" y="290" text-anchor="end" class="m code">GraphIR v2.0 · Async Tokio</text>
+  <line x1="176" y1="302" x2="1110" y2="302" stroke="#e4e4e7"/>
+
+  <g transform="translate(176, 316)">
+    <rect x="0" y="0" width="176" height="80" rx="5" fill="#ffffff" stroke="#d4d4d8"/>
+    <text x="12" y="24" class="s h2">DAG &amp; Swarm</text>
+    <text x="12" y="44" class="s sub">Parallel DAG · Foreach</text>
+    <text x="12" y="64" class="m code">10 builtin audit ops</text>
+
+    <rect x="188" y="0" width="176" height="80" rx="5" fill="#ffffff" stroke="#d4d4d8"/>
+    <text x="200" y="24" class="s h2">Multi-ACP</text>
+    <text x="200" y="44" class="s sub">Parallel fan-out &amp; steer</text>
+    <text x="200" y="64" class="m code">ACP v1 · warm pool</text>
+
+    <rect x="376" y="0" width="176" height="80" rx="5" fill="#ffffff" stroke="#d4d4d8"/>
+    <text x="388" y="24" class="s h2">Sentinel Bots</text>
+    <text x="388" y="44" class="s sub">Cron · Watch · Webhook</text>
+    <text x="388" y="64" class="m code">zero-cost prefilter</text>
+
+    <rect x="564" y="0" width="176" height="80" rx="5" fill="#ffffff" stroke="#d4d4d8"/>
+    <text x="576" y="24" class="s h2">Memory &amp; Evo</text>
+    <text x="576" y="44" class="s sub">Bi-temporal · Harness²</text>
+    <text x="576" y="64" class="m code">SQLite WAL + FTS5</text>
+
+    <rect x="752" y="0" width="182" height="80" rx="5" fill="#fffaf5" stroke="#c2410c" stroke-width="1.2"/>
+    <circle cx="766" cy="19" r="3" fill="#c2410c"/>
+    <text x="775" y="24" class="s h2" fill="#9a3412">Safety &amp; Policy</text>
+    <text x="764" y="44" class="s sub" fill="#7c2d12">Hard L2 Gate · Hooks</text>
+    <text x="764" y="64" class="m code" fill="#9a3412">PrivacyGate · sandbox</text>
+  </g>
+
+  <line x1="158" y1="444" x2="1128" y2="444" stroke="#d97706" stroke-width="1.1" stroke-dasharray="5 4"/>
+  <rect x="444" y="433" width="398" height="22" rx="4" fill="#fffaf5" stroke="#fed7aa"/>
+  <text x="643" y="448" text-anchor="middle" class="m guard">PRIVACY GATE &amp; HARD L2 HUMAN APPROVAL BOUNDARY</text>
+
+  <line x1="312" y1="414" x2="312" y2="480" stroke="#52525b" stroke-width="1.25" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <line x1="643" y1="414" x2="643" y2="433" stroke="#52525b" stroke-width="1.25"/>
+  <line x1="643" y1="455" x2="643" y2="480" stroke="#52525b" stroke-width="1.25" marker-end="url(#arr)"/>
+  <line x1="974" y1="414" x2="974" y2="480" stroke="#52525b" stroke-width="1.25" marker-end="url(#arr)"/>
+
+  <!-- 04 RUNTIME -->
+  <text x="32" y="512" class="m idx">04</text>
+  <text x="32" y="529" class="m layer-lbl">RUNTIME</text>
+
+  <rect x="158" y="484" width="308" height="92" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
+  <text x="176" y="509" class="s h2">Local ACP Engines</text>
+  <text x="176" y="528" class="s sub">Hot-pluggable local CLIs, zero-key demo</text>
+  <text x="176" y="556" class="m code">Claude · Codex · OpenCode · AGY · mock-acp</text>
+
+  <rect x="486" y="484" width="314" height="92" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
+  <text x="504" y="509" class="s h2">Native Plugin Ecosystem</text>
+  <text x="504" y="528" class="s sub">Split-pane / Dock / Floating / Workbench</text>
+  <text x="504" y="556" class="m code">Browser · Computer Use · serialkit · MCP</text>
+
+  <rect x="820" y="484" width="308" height="92" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
+  <text x="838" y="509" class="s h2">Local-First Storage</text>
+  <text x="838" y="528" class="s sub">100% local persistence, logs stay private</text>
+  <text x="838" y="556" class="m code">runtime.db · memory.db · runs/</text>
+</svg>

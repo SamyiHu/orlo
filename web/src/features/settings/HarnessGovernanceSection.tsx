@@ -150,7 +150,10 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
       if (res?.report) {
         setReports((prev) => [res.report, ...prev.filter((r) => r.report_id !== res.report.report_id)]);
         showToast(
-          `黄金轨迹评测完成：通过 ${res.report.passed_cases}/${res.report.total_cases}（${Math.round(res.report.pass_rate_pct)}%）`,
+          pick(
+            `黄金轨迹评测完成：通过 ${res.report.passed_cases}/${res.report.total_cases}（${Math.round(res.report.pass_rate_pct)}%）`,
+            `Golden Eval complete: ${res.report.passed_cases}/${res.report.total_cases} passed (${Math.round(res.report.pass_rate_pct)}%)`
+          ),
           res.report.passed_cases === res.report.total_cases ? "ok" : "info"
         );
       }
@@ -282,7 +285,11 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
                 <div key={rule.id} className="ade-settings-row" data-testid={`hook-row-${rule.id}`}>
                   <div className="ade-settings-label" style={{ minWidth: 0 }}>
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <strong>{rule.name || rule.id}</strong>
+                      <strong>
+                        {rule.name === "拦截破坏性 Git / 删库命令"
+                          ? pick(rule.name, "Block Destructive Git / Delete Commands")
+                          : rule.name || rule.id}
+                      </strong>
                       <span
                         className="badge mono"
                         style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}
@@ -400,7 +407,13 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
               {latestReport.results.map((c) => (
                 <div key={c.case_id} className="ade-settings-row">
                   <div className="ade-settings-label" style={{ minWidth: 0 }}>
-                    <strong>{c.name || c.case_id}</strong>
+                    <strong>
+                      {c.name === "ACP 对话基础响应与低延迟验证"
+                        ? pick(c.name, "ACP Chat Response & Latency Smoke Check")
+                        : c.name === "OS 轻沙箱环境隔离与确定性退出码"
+                          ? pick(c.name, "OS Lightweight Sandbox Isolation & Deterministic Exit Code")
+                          : c.name || c.case_id}
+                    </strong>
                     <span className="mono" style={{ fontVariantNumeric: "tabular-nums" }}>
                       {c.kind} · {c.duration_ms}ms · {c.observed_status}
                       {!c.passed && c.failure_reasons?.length

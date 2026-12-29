@@ -15,7 +15,7 @@ A local-first AI engineering workbench built in pure Rust + Tauri v2 — zero Do
 </div>
 
 <p align="center">
-  <img src="docs/images/hero-workbench.png" alt="Orlo Main Workbench" width="100%" />
+  <img src="docs/images/en/hero-workbench.png" alt="Orlo Main Workbench" width="100%" />
 </p>
 
 ---
@@ -35,7 +35,7 @@ Chat threads get scattered, ad-hoc scripts are brittle, and fully autonomous age
 One unified local kernel spans four layers of engineering collaboration — from quick in-thread delegation to multi-repo coordination and event-driven sentinels:
 
 <p align="center">
-  <img src="docs/images/orlo-orchestration-demo.gif" alt="Orlo Multi-Engine Orchestration & Collaborative Control Demo" width="100%" />
+  <img src="docs/images/en/orlo-orchestration-demo.gif" alt="Orlo Multi-Engine Orchestration & Collaborative Control Demo" width="100%" />
 </p>
 
 - **In-Thread Multi-Engine Concurrency (`/swarm` & `@role`)**: Hot-plug local ACP v1 engines and dispatch parallel specialist sub-agents in a single prompt. Includes warm process pooling, mid-generation queuing or live steering (`steer`), a header sub-agent overview for instant drill-down, and a background task console for long-running commands.
@@ -50,31 +50,31 @@ One unified local kernel spans four layers of engineering collaboration — from
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/images/workbench-swarm-dark.png" alt="Dark mode /swarm multi-engine collaboration and sub-agent overview" />
+      <img src="docs/images/en/workbench-swarm-dark.png" alt="Dark mode /swarm multi-engine collaboration and sub-agent overview" />
       <p align="center"><sub><b>Multi-Engine Swarm (Dark)</b> · <code>/swarm</code> fan-out, synthesis &amp; sub-agent overview</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/images/workbench-computer-use.png" alt="Windows native UIA Computer Use split-pane alongside Mermaid and KaTeX rendering" />
+      <img src="docs/images/en/workbench-computer-use.png" alt="Windows native UIA Computer Use split-pane alongside Mermaid and KaTeX rendering" />
       <p align="center"><sub><b>Desktop Computer Use &amp; Engineering Reading</b> · Native UIA tree (<code>@uN</code>), safety guardrails &amp; Mermaid / KaTeX</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/images/studio-dag-canvas.png" alt="Visual parallel DAG workflow canvas with L2 rework loop" />
+      <img src="docs/images/en/studio-dag-canvas.png" alt="Visual parallel DAG workflow canvas with L2 rework loop" />
       <p align="center"><sub><b>Visual Parallel DAGs</b> · Deterministic audits, independent AI review &amp; L2 rework loops</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/images/governance-hooks-eval.png" alt="Deterministic Hooks guardrails and Golden Trajectory regression evaluation" />
+      <img src="docs/images/en/governance-hooks-eval.png" alt="Deterministic Hooks guardrails and Golden Trajectory regression evaluation" />
       <p align="center"><sub><b>Hooks &amp; Golden Eval</b> · Pre-tool regex guardrails &amp; reproducible regression suites</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/images/workbench-diff-dark.png" alt="Sidebar Git diff review and worktree isolation panel" />
+      <img src="docs/images/en/workbench-diff-dark.png" alt="Sidebar Git diff review and worktree isolation panel" />
       <p align="center"><sub><b>Diff Review &amp; Worktrees</b> · Live repository changes, branch tracking &amp; isolated worktrees</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/images/appearance-home-layouts.png" alt="4 visual design languages and 4 home layouts" />
+      <img src="docs/images/en/appearance-home-layouts.png" alt="4 visual design languages and 4 home layouts" />
       <p align="center"><sub><b>4 Design Systems × 4 Home Layouts</b> · Apple HIG / Google M3 / Warm Soft / Graphite</sub></p>
     </td>
   </tr>
@@ -83,7 +83,7 @@ One unified local kernel spans four layers of engineering collaboration — from
 <details>
 <summary>View Local-First System Architecture</summary>
 <p align="center">
-  <img src="docs/images/architecture.svg" alt="Orlo System Architecture" width="100%" />
+  <img src="docs/images/en/architecture.svg" alt="Orlo System Architecture" width="100%" />
 </p>
 </details>
 
