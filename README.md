@@ -2,84 +2,86 @@
 
 # Orlo
 
-**让多个本地 AI 引擎并发干活，但方向盘始终握在你手里。**
+**Let multiple local AI engines work in parallel — while keeping your hands on the wheel.**
 
-纯 Rust + Tauri v2 打造的 Local-First AI 工程工作台 —— 零 Docker、零云端托管、数据永不出本机。
+A local-first AI engineering workbench built in pure Rust + Tauri v2 — zero Docker, zero cloud relay, and your data never leaves your machine.
 
 [![CI](https://github.com/SamyiHu/orlo/actions/workflows/ci.yml/badge.svg)](https://github.com/SamyiHu/orlo/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/SamyiHu/orlo?include_prereleases&label=Release)](https://github.com/SamyiHu/orlo/releases)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
+**English** · [简体中文](README.zh-CN.md)
+
 </div>
 
 <p align="center">
-  <img src="docs/images/hero-workbench.png" alt="Orlo 主工作台" width="100%" />
+  <img src="docs/images/hero-workbench.png" alt="Orlo Main Workbench" width="100%" />
 </p>
 
 ---
 
-## 为什么做 Orlo
+## Why Orlo
 
-聊天窗太零散，自动化脚本太脆弱，全托管 Agent 又不敢放手 —— **Orlo**（**Or**chestrate + **Lo**cal）把多引擎并发协作、可视化工作流编排与关键节点的确定性把关，收进一个轻量级纯本地桌面应用。
+Chat threads get scattered, ad-hoc scripts are brittle, and fully autonomous agents are hard to trust on real repositories. **Orlo** (**Or**chestrate + **Lo**cal) brings multi-engine parallel collaboration, visual DAG workflows, and hard human-in-the-loop checkpoints into one lightweight native desktop app.
 
-- **多引擎协同，过程始终可控**：通过标准 ACP 协议直连本机多个 AI 引擎，从单会话 `/swarm` 并行派发、跨仓库矩阵统筹到 7×24 后台哨兵，全流程可观测、可插队、可打回。
-- **大胆放手自动，底线硬把关**：高风险节点强制停在不可绕过的 **L2 人工确认门**，叠加确定性 Hooks 护栏、`orlo eval` 黄金轨迹回归评测、OS 轻沙箱与本地 Privacy Gate 脱敏出口。
-- **纯本地单二进制工艺**：核心内核与桌面壳完全由 Rust + Axum + SQLite FTS5 + Tauri v2 驱动，开箱内置模拟引擎 `mock-acp` 与 4 套示例流程，无需配置 API Key 即可跑通完整链路。
+- **Multi-engine orchestration, always steerable**: Connect multiple local AI CLIs and engines over the open ACP protocol. From single-thread `/swarm` fan-out and multi-repo programs to 24/7 background sentinels, every run stays observable, steerable mid-flight, and reversible.
+- **Automate boldly with hard guardrails**: High-risk actions pause unconditionally at a non-bypassable **L2 Human Gate**, backed by deterministic Hooks, `orlo eval` golden-trajectory regressions, lightweight OS sandboxing, and a local Privacy Gate redaction layer.
+- **Pure Rust, single-binary craft**: Powered natively by Rust, Axum, SQLite FTS5, and Tauri v2 — zero Docker, Python, or Node.js required at runtime. Ships with a zero-LLM simulator (`mock-acp`) and 4 starter examples so you can run the full loop without an API key.
 
 ---
 
-## 编排与调度
+## Orchestration & Scheduling
 
-统一调度内核覆盖从「日常拆任务」到「跨仓长流程与持续巡检」的四层协作形态：
+One unified local kernel spans four layers of engineering collaboration — from quick in-thread delegation to multi-repo coordination and event-driven sentinels:
 
 <p align="center">
-  <img src="docs/images/orlo-orchestration-demo.gif" alt="Orlo 多引擎编排与协同操控演示" width="100%" />
+  <img src="docs/images/orlo-orchestration-demo.gif" alt="Orlo Multi-Engine Orchestration & Collaborative Control Demo" width="100%" />
 </p>
 
-- **会话内多引擎并发（`/swarm` & `@角色`）**：用标准 ACP v1 协议热插拔本机多个 AI CLI/引擎，一条指令并行派发多角色子智能体；支持进程池暖复用、生成中排队或中途插队引导（`steer`），在顶栏概览一键下钻子会话、在后台任务面板追踪或中止长耗时命令。
-- **混合并行 DAG 与 `Foreach` 扇出**：把确定性审计算子、本地脚本与 AI 节点放进同一张可视化有向无环图并发运行；高风险节点强制落入 **L2 人工门**，内联预览产物后可改参数打回上游重跑或签字放行。
-- **Worktree 隔离与多仓库 Program**：高改动任务自动隔离至独立分支或 Git Worktree，配合侧栏虚拟化 Diff 面板逐行审查合并；支持将多个独立 Git 仓库纳入专项统筹矩阵，执行跨仓联席评审与 P0 硬门禁。
-- **事件驱动后台哨兵**：支持 Cron 定时、文件变更、Git 提交与 Webhook 触发；先走零 Token 关键词预过滤，命中后再按需拉起隔离 Worktree 下的只读巡检流水线并推送桌面审批通知。
+- **In-Thread Multi-Engine Concurrency (`/swarm` & `@role`)**: Hot-plug local ACP v1 engines and dispatch parallel specialist sub-agents in a single prompt. Includes warm process pooling, mid-generation queuing or live steering (`steer`), a header sub-agent overview for instant drill-down, and a background task console for long-running commands.
+- **Hybrid Parallel DAGs & `Foreach` Fan-Out**: Combine deterministic Rust audit operators, local scripts, and AI nodes inside one visual DAG. High-risk stages halt at an **L2 Human Gate** where you can preview artifacts inline, edit fields to loop back upstream, or sign off to proceed.
+- **Git Worktree Isolation & Multi-Repo Programs**: Isolate write-heavy tasks in dedicated branches or Git worktrees and review changes line-by-line in a virtualized Diff pane. Coordinate multiple independent Git repositories inside a shared Program board with cross-repo review gates.
+- **Event-Driven Sentinel Bots**: Trigger background runs from Cron schedules, file watchers, Git changes, or signed webhooks. A zero-token keyword prefilter runs locally first, waking read-only worktree inspections and desktop approval alerts only when matched.
 
 ---
 
-## 界面一览
+## Interface Tour
 
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/images/workbench-swarm-dark.png" alt="暗色模式 /swarm 多引擎并发协作与子智能体概览" />
-      <p align="center"><sub><b>多引擎并发协作（暗色）</b> · <code>/swarm</code> 并行派发、结果汇总与子智能体概览</sub></p>
+      <img src="docs/images/workbench-swarm-dark.png" alt="Dark mode /swarm multi-engine collaboration and sub-agent overview" />
+      <p align="center"><sub><b>Multi-Engine Swarm (Dark)</b> · <code>/swarm</code> fan-out, synthesis &amp; sub-agent overview</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/images/workbench-computer-use.png" alt="桌面协同操控（Windows 原生 UIA）与 Mermaid / KaTeX 工程阅读分屏" />
-      <p align="center"><sub><b>桌面协同操控与工程阅读</b> · 原生 UIA 语义树（<code>@uN</code>）、高危护栏与公式/图表渲染</sub></p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="docs/images/studio-dag-canvas.png" alt="可视化并行 DAG 工作流画布与 L2 打回重审环" />
-      <p align="center"><sub><b>可视化并行工作流</b> · 确定性审计、AI 独立审阅与 L2 打回重审环</sub></p>
-    </td>
-    <td width="50%">
-      <img src="docs/images/governance-hooks-eval.png" alt="确定性 Hooks 护栏与黄金轨迹回归评测" />
-      <p align="center"><sub><b>Hooks 护栏与回归评测</b> · 工具调用前正则阻断与 Golden Eval 指标验收</sub></p>
+      <img src="docs/images/workbench-computer-use.png" alt="Windows native UIA Computer Use split-pane alongside Mermaid and KaTeX rendering" />
+      <p align="center"><sub><b>Desktop Computer Use &amp; Engineering Reading</b> · Native UIA tree (<code>@uN</code>), safety guardrails &amp; Mermaid / KaTeX</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/images/workbench-diff-dark.png" alt="侧栏 Git 代码变更审查与 Worktree 隔离管理" />
-      <p align="center"><sub><b>代码审查与 Worktree 隔离</b> · 实时追踪仓库变更、分支与独立工作树</sub></p>
+      <img src="docs/images/studio-dag-canvas.png" alt="Visual parallel DAG workflow canvas with L2 rework loop" />
+      <p align="center"><sub><b>Visual Parallel DAGs</b> · Deterministic audits, independent AI review &amp; L2 rework loops</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/images/appearance-home-layouts.png" alt="4 套视觉设计语言与 4 种首页布局" />
-      <p align="center"><sub><b>4 套设计语言 × 4 种首页</b> · Apple HIG / Google M3 / 暖灰柔光 / 极简工程师</sub></p>
+      <img src="docs/images/governance-hooks-eval.png" alt="Deterministic Hooks guardrails and Golden Trajectory regression evaluation" />
+      <p align="center"><sub><b>Hooks &amp; Golden Eval</b> · Pre-tool regex guardrails &amp; reproducible regression suites</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/workbench-diff-dark.png" alt="Sidebar Git diff review and worktree isolation panel" />
+      <p align="center"><sub><b>Diff Review &amp; Worktrees</b> · Live repository changes, branch tracking &amp; isolated worktrees</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/appearance-home-layouts.png" alt="4 visual design languages and 4 home layouts" />
+      <p align="center"><sub><b>4 Design Systems × 4 Home Layouts</b> · Apple HIG / Google M3 / Warm Soft / Graphite</sub></p>
     </td>
   </tr>
 </table>
 
 <details>
-<summary>查看纯本地系统架构图</summary>
+<summary>View Local-First System Architecture</summary>
 <p align="center">
   <img src="docs/images/architecture.svg" alt="Orlo System Architecture" width="100%" />
 </p>
@@ -87,50 +89,50 @@
 
 ---
 
-## 核心能力速览
+## Feature Highlights
 
-| 维度 | 能力模块 | 关键体验 |
+| Area | Capabilities | Key Highlights |
 | :--- | :--- | :--- |
-| **日常工程工作台** | Mermaid 架构图 · KaTeX 数学公式 · `@` 拖拽引用 · 实时遥测 | 跨会话草稿独立持久化、`/compact` 上下文压缩、实时解码速度 `t/s` 与 Prompt Cache 命中状态、虚拟化 Diff 审查与内置 ConPTY 终端 |
-| **桌面与浏览器协同** | Windows 桌面协同操控（`orlo_desktop_*`）· 双引擎协同浏览器（`orlo_browser_*`） | 原生 UIA 控件语义树（`@uN` 免截图定位）、日志免 OCR 直读、单窗口局部标尺图与高危操作护栏；内置 WebView2 多标签浏览器支持元素点选与控制台抓取 |
-| **安全治理与演进** | 硬 L2 人工门 · 确定性 Hooks · `orlo eval` · Harness² `/evolve` | `PreToolUse / PostTurn / PreMerge` 规则拦截、轻量 OS 沙箱、Privacy Gate 敏感信息脱敏、工具包单调缩权与基于真实轨迹的闭环演进提案 |
-| **共享大脑与主题系统** | SQLite FTS5 双时态记忆 · 4 套设计语言 × 明暗 + 壁纸 | 跨会话跨引擎共享工程记忆（一键提炼、主动整合与定期静默提取）、`/theme` 自然语言换肤、Top-Layer 弹窗分层与完整中英双语切换 |
-| **开放协议与插件宿主** | **41 个 `orlo_*` Stdio MCP 工具** · 多形态原生插件宿主 | 覆盖工作流、记忆、蜂群留言板、后台任务、受控代码执行 `orlo_code_exec`、浏览器与桌面操控；支持分屏、坞栏、悬浮窗与独立一级工作台（如 [serialkit](https://github.com/SamyiHu/serialkit) / [dsh-visio](https://github.com/SamyiHu/dsh-visio)） |
+| **Engineering Workbench** | Mermaid diagrams · KaTeX math · `@` drag-and-drop refs · Live telemetry | Per-thread durable composer drafts, native `/compact` context compaction, calibrated decode speed (`t/s`) & Prompt Cache telemetry, virtualized Diff reviewer, and built-in ConPTY terminal |
+| **Desktop & Browser Control** | Windows Computer Use (`orlo_desktop_*`) · Dual-engine Collaborative Browser (`orlo_browser_*`) | Native Win32 UIA semantic tree (`@uN` zero-screenshot targeting), zero-OCR text/log reads, single-window ROI capture & high-risk guardrails; embedded WebView2 multi-tab browser with element picking & console capture |
+| **Governance & Evolution** | Hard L2 Human Gate · Deterministic Hooks · `orlo eval` · Harness² `/evolve` | `PreToolUse / PostTurn / PreMerge` policy checks, lightweight OS sandbox, Privacy Gate redaction, monotonic tool-pack narrowing, and trace-backed harness evolution proposals |
+| **Shared Memory & Theming** | SQLite FTS5 bi-temporal memory · 4 design systems × Light/Dark + Wallpapers | Cross-thread, cross-engine shared engineering memory (one-click distill, active consolidation & scheduled silent extraction), `/theme` natural-language theming, Top-Layer dialogs, and live `en-US / zh-CN` i18n |
+| **Open Protocols & Plugins** | **41 `orlo_*` Stdio MCP tools** · Native multi-surface plugin host | Workflows, memory, swarm board, background tasks, controlled `orlo_code_exec`, browser & desktop automation; supports split-pane, dock, floating, and full workbench surfaces (e.g. [serialkit](https://github.com/SamyiHu/serialkit), [dsh-visio](https://github.com/SamyiHu/dsh-visio)) |
 
 ---
 
-## 3 分钟快速上手
+## Quick Start (3 Minutes)
 
-### 方式一：下载桌面安装包（推荐）
+### Option 1: Download Desktop Installer (Recommended)
 
-前往 [**Releases**](https://github.com/SamyiHu/orlo/releases) 下载 Windows 安装包（`.exe` / `.msi`）或独立 CLI `orlo.exe`。安装包开箱自带 **3 套示例工作流 + 1 个后台哨兵 + `mock-acp`**，无需 Docker、Python、Node.js 或任何 API Key 即可体验完整流程。
+Grab the Windows installer (`.exe` / `.msi`) or standalone `orlo.exe` CLI from [**Releases**](https://github.com/SamyiHu/orlo/releases). It comes preloaded with **3 sample workflows, 1 sentinel bot, and `mock-acp`** — no Docker, Python, Node.js, or API keys required to try the full experience.
 
-### 方式二：从源码运行
+### Option 2: Run from Source
 
-需要 [Rust](https://rustup.rs/)（stable）与 [Node.js](https://nodejs.org/) 20+；Windows 编译内置 SQLite 另需 [VS C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)（或 `stable-x86_64-pc-windows-gnu` + MinGW）：
+Requires [Rust](https://rustup.rs/) (stable) and [Node.js](https://nodejs.org/) 20+. On Windows, compiling bundled SQLite also requires [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (or `stable-x86_64-pc-windows-gnu` + MinGW):
 
 ```powershell
 git clone https://github.com/SamyiHu/orlo.git && cd orlo
 cd web && npm ci && npm run build && cd ..
-cargo run -p orlo-cli -- serve            # 启动本地工作台（http://127.0.0.1:8765）
+cargo run -p orlo-cli -- serve            # Launch local workbench at http://127.0.0.1:8765
 ```
 
-常用 CLI 命令：
+Common CLI commands:
 
 ```powershell
-orlo run pr_code_audit        # 零 LLM 运行并行审计示例并停在 L2 人工门
-orlo eval run                 # 执行黄金轨迹回归评测
-orlo workspace use <项目目录>  # 绑定外部只读/协作工作区
-orlo mcp                      # 启动 41 工具 Stdio MCP 服务端
+orlo run pr_code_audit           # Run the zero-LLM parallel audit demo up to the L2 Human Gate
+orlo eval run                    # Execute the golden-trajectory regression suite
+orlo workspace use <project-dir> # Bind an external local workspace
+orlo mcp                         # Start the 41-tool Stdio MCP server
 ```
 
 ---
 
-## 致谢与开源协议
+## Acknowledgments & License
 
-Orlo 的设计与实现受以下开源项目与开放标准启发，并结合本地优先工程场景以纯 Rust 独立实现：
+Orlo's architecture draws inspiration from the following open-source projects and standards, independently implemented in pure Rust for local-first engineering workflows:
 
-- **递归演进与记忆**：[google-research/harness2](https://github.com/google-research/harness2)（Apache-2.0，[arXiv:2610.14224](https://arxiv.org/abs/2610.14224)）、[Mem0](https://github.com/mem0ai/mem0) 与 [Graphiti](https://github.com/getzep/graphiti)。
-- **协议与基石**：[ACP](https://agentclientprotocol.com/)、[MCP](https://modelcontextprotocol.io/)、[Rust](https://www.rust-lang.org/)、[Tauri](https://tauri.app/)、[Axum](https://github.com/tokio-rs/axum)、[SQLite](https://www.sqlite.org/)、[React](https://react.dev/) 与 [React Flow](https://reactflow.dev/)。
+- **Recursive Evolution & Memory**: [google-research/harness2](https://github.com/google-research/harness2) (Apache-2.0, [arXiv:2610.14224](https://arxiv.org/abs/2610.14224)), [Mem0](https://github.com/mem0ai/mem0), and [Graphiti](https://github.com/getzep/graphiti).
+- **Protocols & Foundations**: [ACP](https://agentclientprotocol.com/), [MCP](https://modelcontextprotocol.io/), [Rust](https://www.rust-lang.org/), [Tauri](https://tauri.app/), [Axum](https://github.com/tokio-rs/axum), [SQLite](https://www.sqlite.org/), [React](https://react.dev/), and [React Flow](https://reactflow.dev/).
 
-基于 [**Apache License 2.0**](LICENSE) 开源 · [技术开发指南](docs/DEVELOPMENT.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
+Licensed under the [**Apache License 2.0**](LICENSE) · [Developer Guide](docs/DEVELOPMENT.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
