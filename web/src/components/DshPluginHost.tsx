@@ -3,7 +3,14 @@ import * as ReactDOM from "react-dom";
 import * as ReactDOMClient from "react-dom/client";
 import * as ReactJsxRuntime from "react/jsx-runtime";
 import { AlertCircle, Loader2, RefreshCw } from "lucide-react";
-import { api, appendAuthToken, getAuthToken } from "../api/client";
+import {
+  api,
+  appendAuthToken,
+  getAuthToken,
+  resolveApiUrl,
+  resolveDshScopedUrl,
+  waitForBackendReady,
+} from "../api/client";
 import { useGraphStore, type StudioTab } from "../stores/graphStore";
 import { usePluginUiStore } from "../stores/pluginUiStore";
 import { useRunStore } from "../stores/runStore";
@@ -27,6 +34,7 @@ export interface SplitPaneRuntimeBridge {
   layoutMode: "split" | "full";
   aiTurning: boolean;
   overlayOccluded: boolean;
+  dragging?: boolean;
   closing?: boolean;
   onToggleLayout: () => void;
   onClose: () => void;
@@ -199,28 +207,21 @@ function getActiveWorkspacePath(): string {
 }
 
 function createScopedFetch(pluginId: string, routePrefix: string): typeof window.fetch {
-  const cleanPrefix = routePrefix.replace(/^\/+|\/+$/g, "");
   const buildAuthedFetchArgs = (
     targetUrl: string,
     input: RequestInfo | URL,
     init?: RequestInit
   ): [RequestInfo, RequestInit | undefined] => {
+    const finalUrl = resolveApiUrl(targetUrl);
     const mergedHeaders = new Headers(input instanceof Request ? input.headers : undefined);
     if (init?.headers) {
       new Headers(init.headers).forEach((v, k) => mergedHeaders.set(k, v));
     }
     const tok = getAuthToken();
     const hadAuthHeader = mergedHeaders.has("Authorization");
-    let hasTokenParam = false;
-    try {
-      hasTokenParam = new URL(targetUrl, window.location.origin).searchParams.has("token");
-    } catch {
-      hasTokenParam = false;
-    }
     if (tok && !hadAuthHeader) {
       mergedHeaders.set("Authorization", `Bearer ${tok}`);
     }
-    const finalUrl = tok && !hadAuthHeader && !hasTokenParam ? targetUrl : targetUrl;
     if (input instanceof Request) {
       const cloned = new Request(input, init);
       const req = new Request(finalUrl, {
@@ -250,35 +251,16 @@ function createScopedFetch(pluginId: string, routePrefix: string): typeof window
           ? input.toString()
           : input.url;
 
-    let parsed: URL | null = null;
-    try {
-      parsed = new URL(rawUrl, window.location.origin);
-    } catch {
-      parsed = null;
-    }
-
-    if (parsed && parsed.origin === window.location.origin) {
-      const prefixSlash = `/${cleanPrefix}/`;
-      const exactPrefix = `/${cleanPrefix}`;
-      if (parsed.pathname.startsWith(prefixSlash) || parsed.pathname === exactPrefix) {
-        const sub = parsed.pathname.startsWith(prefixSlash)
-          ? parsed.pathname.slice(prefixSlash.length)
-          : "";
-        const params = new URLSearchParams(parsed.search);
-        if (sub === "config" && !params.has("workspace")) {
-          const ws = getActiveWorkspacePath();
-          if (ws) params.set("workspace", ws);
-        }
-        const qs = params.toString();
-        const target = `/api/plugins/${encodeURIComponent(pluginId)}/dsh/${sub}${qs ? `?${qs}` : ""}`;
-        const [reqInput, reqInit] = buildAuthedFetchArgs(target, input, init);
-        return window.fetch(reqInput, reqInit);
-      }
-      if (parsed.pathname === "/api" || parsed.pathname.startsWith("/api/")) {
-        const target = `${parsed.pathname}${parsed.search}${parsed.hash}`;
-        const [reqInput, reqInit] = buildAuthedFetchArgs(target, input, init);
-        return window.fetch(reqInput, reqInit);
-      }
+    const target = resolveDshScopedUrl(
+      rawUrl,
+      window.location.origin,
+      pluginId,
+      routePrefix,
+      getActiveWorkspacePath()
+    );
+    if (target) {
+      const [reqInput, reqInit] = buildAuthedFetchArgs(target, input, init);
+      return window.fetch(reqInput, reqInit);
     }
     return window.fetch(input, init);
   };
@@ -312,10 +294,11 @@ function createScopedWindow(onModuleLoad: (mod: any) => void): Window {
 }
 
 async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<LoadedDshPlugin> {
+  await waitForBackendReady();
   const url = appendAuthToken(`/api/plugins/${encodeURIComponent(pluginId)}/client.js`);
   const headers: Record<string, string> = {};
-  const tok = (window as any).__WF_ACCESS_TOKEN__;
-  if (typeof tok === "string" && tok) {
+  const tok = getAuthToken();
+  if (tok) {
     headers.Authorization = `Bearer ${tok}`;
   }
   const resp = await window.fetch(url, { headers, cache: "no-store" });
@@ -632,6 +615,7 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
         surfaceRectKey: rt?.surfaceRectKey ?? "",
         aiTurning: Boolean(rt?.aiTurning),
         overlayOccluded: Boolean(rt?.overlayOccluded),
+        dragging: Boolean(rt?.dragging),
         layoutMode: (rt?.layoutMode ?? "split") as "split" | "full",
         closing: Boolean(rt?.closing),
       };
@@ -771,8 +755,40 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
     },
   };
 
+  let boundsSyncSeq = 0;
+  let boundsInFlight = false;
+  let pendingBoundsCall: {
+    rect: NativeDockRectInput | null;
+    visible: boolean;
+    seq: number;
+    resolvers: Array<{
+      resolve: (v: EmbeddedWebviewState) => void;
+      reject: (e: unknown) => void;
+    }>;
+  } | null = null;
+
   const embeddedWebviewService = {
     isSupported: () => Boolean(getTauriInvoke()),
+    openExternalUrl: async (url: string): Promise<{ ok: boolean; error?: string }> => {
+      const clean = String(url || "").trim();
+      if (!/^https?:\/\//i.test(clean)) {
+        return { ok: false, error: "仅支持打开 http:// 或 https:// 网址" };
+      }
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        try {
+          await invoke<boolean>("open_external_url", { url: clean });
+          return { ok: true };
+        } catch (err: any) {
+          return { ok: false, error: err?.message || String(err) };
+        }
+      }
+      if (typeof window !== "undefined") {
+        const opened = window.open(clean, "_blank", "noopener,noreferrer");
+        return opened ? { ok: true } : { ok: false, error: "浏览器拦截了新标签页弹窗" };
+      }
+      return { ok: false, error: "当前环境不支持打开外部浏览器" };
+    },
     status: async (): Promise<EmbeddedWebviewState> => {
       const invoke = getTauriInvoke();
       if (!invoke) return unsupportedEmbeddedWebviewState();
@@ -858,22 +874,86 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
         direction,
       });
     },
-    syncBounds: async (
+    syncBounds: (
       rect: NativeDockRectInput | null,
       visible: boolean
     ): Promise<EmbeddedWebviewState> => {
       const invoke = getTauriInvoke();
-      if (!invoke) return unsupportedEmbeddedWebviewState();
-      const { viewportWidth, viewportHeight } = resolveViewportDims(rect);
-      return invoke<EmbeddedWebviewState>("embedded_webview_sync_bounds", {
-        pluginId,
-        x: rect ? rect.x : null,
-        y: rect ? rect.y : null,
-        width: rect ? rect.width : null,
-        height: rect ? rect.height : null,
-        viewportWidth,
-        viewportHeight,
-        visible: Boolean(visible),
+      if (!invoke) return Promise.resolve(unsupportedEmbeddedWebviewState());
+
+      const dispatch = (
+        r: NativeDockRectInput | null,
+        vis: boolean,
+        seq: number
+      ): Promise<EmbeddedWebviewState> => {
+        const { viewportWidth, viewportHeight } = resolveViewportDims(r);
+        return invoke<EmbeddedWebviewState>("embedded_webview_sync_bounds", {
+          pluginId,
+          x: r ? r.x : null,
+          y: r ? r.y : null,
+          width: r ? r.width : null,
+          height: r ? r.height : null,
+          viewportWidth,
+          viewportHeight,
+          visible: Boolean(vis),
+          seq,
+        });
+      };
+
+      const flush = () => {
+        const job = pendingBoundsCall;
+        if (!job) {
+          boundsInFlight = false;
+          return;
+        }
+        pendingBoundsCall = null;
+        boundsInFlight = true;
+        dispatch(job.rect, job.visible, job.seq)
+          .then((res) => {
+            for (const p of job.resolvers) p.resolve(res);
+          })
+          .catch((err) => {
+            for (const p of job.resolvers) p.reject(err);
+          })
+          .finally(() => {
+            if (pendingBoundsCall) {
+              flush();
+            } else {
+              boundsInFlight = false;
+            }
+          });
+      };
+
+      boundsSyncSeq += 1;
+      const mySeq = boundsSyncSeq;
+      return new Promise<EmbeddedWebviewState>((resolve, reject) => {
+        if (!boundsInFlight) {
+          boundsInFlight = true;
+          dispatch(rect, visible, mySeq)
+            .then((res) => resolve(res))
+            .catch((err) => reject(err))
+            .finally(() => {
+              if (pendingBoundsCall) {
+                flush();
+              } else {
+                boundsInFlight = false;
+              }
+            });
+          return;
+        }
+        if (pendingBoundsCall) {
+          pendingBoundsCall.rect = rect;
+          pendingBoundsCall.visible = visible;
+          pendingBoundsCall.seq = mySeq;
+          pendingBoundsCall.resolvers.push({ resolve, reject });
+        } else {
+          pendingBoundsCall = {
+            rect,
+            visible,
+            seq: mySeq,
+            resolvers: [{ resolve, reject }],
+          };
+        }
       });
     },
     setLocked: async (locked: boolean): Promise<EmbeddedWebviewState> => {
@@ -1191,6 +1271,7 @@ export const DshPluginHost: React.FC<{
     splitPaneRuntime?.layoutMode,
     splitPaneRuntime?.aiTurning,
     splitPaneRuntime?.overlayOccluded,
+    splitPaneRuntime?.dragging,
     splitPaneRuntime?.closing,
     splitPaneRuntime?.onToggleLayout,
     splitPaneRuntime?.onClose,

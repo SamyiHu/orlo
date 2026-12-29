@@ -554,14 +554,14 @@ fn rotate_log_if_needed(log_file: &Path, max_bytes: u64, backup_count: usize) {
         return;
     }
     for i in (1..=backup_count).rev() {
-        let dst = log_file.with_file_name(format!("workflow-ade.log.{}", i));
+        let dst = log_file.with_file_name(format!("orlo-desktop.log.{}", i));
         if i == backup_count {
             let _ = fs::remove_file(&dst);
         }
         let src = if i == 1 {
             log_file.to_path_buf()
         } else {
-            log_file.with_file_name(format!("workflow-ade.log.{}", i - 1))
+            log_file.with_file_name(format!("orlo-desktop.log.{}", i - 1))
         };
         if src.is_file() {
             let _ = fs::rename(&src, &dst);
@@ -598,7 +598,7 @@ pub fn append_log_entry(data_dir: &Path, level: &str, logger: &str, msg: &str) {
     if fs::create_dir_all(&log_dir).is_err() {
         return;
     }
-    let log_file = log_dir.join("workflow-ade.log");
+    let log_file = log_dir.join("orlo-desktop.log");
     rotate_log_if_needed(&log_file, max_mb * 1024 * 1024, backup_count);
     if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&log_file) {
         if let Ok(line) = serde_json::to_string(&entry) {
@@ -662,7 +662,7 @@ pub fn read_recent_logs(
     limit: usize,
 ) -> Value {
     let log_dir = data_dir.join("runs").join("logs");
-    let log_file = log_dir.join("workflow-ade.log");
+    let log_file = log_dir.join("orlo-desktop.log");
     let lim = limit.clamp(10, 1000);
 
     let mut entries: Vec<Value> = Vec::new();
@@ -794,7 +794,7 @@ pub fn clear_logs(data_dir: &Path) -> Value {
         buf.clear();
     }
     let _guard = log_write_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let log_file = data_dir.join("runs").join("logs").join("workflow-ade.log");
+    let log_file = data_dir.join("runs").join("logs").join("orlo-desktop.log");
     let ok = if log_file.is_file() {
         fs::write(&log_file, "").is_ok()
     } else {
@@ -806,7 +806,7 @@ pub fn clear_logs(data_dir: &Path) -> Value {
 pub fn ensure_log_file(data_dir: &Path) -> Result<PathBuf, String> {
     let log_dir = data_dir.join("runs").join("logs");
     fs::create_dir_all(&log_dir).map_err(|e| format!("Failed to create log dir: {}", e))?;
-    let log_file = log_dir.join("workflow-ade.log");
+    let log_file = log_dir.join("orlo-desktop.log");
     if !log_file.is_file() {
         fs::write(&log_file, "").map_err(|e| format!("Failed to init log file: {}", e))?;
     }
@@ -1171,7 +1171,7 @@ pub fn get_settings(
         .unwrap_or_else(|_| "wf".to_string());
     let db_path = norm_slash(&data_dir.join("runs").join("runtime.db"));
     let log_dir = norm_slash(&data_dir.join("runs").join("logs"));
-    let log_file = norm_slash(&data_dir.join("runs").join("logs").join("workflow-ade.log"));
+    let log_file = norm_slash(&data_dir.join("runs").join("logs").join("orlo-desktop.log"));
 
     runtime_obj.insert("python_bin".to_string(), json!("rust-native"));
     runtime_obj.insert("rust_bin".to_string(), json!(rust_bin));

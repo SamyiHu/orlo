@@ -20,6 +20,9 @@ export default defineConfig({
           if (id.includes("@xyflow/react") || id.includes("@xyflow/system")) {
             return "vendor-xyflow";
           }
+          if (id.includes("katex")) {
+            return "vendor-math";
+          }
           if (id.includes("@git-diff-view")) {
             return "vendor-diff";
           }

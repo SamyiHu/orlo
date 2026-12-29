@@ -417,6 +417,85 @@ impl SupervisorManager {
             .await
     }
 
+    fn is_real_ready_acp_provider(p: &ResolvedAcpProvider) -> bool {
+        if !p.enabled || p.is_builtin_mock || p.provider_id == "mock-acp" {
+            return false;
+        }
+        if p.resolved_argv.is_none() {
+            return false;
+        }
+        let cmd_low = p.command.to_ascii_lowercase();
+        if cmd_low.contains("python") && p.args.iter().any(|a| a.contains("acp_mock")) {
+            return false;
+        }
+        true
+    }
+
+    fn resolve_real_oneshot_provider(&self, preferred_provider_id: Option<&str>) -> Option<String> {
+        let providers = load_providers(&self.data_dir);
+        if let Some(req) = preferred_provider_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(found) = providers.iter().find(|p| p.provider_id == req) {
+                if Self::is_real_ready_acp_provider(found) {
+                    return Some(found.provider_id.clone());
+                }
+            }
+        }
+        for preferred in [
+            "agy-acp",
+            "dsh-acp",
+            "trae-acp",
+            "codebuddy-acp",
+            "claude-acp",
+            "codex-acp",
+            "opencode-acp",
+            "opencode",
+        ] {
+            if let Some(p) = providers.iter().find(|p| p.provider_id == preferred) {
+                if Self::is_real_ready_acp_provider(p) {
+                    return Some(p.provider_id.clone());
+                }
+            }
+        }
+        providers
+            .into_iter()
+            .find(Self::is_real_ready_acp_provider)
+            .map(|p| p.provider_id)
+    }
+
+    /// Reusable zero-MCP, zero-write, non-persisted ephemeral one-shot ACP completion helper.
+    /// Skips `mock-acp` (falling back to any ready real ACP provider, or returning
+    /// `Err("no_real_acp_provider")` if none are installed/enabled), strips `<think>` blocks,
+    /// and never pollutes `runs/runtime.db` chat threads.
+    pub async fn generate_oneshot_completion(
+        &self,
+        preferred_provider_id: Option<&str>,
+        prompt: &str,
+        cwd: Option<&Path>,
+        timeout_sec: u64,
+    ) -> Result<(String, String), String> {
+        let Some(pid) = self.resolve_real_oneshot_provider(preferred_provider_id) else {
+            return Err("no_real_acp_provider".to_string());
+        };
+        let eff_cwd = cwd
+            .filter(|p| p.is_dir())
+            .unwrap_or(self.data_dir.as_path());
+        let cap_sec = timeout_sec.clamp(5, 60);
+        let fut = self.run_fast_one_shot_prompt(Some(&pid), prompt, eff_cwd, cap_sec);
+        let raw = match tokio::time::timeout(Duration::from_secs(cap_sec), fut).await {
+            Ok(Ok(txt)) => txt,
+            Ok(Err(e)) => return Err(format!("acp_error:{}", e.code)),
+            Err(_) => return Err("timeout".to_string()),
+        };
+        let cleaned = strip_think_blocks(&raw).trim().to_string();
+        if cleaned.is_empty() {
+            return Err("empty_ai_response".to_string());
+        }
+        Ok((cleaned, pid))
+    }
+
     pub(super) fn spawn_auto_title_task(
         &self,
         session_id: String,

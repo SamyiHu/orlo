@@ -1031,7 +1031,7 @@ impl BotManager {
             let p = expand_dir(sf, &self.data_dir);
             if p.is_file() { Some(p) } else { None }
         } else if sample_text.is_none() {
-            let fallback = self.data_dir.join("fixtures").join("sample.csv");
+            let fallback = self.data_dir.join("fixtures").join("ft_lot_f407_51core_sample.csv");
             if fallback.is_file() { Some(fallback) } else { None }
         } else {
             None
@@ -1879,10 +1879,10 @@ mod tests {
             "id": "wh_bot",
             "name": "Webhook",
             "trigger": { "kind": "webhook" },
-            "runner": { "kind": "workflow", "workflow_id": "ftcode_porting_check" }
+            "runner": { "kind": "workflow", "workflow_id": "sample_audit_flow" }
         }))
         .unwrap();
-        assert_eq!(cfg.target.workflow_id.as_deref(), Some("ftcode_porting_check"));
+        assert_eq!(cfg.target.workflow_id.as_deref(), Some("sample_audit_flow"));
         // Fail-closed check using ct_eq directly
         assert!(cfg.trigger.webhook_secret.is_none());
         assert!(!ct_eq("abc", "abd"));

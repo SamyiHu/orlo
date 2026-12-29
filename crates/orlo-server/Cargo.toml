@@ -2,9 +2,7 @@
 name = "orlo-server"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
-repository.workspace = true
-description = "Orlo in-process Axum HTTP/SSE server with token auth and SPA serving"
+description = "Orlo in-process Axum HTTP/SSE server with auth, SPA serving, and lazy sidecar proxy"
 
 [dependencies]
 orlo-core = { path = "../orlo-core" }

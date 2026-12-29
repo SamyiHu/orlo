@@ -103,6 +103,7 @@ impl SupervisorManager {
                 st.read_file_cache.shrink_to_fit();
                 (st.record.acp_session_id.clone(), st.record.clone())
             };
+            self.settle_session_acp_bg_tasks(&sid, Some(&live), "stopped");
             if let Some(ref acp_sid) = acp_sid_opt {
                 live.conn.acp_to_sup.lock().await.remove(acp_sid);
                 if live.conn.client.is_running() {
@@ -302,6 +303,7 @@ impl SupervisorManager {
         let root_str = self.data_dir.to_string_lossy().to_string();
         let (api_url, api_token) = self.api_endpoint.lock().await.clone();
         let browser_token = self.browser_token_for_mode(supervision_mode).await;
+        let desktop_token = self.desktop_token_for_mode(supervision_mode).await;
         let mut servers: Vec<Value> = Vec::new();
 
         // Resolve Tool Pack narrowing rules (progressive disclosure, rate limits, pinned params)
@@ -386,25 +388,29 @@ impl SupervisorManager {
         }
         if let Some(rl) = rate_limit_per_min.filter(|&n| n > 0) {
             env_list.push(json!({
-                "name": "ORLO_RATE_LIMIT_PER_MIN",
+                "name": "WORKFLOW_RATE_LIMIT_PER_MIN",
                 "value": rl.to_string()
             }));
         }
         if let Some(ref pinned) = pinned_params_json {
             env_list.push(json!({
-                "name": "ORLO_PINNED_PARAMS_JSON",
+                "name": "WORKFLOW_PINNED_PARAMS_JSON",
                 "value": pinned
             }));
         }
         if !api_url.is_empty() {
             env_list.push(json!({ "name": "ORLO_API_URL", "value": api_url }));
             env_list.push(json!({ "name": "ORLO_BROWSER_API_URL", "value": api_url }));
+            env_list.push(json!({ "name": "ORLO_DESKTOP_API_URL", "value": api_url }));
         }
         if !api_token.is_empty() {
             env_list.push(json!({ "name": "ORLO_API_TOKEN", "value": api_token }));
         }
         if !browser_token.is_empty() {
             env_list.push(json!({ "name": "ORLO_BROWSER_TOKEN", "value": browser_token }));
+        }
+        if !desktop_token.is_empty() {
+            env_list.push(json!({ "name": "ORLO_DESKTOP_TOKEN", "value": desktop_token }));
         }
         if let Some(psid) = parent_session_id.map(str::trim).filter(|s| !s.is_empty()) {
             env_list.push(json!({ "name": "ORLO_PARENT_SESSION_ID", "value": psid }));
@@ -572,13 +578,18 @@ impl SupervisorManager {
         extra_env.insert("ORLO_ROOT".to_string(), self.data_dir.to_string_lossy().to_string());
         let (api_url, _master_api_token) = self.api_endpoint.lock().await.clone();
         let browser_token = self.browser_token_for_mode(supervision_mode).await;
+        let desktop_token = self.desktop_token_for_mode(supervision_mode).await;
         // Security invariant: never expose master ORLO_API_TOKEN into ACP subprocess env;
-        // expose only the mode-scoped browser bearer token (`orlob_rw_*` or `orlob_ro_*`).
+        // expose only the mode-scoped browser/desktop bearer tokens (`wfb_*` / `wfd_*`).
         if !api_url.trim().is_empty() {
-            extra_env.insert("ORLO_BROWSER_API_URL".to_string(), api_url);
+            extra_env.insert("ORLO_BROWSER_API_URL".to_string(), api_url.clone());
+            extra_env.insert("ORLO_DESKTOP_API_URL".to_string(), api_url);
         }
         if !browser_token.trim().is_empty() {
             extra_env.insert("ORLO_BROWSER_TOKEN".to_string(), browser_token);
+        }
+        if !desktop_token.trim().is_empty() {
+            extra_env.insert("ORLO_DESKTOP_TOKEN".to_string(), desktop_token);
         }
         if supervision_mode == "triage" {
             extra_env.insert("ORLO_CLI_READONLY".to_string(), "1".to_string());

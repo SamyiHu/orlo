@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { groupMessagesForRender } from "../src/utils/messageGrouping.ts";
+import { computeTraceGroupBodyState, groupMessagesForRender } from "../src/utils/messageGrouping.ts";
 import type { SupervisorMessage } from "../src/types.ts";
 
 function mkSwitch(
@@ -302,6 +302,7 @@ describe("groupMessagesForRender (switch coalescing & historical provider attrib
       assert.equal(blocks[1].endTs, "2026-12-28T14:37:13.000Z");
     }
 
+    // Historical row without started_at falls back to preceding user_message.created_at
     const histMsgs: SupervisorMessage[] = [
       { id: 10, role: "user", kind: "text", content: "历史问题", created_at: "2026-12-28T14:36:37.000Z" },
       { id: 11, role: "thought", kind: "thought", content: "historical thought", created_at: "2026-12-28T14:37:13.000Z" },
@@ -315,5 +316,95 @@ describe("groupMessagesForRender (switch coalescing & historical provider attrib
       assert.equal(histBlocks[1].startTs, "2026-12-28T14:36:37.000Z");
       assert.equal(histBlocks[1].endTs, "2026-12-28T14:37:13.000Z");
     }
+  });
+});
+
+describe("computeTraceGroupBodyState (empty live trace suppression)", () => {
+  it("suppresses trace body and expansion when live turn has no items and empty/whitespace thought", () => {
+    const empty = computeTraceGroupBodyState({
+      useTimelineLayout: false,
+      segmentsCount: 0,
+      collapsedEntriesCount: 0,
+      isLive: true,
+      liveThought: "",
+      expanded: true,
+    });
+    assert.deepEqual(empty, {
+      hasLiveThought: false,
+      hasTraceBody: false,
+      effectiveExpanded: false,
+    });
+
+    const whitespaceOnly = computeTraceGroupBodyState({
+      useTimelineLayout: false,
+      segmentsCount: 0,
+      collapsedEntriesCount: 0,
+      isLive: true,
+      liveThought: "  \n\t ",
+      expanded: true,
+    });
+    assert.deepEqual(whitespaceOnly, {
+      hasLiveThought: false,
+      hasTraceBody: false,
+      effectiveExpanded: false,
+    });
+  });
+
+  it("enables trace body as soon as live thought or first tool entry arrives while respecting expanded state", () => {
+    const withLiveThought = computeTraceGroupBodyState({
+      useTimelineLayout: false,
+      segmentsCount: 0,
+      collapsedEntriesCount: 0,
+      isLive: true,
+      liveThought: "正在检查代码差异",
+      expanded: true,
+    });
+    assert.deepEqual(withLiveThought, {
+      hasLiveThought: true,
+      hasTraceBody: true,
+      effectiveExpanded: true,
+    });
+
+    const withToolCollapsed = computeTraceGroupBodyState({
+      useTimelineLayout: false,
+      segmentsCount: 0,
+      collapsedEntriesCount: 1,
+      isLive: true,
+      liveThought: "",
+      expanded: false,
+    });
+    assert.deepEqual(withToolCollapsed, {
+      hasLiveThought: false,
+      hasTraceBody: true,
+      effectiveExpanded: false,
+    });
+
+    const staleThoughtWhenNotLive = computeTraceGroupBodyState({
+      useTimelineLayout: false,
+      segmentsCount: 0,
+      collapsedEntriesCount: 0,
+      isLive: false,
+      liveThought: "stale buffer",
+      expanded: true,
+    });
+    assert.deepEqual(staleThoughtWhenNotLive, {
+      hasLiveThought: false,
+      hasTraceBody: false,
+      effectiveExpanded: false,
+    });
+
+    const timelineSegments = computeTraceGroupBodyState({
+      useTimelineLayout: true,
+      segmentsCount: 2,
+      collapsedEntriesCount: 0,
+      isLive: false,
+      liveThought: "",
+      expanded: true,
+    });
+    assert.deepEqual(timelineSegments, {
+      hasLiveThought: false,
+      hasTraceBody: true,
+      effectiveExpanded: true,
+    });
   });
 });

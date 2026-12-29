@@ -762,7 +762,6 @@ export interface SupervisorMessage {
   content: string;
   kind?: string;
   created_at?: string;
-  /** Optional start timestamp (e.g. first reasoning chunk of `assistant_thought`). */
   started_at?: string;
   meta?: Record<string, any>;
   attachments?: ChatAttachment[];
@@ -845,6 +844,13 @@ export interface SessionUsageInfo {
   total_tokens?: number | null;
   instructions_tokens?: number | null;
   conversation_tokens?: number | null;
+  auto_compact_threshold?: number | null;
+  compacts_automatically?: boolean | null;
+  compacted?: boolean | null;
+  compaction_count?: number | null;
+  last_compacted_before_tokens?: number | null;
+  last_compacted_after_tokens?: number | null;
+  last_compacted_source?: string | null;
   tokens_per_sec?: number | null;
   cost_usd?: number | null;
 }
@@ -899,6 +905,8 @@ export interface QueuedPromptItem {
 export interface SupervisorSessionDetail extends SupervisorSessionSummary {
   live?: boolean;
   turning?: boolean;
+  native_compact_supported?: boolean;
+  compacting?: boolean;
   queued_count?: number;
   queued_prompts?: QueuedPromptItem[];
   queue_rev?: number;
@@ -1535,6 +1543,7 @@ export interface OrchestratorCatalog {
     is_default: boolean;
     default_model?: string | null;
     model_config_option?: any;
+    effort_config_option?: any;
     modes: string[];
   }>;
   default_profile: string;
@@ -1857,6 +1866,7 @@ export interface CompactSessionResponse {
   events?: any[];
   compaction?: {
     ok?: boolean;
+    mode?: string;
     before_turns?: number;
     kept_recent_turns?: number;
     omitted_items?: number;

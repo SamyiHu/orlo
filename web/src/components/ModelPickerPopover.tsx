@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Search, X } from "lucide-react";
 import type { ConfigOptionGroup, ConfigOptionItem, ConfigOptionValue } from "./AgentComposer";
+import { measureRelativeBox } from "../utils/measureOffset";
 
 interface NormalizedSection {
   groupKey: string;
@@ -55,6 +56,12 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   const [query, setQuery] = useState("");
   const [activeGroup, setActiveGroup] = useState<string>("__all__");
   const [highlightIdx, setHighlightIdx] = useState(0);
+  const [hoverPill, setHoverPill] = useState<{ y: number; h: number; visible: boolean; instant: boolean }>({
+    y: 0,
+    h: 44,
+    visible: false,
+    instant: true,
+  });
   const [coords, setCoords] = useState<{ left: number; top?: number; bottom?: number; width: number }>({
     left: 12,
     bottom: 60,
@@ -63,10 +70,30 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const listInnerRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  const selectedRowRef = useRef<HTMLButtonElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const groupsRef = useRef<HTMLDivElement>(null);
+  const pillReadyRef = useRef(false);
   const [groupScroll, setGroupScroll] = useState({ left: false, right: false });
+
+  const syncHoverPill = useCallback((idx: number, instant = false) => {
+    const innerEl = listInnerRef.current;
+    const optEl = idx >= 0 ? itemRefs.current[idx] : null;
+    const box = measureRelativeBox(optEl, innerEl);
+    if (!box || box.height <= 0) {
+      setHoverPill((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    const y = Math.max(0, Math.round(box.y));
+    const h = Math.round(box.height);
+    setHoverPill((prev) => ({
+      y,
+      h,
+      visible: true,
+      instant: instant || !prev.visible,
+    }));
+  }, []);
 
   const syncGroupScroll = useCallback(() => {
     const el = groupsRef.current;
@@ -198,13 +225,21 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
   }, [open, placement]);
 
   useEffect(() => {
-    if (!open) return;
-    setQuery("");
-    setActiveGroup("__all__");
-    setHighlightIdx(0);
+    if (!open) {
+      pillReadyRef.current = false;
+      setQuery("");
+      setActiveGroup("__all__");
+      setHoverPill((prev) => (prev.visible ? { ...prev, visible: false, instant: true } : prev));
+      return;
+    }
+    const selIdx = flatFiltered.findIndex((i) => i.value === option.currentValue);
+    const startIdx = selIdx >= 0 ? selIdx : 0;
+    setHighlightIdx(startIdx);
     const raf = requestAnimationFrame(() => {
-      searchRef.current?.focus();
-      selectedRowRef.current?.scrollIntoView({ block: "center" });
+      searchRef.current?.focus({ preventScroll: true });
+      itemRefs.current[startIdx]?.scrollIntoView({ block: "center" });
+      syncHoverPill(startIdx, true);
+      pillReadyRef.current = true;
     });
     const onMouseDown = (ev: MouseEvent) => {
       const target = ev.target as Node | null;
@@ -229,11 +264,23 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
       document.removeEventListener("mousedown", onMouseDown);
       document.removeEventListener("keydown", onKeyDown);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   useEffect(() => {
-    setHighlightIdx(0);
+    if (!open) return;
+    const selIdx = flatFiltered.findIndex((i) => i.value === option.currentValue);
+    setHighlightIdx(selIdx >= 0 ? selIdx : 0);
   }, [query, activeGroup]);
+
+  useLayoutEffect(() => {
+    if (!open || !pillReadyRef.current) return;
+    if (flatFiltered.length === 0) {
+      setHoverPill((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    syncHoverPill(Math.min(highlightIdx, flatFiltered.length - 1), false);
+  }, [open, highlightIdx, flatFiltered.length, query, activeGroup, syncHoverPill]);
 
   const handlePick = (item: { value: string; name: string }) => {
     setOpen(false);
@@ -250,6 +297,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         ref={triggerRef}
         type="button"
         disabled={disabled}
+        data-testid="model-picker-trigger"
         className={`model-picker-trigger ${open ? "open" : ""}`}
         style={{ "--picker-max-w": `${maxWidth}px` } as React.CSSProperties}
         title={
@@ -267,6 +315,7 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
         createPortal(
           <div
             ref={popoverRef}
+            data-testid="model-picker-popover"
             className={`model-picker-popover ${coords.bottom != null ? "is-above" : "is-below"}`}
             style={{
               left: coords.left,
@@ -289,10 +338,14 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                   const len = flatFiltered.length;
                   if (e.key === "ArrowDown" && len > 0) {
                     e.preventDefault();
-                    setHighlightIdx((i) => (i + 1) % len);
+                    const next = (highlightIdx + 1) % len;
+                    setHighlightIdx(next);
+                    itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
                   } else if (e.key === "ArrowUp" && len > 0) {
                     e.preventDefault();
-                    setHighlightIdx((i) => (i - 1 + len) % len);
+                    const next = (highlightIdx - 1 + len) % len;
+                    setHighlightIdx(next);
+                    itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
                   } else if (e.key === "Enter" && len > 0) {
                     e.preventDefault();
                     const picked = flatFiltered[Math.min(highlightIdx, len - 1)];
@@ -385,8 +438,13 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
               </div>
             )}
 
-            {/* Scrollable Grouped Model List */}
-            <div className="model-picker-list">
+            {/* Scrollable Grouped Model List with Silky Sliding Hover Pill */}
+            <div
+              className="model-picker-list"
+              onMouseLeave={() =>
+                setHoverPill((prev) => (prev.visible ? { ...prev, visible: false } : prev))
+              }
+            >
               {filteredSections.length === 0 ? (
                 <div className="model-picker-empty">
                   <span>未找到匹配模型</span>
@@ -401,49 +459,69 @@ export const ModelPickerPopover: React.FC<ModelPickerPopoverProps> = ({
                   )}
                 </div>
               ) : (
-                filteredSections.map((sec) => (
-                  <div key={sec.groupKey || "flat"} className="model-picker-section">
-                    {sec.groupName && (
-                      <div className="model-picker-group-head">
-                        <span>{sec.groupName}</span>
-                        <span className="mono">{sec.items.length}</span>
-                      </div>
-                    )}
-                    {sec.items.map((item) => {
-                      runningRowIndex += 1;
-                      const rowIdx = runningRowIndex;
-                      const isSelected = item.value === option.currentValue;
-                      const isHighlighted = rowIdx === highlightIdx;
-                      let rawSub = item.value && item.value !== item.name ? item.value : item.description || "";
-                      if (rawSub.startsWith("[") && rawSub.endsWith("]")) {
-                        try {
-                          const parsed = JSON.parse(rawSub);
-                          if (Array.isArray(parsed)) rawSub = parsed.filter(Boolean).join(" / ");
-                        } catch {
-                          // keep raw
+                <div
+                  ref={listInnerRef}
+                  className={`model-picker-list-inner ${hoverPill.visible ? "has-hover-pill" : ""}`}
+                >
+                  <div
+                    aria-hidden="true"
+                    data-testid="model-picker-hover-pill"
+                    className={`sp-hover-pill model-picker-hover-pill ${hoverPill.instant ? "is-instant" : ""}`}
+                    style={{
+                      opacity: hoverPill.visible ? 1 : 0,
+                      height: hoverPill.h,
+                      transform: `translate3d(0, ${hoverPill.y}px, 0)`,
+                    }}
+                  />
+                  {filteredSections.map((sec) => (
+                    <div key={sec.groupKey || "flat"} className="model-picker-section">
+                      {sec.groupName && (
+                        <div className="model-picker-group-head">
+                          <span>{sec.groupName}</span>
+                          <span className="mono">{sec.items.length}</span>
+                        </div>
+                      )}
+                      {sec.items.map((item) => {
+                        runningRowIndex += 1;
+                        const rowIdx = runningRowIndex;
+                        const isSelected = item.value === option.currentValue;
+                        const isHighlighted = rowIdx === highlightIdx;
+                        let rawSub = item.value && item.value !== item.name ? item.value : item.description || "";
+                        if (rawSub.startsWith("[") && rawSub.endsWith("]")) {
+                          try {
+                            const parsed = JSON.parse(rawSub);
+                            if (Array.isArray(parsed)) rawSub = parsed.filter(Boolean).join(" / ");
+                          } catch {
+                            // keep raw
+                          }
                         }
-                      }
-                      const subText = rawSub.length > 48 ? `${rawSub.slice(0, 48)}…` : rawSub;
-                      return (
-                        <button
-                          key={item.value}
-                          ref={isSelected ? selectedRowRef : undefined}
-                          type="button"
-                          className={`model-picker-item ${isSelected ? "selected" : ""} ${isHighlighted ? "highlighted" : ""}`}
-                          title={item.description ? `${item.name} (${item.value}) — ${item.description}` : item.value}
-                          onMouseEnter={() => setHighlightIdx(rowIdx)}
-                          onClick={() => handlePick(item)}
-                        >
-                          <div className="model-picker-item-text">
-                            <span className="model-picker-item-name">{item.name}</span>
-                            {subText && <span className="model-picker-item-sub mono">{subText}</span>}
-                          </div>
-                          {isSelected && <Check size={14} className="model-picker-check" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ))
+                        const subText = rawSub.length > 48 ? `${rawSub.slice(0, 48)}…` : rawSub;
+                        return (
+                          <button
+                            key={item.value}
+                            ref={(el) => {
+                              itemRefs.current[rowIdx] = el;
+                            }}
+                            type="button"
+                            className={`model-picker-item ${isSelected ? "selected" : ""} ${isHighlighted ? "highlighted" : ""}`}
+                            title={item.description ? `${item.name} (${item.value}) — ${item.description}` : item.value}
+                            onMouseEnter={() => {
+                              setHighlightIdx(rowIdx);
+                              syncHoverPill(rowIdx, false);
+                            }}
+                            onClick={() => handlePick(item)}
+                          >
+                            <div className="model-picker-item-text">
+                              <span className="model-picker-item-name">{item.name}</span>
+                              {subText && <span className="model-picker-item-sub mono">{subText}</span>}
+                            </div>
+                            {isSelected && <Check size={14} className="model-picker-check" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           </div>,

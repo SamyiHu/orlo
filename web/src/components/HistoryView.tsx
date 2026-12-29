@@ -515,13 +515,13 @@ export const HistoryView: React.FC = () => {
             <div className="hist-panel-head">
               <div className="hist-panel-title">
                 <BarChart3 size={14} style={{ color: "var(--accent)" }} />
-                <span>执行排行（点击筛选）</span>
+                <span>{pick("执行排行（点击筛选）", "Top Workflows (click to filter)")}</span>
               </div>
-              <span className="hist-panel-hint">Top {stats.ranking.length}</span>
+              <span className="hist-panel-hint">{pick(`前 ${stats.ranking.length} 项`, `Top ${stats.ranking.length}`)}</span>
             </div>
 
             {stats.ranking.length === 0 ? (
-              <div className="hist-empty-inline">暂无执行统计数据</div>
+              <div className="hist-empty-inline">{pick("暂无执行统计数据", "No execution stats yet")}</div>
             ) : (
               <div className="hist-rank-list">
                 {stats.ranking.map((r) => {

@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { WindowTitlebar } from "./components/WindowTitlebar";
+import { WindowTitlebar, useFramelessTitlebar } from "./components/WindowTitlebar";
 import {
   AlertTriangle,
   PanelLeftClose,
@@ -30,9 +30,14 @@ import { QuickGuideModal } from "./components/QuickGuideModal";
 import { SectionGuideFloat } from "./components/SectionGuideFloat";
 import { QuickSearchModal } from "./components/QuickSearchModal";
 import { ToastHost } from "./components/ToastHost";
-import { api } from "./api/client";
+import { api, isMobileInboxPath } from "./api/client";
 import { resolveLocale, syncBackendLocale, useI18n } from "./i18n";
-import { notifyDesktopAppReady, persistDesktopTheme } from "./utils/desktopNotify";
+import {
+  notifyDesktopAppReady,
+  persistDesktopTheme,
+  registerNotificationNavigationHandler,
+  resolveNotificationNavigation,
+} from "./utils/desktopNotify";
 import { hasBlockingOverlay, isEditableOrTerminalTarget } from "./utils/keyboard";
 import {
   formatComboDisplay,
@@ -41,6 +46,7 @@ import {
   matchesShortcut,
 } from "./utils/shortcuts";
 import { perfMonitor } from "./utils/perfMonitor";
+import { installAutoHideScrollbars } from "./utils/autoHideScrollbars";
 import {
   applyActiveThemeFromBackend,
   applyUiPrefsToDom,
@@ -50,6 +56,12 @@ import {
   withInstantThemeSwitch,
 } from "./utils/uiPrefs";
 import { extractPluginIdFromTab, isPluginWorkbenchTab, useGraphStore } from "./stores/graphStore";
+import { useNavHistoryStore, type NavHistoryEntry } from "./stores/navHistoryStore";
+import {
+  applyEmbeddedBrowserHostEvent,
+  type EmbeddedBrowserHostEventPayload,
+  usePluginUiStore,
+} from "./stores/pluginUiStore";
 import { useRunStore } from "./stores/runStore";
 import { useWorkbenchStore } from "./stores/workbenchStore";
 import { useWindowStore } from "./stores/windowStore";
@@ -68,6 +80,9 @@ const InboxView = lazy(() => import("./components/WorkbenchViews").then((m) => (
 const PluginWorkbenchView = lazy(() =>
   import("./components/PluginWorkbenchView").then((m) => ({ default: m.PluginWorkbenchView }))
 );
+const MobileInboxView = lazy(() =>
+  import("./components/MobileInboxView").then((m) => ({ default: m.MobileInboxView }))
+);
 
 const ViewFallback: React.FC = () => {
   const { t } = useI18n();
@@ -79,6 +94,7 @@ const ViewFallback: React.FC = () => {
 };
 
 const DesktopApp: React.FC = () => {
+  const { pick, t } = useI18n();
   const [paletteOpen, setPaletteOpen] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
     return window.localStorage.getItem("wf_studio_left_rail_v2") === "1";
@@ -89,6 +105,7 @@ const DesktopApp: React.FC = () => {
     return window.localStorage.getItem("wf_studio_right_dock_v2") === "1";
   });
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+  const frameless = useFramelessTitlebar();
   const [studioTier, setStudioTier] = useState<"wide" | "medium" | "narrow">(() => {
     if (typeof window === "undefined") return "wide";
     if (window.innerWidth >= 1340) return "wide";
@@ -107,9 +124,13 @@ const DesktopApp: React.FC = () => {
   }, [rightDockOpen]);
 
   const activeTab = useGraphStore((s) => s.activeTab);
+  const setActiveTab = useGraphStore((s) => s.setActiveTab);
   const settingsModalOpen = useGraphStore((s) => s.settingsModalOpen);
   const closeSettingsModal = useGraphStore((s) => s.closeSettingsModal);
   const mode = useGraphStore((s) => s.mode);
+  const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
+  const selectThread = useWorkbenchStore((s) => s.selectThread);
+  const startNewThreadDraft = useWorkbenchStore((s) => s.startNewThreadDraft);
 
   // Measure live .studio-body width (via callback ref so it attaches cleanly after <Suspense> resolves)
   useEffect(() => {
@@ -203,6 +224,110 @@ const DesktopApp: React.FC = () => {
   const saveCurrentGraph = useGraphStore((s) => s.saveCurrentGraph);
   const loadGraph = useGraphStore((s) => s.loadGraph);
   const loadSkills = useGraphStore((s) => s.loadSkills);
+
+  // Record global view / thread / workflow navigation history for titlebar Back / Forward
+  const activeWorkflowId = activeGraph?.id || null;
+  useEffect(() => {
+    useNavHistoryStore.getState().record({
+      tab: activeTab,
+      threadId: activeTab === "threads" ? activeThreadId : null,
+      workflowId: activeTab === "studio" ? activeWorkflowId : null,
+    });
+  }, [activeTab, activeThreadId, activeWorkflowId]);
+
+  const applyNavEntry = useCallback(
+    (entry: NavHistoryEntry | null) => {
+      if (!entry) return;
+      setActiveTab(entry.tab);
+      if (entry.tab === "threads") {
+        if (entry.threadId) {
+          selectThread(entry.threadId);
+        } else {
+          startNewThreadDraft();
+        }
+      } else if (entry.tab === "studio" && entry.workflowId) {
+        void loadGraph(entry.workflowId);
+      }
+      requestAnimationFrame(() => {
+        useNavHistoryStore.getState().finishRestore();
+      });
+    },
+    [setActiveTab, selectThread, startNewThreadDraft, loadGraph]
+  );
+
+  const handleNavigateBack = useCallback(() => {
+    applyNavEntry(useNavHistoryStore.getState().stepBack());
+  }, [applyNavEntry]);
+
+  const handleNavigateForward = useCallback(() => {
+    applyNavEntry(useNavHistoryStore.getState().stepForward());
+  }, [applyNavEntry]);
+
+  // Global Alt+Left / Alt+Right and mouse side-button navigation
+  useEffect(() => installAutoHideScrollbars(), []);
+
+  useEffect(() => {
+    const onNavKey = (e: KeyboardEvent) => {
+      if (isRecordingShortcut() || hasBlockingOverlay()) return;
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        if (e.key === "ArrowLeft" && !isEditableOrTerminalTarget(e.target)) {
+          if (useNavHistoryStore.getState().index > 0) {
+            e.preventDefault();
+            handleNavigateBack();
+          }
+        } else if (e.key === "ArrowRight" && !isEditableOrTerminalTarget(e.target)) {
+          const st = useNavHistoryStore.getState();
+          if (st.index < st.entries.length - 1) {
+            e.preventDefault();
+            handleNavigateForward();
+          }
+        }
+      }
+    };
+    const onMouseUp = (e: MouseEvent) => {
+      if (hasBlockingOverlay()) return;
+      if (e.button === 3) {
+        if (useNavHistoryStore.getState().index > 0) {
+          e.preventDefault();
+          handleNavigateBack();
+        }
+      } else if (e.button === 4) {
+        const st = useNavHistoryStore.getState();
+        if (st.index < st.entries.length - 1) {
+          e.preventDefault();
+          handleNavigateForward();
+        }
+      }
+    };
+    window.addEventListener("keydown", onNavKey);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("keydown", onNavKey);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, [handleNavigateBack, handleNavigateForward]);
+
+  // Sync Studio / secondary-tab right-panel state with global titlebar
+  useEffect(() => {
+    if (activeTab === "threads") return;
+    if (activeTab === "studio") {
+      useNavHistoryStore.getState().setRightPanel({
+        visible: true,
+        active: rightDockOpen,
+        badgeCount: 0,
+        tooltip: rightDockOpen ? "收起属性检查器" : "展开属性检查器",
+      });
+      const onToggleRight = () => handleToggleRightDock();
+      window.addEventListener("wf:titlebar-toggle-right-panel", onToggleRight);
+      return () => window.removeEventListener("wf:titlebar-toggle-right-panel", onToggleRight);
+    }
+    useNavHistoryStore.getState().setRightPanel({
+      visible: false,
+      active: false,
+      badgeCount: 0,
+      tooltip: "",
+    });
+  }, [activeTab, rightDockOpen, handleToggleRightDock]);
 
   const activeRun = useRunStore((s) => s.activeRun);
   const openLaunchModal = useRunStore((s) => s.openLaunchModal);
@@ -321,6 +446,72 @@ const DesktopApp: React.FC = () => {
     };
     window.addEventListener("wf:theme_updated", onThemeUpdated);
 
+    // Top-level listener for proactive AI embedded browser reveal/hide events
+    let disposed = false;
+    let unlistenEmbedded: (() => void) | null = null;
+    const handleEmbeddedEvent = (raw: unknown) => {
+      if (disposed || !raw || typeof raw !== "object") return;
+      const payload = raw as EmbeddedBrowserHostEventPayload;
+      if (payload.kind !== "ai_reveal" && payload.kind !== "ai_hide") return;
+      const runDispatch = (plugins?: Parameters<typeof applyEmbeddedBrowserHostEvent>[1]["plugins"]) => {
+        if (disposed) return;
+        const gs = useGraphStore.getState();
+        const ps = usePluginUiStore.getState();
+        applyEmbeddedBrowserHostEvent(payload, {
+          plugins,
+          activeTab: gs.activeTab,
+          setActiveTab: gs.setActiveTab,
+          activeSplitPluginId: ps.activeSplitPluginId,
+          openPluginSplitPane: ps.openPluginSplitPane,
+          closePluginSplitPane: ps.closePluginSplitPane,
+          wasDismissedRecently: ps.wasPluginSplitDismissedRecently,
+        });
+      };
+      const curOverview = useRunStore.getState().overview;
+      if (curOverview?.plugins) {
+        runDispatch(curOverview.plugins);
+      } else {
+        void useRunStore
+          .getState()
+          .refreshOverview()
+          .then((ov) => {
+            if (ov?.plugins) runDispatch(ov.plugins);
+          })
+          .catch(() => {});
+      }
+    };
+    const onDomEmbeddedEvent = (ev: Event) => {
+      handleEmbeddedEvent((ev as CustomEvent)?.detail);
+    };
+    window.addEventListener("wf:embedded-webview-event", onDomEmbeddedEvent);
+    const tauriListen = (window as unknown as {
+      __TAURI__?: {
+        event?: {
+          listen?: (
+            name: string,
+            cb: (ev: { payload?: unknown }) => void
+          ) => Promise<() => void>;
+        };
+      };
+    }).__TAURI__?.event?.listen;
+    if (typeof tauriListen === "function") {
+      void tauriListen("wf:embedded-webview-event", (ev) => {
+        handleEmbeddedEvent(ev?.payload);
+      })
+        .then((fn) => {
+          if (disposed) {
+            try {
+              fn();
+            } catch {
+              // ignore
+            }
+          } else {
+            unlistenEmbedded = fn;
+          }
+        })
+        .catch(() => {});
+    }
+
     const bridge = {
       getActive: () => api.getActiveTheme(),
       listThemes: () => api.listThemes(),
@@ -351,7 +542,17 @@ const DesktopApp: React.FC = () => {
     (window as any).__WORKFLOW_THEME_API__ = bridge;
 
     return () => {
+      disposed = true;
       window.removeEventListener("wf:theme_updated", onThemeUpdated);
+      window.removeEventListener("wf:embedded-webview-event", onDomEmbeddedEvent);
+      if (unlistenEmbedded) {
+        try {
+          unlistenEmbedded();
+        } catch {
+          // ignore
+        }
+        unlistenEmbedded = null;
+      }
       if ((window as any).__WORKFLOW_THEME_API__ === bridge) {
         delete (window as any).__WORKFLOW_THEME_API__;
       }
@@ -377,12 +578,19 @@ const DesktopApp: React.FC = () => {
           ws.closeWindow("perf-hud");
         } else {
           const comboText = formatComboDisplay(getEffectiveShortcut("global.perfHud", kb), true);
+          const isEnNow = resolveLocale(loadUiPrefs().locale) === "en-US";
           ws.openWindow({
             id: "perf-hud",
             kind: "perf",
-            title: comboText ? `性能调试面板 (${comboText})` : "性能调试面板",
+            title: isEnNow
+              ? comboText
+                ? `Performance Monitor (${comboText})`
+                : "Performance Monitor"
+              : comboText
+                ? `性能调试面板 (${comboText})`
+                : "性能调试面板",
             runId: "",
-            w: 620,
+            w: 680,
             h: 470,
           });
         }
@@ -504,7 +712,37 @@ const DesktopApp: React.FC = () => {
       revealUi();
     });
 
+    const unregisterNotifNav = registerNotificationNavigationHandler((target) => {
+      const gs = useGraphStore.getState();
+      const wb = useWorkbenchStore.getState();
+      const rs = useRunStore.getState();
+      resolveNotificationNavigation(target, {
+        activeThreadId: wb.activeThreadId,
+        activeSubSessionId: wb.activeSubSessionId,
+        threads: wb.threads,
+        delegations: wb.delegations,
+        closeSettingsModal: gs.closeSettingsModal,
+        setActiveTab: gs.setActiveTab,
+        selectThread: wb.selectThread,
+        openSubSession: wb.openSubSession,
+        closeSubSession: wb.closeSubSession,
+        selectRun: rs.selectRun,
+        openInboxFilter: (filter) => {
+          try {
+            window.sessionStorage.setItem("wf_inbox_filter", filter);
+          } catch {
+            // ignore
+          }
+          window.dispatchEvent(new CustomEvent("wf:open-inbox-filter", { detail: filter }));
+        },
+        focusPermissionDock: (detail) => {
+          window.dispatchEvent(new CustomEvent("wf:focus-permission-dock", { detail }));
+        },
+      });
+    });
+
     return () => {
+      unregisterNotifNav();
       window.removeEventListener("keydown", onKeyDown);
       window.clearTimeout(fallbackTimer);
       disconnect();
@@ -524,16 +762,22 @@ const DesktopApp: React.FC = () => {
 
   return (
     <div className="ade-app-frame">
-      <WindowTitlebar />
+      <WindowTitlebar
+        frameless={frameless}
+        onOpenQuickSearch={() => setQuickSearchOpen(true)}
+        onNavigateBack={handleNavigateBack}
+        onNavigateForward={handleNavigateForward}
+      />
       <div className="ade-shell">
         <AppSidebar
           theme={theme}
           onToggleTheme={handleToggleTheme}
           onOpenQuickSearch={() => setQuickSearchOpen(true)}
+          framelessTitlebar={frameless}
         />
 
       <div className="ade-content-host">
-        {activeTab === "threads" && <DailyWorkbench />}
+        {activeTab === "threads" && <DailyWorkbench framelessTitlebar={frameless} />}
 
         <Suspense fallback={<ViewFallback />}>
           {activeTab === "studio" && (
@@ -544,11 +788,13 @@ const DesktopApp: React.FC = () => {
                     type="button"
                     className="btn btn-xs btn-ghost"
                     style={(mode === "build" ? paletteOpen : runRailOpen) ? { background: "var(--bg-elevated)", color: "var(--text)" } : undefined}
-                    title={(mode === "build" ? paletteOpen : runRailOpen) ? (mode === "build" ? "收起节点库" : "收起运行记录") : (mode === "build" ? "展开节点组件库" : "展开运行记录")}
+                    title={(mode === "build" ? paletteOpen : runRailOpen)
+                      ? (mode === "build" ? pick("收起节点库", "Hide Node Palette") : pick("收起运行记录", "Hide Run List"))
+                      : (mode === "build" ? pick("展开节点组件库", "Show Node Palette") : pick("展开运行记录", "Show Run List"))}
                     onClick={handleToggleLeftRail}
                   >
                     {(mode === "build" ? paletteOpen : runRailOpen) ? <PanelLeftClose size={13} /> : (mode === "build" ? <Plus size={13} /> : <PanelLeftOpen size={13} />)}
-                    <span>{mode === "build" ? "节点库" : "记录"}</span>
+                    <span>{mode === "build" ? pick("节点库", "Nodes") : pick("记录", "Runs")}</span>
                   </button>
                   <WorkflowSwitcher />
                   <div className="seg-control">
@@ -558,7 +804,7 @@ const DesktopApp: React.FC = () => {
                       onClick={() => setMode("build")}
                     >
                       <Workflow size={13} />
-                      <span>编排</span>
+                      <span>{pick("编排", "Build")}</span>
                     </button>
                     <button
                       type="button"
@@ -566,17 +812,17 @@ const DesktopApp: React.FC = () => {
                       onClick={() => setMode("run")}
                     >
                       <Play size={13} />
-                      <span>监控</span>
+                      <span>{pick("监控", "Monitor")}</span>
                     </button>
                   </div>
                 </div>
 
                 <div className="ade-studio-subbar-right">
-                  {isDirty && <span className="badge badge-amber">未保存</span>}
+                  {isDirty && <span className="badge badge-amber">{pick("未保存", "Unsaved")}</span>}
                   {mode === "build" && activeGraph?.editable && studioErrCount > 0 && (
-                    <span className="badge badge-danger" title={`${studioErrCount} 项静态校验错误`}>
+                    <span className="badge badge-danger" title={pick(`${studioErrCount} 项静态校验错误`, `${studioErrCount} validation error(s)`)}>
                       <AlertTriangle size={11} />
-                      <span>{studioErrCount} 错</span>
+                      <span>{pick(`${studioErrCount} 错`, `${studioErrCount} err`)}</span>
                     </span>
                   )}
                   {mode === "build" && activeGraph?.editable && (
@@ -587,7 +833,7 @@ const DesktopApp: React.FC = () => {
                       onClick={() => void handleSaveGraph()}
                     >
                       <Save size={12} />
-                      <span>{saving ? "保存中" : "保存"}</span>
+                      <span>{saving ? pick("保存中", "Saving…") : t("common.save")}</span>
                     </button>
                   )}
                   {mode === "run" && activeRun && runMatchesGraph && (
@@ -599,7 +845,7 @@ const DesktopApp: React.FC = () => {
                           openWindow({
                             id: `logs:${activeRun.run_id}`,
                             kind: "run_logs",
-                            title: `运行日志 · ${activeRun.run_id}`,
+                            title: `${pick("运行日志", "Run Logs")} · ${activeRun.run_id}`,
                             runId: activeRun.run_id,
                             w: 560,
                             h: 420,
@@ -607,7 +853,7 @@ const DesktopApp: React.FC = () => {
                         }
                       >
                         <ScrollText size={12} />
-                        <span>日志</span>
+                        <span>{pick("日志", "Logs")}</span>
                       </button>
                       {activeRun.status === "RUNNING" && (
                         <button
@@ -616,7 +862,7 @@ const DesktopApp: React.FC = () => {
                           onClick={() => void cancelRun(activeRun.run_id)}
                         >
                           <Square size={11} />
-                          <span>中止</span>
+                          <span>{pick("中止", "Abort")}</span>
                         </button>
                       )}
                     </>
@@ -626,18 +872,18 @@ const DesktopApp: React.FC = () => {
                       type="button"
                       className="btn btn-xs btn-primary"
                       disabled={isDirty && activeGraph.editable}
-                      title={isDirty && activeGraph.editable ? "请先保存画布再运行" : "配置前置输入并启动运行"}
+                      title={isDirty && activeGraph.editable ? pick("请先保存画布再运行", "Save the graph before running") : pick("配置前置输入并启动运行", "Configure inputs and start run")}
                       onClick={() => openLaunchModal(activeGraph.id)}
                     >
                       <Play size={12} />
-                      <span>运行</span>
+                      <span>{t("common.run")}</span>
                     </button>
                   )}
                   <span className="subbar-sep" />
                   <button
                     type="button"
                     className="btn btn-xs btn-ghost"
-                    title="重新扫描 workflows/ 目录"
+                    title={pick("重新扫描 workflows/ 目录", "Rescan workflows/ directory")}
                     onClick={() => void reloadWorkflows()}
                   >
                     <RefreshCw size={12} />
@@ -646,11 +892,13 @@ const DesktopApp: React.FC = () => {
                     type="button"
                     className="btn btn-xs btn-ghost"
                     style={rightDockOpen ? { background: "var(--bg-elevated)", color: "var(--text)" } : undefined}
-                    title={rightDockOpen ? "收起属性面板" : (mode === "run" ? "展开运行监工与检视" : "展开属性面板")}
+                    title={rightDockOpen
+                      ? pick("收起属性面板", "Hide Inspector")
+                      : (mode === "run" ? pick("展开运行监工与检视", "Show Run Supervisor") : pick("展开属性面板", "Show Inspector"))}
                     onClick={handleToggleRightDock}
                   >
                     {rightDockOpen ? <PanelRightClose size={13} /> : <SlidersHorizontal size={13} />}
-                    <span>{mode === "run" ? "监工" : "属性"}</span>
+                    <span>{mode === "run" ? pick("监工", "Supervisor") : pick("属性", "Inspector")}</span>
                   </button>
                 </div>
               </div>
@@ -718,6 +966,15 @@ const DesktopApp: React.FC = () => {
   );
 };
 
-export const App: React.FC = () => <DesktopApp />;
+const MobileInboxShell: React.FC = () => (
+  <>
+    <Suspense fallback={<ViewFallback />}>
+      <MobileInboxView />
+    </Suspense>
+    <ToastHost />
+  </>
+);
+
+export const App: React.FC = () => (isMobileInboxPath() ? <MobileInboxShell /> : <DesktopApp />);
 
 export default App;

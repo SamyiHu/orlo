@@ -161,10 +161,10 @@ export const PluginsView: React.FC = () => {
     });
   };
 
-  const handleRefreshAllAuth = async (silent = false) => {
+  const handleRefreshAllAuth = async (silent = false, forceRefresh = true) => {
     setCheckingAuthAll(true);
     try {
-      const res = await api.listAuthProviders(true);
+      const res = await api.listAuthProviders(forceRefresh);
       mergeAuthList(res.providers || []);
       if (!silent) showToast(`已刷新 ${(res.providers || []).length} 项引擎登录状态`, "ok");
     } catch (err: any) {
@@ -228,7 +228,7 @@ export const PluginsView: React.FC = () => {
 
   useEffect(() => {
     if (sectionFilter === "acp") {
-      void handleRefreshAllAuth(true);
+      void handleRefreshAllAuth(true, false);
     }
   }, [sectionFilter]);
 
@@ -826,14 +826,17 @@ export const PluginsView: React.FC = () => {
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="搜索 ACP 引擎、模型编排、MCP 服务、本地 Skill 或外部插件..."
+            placeholder={pick(
+              "搜索 ACP 引擎、模型编排、MCP 服务、本地 Skill 或外部插件...",
+              "Search ACP engines, orchestration, MCP servers, skills, or plugins…"
+            )}
           />
           {searchQuery && (
             <button
               type="button"
               className="ade-search-clear"
               onClick={() => setSearchQuery("")}
-              title="清空搜索"
+              title={pick("清空搜索", "Clear search")}
             >
               <X size={13} />
             </button>

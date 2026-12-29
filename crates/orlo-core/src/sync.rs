@@ -1,6 +1,6 @@
 //! Cross-harness configuration & skill synchronizer (pure Rust, zero Python).
 //!
-//! Parity with `runtime/sync.py`, updated so managed MCP servers launch pure-Rust `orlo mcp`.
+//! Parity with `runtime/sync.py`, updated so managed MCP servers launch pure-Rust `wf mcp`.
 
 use crate::paths::{norm_slash, user_home_dir};
 use serde_json::{json, Map, Value};
@@ -15,11 +15,13 @@ fn unix_secs() -> u64 {
         .as_secs()
 }
 
-fn expand_str(value: &str, root_str: &str, home_str: &str, wf_bin: &str) -> String {
+fn expand_str(value: &str, root_str: &str, home_str: &str, orlo_bin: &str) -> String {
     value
         .replace("${ORLO_ROOT}", root_str)
+        .replace("${WORKFLOW_ROOT}", root_str)
         .replace("${USER_HOME}", home_str)
-        .replace("${ORLO_BIN}", wf_bin)
+        .replace("${ORLO_BIN}", orlo_bin)
+        .replace("${WF_BIN}", orlo_bin)
 }
 
 fn expand_value(val: &Value, root_str: &str, home_str: &str, wf_bin: &str) -> Value {
@@ -326,7 +328,7 @@ pub fn sync_harnesses(data_dir: &Path, target: &str, dry_run: bool) -> Value {
         .filter(|p| {
             p.file_stem()
                 .and_then(|s| s.to_str())
-                .map(|s| s.eq_ignore_ascii_case("orlo"))
+                .map(|s| s.eq_ignore_ascii_case("orlo") || s.eq_ignore_ascii_case("wf"))
                 .unwrap_or(false)
         })
         .map(|p| norm_slash(&p))

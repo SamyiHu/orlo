@@ -11,7 +11,13 @@ import {
   Terminal,
   XCircle,
 } from "lucide-react";
-import type { BackgroundTaskItem } from "../types";
+import type {
+  BackgroundTaskItem,
+  SupervisorMessage,
+  SupervisorPermission,
+} from "../types";
+import { resolveLiveTurnStatus } from "../utils/toolCallDescribe";
+import { setFileRefDragData } from "../utils/droppedFileRefs";
 import { useSmoothStreamText } from "../utils/useSmoothStreamText";
 import { AgentMarkdown } from "./AgentMarkdown";
 import {
@@ -22,6 +28,7 @@ import {
 import { HarnessAvatar } from "./HarnessAvatar";
 import { LiveElapsedBadge } from "./LiveElapsedBadge";
 import { SmoothCollapse } from "./SmoothCollapse";
+import { useI18n } from "../i18n";
 
 export interface InlineDiffFileSummary {
   path: string;
@@ -51,18 +58,27 @@ export interface AssistantMessageItemProps {
   onRevealTick?: () => void;
   onCopy?: (content: string) => void;
   onOpenSplit?: (msgKey: string, content: string, providerId: string) => void;
-  onExpandArtifact?: (artifact: ArtifactPayload) => void;
+  onExpandArtifact?: (artifact: ArtifactPayload, msgKey?: string) => void;
   backgroundTasks?: BackgroundTaskItem[];
   onOpenBackgroundTasks?: (taskId?: string) => void;
   onStopBackgroundTask?: (taskId: string) => Promise<void>;
+  /** Live turn signals used to display informative status next to the elapsed timer while streaming. */
+  liveTurnContext?: {
+    stopping?: boolean;
+    permissions?: SupervisorPermission[];
+    inflightTools?: SupervisorMessage[];
+    thoughtBuf?: string;
+  };
   changedFiles?: InlineDiffFileSummary[];
   onReviewChanges?: () => void;
   onSelectChangedFile?: (relPath: string) => void;
+  dataMsgSeq?: string | number;
+  isHighlighted?: boolean;
 }
 
 /**
  * Unified Assistant Message renderer for BOTH live streaming and finalized replies.
- * Guarantees pixel-identical geometry (avatar, header, 27px body indent, reserved 24px footer)
+ * Guarantees pixel-identical geometry (avatar, header, flush 0px body & footer alignment, reserved 26px footer)
  * and smooth character-by-character catch-up with zero flicker or layout jump on completion.
  */
 export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.memo(
@@ -85,10 +101,14 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
     backgroundTasks,
     onOpenBackgroundTasks,
     onStopBackgroundTask,
+    liveTurnContext,
     changedFiles,
     onReviewChanges,
     onSelectChangedFile,
+    dataMsgSeq,
+    isHighlighted = false,
   }) => {
+    const { isEn, pick } = useI18n();
     const [diffExpanded, setDiffExpanded] = useState(false);
     const [bgMiniOpen, setBgMiniOpen] = useState(false);
     const [bgMiniBusyId, setBgMiniBusyId] = useState<string | null>(null);
@@ -123,6 +143,42 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
       initialRevealLen
     );
     const isActivelyStreaming = isLive || isCatchingUp;
+    const [streamIdle, setStreamIdle] = useState(false);
+
+    useEffect(() => {
+      if (!isLive) {
+        setStreamIdle(false);
+        return;
+      }
+      setStreamIdle(false);
+      const timer = window.setTimeout(() => setStreamIdle(true), 2200);
+      return () => window.clearTimeout(timer);
+    }, [isLive, content]);
+
+    const resolvedLiveStatus = useMemo(() => {
+      if (!isActivelyStreaming) return null;
+      return resolveLiveTurnStatus(
+        {
+          stopping: liveTurnContext?.stopping,
+          permissions: liveTurnContext?.permissions,
+          runningBgTasks,
+          inflightTools: liveTurnContext?.inflightTools,
+          thoughtBuf: liveTurnContext?.thoughtBuf,
+          isStreamIdle: streamIdle && !isCatchingUp,
+        },
+        isEn
+      );
+    }, [
+      isActivelyStreaming,
+      liveTurnContext?.stopping,
+      liveTurnContext?.permissions,
+      liveTurnContext?.inflightTools,
+      liveTurnContext?.thoughtBuf,
+      runningBgTasks,
+      streamIdle,
+      isCatchingUp,
+      isEn,
+    ]);
 
     const updateBgMiniCoords = useCallback(() => {
       const rect = bgStripRef.current?.getBoundingClientRect();
@@ -207,8 +263,7 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
       !isActivelyStreaming &&
       !content.trim() &&
       inlineArtifacts.length === 0 &&
-      (!changedFiles || changedFiles.length === 0) &&
-      !hasBgTasks
+      (!changedFiles || changedFiles.length === 0)
     ) {
       return null;
     }
@@ -220,12 +275,17 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
       isIntermediate ? "is-intermediate" : "",
       isActivelyStreaming ? "is-streaming" : "",
       skipEnterAnim ? "is-settled-live" : "",
+      isHighlighted ? "is-msg-flash" : "",
     ]
       .filter(Boolean)
       .join(" ");
 
     return (
-      <div className={rootClass} data-testid={isLive ? "live-assistant-msg" : isIntermediate ? "assistant-intermediate-msg" : undefined}>
+      <div
+        className={rootClass}
+        data-msg-seq={dataMsgSeq !== undefined ? String(dataMsgSeq) : undefined}
+        data-testid={isLive ? "live-assistant-msg" : isIntermediate ? "assistant-intermediate-msg" : undefined}
+      >
         {!suppressHeader && (
           <div className="ade-msg-ai-head">
             <span className="ade-ai-avatar">
@@ -246,7 +306,7 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                 key={`${msgKey}-${art.id}`}
                 artifact={art}
                 compact
-                onExpandWindow={() => onExpandArtifact?.(art)}
+                onExpandWindow={() => onExpandArtifact?.(art, msgKey)}
               />
             ))}
           </div>
@@ -263,7 +323,12 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                   aria-expanded={diffExpanded}
                   onClick={() => setDiffExpanded((v) => !v)}
                 >
-                  <span>已更改 {changedFiles.length} 个文件</span>
+                  <span>
+                    {pick(
+                      `已更改 ${changedFiles.length} 个文件`,
+                      `${changedFiles.length} ${changedFiles.length === 1 ? "file" : "files"} changed`
+                    )}
+                  </span>
                   <span className="ade-msg-diff-stat is-add mono">+{totalAdditions}</span>
                   <span className="ade-msg-diff-stat is-del mono">-{totalDeletions}</span>
                   <ChevronRight
@@ -279,7 +344,7 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                   onClick={() => onReviewChanges?.()}
                 >
                   <FileDiff size={12.5} aria-hidden="true" />
-                  <span>审查</span>
+                  <span>{pick("审查", "Review")}</span>
                 </button>
               </div>
               <SmoothCollapse open={diffExpanded}>
@@ -291,7 +356,22 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                         key={f.path}
                         type="button"
                         className="ade-msg-diff-row"
-                        title={f.path}
+                        draggable
+                        onDragStart={(e) => {
+                          const activeCwd = (
+                            window as unknown as { __WF_ACTIVE_WORKSPACE_CWD__?: string }
+                          ).__WF_ACTIVE_WORKSPACE_CWD__;
+                          const isAbs = /^[A-Za-z]:[\\/]|^\//.test(f.path);
+                          const fullPath =
+                            !isAbs && activeCwd
+                              ? `${activeCwd.replace(/[\\/]+$/, "")}/${f.path.replace(/^[\\/]+/, "")}`
+                              : f.path;
+                          setFileRefDragData(e.dataTransfer, {
+                            path: fullPath,
+                            label: f.path,
+                          });
+                        }}
+                        title={`${f.path}\n${pick("点击查看差异 · 拖拽至输入框引用", "Click to view diff · Drag into composer to reference")}`}
                         onClick={() => onSelectChangedFile?.(f.path)}
                       >
                         <span className={`ade-msg-diff-badge is-${st.toLowerCase()} mono`}>
@@ -321,7 +401,7 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
               aria-haspopup="dialog"
               aria-expanded={bgMiniOpen}
               onClick={() => setBgMiniOpen((v) => !v)}
-              title="点击展开后台任务列表"
+              title={pick("点击展开后台任务列表", "Expand background tasks")}
             >
               <span
                 className={`ade-msg-bg-strip-text ${
@@ -329,8 +409,14 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                 }`}
               >
                 {runningBgTasks.length > 0
-                  ? `${runningBgTasks.length} 个后台任务运行中`
-                  : `${backgroundTasks!.length} 个后台任务已结束`}
+                  ? pick(
+                      `${runningBgTasks.length} 个后台任务运行中`,
+                      `${runningBgTasks.length} background ${runningBgTasks.length === 1 ? "task" : "tasks"} running`
+                    )
+                  : pick(
+                      `${backgroundTasks!.length} 个后台任务已结束`,
+                      `${backgroundTasks!.length} background ${backgroundTasks!.length === 1 ? "task" : "tasks"} completed`
+                    )}
               </span>
               <ChevronRight size={12} className="ade-msg-bg-chevron" aria-hidden="true" />
             </button>
@@ -341,14 +427,14 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                   ref={bgMiniRef}
                   popover="manual"
                   role="dialog"
-                  aria-label="后台任务"
+                  aria-label={pick("后台任务", "Background Tasks")}
                   data-testid="assistant-bg-mini-popover"
                   className="ade-msg-bg-mini-popover"
                   style={{ bottom: bgMiniCoords.bottom, left: bgMiniCoords.left }}
                 >
                   <div className="ade-msg-bg-mini-head-row">
                     <div className="ade-msg-bg-mini-head-left">
-                      <span className="ade-msg-bg-mini-head">后台任务</span>
+                      <span className="ade-msg-bg-mini-head">{pick("后台任务", "Background Tasks")}</span>
                       <span className="ade-bg-count-pill mono">
                         {runningBgTasks.length > 0 ? runningBgTasks.length : backgroundTasks!.length}
                       </span>
@@ -371,7 +457,7 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                         ) : (
                           <Square size={8} fill="currentColor" />
                         )}
-                        <span>全部停止</span>
+                        <span>{pick("全部停止", "Stop All")}</span>
                       </button>
                     )}
                   </div>
@@ -381,12 +467,14 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                       const isBusy = bgMiniBusyId === t.task_id || bgMiniBusyId === "__all__";
                       const statusText =
                         t.status === "completed"
-                          ? "已完成"
+                          ? pick("已完成", "Done")
                           : t.status === "failed"
-                            ? "已失败"
+                            ? pick("已失败", "Failed")
                             : t.status === "stopped"
-                              ? "已停止"
-                              : "";
+                              ? pick("已停止", "Stopped")
+                              : isRunning && (!t.can_stop || !onStopBackgroundTask)
+                                ? pick("运行中", "Running")
+                                : "";
                       return (
                         <div
                           key={t.task_id}
@@ -426,8 +514,8 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                               type="button"
                               className="ade-msg-bg-mini-stop-btn"
                               data-testid={`assistant-bg-mini-stop-${t.task_id}`}
-                              aria-label={`停止 ${t.title}`}
-                              title="快速停止任务"
+                              aria-label={pick(`停止 ${t.title}`, `Stop ${t.title}`)}
+                              title={pick("快速停止任务", "Stop task")}
                               disabled={isBusy}
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -442,7 +530,7 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                               ) : (
                                 <Square size={8.5} fill="currentColor" />
                               )}
-                              <span>停止</span>
+                              <span>{pick("停止", "Stop")}</span>
                             </button>
                           ) : (
                             statusText && (
@@ -463,17 +551,51 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
         {!isIntermediate && (
           <div className={`ade-msg-ai-foot ${isActivelyStreaming ? "is-streaming-foot" : ""}`}>
             {isActivelyStreaming ? (
-              <LiveElapsedBadge
-                active={isLive}
-                className="ade-msg-ai-live-elapsed mono"
-              />
+              <div className="ade-msg-ai-live-bar" data-testid="assistant-live-status-bar">
+                <Loader2
+                  size={11.5}
+                  className="spin ade-msg-ai-live-spin"
+                  aria-hidden="true"
+                />
+                <LiveElapsedBadge
+                  active={isLive}
+                  className="ade-msg-ai-live-elapsed mono"
+                />
+                {resolvedLiveStatus?.label && (
+                  <>
+                    <span className="ade-msg-ai-live-sep" aria-hidden="true">·</span>
+                    {resolvedLiveStatus.bgTaskId && onOpenBackgroundTasks ? (
+                      <button
+                        type="button"
+                        className={`ade-msg-ai-live-status is-clickable tone-${resolvedLiveStatus.tone}`}
+                        data-testid="assistant-live-status-text"
+                        title={pick(
+                          `${resolvedLiveStatus.label}（点击查看后台任务详情）`,
+                          `${resolvedLiveStatus.label} (click to inspect background task)`
+                        )}
+                        onClick={() => onOpenBackgroundTasks(resolvedLiveStatus.bgTaskId)}
+                      >
+                        {resolvedLiveStatus.label}
+                      </button>
+                    ) : (
+                      <span
+                        className={`ade-msg-ai-live-status tone-${resolvedLiveStatus.tone}`}
+                        data-testid="assistant-live-status-text"
+                        title={resolvedLiveStatus.label}
+                      >
+                        {resolvedLiveStatus.label}
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
             ) : (
               <div className="ade-msg-ai-foot-actions">
                 <button
                   type="button"
                   className="ade-msg-action-btn"
-                  title="复制回复内容"
-                  aria-label="复制回复内容"
+                  title={pick("复制回复内容", "Copy reply")}
+                  aria-label={pick("复制回复内容", "Copy reply")}
                   onClick={() => onCopy?.(content)}
                 >
                   <Copy size={13} />
@@ -481,8 +603,8 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                 <button
                   type="button"
                   className="ade-msg-action-btn"
-                  title="在右侧分屏常驻阅读"
-                  aria-label="在右侧分屏常驻阅读"
+                  title={pick("在右侧分屏常驻阅读", "Open in split reader")}
+                  aria-label={pick("在右侧分屏常驻阅读", "Open in split reader")}
                   onClick={() => onOpenSplit?.(msgKey, content, providerId)}
                 >
                   <PanelRightOpen size={13} />

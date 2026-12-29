@@ -7,6 +7,7 @@ import {
   Brain,
   CornerDownLeft,
   Focus,
+  FolderPlus,
   History,
   Inbox,
   Keyboard,
@@ -25,6 +26,7 @@ import {
   Workflow,
   X,
 } from "lucide-react";
+import { api } from "../api/client";
 import { makePluginWorkbenchTab, useGraphStore } from "../stores/graphStore";
 import { resolveWorkbenchVisible } from "../stores/pluginUiStore";
 import { useRunStore } from "../stores/runStore";
@@ -44,9 +46,10 @@ interface QuickSearchModalProps {
 
 interface SearchItem {
   id: string;
-  group: "actions" | "threads" | "workflows" | "bots";
+  group: "actions" | "threads" | "messages" | "workflows" | "bots";
   title: string;
   subtitle?: string;
+  subtitleNode?: React.ReactNode;
   keywords?: string;
   badge?: string;
   badgeTone?: "ok" | "muted" | "amber";
@@ -58,9 +61,44 @@ interface SearchItem {
 const GROUP_LABELS: Record<SearchItem["group"], string> = {
   actions: "快捷操作",
   threads: "日常会话",
+  messages: "消息内容",
   workflows: "工作流",
   bots: "自动化 Bot",
 };
+
+interface MessageHitItem {
+  event_id: number;
+  session_id: string;
+  seq: number;
+  role: "user" | "assistant" | string;
+  thread_title: string;
+  project_id?: string | null;
+  provider_id: string;
+  snippet: string;
+  created_at: string;
+}
+
+function renderHighlightedSnippet(text: string, rawQuery: string): React.ReactNode {
+  const q = rawQuery.trim();
+  if (!q || !text) return text;
+  const terms = Array.from(
+    new Set([q, ...q.split(/\s+/).filter((t) => t.length >= 2)])
+  ).sort((a, b) => b.length - a.length);
+  const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (escaped.length === 0) return text;
+  const re = new RegExp(`(${escaped.join("|")})`, "gi");
+  const parts = text.split(re);
+  if (parts.length <= 1) return text;
+  return parts.map((part, i) =>
+    i % 2 === 1 ? (
+      <mark key={i} className="ade-qsearch-mark">
+        {part}
+      </mark>
+    ) : (
+      <React.Fragment key={i}>{part}</React.Fragment>
+    )
+  );
+}
 
 function shortProvider(pid?: string): string {
   if (!pid) return "acp";
@@ -87,6 +125,8 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
   const { locale, isEn, t, pick } = useI18n();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const [messageHits, setMessageHits] = useState<MessageHitItem[]>([]);
+  const [searchingMessages, setSearchingMessages] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
@@ -105,16 +145,49 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
   const threads = useWorkbenchStore((s) => s.threads);
   const archivedThreadIds = useWorkbenchStore((s) => s.archivedThreadIds);
   const selectThread = useWorkbenchStore((s) => s.selectThread);
+  const jumpToThreadMessage = useWorkbenchStore((s) => s.jumpToThreadMessage);
   const startNewThreadDraft = useWorkbenchStore((s) => s.startNewThreadDraft);
+  const setAddProjectOpen = useWorkbenchStore((s) => s.setAddProjectOpen);
   const setGuideOpen = useWorkbenchStore((s) => s.setGuideOpen);
 
   useEffect(() => {
     if (!open) return;
     setQuery("");
     setActiveIndex(0);
+    setMessageHits([]);
+    setSearchingMessages(false);
     const id = requestAnimationFrame(() => inputRef.current?.focus());
     return () => cancelAnimationFrame(id);
   }, [open]);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!open || !trimmed) {
+      setMessageHits([]);
+      setSearchingMessages(false);
+      return;
+    }
+    const ac = new AbortController();
+    setSearchingMessages(true);
+    const timer = window.setTimeout(() => {
+      void api
+        .searchThreadMessages(trimmed, { limit: 12, signal: ac.signal })
+        .then((res) => {
+          if (ac.signal.aborted) return;
+          setMessageHits(Array.isArray(res?.hits) ? res.hits : []);
+        })
+        .catch(() => {
+          if (!ac.signal.aborted) setMessageHits([]);
+        })
+        .finally(() => {
+          if (!ac.signal.aborted) setSearchingMessages(false);
+        });
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+      ac.abort();
+    };
+  }, [open, query]);
 
   const flatItems = useMemo<SearchItem[]>(() => {
     const q = query.trim().toLowerCase();
@@ -163,8 +236,10 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
             {
               id: "act:studio-copilot",
               group: "actions" as const,
-              title: copilotKey ? `唤起画布 AI 编排副驾 (${copilotKey})` : "唤起画布 AI 编排副驾",
-              subtitle: "用自然语言新增、连线或重构当前工作流节点",
+              title: copilotKey
+                ? pick(`唤起画布 AI 编排副驾 (${copilotKey})`, `Open Canvas AI Copilot (${copilotKey})`)
+                : pick("唤起画布 AI 编排副驾", "Open Canvas AI Copilot"),
+              subtitle: pick("用自然语言新增、连线或重构当前工作流节点", "Add, connect, or refactor workflow nodes with natural language"),
               icon: <Sparkles size={14} />,
               onSelect: () => {
                 setCommandBarOpen(true);
@@ -176,8 +251,9 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:new-thread",
         group: "actions",
-        title: "新建日常会话",
-        subtitle: "在当前项目中开始新的 AI 对话",
+        title: pick("新建日常会话", "New Daily Chat"),
+        subtitle: pick("在当前项目中开始新的 AI 对话", "Start a new AI conversation in the active project"),
+        keywords: "new thread chat 新建 会话 对话",
         icon: <SquarePen size={14} />,
         onSelect: () => {
           setActiveTab("threads");
@@ -186,10 +262,25 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         },
       },
       {
+        id: "act:add-project",
+        group: "actions",
+        title: pick("添加本地项目文件夹", "Add Local Project Folder"),
+        subtitle: pick("选择本地目录并加入侧栏项目列表", "Bind a local directory into the workspace"),
+        keywords: "project folder dir add 添加项目 新建项目 目录 文件夹",
+        icon: <FolderPlus size={14} />,
+        onSelect: () => {
+          setAddProjectOpen(true);
+          onClose();
+        },
+      },
+      {
         id: "act:shortcuts",
         group: "actions",
-        title: shortcutsKey ? `键盘快捷键速查 (${shortcutsKey})` : "键盘快捷键速查",
-        subtitle: "查看画布撤回、删除、克隆与日常会话全部快捷键",
+        title: shortcutsKey
+          ? pick(`键盘快捷键速查 (${shortcutsKey})`, `Keyboard Shortcuts (${shortcutsKey})`)
+          : pick("键盘快捷键速查", "Keyboard Shortcuts"),
+        subtitle: pick("查看画布撤回、删除、克隆与日常会话全部快捷键", "View all global, canvas, and chat shortcuts"),
+        keywords: "shortcuts keymap hotkeys 快捷键 速查",
         icon: <Keyboard size={14} />,
         onSelect: () => {
           setGuideOpen(true, "shortcuts");
@@ -199,8 +290,8 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:customize-shortcuts",
         group: "actions",
-        title: "自定义快捷键（设置）",
-        subtitle: "查看、录制修改或恢复全部全局 / 会话 / 画布快捷键",
+        title: pick("自定义快捷键（设置）", "Customize Shortcuts (Settings)"),
+        subtitle: pick("查看、录制修改或恢复全部全局 / 会话 / 画布快捷键", "Record, edit, or reset all keybindings"),
         keywords: "shortcuts keybindings 快捷键 按键 改键 设置",
         icon: <Keyboard size={14} />,
         onSelect: () => {
@@ -218,9 +309,9 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         id: "act:toggle-holiday",
         group: "actions",
         title: (loadUiPrefs().holidayEffects || "auto") !== "off"
-          ? "关闭节日特效"
-          : "开启节日特效",
-        subtitle: "开启后在特定节日期间自动展示节日氛围特效",
+          ? pick("关闭节日特效", "Disable Seasonal Effects")
+          : pick("开启节日特效", "Enable Seasonal Effects"),
+        subtitle: pick("开启后在特定节日期间自动展示节日氛围特效", "Automatically show subtle festive effects on holidays"),
         keywords: "snow christmas holiday santa new year spring lantern 节日 特效",
         icon: <Snowflake size={14} />,
         onSelect: () => {
@@ -333,16 +424,25 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:perf",
         group: "actions",
-        title: "打开性能调试面板",
-        subtitle: perfKey ? `查看 Rust 内存、FPS 与慢接口 (${perfKey})` : "查看 Rust 内存、FPS 与慢接口",
+        title: pick("打开性能调试面板", "Open Performance Monitor"),
+        subtitle: perfKey
+          ? pick(`查看 Rust 内存、FPS 与慢接口 (${perfKey})`, `Inspect Rust memory, FPS, and slow APIs (${perfKey})`)
+          : pick("查看 Rust 内存、FPS 与慢接口", "Inspect Rust memory, FPS, and slow APIs"),
+        keywords: "perf hud fps memory slow api 性能 调试 内存",
         icon: <Activity size={14} />,
         onSelect: () => {
           openWindow({
             id: "perf-hud",
             kind: "perf",
-            title: perfKey ? `性能调试面板 (${perfKey})` : "性能调试面板",
+            title: isEn
+              ? perfKey
+                ? `Performance Monitor (${perfKey})`
+                : "Performance Monitor"
+              : perfKey
+                ? `性能调试面板 (${perfKey})`
+                : "性能调试面板",
             runId: "",
-            w: 620,
+            w: 680,
             h: 470,
           });
           onClose();
@@ -351,8 +451,9 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:reload-wf",
         group: "actions",
-        title: "热重载工作流目录",
-        subtitle: "重新扫描 workflows/ 声明式图",
+        title: pick("热重载工作流目录", "Reload Workflows Directory"),
+        subtitle: pick("重新扫描 workflows/ 声明式图", "Rescan declarative graphs in workflows/"),
+        keywords: "reload workflows scan 热重载 工作流",
         icon: <RefreshCw size={14} />,
         onSelect: () => {
           void reloadWorkflows();
@@ -362,8 +463,12 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:toggle-sidebar-mode",
         group: "actions",
-        title: (loadUiPrefs().sidebarMode || "focus") === "focus" ? "侧边栏切换为完整控制台" : "侧边栏切换为专注编码模式",
-        subtitle: "在精简聚焦与完整工作台导航间一键切换",
+        title:
+          (loadUiPrefs().sidebarMode || "focus") === "focus"
+            ? pick("侧边栏切换为完整控制台", "Switch Sidebar to Full Console")
+            : pick("侧边栏切换为专注编码模式", "Switch Sidebar to Focus Mode"),
+        subtitle: pick("在精简聚焦与完整工作台导航间一键切换", "Toggle between compact focus mode and full navigation"),
+        keywords: "sidebar focus full mode 侧边栏 专注 完整",
         icon: (loadUiPrefs().sidebarMode || "focus") === "focus" ? <LayoutGrid size={14} /> : <Focus size={14} />,
         onSelect: () => {
           const cur = loadUiPrefs().sidebarMode || "focus";
@@ -468,7 +573,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         group: "workflows" as const,
         title: wf.name,
         subtitle: wf.description || wf.id,
-        badge: `${wf.steps?.length || 0} 步`,
+        badge: pick(`${wf.steps?.length || 0} 步`, `${wf.steps?.length || 0} steps`),
         badgeTone: "muted" as const,
         icon: <Workflow size={14} />,
         workflowIdForRun: wf.id,
@@ -489,7 +594,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
           group: "bots" as const,
           title: b.name,
           subtitle: b.description || `${b.trigger?.kind || "manual"} → ${b.target?.workflow_id || b.target?.kind}`,
-          badge: on ? "运行中" : "已暂停",
+          badge: on ? pick("运行中", "Active") : pick("已暂停", "Paused"),
           badgeTone: on ? "ok" : "muted",
           icon: <Bot size={14} />,
           onSelect: () => {
@@ -500,8 +605,38 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         };
       });
 
+    const messageItems: SearchItem[] = q
+      ? messageHits.map((hit) => {
+          const roleLabel = hit.role === "user" ? pick("我", "You") : "AI";
+          const pName = hit.project_id ? projMap.get(hit.project_id) : "";
+          const rel = formatRelativeTimeI18n(hit.created_at, locale);
+          const metaSuffix = [pName, rel].filter(Boolean).join(" · ");
+          const baseTitle = hit.thread_title || pick("未命名会话", "Untitled Chat");
+          return {
+            id: `msg:${hit.event_id}`,
+            group: "messages" as const,
+            title: metaSuffix ? `${baseTitle} · ${metaSuffix}` : baseTitle,
+            subtitle: hit.snippet,
+            subtitleNode: renderHighlightedSnippet(hit.snippet, query),
+            badge: roleLabel,
+            badgeTone: hit.role === "user" ? "muted" : "ok",
+            icon: <MessageSquare size={14} />,
+            onSelect: () => {
+              setActiveTab("threads");
+              jumpToThreadMessage(
+                hit.session_id,
+                hit.seq,
+                hit.role === "user" ? "user" : "assistant",
+                query.trim()
+              );
+              onClose();
+            },
+          };
+        })
+      : [];
+
     if (q) {
-      return [...threadItems, ...workflowItems, ...botItems, ...actions];
+      return [...threadItems, ...messageItems, ...workflowItems, ...botItems, ...actions];
     }
     if (activeTab === "studio") {
       const studioCopilot = actions.filter((a) => a.id === "act:studio-copilot");
@@ -521,15 +656,20 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
     bots,
     focusBot,
     loadGraph,
+    jumpToThreadMessage,
+    locale,
+    messageHits,
     onClose,
     onToggleTheme,
     openWindow,
     overview,
+    pick,
     projects,
     query,
     reloadWorkflows,
     selectThread,
     setActiveTab,
+    setAddProjectOpen,
     setCommandBarOpen,
     setGuideOpen,
     startNewThreadDraft,
@@ -585,7 +725,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         className="ade-qsearch-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label="全局快捷搜索"
+        aria-label={pick("全局快捷搜索", "Quick Search")}
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
@@ -615,7 +755,11 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
 
         <div ref={listRef} className="ade-qsearch-list">
           {flatItems.length === 0 ? (
-            <div className="ade-qsearch-empty">{t("qsearch.empty")}</div>
+            <div className="ade-qsearch-empty">
+              {searchingMessages
+                ? pick("正在检索消息…", "Searching messages…")
+                : t("qsearch.empty")}
+            </div>
           ) : (
             grouped.map(({ group, items }) => (
               <div key={group} className="ade-qsearch-group">
@@ -624,9 +768,11 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
                     ? pick("快捷操作", "Quick Actions")
                     : group === "threads"
                       ? t("qsearch.groupThreads")
-                      : group === "workflows"
-                        ? t("qsearch.groupWorkflows")
-                        : t("nav.bots")}
+                      : group === "messages"
+                        ? t("qsearch.groupMessages")
+                        : group === "workflows"
+                          ? t("qsearch.groupWorkflows")
+                          : t("nav.bots")}
                 </div>
                 {items.map(({ item, idx }) => (
                   <div
@@ -639,7 +785,11 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
                     <span className="ade-qsearch-item-ico">{item.icon}</span>
                     <div className="ade-qsearch-item-main">
                       <span className="ade-qsearch-item-title">{item.title}</span>
-                      {item.subtitle && <span className="ade-qsearch-item-sub">{item.subtitle}</span>}
+                      {(item.subtitleNode || item.subtitle) && (
+                        <span className="ade-qsearch-item-sub">
+                          {item.subtitleNode ?? item.subtitle}
+                        </span>
+                      )}
                     </div>
                     {item.badge && (
                       <span className={`ade-qsearch-badge mono ${item.badgeTone || "muted"}`}>{item.badge}</span>
@@ -663,6 +813,11 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
                 ))}
               </div>
             ))
+          )}
+          {searchingMessages && flatItems.length > 0 && (
+            <div className="ade-qsearch-inline-status">
+              {pick("正在搜索消息正文…", "Searching message content…")}
+            </div>
           )}
         </div>
 

@@ -28,6 +28,6 @@
 @import "./views/settings.css";
 @import "./views/shell-and-views.css";
 @import "./views/programs.css";
-@import "./views/inbox-and-modals.css";
 @import "./views/swarm-board.css";
+@import "./views/inbox-and-modals.css";
 @import "./theme-presets.css";

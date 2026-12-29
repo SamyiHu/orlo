@@ -368,7 +368,7 @@ const SinglePluginOrb: React.FC<{
       }}
     >
       <span className="ade-plugin-orb-icon">
-        <PluginGlyph pluginId={pid} size={18} />
+        <PluginGlyph plugin={plugin} pluginId={pid} size={18} />
         <span className={`ade-plugin-orb-dot dot ${dotClass}`} />
       </span>
       <span className="ade-plugin-orb-text">

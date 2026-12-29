@@ -285,6 +285,20 @@ CREATE TABLE IF NOT EXISTS program_board_reviews (
     FOREIGN KEY (program_id) REFERENCES programs(program_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS supervisor_fts_sync (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_event_id INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS supervisor_messages_fts USING fts5(
+    event_id UNINDEXED,
+    session_id UNINDEXED,
+    seq UNINDEXED,
+    role UNINDEXED,
+    body,
+    fts_tokens
+);
+
 CREATE INDEX IF NOT EXISTS idx_sup_sessions_run ON supervisor_sessions(run_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sup_events_session ON supervisor_events(session_id, seq ASC);
 CREATE INDEX IF NOT EXISTS idx_bot_runs_bot ON bot_runs(bot_id, created_at DESC);

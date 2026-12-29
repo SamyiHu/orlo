@@ -29,6 +29,7 @@ import {
   formatTokenNumber,
   toggleDisabledItem,
 } from "../../utils/projectCapabilities";
+import { useI18n } from "../../i18n";
 
 interface ProjectSettingsTabProps {
   projectId: string;
@@ -36,23 +37,32 @@ interface ProjectSettingsTabProps {
   tabPanelAnimClass?: string;
 }
 
-const TIER_LABELS: Record<string, string> = {
-  client: "原生界面",
-  bridge: "桥接插件",
-  web: "Web 插件",
-  mcp: "MCP 工具",
-};
+function getTierLabel(tier: string, pick: (zh: string, en: string) => string): string {
+  switch (tier) {
+    case "client":
+      return pick("原生界面", "Native UI");
+    case "bridge":
+      return pick("桥接插件", "Bridge Plugin");
+    case "web":
+      return pick("Web 插件", "Web Plugin");
+    case "mcp":
+      return pick("MCP 工具", "MCP Tool");
+    default:
+      return tier;
+  }
+}
 
 function folderBaseName(path: string): string {
   const clean = path.replace(/\\/g, "/").replace(/\/+$/, "");
   return clean.split("/").filter(Boolean).pop() || clean;
 }
 
-export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
+export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = React.memo(({
   projectId,
   onDeleted,
   tabPanelAnimClass,
 }) => {
+  const { pick, t } = useI18n();
   const openFsPicker = useRunStore((s) => s.openFsPicker);
   const showToast = useRunStore((s) => s.showToast);
   const updateProject = useWorkbenchStore((s) => s.updateProject);
@@ -95,12 +105,12 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
         setRulesNoteDraft(res.project.rules_note || "");
         setRulesNoteDirty(false);
       } catch (e: any) {
-        setErr(e?.message || "加载项目配置失败");
+        setErr(e?.message || pick("加载项目配置失败", "Failed to load project settings"));
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [projectId]
+    [pick, projectId]
   );
 
   useEffect(() => {
@@ -120,7 +130,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
       try {
         const updated = await updateProject(projectId, patch);
         if (!updated) {
-          showToast("保存项目配置失败", "error");
+          showToast(pick("保存项目配置失败", "Failed to save project settings"), "error");
           return false;
         }
         await fetchCapabilities(true);
@@ -130,7 +140,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
         setSavingKey(null);
       }
     },
-    [fetchCapabilities, projectId, showToast, updateProject]
+    [fetchCapabilities, pick, projectId, showToast, updateProject]
   );
 
   const handleCommitName = async () => {
@@ -140,20 +150,20 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
       setNameDraft(data?.project.name || "");
       return;
     }
-    const ok = await applyPatch("rename", { name: clean }, `项目已重命名为「${clean}」`);
+    const ok = await applyPatch("rename", { name: clean }, pick(`项目已重命名为「${clean}」`, `Project renamed to "${clean}"`));
     if (ok) setEditingName(false);
   };
 
   const handleAddFolder = () => {
     openFsPicker({
-      title: "为项目添加文件夹",
+      title: pick("为项目添加文件夹", "Add Folder to Project"),
       mode: "dir",
       initialPath: data?.project.path || undefined,
       onPick: (picked) => {
         const clean = picked.trim();
         if (!clean || !data) return;
         const nextExtra = [...(data.project.extra_folders || []), clean];
-        void applyPatch("folders", { extra_folders: nextExtra }, "已添加项目文件夹");
+        void applyPatch("folders", { extra_folders: nextExtra }, pick("已添加项目文件夹", "Folder added to project"));
       },
     });
   };
@@ -161,14 +171,14 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
   const handleRemoveExtraFolder = (folderPath: string) => {
     if (!data) return;
     const nextExtra = (data.project.extra_folders || []).filter((p) => p !== folderPath);
-    void applyPatch("folders", { extra_folders: nextExtra }, "已移除附加文件夹");
+    void applyPatch("folders", { extra_folders: nextExtra }, pick("已移除附加文件夹", "Extra folder removed"));
   };
 
   const handleRevealFolder = async (folderPath: string) => {
     try {
       await api.revealLocalPath(folderPath);
     } catch (e: any) {
-      showToast(e?.message || "无法打开目录", "error");
+      showToast(e?.message || pick("无法打开目录", "Unable to open folder"), "error");
     }
   };
 
@@ -198,12 +208,12 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
         disabled_skills: [],
         disabled_plugins: [],
       },
-      "已恢复此项目下所有插件、技能与 MCP 为默认启用"
+      pick("已恢复此项目下所有插件、技能与 MCP 为默认启用", "Restored all plugins, skills, and MCP servers to enabled")
     );
   };
 
   const handleSaveRulesNote = () => {
-    void applyPatch("rules_note", { rules_note: rulesNoteDraft }, "已保存项目自定义规则");
+    void applyPatch("rules_note", { rules_note: rulesNoteDraft }, pick("已保存项目自定义规则", "Saved custom project instructions"));
   };
 
   const handleDeleteProject = async () => {
@@ -211,10 +221,16 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
     try {
       const ok = await deleteProject(projectId);
       if (ok) {
-        showToast(`已将项目「${data?.project.name || projectId}」移出工作台`, "ok");
+        showToast(
+          pick(
+            `已将项目「${data?.project.name || projectId}」移出工作台`,
+            `Removed "${data?.project.name || projectId}" from workbench`
+          ),
+          "ok"
+        );
         onDeleted?.();
       } else {
-        showToast("移除项目失败", "error");
+        showToast(pick("移除项目失败", "Failed to remove project"), "error");
       }
     } finally {
       setSavingKey(null);
@@ -268,7 +284,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
     return (
       <div className="ade-proj-settings-loading">
         <Loader2 size={16} className="spin" />
-        <span>正在读取项目配置与可用能力…</span>
+        <span>{pick("正在读取项目配置与可用能力…", "Loading project settings and capabilities…")}</span>
       </div>
     );
   }
@@ -279,7 +295,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
         <div style={{ color: "var(--danger)", fontSize: 13 }}>{err}</div>
         <button type="button" className="btn btn-sm" onClick={() => void fetchCapabilities(false)}>
           <RefreshCw size={13} />
-          <span>重试</span>
+          <span>{t("common.retry")}</span>
         </button>
       </div>
     );
@@ -325,7 +341,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                 disabled={savingKey === "rename"}
               >
                 <Check size={12} />
-                <span>保存</span>
+                <span>{t("common.save")}</span>
               </button>
               <button
                 type="button"
@@ -344,8 +360,8 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
               <button
                 type="button"
                 className="ade-icon-btn sm"
-                title="重命名项目"
-                aria-label="重命名项目"
+                title={pick("重命名项目", "Rename project")}
+                aria-label={pick("重命名项目", "Rename project")}
                 onClick={() => {
                   setNameDraft(project.name);
                   setEditingName(true);
@@ -356,7 +372,10 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
             </div>
           )}
           <p className="ade-proj-settings-sub">
-            管理项目源文件夹，以及仅在此项目中生效的规则、技能、MCP 服务与插件。
+            {pick(
+              "管理项目源文件夹，以及仅在此项目中生效的规则、技能、MCP 服务与插件。",
+              "Manage source folders, rules, skills, MCP servers, and plugins scoped to this project."
+            )}
           </p>
         </div>
 
@@ -364,40 +383,40 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
           <button
             type="button"
             className="btn btn-xs btn-ghost"
-            title="重新扫描项目目录与能力"
+            title={pick("重新扫描项目目录与能力", "Rescan project folders and capabilities")}
             onClick={() => void fetchCapabilities(false)}
           >
             <RefreshCw size={13} className={loading ? "spin" : ""} />
-            <span>刷新</span>
+            <span>{t("common.refresh")}</span>
           </button>
           {confirmRemove ? (
             <div className="ade-proj-confirm-del">
-              <span>仅移出工作台，不删除磁盘文件</span>
+              <span>{pick("仅移出工作台，不删除磁盘文件", "Removes from workbench only; disk files stay intact")}</span>
               <button
                 type="button"
                 className="btn btn-xs btn-danger"
                 onClick={() => void handleDeleteProject()}
                 disabled={savingKey === "delete"}
               >
-                确认移出
+                {pick("确认移出", "Confirm Remove")}
               </button>
               <button
                 type="button"
                 className="btn btn-xs btn-ghost"
                 onClick={() => setConfirmRemove(false)}
               >
-                取消
+                {t("common.cancel")}
               </button>
             </div>
           ) : (
             <button
               type="button"
               className="btn btn-xs btn-ghost"
-              title="从工作台移出此项目（不会删除本地文件）"
+              title={pick("从工作台移出此项目（不会删除本地文件）", "Remove from workbench (keeps local files)")}
               onClick={() => setConfirmRemove(true)}
             >
               <Trash2 size={13} />
-              <span>移出</span>
+              <span>{pick("移出", "Remove")}</span>
             </button>
           )}
         </div>
@@ -405,7 +424,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
 
       {/* 1. Folders */}
       <section className="ade-proj-block">
-        <div className="ade-proj-block-label">文件夹</div>
+        <div className="ade-proj-block-label">{pick("文件夹", "Folders")}</div>
         <div className="ade-proj-folder-card">
           {folders.map((f) => (
             <div key={f.path} className="ade-proj-folder-item">
@@ -415,14 +434,14 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                   <span className="ade-proj-folder-name" title={f.path}>
                     {folderBaseName(f.path)}/
                   </span>
-                  {f.is_primary && <span className="ade-proj-badge">主目录</span>}
+                  {f.is_primary && <span className="ade-proj-badge">{pick("主目录", "Primary")}</span>}
                   {f.is_git && (
                     <span className="ade-proj-badge mono">
                       <GitBranch size={10} />
                       <span>Git</span>
                     </span>
                   )}
-                  {!f.exists && <span className="ade-proj-badge is-warn">路径不存在</span>}
+                  {!f.exists && <span className="ade-proj-badge is-warn">{pick("路径不存在", "Missing")}</span>}
                 </div>
                 <span className="ade-proj-folder-subpath mono" title={f.path}>
                   {f.path}
@@ -432,7 +451,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                 <button
                   type="button"
                   className="btn btn-xs btn-ghost"
-                  title="在系统文件管理器中打开"
+                  title={pick("在系统文件管理器中打开", "Reveal in File Explorer")}
                   onClick={() => void handleRevealFolder(f.path)}
                 >
                   <FolderOpen size={13} />
@@ -441,8 +460,8 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                   <button
                     type="button"
                     className="btn btn-xs btn-ghost"
-                    title="移除此附加文件夹"
-                    aria-label={`移除 ${folderBaseName(f.path)}`}
+                    title={pick("移除此附加文件夹", "Remove extra folder")}
+                    aria-label={pick(`移除 ${folderBaseName(f.path)}`, `Remove ${folderBaseName(f.path)}`)}
                     onClick={() => handleRemoveExtraFolder(f.path)}
                     disabled={savingKey === "folders"}
                   >
@@ -460,22 +479,25 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
             disabled={savingKey === "folders"}
           >
             <Plus size={13} />
-            <span>添加文件夹</span>
+            <span>{pick("添加文件夹", "Add Folder")}</span>
           </button>
         </div>
       </section>
 
       {/* 2. Effective Capabilities & Context Budget Summary */}
       <section className="ade-proj-block">
-        <div className="ade-proj-block-label">项目生效能力与上下文占用</div>
+        <div className="ade-proj-block-label">{pick("项目生效能力与上下文占用", "Active Capabilities & Context Budget")}</div>
         <div className="ade-proj-budget-card">
           <p className="ade-proj-budget-desc">
-            以下估算反映本项目当前启用的规则、技能、MCP 工具与插件的上下文负载。关闭不需要的项可精简上下文并降低干扰，修改后立即在新建会话中生效。
+            {pick(
+              "以下估算反映本项目当前启用的规则、技能、MCP 工具与插件的上下文负载。关闭不需要的项可精简上下文并降低干扰，修改后立即在新建会话中生效。",
+              "Estimated context footprint of enabled rules, skills, MCP tools, and plugins for this project. Disabling unused items trims context for new threads."
+            )}
           </p>
 
           <div className="ade-proj-budget-meter">
             <div className="ade-proj-budget-meter-head">
-              <span>规则（Rules）</span>
+              <span>{pick("规则", "Rules")}</span>
               <span className={`mono ${segs.rulesOverBudget ? "is-over" : ""}`}>
                 {formatTokenNumber(budget.rules_tokens)} / {formatTokenNumber(budget.rules_budget)} tokens (
                 {formatPct((budget.rules_tokens / Math.max(1, budget.rules_budget)) * 100)})
@@ -491,7 +513,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
 
           <div className="ade-proj-budget-meter">
             <div className="ade-proj-budget-meter-head">
-              <span>技能、MCP 与插件</span>
+              <span>{pick("技能、MCP 与插件", "Skills, MCP & Plugins")}</span>
               <span className={`mono ${segs.otherOverBudget ? "is-over" : ""}`}>
                 {formatTokenNumber(budget.other_tokens)} / {formatTokenNumber(budget.other_budget)} tokens (
                 {formatPct(segs.otherPct)})
@@ -520,12 +542,12 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
               onClick={() => setOpenSections((s) => ({ ...s, rules: !s.rules }))}
             >
               <span className="ade-proj-legend-dot is-rules" />
-              <span className="ade-proj-legend-name">规则</span>
+              <span className="ade-proj-legend-name">{pick("规则", "Rules")}</span>
               <span className="ade-proj-legend-val mono">
-                {formatTokenNumber(budget.rules_tokens)} tok · {budget.counts.rules} 项
+                {formatTokenNumber(budget.rules_tokens)} tok · {pick(`${budget.counts.rules} 项`, `${budget.counts.rules} items`)}
               </span>
               <span className="ade-proj-legend-link">
-                {openSections.rules ? "收起详情" : "查看详情"}
+                {openSections.rules ? pick("收起详情", "Collapse") : pick("查看详情", "Details")}
               </span>
             </button>
 
@@ -535,13 +557,13 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
               onClick={() => setOpenSections((s) => ({ ...s, skills: !s.skills }))}
             >
               <span className="ade-proj-legend-dot is-skills" />
-              <span className="ade-proj-legend-name">技能</span>
+              <span className="ade-proj-legend-name">{pick("技能", "Skills")}</span>
               <span className="ade-proj-legend-val mono">
-                {formatTokenNumber(budget.skills_tokens)} tok · 已启 {budget.counts.skills_enabled}/
+                {formatTokenNumber(budget.skills_tokens)} tok · {pick("已启", "On")} {budget.counts.skills_enabled}/
                 {budget.counts.skills_total}
               </span>
               <span className="ade-proj-legend-link">
-                {openSections.skills ? "收起列表" : "展开列表"}
+                {openSections.skills ? pick("收起列表", "Collapse") : pick("展开列表", "Expand")}
               </span>
             </button>
 
@@ -551,13 +573,13 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
               onClick={() => setOpenSections((s) => ({ ...s, mcp: !s.mcp }))}
             >
               <span className="ade-proj-legend-dot is-mcp" />
-              <span className="ade-proj-legend-name">MCP 服务</span>
+              <span className="ade-proj-legend-name">{pick("MCP 服务", "MCP Servers")}</span>
               <span className="ade-proj-legend-val mono">
-                {formatTokenNumber(budget.mcp_tokens)} tok · 已启 {budget.counts.mcp_enabled}/
+                {formatTokenNumber(budget.mcp_tokens)} tok · {pick("已启", "On")} {budget.counts.mcp_enabled}/
                 {budget.counts.mcp_total}
               </span>
               <span className="ade-proj-legend-link">
-                {openSections.mcp ? "收起列表" : "展开列表"}
+                {openSections.mcp ? pick("收起列表", "Collapse") : pick("展开列表", "Expand")}
               </span>
             </button>
 
@@ -567,13 +589,13 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
               onClick={() => setOpenSections((s) => ({ ...s, plugins: !s.plugins }))}
             >
               <span className="ade-proj-legend-dot is-plugins" />
-              <span className="ade-proj-legend-name">扩展插件</span>
+              <span className="ade-proj-legend-name">{pick("扩展插件", "Plugins")}</span>
               <span className="ade-proj-legend-val mono">
-                {formatTokenNumber(budget.plugins_tokens)} tok · 已启 {budget.counts.plugins_enabled}/
+                {formatTokenNumber(budget.plugins_tokens)} tok · {pick("已启", "On")} {budget.counts.plugins_enabled}/
                 {budget.counts.plugins_total}
               </span>
               <span className="ade-proj-legend-link">
-                {openSections.plugins ? "收起列表" : "展开列表"}
+                {openSections.plugins ? pick("收起列表", "Collapse") : pick("展开列表", "Expand")}
               </span>
             </button>
           </div>
@@ -586,7 +608,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
           <Search size={13} />
           <input
             type="text"
-            placeholder="筛选当前项目的 MCP、插件、技能或规则…"
+            placeholder={pick("筛选当前项目的 MCP、插件、技能或规则…", "Filter project MCP servers, plugins, skills, or rules…")}
             value={filterQuery}
             onChange={(e) => setFilterQuery(e.target.value)}
           />
@@ -594,7 +616,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
             <button
               type="button"
               className="ade-proj-search-clear"
-              aria-label="清空筛选"
+              aria-label={pick("清空筛选", "Clear filter")}
               onClick={() => setFilterQuery("")}
             >
               <X size={12} />
@@ -607,10 +629,10 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
             className="btn btn-xs btn-ghost"
             onClick={handleResetAllOverrides}
             disabled={savingKey === "reset"}
-            title="取消所有项目级禁用覆写，恢复全部默认启用"
+            title={pick("取消所有项目级禁用覆写，恢复全部默认启用", "Clear project-level overrides and re-enable all")}
           >
             <RotateCcw size={12} />
-            <span>恢复全部启用 ({overrideCount} 项已禁用)</span>
+            <span>{pick(`恢复全部启用 (${overrideCount} 项已禁用)`, `Re-enable All (${overrideCount} disabled)`)}</span>
           </button>
         )}
       </div>
@@ -624,7 +646,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
           onClick={() => toggleSection("mcp")}
         >
           <Server size={14} />
-          <span className="ade-proj-cap-title">MCP 服务</span>
+          <span className="ade-proj-cap-title">{pick("MCP 服务", "MCP Servers")}</span>
           <span className="ade-proj-cap-count mono">
             {budget.counts.mcp_enabled}/{budget.counts.mcp_total}
           </span>
@@ -634,7 +656,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
         {openSections.mcp && (
           <div className="ade-proj-cap-list">
             {filteredMcps.length === 0 ? (
-              <div className="ade-proj-cap-empty">没有匹配的 MCP 服务</div>
+              <div className="ade-proj-cap-empty">{pick("没有匹配的 MCP 服务", "No matching MCP servers")}</div>
             ) : (
               filteredMcps.map((srv) => (
                 <div
@@ -647,11 +669,11 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                       <span className="ade-proj-cap-name" title={srv.label || srv.name}>
                         {srv.label || srv.name}
                       </span>
-                      {srv.builtin && <span className="ade-proj-badge is-accent">内置核心</span>}
+                      {srv.builtin && <span className="ade-proj-badge is-accent">{pick("内置核心", "Built-in")}</span>}
                       {!srv.builtin && !srv.global_enabled && (
-                        <span className="ade-proj-badge">全局已停用</span>
+                        <span className="ade-proj-badge">{pick("全局已停用", "Disabled globally")}</span>
                       )}
-                      {srv.project_disabled && <span className="ade-proj-badge is-warn">本项目已停用</span>}
+                      {srv.project_disabled && <span className="ade-proj-badge is-warn">{pick("本项目已停用", "Disabled in project")}</span>}
                       <span className="ade-proj-tok-tag mono">~{srv.estimated_tokens} tok</span>
                     </div>
                     {srv.description ? (
@@ -662,16 +684,16 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                   </div>
                   <div className="ade-proj-cap-ctrl">
                     {srv.builtin ? (
-                      <span className="ade-proj-locked-hint">常驻</span>
+                      <span className="ade-proj-locked-hint">{pick("常驻", "Always on")}</span>
                     ) : (
                       <label
                         className="ade-switch"
                         title={
                           !srv.global_enabled
-                            ? "该 MCP 服务已在全局停用，请先在「引擎与插件」启用"
+                            ? pick("该 MCP 服务已在全局停用，请先在「引擎与插件」启用", "Disabled globally — enable it in Engines & Plugins first")
                             : srv.enabled
-                              ? "点击在此项目中停用"
-                              : "点击在此项目中启用"
+                              ? pick("点击在此项目中停用", "Click to disable in this project")
+                              : pick("点击在此项目中启用", "Click to enable in this project")
                         }
                       >
                         <input
@@ -700,7 +722,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
           onClick={() => toggleSection("plugins")}
         >
           <Blocks size={14} />
-          <span className="ade-proj-cap-title">扩展插件</span>
+          <span className="ade-proj-cap-title">{pick("扩展插件", "Plugins")}</span>
           <span className="ade-proj-cap-count mono">
             {budget.counts.plugins_enabled}/{budget.counts.plugins_total}
           </span>
@@ -713,7 +735,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
         {openSections.plugins && (
           <div className="ade-proj-cap-list">
             {filteredPlugins.length === 0 ? (
-              <div className="ade-proj-cap-empty">没有匹配的扩展插件</div>
+              <div className="ade-proj-cap-empty">{pick("没有匹配的扩展插件", "No matching plugins")}</div>
             ) : (
               filteredPlugins.map((pl) => (
                 <div
@@ -726,9 +748,9 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                       <span className="ade-proj-cap-name" title={pl.label}>
                         {pl.label}
                       </span>
-                      <span className="ade-proj-badge">{TIER_LABELS[pl.tier] || pl.tier}</span>
-                      {!pl.global_enabled && <span className="ade-proj-badge">全局已停用</span>}
-                      {pl.project_disabled && <span className="ade-proj-badge is-warn">本项目已停用</span>}
+                      <span className="ade-proj-badge">{getTierLabel(pl.tier, pick)}</span>
+                      {!pl.global_enabled && <span className="ade-proj-badge">{pick("全局已停用", "Disabled globally")}</span>}
+                      {pl.project_disabled && <span className="ade-proj-badge is-warn">{pick("本项目已停用", "Disabled in project")}</span>}
                     </div>
                     {pl.description && <p className="ade-proj-cap-desc">{pl.description}</p>}
                   </div>
@@ -737,10 +759,10 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                       className="ade-switch"
                       title={
                         !pl.global_enabled
-                          ? "该插件已在全局停用，请先在「引擎与插件」中启用"
+                          ? pick("该插件已在全局停用，请先在「引擎与插件」中启用", "Disabled globally — enable it in Engines & Plugins first")
                           : pl.enabled
-                            ? "点击在此项目中停用"
-                            : "点击在此项目中启用"
+                            ? pick("点击在此项目中停用", "Click to disable in this project")
+                            : pick("点击在此项目中启用", "Click to enable in this project")
                       }
                     >
                       <input
@@ -768,7 +790,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
           onClick={() => toggleSection("skills")}
         >
           <Sparkles size={14} />
-          <span className="ade-proj-cap-title">技能（Skills）</span>
+          <span className="ade-proj-cap-title">{pick("技能", "Skills")}</span>
           <span className="ade-proj-cap-count mono">
             {budget.counts.skills_enabled}/{budget.counts.skills_total}
           </span>
@@ -781,7 +803,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
         {openSections.skills && (
           <div className="ade-proj-cap-list">
             {filteredSkills.length === 0 ? (
-              <div className="ade-proj-cap-empty">没有匹配的技能</div>
+              <div className="ade-proj-cap-empty">{pick("没有匹配的技能", "No matching skills")}</div>
             ) : (
               filteredSkills.map((sk) => (
                 <div
@@ -795,7 +817,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                         {sk.name}
                       </span>
                       <span className={`ade-proj-badge ${sk.scope === "project" ? "is-accent" : ""}`}>
-                        {sk.scope === "project" ? "项目" : "全局"}
+                        {sk.scope === "project" ? pick("项目", "Project") : pick("全局", "Global")}
                       </span>
                       <span className="ade-proj-tok-tag mono">~{sk.estimated_tokens} tok</span>
                     </div>
@@ -804,7 +826,11 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                   <div className="ade-proj-cap-ctrl">
                     <label
                       className="ade-switch"
-                      title={sk.enabled ? "点击在此项目中禁用该技能" : "点击在此项目中启用该技能"}
+                      title={
+                        sk.enabled
+                          ? pick("点击在此项目中禁用该技能", "Click to disable this skill in this project")
+                          : pick("点击在此项目中启用该技能", "Click to enable this skill in this project")
+                      }
                     >
                       <input
                         type="checkbox"
@@ -831,7 +857,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
           onClick={() => toggleSection("rules")}
         >
           <BookOpen size={14} />
-          <span className="ade-proj-cap-title">项目规则与自定义指令</span>
+          <span className="ade-proj-cap-title">{pick("项目规则与自定义指令", "Project Rules & Custom Instructions")}</span>
           <span className="ade-proj-cap-count mono">{budget.counts.rules}</span>
           <ChevronDown
             size={13}
@@ -849,7 +875,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                       <div className="ade-proj-cap-name-row">
                         <span className="ade-proj-cap-name">{r.name}</span>
                         <span className="ade-proj-badge">
-                          {r.scope === "custom" ? "自定义" : "文件规则"}
+                          {r.scope === "custom" ? pick("自定义", "Custom") : pick("文件规则", "Rule File")}
                         </span>
                         <span className="ade-proj-tok-tag mono">~{r.estimated_tokens} tok</span>
                       </div>
@@ -863,7 +889,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                       <button
                         type="button"
                         className="btn btn-xs btn-ghost"
-                        title="定位规则文件"
+                        title={pick("定位规则文件", "Reveal rule file")}
                         onClick={() => void handleRevealFolder(r.path)}
                       >
                         <FolderOpen size={13} />
@@ -875,12 +901,17 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
             )}
 
             <div className="ade-proj-note-editor">
-              <label htmlFor="ade-proj-rules-note">项目附加指令（注入该项目新建会话上下文）</label>
+              <label htmlFor="ade-proj-rules-note">
+                {pick("项目附加指令（注入该项目新建会话上下文）", "Custom Project Instructions (injected into new threads)")}
+              </label>
               <textarea
                 id="ade-proj-rules-note"
                 className="textarea"
                 rows={3}
-                placeholder="例如：优先使用本项目 scripts/check.ps1 验证，输出保持中文简洁…"
+                placeholder={pick(
+                  "例如：优先使用本项目 scripts/check.ps1 验证，输出保持中文简洁…",
+                  "e.g., Run scripts/check.ps1 before committing and keep replies concise…"
+                )}
                 value={rulesNoteDraft}
                 onChange={(e) => {
                   setRulesNoteDraft(e.target.value);
@@ -889,7 +920,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
               />
               <div className="ade-proj-note-foot">
                 <span className="ade-proj-note-hint">
-                  留空则不额外注入；保存后在该项目新建的会话中自动生效。
+                  {pick("留空则不额外注入；保存后在该项目新建的会话中自动生效。", "Leave blank for none. Applies automatically to new threads in this project.")}
                 </span>
                 <button
                   type="button"
@@ -898,7 +929,7 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
                   onClick={handleSaveRulesNote}
                 >
                   <Save size={12} />
-                  <span>保存指令</span>
+                  <span>{pick("保存指令", "Save Instructions")}</span>
                 </button>
               </div>
             </div>
@@ -907,4 +938,4 @@ export const ProjectSettingsTab: React.FC<ProjectSettingsTabProps> = ({
       </section>
     </div>
   );
-};
+});

@@ -17,7 +17,8 @@ import { api, appendAuthToken } from "../api/client";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { EMPTY_COPILOT_THREAD, useCopilotStore } from "../stores/copilotStore";
-import type { CopilotMessage, CopilotProposal, CopilotSessionState } from "../types";
+import { EMPTY_THREAD_DRAFT, useWorkbenchStore } from "../stores/workbenchStore";
+import type { ChatAttachment, CopilotMessage, CopilotProposal, CopilotSessionState } from "../types";
 import { AgentComposer, type ContextChip, type SlashCommandDef } from "./AgentComposer";
 import { AgentMarkdown } from "./AgentMarkdown";
 import { useSmoothStreamText } from "../utils/useSmoothStreamText";
@@ -52,6 +53,15 @@ export const CopilotPanel: React.FC = () => {
   const defaultPid = overview?.default_provider_id || providers[0]?.provider_id || "agy-acp";
 
   const graphId = activeGraph?.id || "__no_graph__";
+  const copilotDraftKey = `copilot:${graphId}`;
+  const copilotStoreDraft =
+    useWorkbenchStore((s) => s.composerDrafts[copilotDraftKey]) || EMPTY_THREAD_DRAFT;
+  const setThreadDraftAttachments = useWorkbenchStore((s) => s.setThreadDraftAttachments);
+  const setCopilotDraftAttachments = React.useCallback(
+    (next: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[])) =>
+      setThreadDraftAttachments(copilotDraftKey, next),
+    [copilotDraftKey, setThreadDraftAttachments]
+  );
   const thread = useCopilotStore((s) => s.threads[graphId]) || EMPTY_COPILOT_THREAD;
   const patchThread = useCopilotStore((s) => s.patchThread);
   const ensureThread = useCopilotStore((s) => s.ensureThread);
@@ -667,10 +677,21 @@ export const CopilotPanel: React.FC = () => {
         disabled={connecting && !session?.live}
         slashCommands={BUILD_SLASH_COMMANDS}
         autoAttachSelectedNode
+        draftKey={copilotDraftKey}
         draftText={thread.draftText}
-        onDraftTextChange={(text) => patchThread(graphId, { draftText: text })}
+        onDraftTextChange={(next) =>
+          patchThread(graphId, (prev) => ({
+            draftText: typeof next === "function" ? next(prev.draftText) : next,
+          }))
+        }
         draftChips={thread.draftChips}
-        onDraftChipsChange={(chips) => patchThread(graphId, { draftChips: chips })}
+        onDraftChipsChange={(next) =>
+          patchThread(graphId, (prev) => ({
+            draftChips: typeof next === "function" ? next(prev.draftChips) : next,
+          }))
+        }
+        draftAttachments={copilotStoreDraft.attachments}
+        onDraftAttachmentsChange={setCopilotDraftAttachments}
         onSend={(composed, raw, chips) => void handleSend(composed, raw, chips)}
         onStop={() => sessionId && void api.cancelCopilot(sessionId)}
       />

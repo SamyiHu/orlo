@@ -1,6 +1,6 @@
-# Orlo Design System & UI Engineering Standard
+# Workflow ADE Design System & UI Engineering Standard
 
-Orlo Studio 采用 **单一真理源令牌层（`tokens.css`）+ 语义基础原语层（`primitives.css`）+ 视图模块化样式层（`views/*.css`）+ 正交视觉预设层（`theme-presets.css`）** 架构，原生支持 **Obsidian-Graphite Dark** 与 **Crisp Daylight Light** 双明暗模式、4 套正交视觉预设（Apple HIG / Google M3 / 暖灰柔光 / 极简工程师），以及开放式自定义配色与背景图（Wallpaper）主题体系。
+Workflow ADE Studio 采用 **单一真理源令牌层（`tokens.css`）+ 语义基础原语层（`primitives.css`）+ 视图模块化样式层（`views/*.css`）+ 正交视觉预设层（`theme-presets.css`）** 架构，原生支持 **Obsidian-Graphite Dark** 与 **Crisp Daylight Light** 双明暗模式、4 套正交视觉预设（Apple HIG / Google M3 / 暖灰柔光 / 极简工程师），以及开放式自定义配色与背景图（Wallpaper）主题体系。
 
 本文档是面向人类开发者与 AI Agent 的 **强制性 UI 设计与实现规范**。任何前端改动必须严格遵循。
 
@@ -115,7 +115,7 @@ Orlo Studio 采用 **单一真理源令牌层（`tokens.css`）+ 语义基础原
    - **命名容器查询（`@container`）**：插件工作台（`pm-stage`）、多工程统筹（`prog-stage`）、待办审批（`inbox-stage`）、运行历史（`hist-stage`）、远程配对卡（`ra-card`）优先以容器宽度响应布局，而非绑定全局 `@media` 视口宽度。
    - **响应式无障碍表格**：数据矩阵（如 `.ade-prog-matrix`）必须提供 `<caption>`、`role="region"`、`tabIndex={0}`、`scope="col|row"`、粘性表头，并在窄容器下通过 `data-label` + `::before` 变形为堆叠卡片。
    - **等宽遥测与首屏外渲染优化**：KPI 概览优先使用单容器发丝线分割 + `font-variant-numeric: tabular-nums`；长列表仅对首屏外行（如 `:nth-child(n + 12)`）应用 `content-visibility: auto; contain-intrinsic-size: auto none auto 64px;`；可切换长短内容的滚动体设置 `scrollbar-gutter: stable`。
-   - **触控与窄屏人体工学**：紧凑视图保留 `viewport-fit=cover`、`env(safe-area-inset-*)` 留白与 `@media (pointer: coarse)` 下 `>=44px` 触控热区，长路径/命令仅使用 `overflow-wrap: anywhere`（禁止在常规正文使用 `word-break: break-all`）。
+   - **移动端安全区与触控人体工学**：`/mobile-inbox` 等独立移动页面必须保留 `viewport-fit=cover`、`env(safe-area-inset-*)` 留白与 `@media (pointer: coarse)` 下 `>=44px` 触控热区，长路径/命令仅使用 `overflow-wrap: anywhere`（禁止在常规正文使用 `word-break: break-all`）。
 
 ---
 
@@ -126,7 +126,7 @@ Orlo Studio 采用 **单一真理源令牌层（`tokens.css`）+ 语义基础原
 - 全链路接口：
   - HTTP API：`GET/POST/PUT/DELETE /api/themes*`、`GET/POST/DELETE /api/themes/wallpapers*`
   - SSE 推送：`theme_updated` 事件驱动多标签页实时刷新
-  - Agent 接入：MCP 工具 `orlo_theme` + 日常对话 `/theme` 斜杠命令（用户气泡展示自然中文提示词，禁止裸露内部指令模板）+ 全局桥接 `window.__WORKFLOW_THEME_API__`
+  - Agent 接入：MCP 工具 `wf_theme` + 日常对话 `/theme` 斜杠命令（用户气泡展示自然中文提示词，禁止裸露内部指令模板）+ 全局桥接 `window.__WORKFLOW_THEME_API__`
 
 ### 6.2 双模式切换对比度安全（关键防回归）
 - 当用户从深色自定义主题（带有内联 `--bg` / `--text` 等 `tokens`）切换至浅色模式（如 `/theme light` 或点击明暗按钮），或反向切换时：

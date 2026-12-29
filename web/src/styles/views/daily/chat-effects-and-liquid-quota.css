@@ -1,0 +1,631 @@
+/* ============================================================================
+ * Restrained Chat Micro-Effects (Controlled by Settings -> chatEffects)
+ * Active only when :root[data-chat-effects="on"] and not reduced-motion.
+ * ============================================================================ */
+@keyframes ade-msg-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ade-text-shimmer {
+  0% {
+    background-position: 120% 50%;
+  }
+  100% {
+    background-position: -120% 50%;
+  }
+}
+
+@keyframes ade-stream-caret {
+  0%, 45% {
+    opacity: 0.9;
+  }
+  55%, 100% {
+    opacity: 0.18;
+  }
+}
+
+@keyframes ade-composer-beam {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes ade-trace-expand {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ade-step-done-pop {
+  0% {
+    transform: scale(0.84);
+    opacity: 0.6;
+  }
+  70% {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes ade-hero-glow-breathe {
+  0%, 100% {
+    opacity: 0.85;
+    transform: translateX(-50%) scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: translateX(-50%) scale(1.04);
+  }
+}
+
+/* 1. Message & Trace Entrance (skip fade-in replay when seamlessly handed off from live stream) */
+:root[data-chat-effects="on"] .ade-msg-user,
+:root[data-chat-effects="on"] .ade-msg-ai:not(.is-settled-live),
+:root[data-chat-effects="on"] .trace-group {
+  animation: ade-msg-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+:root[data-chat-effects="on"] .ade-msg-ai.is-settled-live {
+  animation: none;
+}
+
+/* 2. Thinking Shimmer & Streaming Breathing Caret */
+:root[data-chat-effects="on"] .trace-group.live .trace-group-title {
+  background: linear-gradient(
+    90deg,
+    var(--text-muted) 0%,
+    var(--text) 46%,
+    var(--accent) 52%,
+    var(--text-muted) 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: ade-text-shimmer 2.4s linear infinite;
+}
+
+:root[data-chat-effects="on"] .ade-msg-ai.is-streaming .ade-msg-ai-body .md-root > p:last-child::after,
+:root[data-chat-effects="on"] .ade-msg-ai.is-streaming .ade-msg-ai-body .md-root > .md-h:last-child::after,
+:root[data-chat-effects="on"] .ade-msg-ai.is-streaming .ade-msg-ai-body .md-root > .md-quote:last-child::after,
+:root[data-chat-effects="on"] .ade-msg-ai.is-streaming .ade-msg-ai-body .md-root > .md-list:last-child > li:last-child::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1.02em;
+  margin-left: 3px;
+  vertical-align: -0.14em;
+  border-radius: 2px;
+  background: var(--accent);
+  animation: ade-stream-caret 1.05s ease-in-out infinite;
+}
+
+/* 3. Trace / Tool-Call Done Micro-Pop (expand/collapse handled by SmoothCollapse) */
+:root[data-chat-effects="on"] .trace-step-item:not(.running):not(.failed) .trace-step-ico {
+  animation: ade-step-done-pop 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* 4. Composer Turning Full-Perimeter Orbiting Border Light & Tactile Send Button */
+@property --ade-beam-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes ade-composer-ring-spin {
+  from {
+    --ade-beam-angle: 0deg;
+  }
+  to {
+    --ade-beam-angle: 360deg;
+  }
+}
+
+:root[data-chat-effects="on"] .composer-card {
+  position: relative;
+}
+
+:root[data-chat-effects="on"] .composer-card.is-turning::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  padding: 1.5px;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 2;
+  background: conic-gradient(
+    from var(--ade-beam-angle),
+    rgba(var(--accent-rgb, 47, 117, 195), 0.14) 0deg,
+    rgba(var(--accent-rgb, 47, 117, 195), 0.1) 235deg,
+    rgba(var(--accent-rgb, 47, 117, 195), 0.28) 280deg,
+    rgba(var(--accent-rgb, 47, 117, 195), 0.82) 330deg,
+    rgba(var(--accent-rgb, 47, 117, 195), 0.34) 350deg,
+    rgba(var(--accent-rgb, 47, 117, 195), 0.14) 360deg
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  animation: ade-composer-ring-spin 3.2s linear infinite;
+}
+
+:root[data-chat-effects="on"][data-theme="dark"] .composer-card.is-turning::before {
+  background: conic-gradient(
+    from var(--ade-beam-angle),
+    rgba(var(--accent-rgb, 76, 141, 224), 0.18) 0deg,
+    rgba(var(--accent-rgb, 76, 141, 224), 0.12) 235deg,
+    rgba(var(--accent-rgb, 76, 141, 224), 0.34) 280deg,
+    rgba(var(--accent-rgb, 76, 141, 224), 0.92) 330deg,
+    rgba(var(--accent-rgb, 76, 141, 224), 0.38) 350deg,
+    rgba(var(--accent-rgb, 76, 141, 224), 0.18) 360deg
+  );
+}
+
+:root[data-chat-effects="on"] .composer-send-btn {
+  transition:
+    background-color 160ms ease,
+    transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms ease,
+    opacity 160ms ease;
+}
+
+:root[data-chat-effects="on"] .composer-send-btn:not(:disabled):hover {
+  transform: translateY(-1px) scale(1.03);
+}
+
+:root[data-chat-effects="on"] .composer-send-btn:not(:disabled):active {
+  transform: scale(0.93);
+}
+
+/* 5. Hero Empty-State Subtle Ambient Glow (vanishes once in a thread) */
+:root[data-chat-effects="on"] .ade-hero-stage {
+  position: relative;
+  overflow: hidden;
+}
+
+:root[data-chat-effects="on"] .ade-hero-stage::before {
+  content: "";
+  position: absolute;
+  top: -110px;
+  left: 50%;
+  width: min(680px, 86%);
+  height: 280px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse at center,
+    rgba(var(--accent-rgb, 47, 117, 195), 0.075) 0%,
+    rgba(var(--accent-rgb, 47, 117, 195), 0.025) 45%,
+    transparent 74%
+  );
+  animation: ade-hero-glow-breathe 7.5s ease-in-out infinite;
+  z-index: 0;
+}
+
+:root[data-chat-effects="on"][data-theme="dark"] .ade-hero-stage::before {
+  background: radial-gradient(
+    ellipse at center,
+    rgba(var(--accent-rgb, 76, 141, 224), 0.12) 0%,
+    rgba(var(--accent-rgb, 76, 141, 224), 0.04) 45%,
+    transparent 74%
+  );
+}
+
+:root[data-chat-effects="on"] .ade-hero-inner {
+  position: relative;
+  z-index: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-chat-effects="on"] .ade-msg-user,
+  :root[data-chat-effects="on"] .ade-msg-ai,
+  :root[data-chat-effects="on"] .trace-group,
+  :root[data-chat-effects="on"] .trace-group.live .trace-group-title,
+  :root[data-chat-effects="on"] .ade-msg-ai.is-streaming .ade-msg-ai-body .md-root > p:last-child::after,
+  :root[data-chat-effects="on"] .ade-msg-ai.is-streaming .ade-msg-ai-body .md-root > .md-h:last-child::after,
+  :root[data-chat-effects="on"] .ade-msg-ai.is-streaming .ade-msg-ai-body .md-root > .md-quote:last-child::after,
+  :root[data-chat-effects="on"] .ade-msg-ai.is-streaming .ade-msg-ai-body .md-root > .md-list:last-child > li:last-child::after,
+  :root[data-chat-effects="on"] .trace-group-body,
+  :root[data-chat-effects="on"] .trace-step-detail-box,
+  :root[data-chat-effects="on"] .trace-step-item:not(.running):not(.failed) .trace-step-ico,
+  :root[data-chat-effects="on"] .composer-card.is-turning::before,
+  :root[data-chat-effects="on"] .ade-hero-stage::before {
+    animation: none !important;
+  }
+}
+
+/* ---- Bottom Telemetry Quota Pill ---- */
+.ade-usage-quota-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-control, 8px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.ade-usage-quota-pill:hover,
+.ade-usage-quota-pill.open {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.ade-usage-quota-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--text-subtle);
+  opacity: 0.55;
+}
+
+.ade-usage-quota-pill.tone-good .ade-usage-quota-dot {
+  background: var(--emerald);
+  opacity: 1;
+}
+
+.ade-usage-quota-pill.tone-warn .ade-usage-quota-dot {
+  background: #d97706;
+  opacity: 1;
+}
+
+.ade-usage-quota-pill.tone-warn {
+  color: #b45309;
+}
+
+[data-theme="dark"] .ade-usage-quota-pill.tone-warn {
+  color: #f59e0b;
+}
+
+.ade-usage-quota-pill.tone-danger {
+  color: var(--danger);
+}
+
+/* ---- Animated Living Bubble Flask (Quota Reservoir) ---- */
+.ade-liquid-pool {
+  display: block;
+  flex-shrink: 0;
+  overflow: visible;
+  color: var(--emerald);
+}
+
+.ade-liquid-pool.tone-good {
+  color: var(--emerald);
+}
+.ade-liquid-pool.tone-good .ade-liquid-pool-rim {
+  stroke: color-mix(in srgb, var(--emerald) 56%, var(--border));
+}
+
+.ade-liquid-pool.tone-default {
+  color: var(--accent);
+}
+.ade-liquid-pool.tone-default .ade-liquid-pool-rim {
+  stroke: color-mix(in srgb, var(--accent) 56%, var(--border));
+}
+
+.ade-liquid-pool.tone-warn {
+  color: var(--amber);
+}
+.ade-liquid-pool.tone-warn .ade-liquid-pool-rim {
+  stroke: color-mix(in srgb, var(--amber) 62%, var(--border));
+}
+
+.ade-liquid-pool.tone-danger {
+  color: var(--danger);
+}
+.ade-liquid-pool.tone-danger .ade-liquid-pool-rim {
+  stroke: color-mix(in srgb, var(--danger) 68%, var(--border));
+}
+
+.ade-liquid-pool.tone-idle {
+  color: var(--text-subtle);
+}
+
+.ade-liquid-pool-bg {
+  fill: color-mix(in srgb, var(--text-subtle) 12%, transparent);
+}
+
+.ade-liquid-pool-rim {
+  stroke: color-mix(in srgb, var(--text-subtle) 36%, transparent);
+  transition: stroke 160ms ease;
+}
+
+.ade-liquid-pool-gloss {
+  stroke: rgba(255, 255, 255, 0.48);
+}
+
+[data-theme="light"] .ade-liquid-pool-gloss {
+  stroke: rgba(255, 255, 255, 0.78);
+}
+
+.ade-liquid-pool-slosh {
+  transform-origin: 12px 12px;
+}
+
+.ade-usage-quota-pill:hover .ade-liquid-pool-slosh,
+.ade-quota-row:hover .ade-liquid-pool-slosh {
+  animation: adeLiquidSlosh 860ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ade-liquid-pool-level {
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ade-liquid-pool-buoy {
+  transform-origin: 12px 0;
+  animation: adeLiquidBuoy 3.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+.ade-liquid-wave.back {
+  fill: currentColor;
+  opacity: 0.36;
+  will-change: transform;
+  animation: adeLiquidWaveShiftReverse 4.3s linear infinite;
+}
+
+.ade-liquid-wave-front-group {
+  will-change: transform;
+  animation: adeLiquidWaveShift 2.7s linear infinite;
+}
+
+.ade-liquid-wave.front {
+  opacity: 0.96;
+}
+
+.ade-liquid-crest {
+  stroke: rgba(255, 255, 255, 0.66);
+}
+
+[data-theme="light"] .ade-liquid-crest {
+  stroke: rgba(255, 255, 255, 0.84);
+}
+
+/* Emotional speed modulation: calm at high quota, brisk when warning, urgent when near empty */
+.ade-liquid-pool.tone-warn .ade-liquid-wave-front-group {
+  animation-duration: 2.1s;
+}
+.ade-liquid-pool.tone-warn .ade-liquid-wave.back {
+  animation-duration: 3.3s;
+}
+.ade-liquid-pool.tone-danger .ade-liquid-wave-front-group {
+  animation-duration: 1.5s;
+}
+.ade-liquid-pool.tone-danger .ade-liquid-wave.back {
+  animation-duration: 2.4s;
+}
+.ade-liquid-pool.tone-danger .ade-liquid-pool-buoy {
+  animation-duration: 2.2s;
+}
+
+.ade-liquid-caustic {
+  opacity: 0.45;
+  will-change: transform;
+  animation: adeLiquidCausticSweep 5.2s ease-in-out infinite;
+}
+
+.ade-liquid-bubble {
+  fill: rgba(255, 255, 255, 0.95);
+  stroke: color-mix(in srgb, currentColor 28%, transparent);
+  stroke-width: 0.35;
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  will-change: transform, opacity;
+}
+
+.ade-liquid-bubble.b1 {
+  animation: adeLiquidBubbleRiseA 3.1s ease-in-out -0.4s infinite;
+}
+
+.ade-liquid-bubble.b2 {
+  animation: adeLiquidBubbleRiseB 3.7s ease-in-out -1.8s infinite;
+}
+
+.ade-liquid-bubble.b3 {
+  animation: adeLiquidBubbleRiseC 4.3s ease-in-out -2.9s infinite;
+}
+
+@keyframes adeLiquidWaveShift {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-24px);
+  }
+}
+
+@keyframes adeLiquidWaveShiftReverse {
+  0% {
+    transform: translateX(-24px);
+  }
+  100% {
+    transform: translateX(0);
+  }
+}
+
+@keyframes adeLiquidBuoy {
+  0%, 100% {
+    transform: translateY(0) rotate(-1.6deg);
+  }
+  50% {
+    transform: translateY(-0.65px) rotate(1.6deg);
+  }
+}
+
+@keyframes adeLiquidSlosh {
+  0% {
+    transform: rotate(0deg) translateY(0);
+  }
+  20% {
+    transform: rotate(-11deg) translateY(-0.7px);
+  }
+  44% {
+    transform: rotate(8deg) translateY(0.35px);
+  }
+  68% {
+    transform: rotate(-4.5deg) translateY(-0.2px);
+  }
+  86% {
+    transform: rotate(2deg) translateY(0);
+  }
+  100% {
+    transform: rotate(0deg) translateY(0);
+  }
+}
+
+@keyframes adeLiquidCausticSweep {
+  0% {
+    transform: translateX(-8px) skewX(-18deg);
+    opacity: 0;
+  }
+  35%, 65% {
+    opacity: 0.42;
+  }
+  100% {
+    transform: translateX(30px) skewX(-18deg);
+    opacity: 0;
+  }
+}
+
+@keyframes adeLiquidBubbleRiseA {
+  0% {
+    transform: translate(0, 0) scale(0.75);
+    opacity: 0;
+  }
+  18% {
+    transform: translate(0.25px, -2.4px) scale(1.02);
+    opacity: 0.94;
+  }
+  55% {
+    transform: translate(0.85px, -6.9px) scale(1.06);
+    opacity: 0.88;
+  }
+  84% {
+    transform: translate(0.1px, -10.6px) scale(0.92);
+    opacity: 0.56;
+  }
+  100% {
+    transform: translate(-0.35px, -12.5px) scale(0.85);
+    opacity: 0;
+  }
+}
+
+@keyframes adeLiquidBubbleRiseB {
+  0% {
+    transform: translate(0, 0) scale(0.75);
+    opacity: 0;
+  }
+  20% {
+    transform: translate(-0.2px, -2.2px) scale(1.02);
+    opacity: 0.88;
+  }
+  52% {
+    transform: translate(-0.8px, -6.1px) scale(1.06);
+    opacity: 0.86;
+  }
+  82% {
+    transform: translate(0.15px, -9.6px) scale(0.92);
+    opacity: 0.52;
+  }
+  100% {
+    transform: translate(0.5px, -11.5px) scale(0.85);
+    opacity: 0;
+  }
+}
+
+@keyframes adeLiquidBubbleRiseC {
+  0% {
+    transform: translate(0, 0) scale(0.75);
+    opacity: 0;
+  }
+  22% {
+    transform: translate(0.2px, -2.8px) scale(1.02);
+    opacity: 0.92;
+  }
+  58% {
+    transform: translate(0.7px, -7.8px) scale(1.06);
+    opacity: 0.86;
+  }
+  85% {
+    transform: translate(-0.2px, -11.5px) scale(0.92);
+    opacity: 0.54;
+  }
+  100% {
+    transform: translate(-0.55px, -13.5px) scale(0.85);
+    opacity: 0;
+  }
+}
+
+html[data-perf-mode="lite"] .ade-liquid-wave.back,
+html[data-perf-mode="lite"] .ade-liquid-wave-front-group,
+html[data-perf-mode="lite"] .ade-liquid-pool-buoy,
+html[data-perf-mode="lite"] .ade-liquid-pool-slosh,
+html[data-perf-mode="lite"] .ade-liquid-caustic,
+html[data-perf-mode="lite"] .ade-liquid-bubble {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-liquid-wave.back,
+  .ade-liquid-wave-front-group,
+  .ade-liquid-pool-buoy,
+  .ade-liquid-pool-slosh,
+  .ade-liquid-caustic,
+  .ade-liquid-bubble {
+    animation: none;
+  }
+}
+
+/* ---- Settings Font Selector & Live Effects Preview ---- */
+.ade-font-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 7px;
+  max-width: 100%;
+}
+
+.ade-font-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: min(320px, 100%);
+}
+
+.ade-font-custom-row .input {
+  height: 28px;
+  font-size: 12px;
+}
+

@@ -5,6 +5,7 @@ import {
   ChevronDown,
   CornerDownLeft,
   FileText,
+  GitFork,
   LockKeyhole,
   MessageSquareText,
   ShieldAlert,
@@ -14,6 +15,12 @@ import {
 import type { SupervisorPermission } from "../types";
 import { useI18n, type ResolvedLocale } from "../i18n";
 import { SmoothCollapse } from "./SmoothCollapse";
+import {
+  classifySubagentTool,
+  formatManageSubagentsAction,
+  formatSubagentTargetPreview,
+  formatSubagentWho,
+} from "../utils/toolCallDescribe";
 
 export interface PermissionApprovalCardProps {
   perm: SupervisorPermission;
@@ -65,9 +72,21 @@ function pickFirstString(obj: Record<string, any> | undefined, keys: string[]): 
   return "";
 }
 
-function inferCategoryFallback(kindRaw: string, titleRaw: string, isEn: boolean): string {
+function inferCategoryFallback(
+  kindRaw: string,
+  titleRaw: string,
+  raw: Record<string, any>,
+  isEn: boolean
+): string {
   const kind = kindRaw.toLowerCase();
-  const low = titleRaw.toLowerCase();
+  const low = titleRaw.trim().toLowerCase();
+  if (
+    classifySubagentTool(titleRaw, raw) !== null ||
+    low.includes("orlo_acp_delegate") ||
+    low.includes("orlo_acp_fanout")
+  ) {
+    return isEn ? "Subagent" : "子智能体协作";
+  }
   if (low.startsWith("mcp_") || low.includes("mcp")) return isEn ? "MCP Tool" : "MCP 工具";
   if (kind === "execute") return isEn ? "Run Command" : "执行命令";
   if (kind === "edit") {
@@ -96,6 +115,7 @@ function normalizeCategoryDisplay(rawCategory: string, isEn: boolean): string {
       "Search Code": "检索代码",
       "Network": "网络请求",
       "MCP Tool": "MCP 工具",
+      "Subagent": "子智能体协作",
       "Sensitive Action": "敏感操作",
     };
     return enToZh[c] || c;
@@ -111,6 +131,7 @@ function normalizeCategoryDisplay(rawCategory: string, isEn: boolean): string {
     "检索代码": "Search Code",
     "网络请求": "Network",
     "MCP 工具": "MCP Tool",
+    "子智能体协作": "Subagent",
     "敏感操作": "Sensitive Action",
   };
   return zhToEn[c] || c;
@@ -123,6 +144,39 @@ function inferPurposeFallback(
   targetPreview: string,
   isEn: boolean
 ): string {
+  const subKind = classifySubagentTool(titleRaw, raw);
+  if (subKind) {
+    const explicitSub = pickFirstString(raw, ["purpose", "Purpose", "reason", "Reason", "toolSummary", "tool_summary"]);
+    if (explicitSub) return explicitSub;
+    if (subKind === "invoke") {
+      const who = formatSubagentWho(raw);
+      const prompt = pickFirstString(raw, ["Prompt", "prompt", "prompt_preview"]);
+      const snippet = prompt.length > 56 ? `${prompt.slice(0, 55)}…` : prompt;
+      if (isEn) {
+        if (who && snippet) return `Launch background subagent "${who}": ${snippet}`;
+        if (who) return `Launch background subagent "${who}" to assist with task`;
+        return snippet ? `Launch background subagent: ${snippet}` : "Launch background subagent to assist with task";
+      }
+      if (who && snippet) return `在后台派发子智能体「${who}」执行任务：${snippet}`;
+      if (who) return `在后台启动并派发子智能体「${who}」协助执行任务`;
+      return snippet ? `在后台派发子智能体执行任务：${snippet}` : "在后台启动并派发子智能体协助执行当前任务";
+    }
+    if (subKind === "define") {
+      const name = pickFirstString(raw, ["Name", "name"]);
+      if (isEn) return name ? `Define subagent type "${name}" for this conversation` : "Define a new subagent type";
+      return name ? `定义子智能体类型「${name}」以供当前会话调用` : "定义新的子智能体角色与能力配置";
+    }
+    if (subKind === "manage") {
+      const actLabel = formatManageSubagentsAction(raw, isEn);
+      if (isEn) return actLabel || "Inspect or manage active subagent lifecycle";
+      return actLabel || "查询或管理当前会话的子智能体生命周期";
+    }
+    const msg = pickFirstString(raw, ["Message", "message"]);
+    const snippet = msg.length > 56 ? `${msg.slice(0, 55)}…` : msg;
+    if (isEn) return snippet ? `Send message to active subagent: ${snippet}` : "Send a follow-up message to an active subagent";
+    return snippet ? `向子智能体发送协作指令：${snippet}` : "向运行中的子智能体发送后续协作消息";
+  }
+
   const explicit = pickFirstString(raw, SUMMARY_KEYS);
   if (explicit) return explicit;
   const kind = kindRaw.toLowerCase();
@@ -185,7 +239,9 @@ function localizePermissionOptionName(rawName: string | undefined, kind: string 
 }
 
 function stripRunPrefix(title: string): string {
-  return title.trim().replace(/^(run|call|invoke|use)\s+/i, "").trim() || title.trim();
+  const trimmed = title.trim();
+  if (trimmed.toLowerCase() === "invoke subagent") return trimmed;
+  return trimmed.replace(/^(run|call|invoke|use)\s+/i, "").trim() || trimmed;
 }
 
 function inferQuestionTitle(category: string, _locale: ResolvedLocale, isEn: boolean): string {
@@ -220,6 +276,9 @@ function inferQuestionTitle(category: string, _locale: ResolvedLocale, isEn: boo
     case "MCP 工具":
     case "MCP Tool":
       return isEn ? "Allow running this tool?" : "允许调用此工具吗？";
+    case "子智能体协作":
+    case "Subagent":
+      return isEn ? "Allow this subagent action?" : "允许执行此子智能体协作吗？";
     default:
       return isEn ? "Allow this action?" : "允许执行此操作吗？";
   }
@@ -330,14 +389,16 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
     const raw = (perm.raw_input && typeof perm.raw_input === "object" ? perm.raw_input : {}) as Record<string, any>;
     const permTitle = perm.tool_title || perm.title || perm.tool_kind || perm.kind || (isEn ? "Sensitive Action" : "敏感操作");
     const kind = String(perm.tool_kind || perm.kind || "other");
-    const rawCat = perm.action_category?.trim() || inferCategoryFallback(kind, permTitle, isEn);
+    const rawCat = perm.action_category?.trim() || inferCategoryFallback(kind, permTitle, raw, isEn);
     const category = normalizeCategoryDisplay(rawCat, isEn);
 
     const cmdVal = pickFirstString(raw, CMD_KEYS);
     const pathVal = pickFirstString(raw, PATH_KEYS);
     const urlVal = pickFirstString(raw, URL_KEYS);
+    const subagentPreview = formatSubagentTargetPreview(permTitle, raw, isEn);
     const targetPreview =
-      perm.target_preview?.trim() || cmdVal || pathVal || urlVal || "";
+      perm.target_preview?.trim() || subagentPreview || cmdVal || pathVal || urlVal || "";
+    const isSubagent = category === "子智能体协作" || category === "Subagent";
     const isCommand =
       Boolean(cmdVal) ||
       kind.toLowerCase() === "execute" ||
@@ -365,6 +426,7 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
       purpose,
       agentRationale,
       targetPreview,
+      isSubagent,
       isCommand,
       hasRawParams,
       rawJson,
@@ -419,7 +481,9 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
       <div className="ade-perm-dock-detail">
         <div className="ade-perm-dock-target-row">
           <div className="ade-perm-dock-target-wrap" title={codeBarText}>
-            {info.isCommand ? (
+            {info.isSubagent ? (
+              <GitFork size={12} className="ade-perm-target-ico" />
+            ) : info.isCommand ? (
               <Terminal size={12} className="ade-perm-target-ico" />
             ) : (
               <FileText size={12} className="ade-perm-target-ico" />

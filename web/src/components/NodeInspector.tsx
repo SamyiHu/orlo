@@ -36,6 +36,7 @@ import {
   friendlyBindingLabel,
 } from "../features/studio/constants";
 import { RichPromptEditor, VariableExprPicker } from "./VariableFieldControls";
+import { useI18n } from "../i18n";
 
 const InspectorWrap: React.FC<{ embedded: boolean; children: React.ReactNode }> = ({ embedded, children }) =>
   embedded ? (
@@ -50,6 +51,7 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
   embedded = false,
   onCollapse,
 }) => {
+  const { pick } = useI18n();
   const activeGraph = useGraphStore((s) => s.activeGraph);
   const mode = useGraphStore((s) => s.mode);
   const selectedNodeId = useGraphStore((s) => s.selectedNodeId);
@@ -1068,7 +1070,7 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
             <div className="section-card">
               <div className="section-title">ACP 执行配置</div>
               <div className="field-group">
-                <span className="field-label">ACP Provider</span>
+                <span className="field-label">{pick("ACP 引擎", "ACP Provider")}</span>
                 <SelectPopover
                   size="md"
                   mono
@@ -1258,7 +1260,7 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
           <div className="section-card">
             <div className="section-title">AI 规划与语义路由</div>
             <div className="field-group">
-              <span className="field-label">ACP Provider</span>
+              <span className="field-label">{pick("ACP 引擎", "ACP Provider")}</span>
               <SelectPopover
                 size="md"
                 mono
@@ -1419,7 +1421,7 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
               <input
                 className="input mono"
                 disabled={readOnly}
-                placeholder="如 node tools/wechat_oa/pipeline_cli.mjs ingest"
+                placeholder="如 node scripts/run_step.mjs --input data.json"
                 value={selectedNode.config.command || ""}
                 onChange={(e) => patchConfig({ command: e.target.value || undefined })}
               />
@@ -1649,7 +1651,7 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
             {(selectedNode.config.worker_kind || "agent_skill") === "agent_skill" && (
               <>
                 <div className="field-group">
-                  <span className="field-label">默认子 Agent ACP Provider</span>
+                  <span className="field-label">{pick("默认子 Agent ACP 引擎", "Default Sub-Agent ACP Provider")}</span>
                   <SelectPopover
                     size="md"
                     mono
@@ -1797,7 +1799,7 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
               {selectedNode.config.self_heal?.enabled && (
                 <div className="field-row">
                   <div className="field-group" style={{ flex: 1 }}>
-                    <span className="field-label">自愈 ACP Provider</span>
+                    <span className="field-label">{pick("自愈 ACP 引擎", "Self-Heal ACP Provider")}</span>
                     <SelectPopover
                       size="md"
                       mono

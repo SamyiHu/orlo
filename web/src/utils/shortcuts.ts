@@ -25,7 +25,9 @@ export interface ShortcutDef {
   id: ShortcutId;
   scope: ShortcutScope;
   label: string;
+  labelEn: string;
   detail: string;
+  detailEn: string;
   defaultCombo: string;
   /** Allow binding a single key without Ctrl/Alt (e.g. F-keys). Defaults to false. */
   allowSingleKey?: boolean;
@@ -33,19 +35,25 @@ export interface ShortcutDef {
 
 export const SHORTCUT_SCOPE_META: Record<
   ShortcutScope,
-  { title: string; subtitle: string }
+  { title: string; titleEn: string; subtitle: string; subtitleEn: string }
 > = {
   global: {
     title: "全局导航与面板",
+    titleEn: "Global Navigation & Panels",
     subtitle: "在任意视图下生效的检索、侧栏、终端与缩放快捷键",
+    subtitleEn: "Search, sidebar, terminal, and zoom shortcuts active across all views",
   },
   daily: {
     title: "日常会话与审阅",
+    titleEn: "Daily Chat & Review",
     subtitle: "在日常会话工作台中生效的变更抽屉、消息撤回与会话管理",
+    subtitleEn: "Diff drawer, message rewind, and thread shortcuts in Daily Chat",
   },
   studio: {
     title: "工作流画布",
+    titleEn: "Workflow Canvas",
     subtitle: "在工作流 DAG 编排画布中生效的保存、AI 副驾、排版与撤回操作",
+    subtitleEn: "Save, AI copilot, layout, and undo shortcuts on the workflow DAG canvas",
   },
 };
 
@@ -55,63 +63,81 @@ export const SHORTCUT_CATALOG: readonly ShortcutDef[] = [
     id: "global.quickSearch",
     scope: "global",
     label: "全局快捷搜索",
+    labelEn: "Quick Search",
     detail: "检索日常会话、工作流、自动化任务与快捷指令",
+    detailEn: "Search threads, workflows, automations, and quick commands",
     defaultCombo: "Ctrl+K",
   },
   {
     id: "global.shortcutsGuide",
     scope: "global",
     label: "打开快捷键速查",
+    labelEn: "Shortcuts Reference",
     detail: "随时打开或收起当前快捷键参考表",
+    detailEn: "Toggle the keyboard shortcuts reference modal",
     defaultCombo: "Ctrl+/",
   },
   {
     id: "global.toggleSidebar",
     scope: "global",
     label: "折叠 / 展开侧边栏",
+    labelEn: "Toggle Sidebar",
     detail: "在专注编辑与完整侧栏间快速切换",
+    detailEn: "Collapse or expand the left navigation sidebar",
     defaultCombo: "Ctrl+B",
   },
   {
     id: "global.newThread",
     scope: "global",
     label: "新建日常会话",
+    labelEn: "New Thread",
     detail: "在当前项目中立即开启新对话",
+    detailEn: "Start a fresh conversation in the current project",
     defaultCombo: "Ctrl+N",
   },
   {
     id: "global.toggleTerminal",
     scope: "global",
     label: "切换本地终端",
+    labelEn: "Toggle Local Terminal",
     detail: "任意页面一键唤起或收起底部 ConPTY 终端",
+    detailEn: "Open or hide the bottom ConPTY terminal from any view",
     defaultCombo: "Ctrl+`",
   },
   {
     id: "global.perfHud",
     scope: "global",
     label: "性能调试面板",
+    labelEn: "Performance HUD",
     detail: "查看实时 FPS、内存占用与慢请求",
+    detailEn: "Inspect live FPS, memory usage, and slow API traces",
     defaultCombo: "Ctrl+Shift+P",
   },
   {
     id: "global.zoomIn",
     scope: "global",
     label: "放大界面",
+    labelEn: "Zoom In",
     detail: "递增全局界面缩放比例",
+    detailEn: "Increase global UI scale",
     defaultCombo: "Ctrl+=",
   },
   {
     id: "global.zoomOut",
     scope: "global",
     label: "缩小界面",
+    labelEn: "Zoom Out",
     detail: "递减全局界面缩放比例",
+    detailEn: "Decrease global UI scale",
     defaultCombo: "Ctrl+-",
   },
   {
     id: "global.zoomReset",
     scope: "global",
     label: "恢复自动缩放",
+    labelEn: "Reset Auto Zoom",
     detail: "重置界面缩放为按屏幕自动适配",
+    detailEn: "Reset UI scale to automatic display scaling",
     defaultCombo: "Ctrl+0",
   },
   // Daily workbench
@@ -119,21 +145,27 @@ export const SHORTCUT_CATALOG: readonly ShortcutDef[] = [
     id: "daily.toggleDiff",
     scope: "daily",
     label: "切换 Git 变更抽屉",
+    labelEn: "Toggle Git Diff Drawer",
     detail: "快速展开或收起右侧 Diff 与快捷脚本面板",
+    detailEn: "Open or close the right-side Git diff and scripts panel",
     defaultCombo: "Ctrl+Shift+D",
   },
   {
     id: "daily.rewindMessage",
     scope: "daily",
     label: "撤回最近一条消息",
+    labelEn: "Rewind Last Message",
     detail: "将最后一条用户消息退回输入框重新编辑",
+    detailEn: "Move the most recent user message back into the composer",
     defaultCombo: "Alt+Z",
   },
   {
     id: "daily.deleteThread",
     scope: "daily",
     label: "删除当前会话",
+    labelEn: "Delete Current Thread",
     detail: "软删除当前会话，5 秒内可点击撤回或按 Ctrl+Z 恢复",
+    detailEn: "Soft-delete current thread with a 5-second undo window",
     defaultCombo: "Ctrl+Shift+Backspace",
   },
   // Studio canvas
@@ -141,49 +173,63 @@ export const SHORTCUT_CATALOG: readonly ShortcutDef[] = [
     id: "studio.copilot",
     scope: "studio",
     label: "唤起画布 AI 副驾",
+    labelEn: "Canvas AI Copilot",
     detail: "用自然语言增删节点、修改连线或重构流程",
+    detailEn: "Edit nodes, edges, and workflow structure with natural language",
     defaultCombo: "Ctrl+I",
   },
   {
     id: "studio.save",
     scope: "studio",
     label: "校验并保存工作流",
+    labelEn: "Validate & Save Workflow",
     detail: "立即校验并持久化当前画布与节点配置",
+    detailEn: "Validate and persist the current workflow graph",
     defaultCombo: "Ctrl+S",
   },
   {
     id: "studio.autoLayout",
     scope: "studio",
     label: "自动整理布局",
+    labelEn: "Auto Layout",
     detail: "重排节点层级并消除连线穿卡",
+    detailEn: "Arrange DAG node hierarchy and clean up edge routing",
     defaultCombo: "Ctrl+Shift+L",
   },
   {
     id: "studio.fitView",
     scope: "studio",
     label: "自适应居中视图",
+    labelEn: "Fit Canvas View",
     detail: "缩放并居中展示整张工作流图",
+    detailEn: "Zoom and center the entire workflow graph",
     defaultCombo: "Ctrl+Shift+F",
   },
   {
     id: "studio.undo",
     scope: "studio",
     label: "撤回画布修改",
+    labelEn: "Undo Canvas Change",
     detail: "撤回删除、连线、属性编辑与节点拖拽位移",
+    detailEn: "Undo deletions, edge edits, property updates, and node moves",
     defaultCombo: "Ctrl+Z",
   },
   {
     id: "studio.redo",
     scope: "studio",
     label: "重做画布修改",
+    labelEn: "Redo Canvas Change",
     detail: "恢复刚刚撤回的画布操作",
+    detailEn: "Re-apply the last undone canvas operation",
     defaultCombo: "Ctrl+Shift+Z",
   },
   {
     id: "studio.duplicate",
     scope: "studio",
     label: "克隆选中节点",
+    labelEn: "Duplicate Selected Node",
     detail: "在偏移位置创建独立节点副本（支持撤回）",
+    detailEn: "Create an independent copy of the selected node",
     defaultCombo: "Ctrl+D",
   },
 ] as const;
@@ -439,8 +485,8 @@ const DISPLAY_TOKEN_MAP: Record<string, string> = {
 };
 
 /** Format a canonical combo into clean readable keycap text (e.g. `Ctrl + Shift + P`). */
-export function formatComboDisplay(combo: string, compact = false): string {
-  if (!combo) return "未绑定";
+export function formatComboDisplay(combo: string, compact = false, unboundLabel = "未绑定"): string {
+  if (!combo) return unboundLabel;
   const parts = combo.split("+").map((p) => DISPLAY_TOKEN_MAP[p] || p);
   return parts.join(compact ? "+" : " + ");
 }

@@ -1131,6 +1131,18 @@ impl SwarmEngine {
         Self::serialize_board_view(state, 0, 200)
     }
 
+    /// Removes an aborted board (e.g. when spawning members fails partway through) from
+    /// memory and cleans up its on-disk files so no orphan empty board remains.
+    pub fn abort_board(&self, scope_id: &str, data_dir: Option<&Path>) {
+        let mut guard = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(scope_id);
+        drop(guard);
+        if let Some(dir) = data_dir {
+            let _ = fs::remove_file(board_state_path(dir, scope_id));
+            let _ = fs::remove_file(board_jsonl_path(dir, scope_id));
+        }
+    }
+
     pub fn register_board_member(
         &self,
         scope_id: &str,

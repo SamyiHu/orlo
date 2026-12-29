@@ -13,26 +13,26 @@ import {
 import { api } from "../../api/client";
 import { SelectPopover } from "../../components/SelectPopover";
 import type { EvalReport, EvalSuiteSummary, HookRule } from "../../types";
+import { useI18n } from "../../i18n";
 
 export interface HarnessGovernanceSectionProps {
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
 
-const HOOK_EVENT_LABELS: Record<string, string> = {
-  pre_tool_use: "PreToolUse",
-  post_turn: "PostTurn",
-  pre_merge: "PreMerge",
-};
-
-const HOOK_ACTION_LABELS: Record<string, string> = {
-  block_if_match: "正则阻断",
-  run_command: "执行验证命令",
-  auto_review_diff: "自动 Diff 审阅",
-};
-
 export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> = ({
   showToast,
 }) => {
+  const { pick, t } = useI18n();
+  const HOOK_EVENT_LABELS: Record<string, string> = {
+    pre_tool_use: pick("工具调用前", "PreToolUse"),
+    post_turn: pick("轮次结束后", "PostTurn"),
+    pre_merge: pick("合并前", "PreMerge"),
+  };
+  const HOOK_ACTION_LABELS: Record<string, string> = {
+    block_if_match: pick("正则阻断", "Regex Block"),
+    run_command: pick("执行验证命令", "Run Verify Command"),
+    auto_review_diff: pick("自动 Diff 审阅", "Auto Diff Review"),
+  };
   const [hooks, setHooks] = useState<HookRule[]>([]);
   const [loadingHooks, setLoadingHooks] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
@@ -170,7 +170,7 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
         <div className="ade-settings-section-bar">
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <ShieldCheck size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            <h3>确定性 Hooks 护栏</h3>
+            <h3>{pick("确定性 Hooks 护栏", "Deterministic Hook Guardrails")}</h3>
           </div>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <button
@@ -180,7 +180,7 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
               onClick={() => void loadGovernanceData()}
             >
               <RefreshCw size={12} className={loadingHooks ? "spin" : ""} />
-              <span>刷新</span>
+              <span>{t("common.refresh")}</span>
             </button>
             <button
               type="button"
@@ -189,7 +189,7 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
               onClick={() => setAddingHook((v) => !v)}
             >
               <Plus size={12} />
-              <span>{addingHook ? "收起" : "添加 Hook"}</span>
+              <span>{addingHook ? pick("收起", "Collapse") : pick("添加 Hook", "Add Hook")}</span>
             </button>
           </div>
         </div>
@@ -208,29 +208,29 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
                 <input
                   className="input"
                   style={{ height: 30, minHeight: 30 }}
-                  placeholder="规则名称（如 禁止 force-push / 跑单测）"
+                  placeholder={pick("规则名称（如 禁止 force-push / 跑单测）", "Rule name (e.g. Block force-push / Run tests)")}
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                 />
                 <SelectPopover
                   size="sm"
-                  ariaLabel="触发阶段"
+                  ariaLabel={pick("触发阶段", "Trigger Event")}
                   value={newEvent}
                   options={[
-                    { value: "pre_tool_use", label: "PreToolUse" },
-                    { value: "post_turn", label: "PostTurn" },
-                    { value: "pre_merge", label: "PreMerge" },
+                    { value: "pre_tool_use", label: HOOK_EVENT_LABELS.pre_tool_use },
+                    { value: "post_turn", label: HOOK_EVENT_LABELS.post_turn },
+                    { value: "pre_merge", label: HOOK_EVENT_LABELS.pre_merge },
                   ]}
                   onChange={(v) => setNewEvent(v as any)}
                 />
                 <SelectPopover
                   size="sm"
-                  ariaLabel="执行动作"
+                  ariaLabel={pick("执行动作", "Action")}
                   value={newAction}
                   options={[
-                    { value: "block_if_match", label: "正则阻断" },
-                    { value: "run_command", label: "执行验证命令" },
-                    { value: "auto_review_diff", label: "自动 Diff 审阅" },
+                    { value: "block_if_match", label: HOOK_ACTION_LABELS.block_if_match },
+                    { value: "run_command", label: HOOK_ACTION_LABELS.run_command },
+                    { value: "auto_review_diff", label: HOOK_ACTION_LABELS.auto_review_diff },
                   ]}
                   onChange={(v) => setNewAction(v as any)}
                 />
@@ -242,8 +242,8 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
                     style={{ flex: 1, height: 30, minHeight: 30 }}
                     placeholder={
                       newAction === "block_if_match"
-                        ? "正则匹配模式（如 git\\s+push\\s+--force）"
-                        : "验证命令（如 cargo check 或 npm run build）"
+                        ? pick("正则匹配模式（如 git\\s+push\\s+--force）", "Regex pattern (e.g. git\\s+push\\s+--force)")
+                        : pick("验证命令（如 cargo check 或 npm run build）", "Verify command (e.g. cargo check or npm run build)")
                     }
                     value={newPatternOrCmd}
                     onChange={(e) => setNewPatternOrCmd(e.target.value)}
@@ -256,7 +256,7 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
                   onClick={() => void handleCreateHook()}
                 >
                   {savingHook ? <Loader2 size={12} className="spin" /> : <Plus size={12} />}
-                  <span>保存规则</span>
+                  <span>{pick("保存规则", "Save Rule")}</span>
                 </button>
               </div>
             </div>
@@ -265,8 +265,8 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
           {hooks.length === 0 ? (
             <div className="ade-settings-row">
               <div className="ade-settings-label">
-                <strong>暂无已配置的确定性 Hook</strong>
-                <span>支持在工具调用前拦截、回合结束后自动验证与合并前门禁</span>
+                <strong>{pick("暂无已配置的确定性 Hook", "No Deterministic Hooks Configured")}</strong>
+                <span>{pick("支持在工具调用前拦截、回合结束后自动验证与合并前门禁", "Block dangerous tools before execution, run post-turn checks, or guard merges")}</span>
               </div>
             </div>
           ) : (
@@ -308,13 +308,13 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
                         disabled={togglingId === rule.id}
                         onChange={(e) => void handleToggleHook(rule, e.target.checked)}
                       />
-                      <span>{rule.enabled ? "已开启" : "已停用"}</span>
+                      <span>{rule.enabled ? t("common.enabled") : t("common.disabled")}</span>
                     </label>
                     {!isBuiltin && (
                       <button
                         type="button"
                         className="ade-icon-btn sm"
-                        title="删除自定义 Hook"
+                        title={pick("删除自定义 Hook", "Delete custom hook")}
                         onClick={() => void handleDeleteHook(rule)}
                       >
                         <Trash2 size={13} />
@@ -333,19 +333,19 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
         <div className="ade-settings-section-bar">
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <FlaskConical size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            <h3>黄金轨迹回归评测 (Golden Eval)</h3>
+            <h3>{pick("黄金轨迹回归评测", "Golden Trajectory Eval")}</h3>
           </div>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
             {suites.length > 0 && (
               <div style={{ width: 200 }}>
                 <SelectPopover
                   size="xs"
-                  ariaLabel="评测套件"
+                  ariaLabel={pick("评测套件", "Eval Suite")}
                   value={selectedSuiteId}
                   options={suites.map((s) => ({
                     value: s.id,
                     label: s.name || s.id,
-                    subtitle: `${s.cases?.length || 0} 用例`,
+                    subtitle: pick(`${s.cases?.length || 0} 用例`, `${s.cases?.length || 0} cases`),
                   }))}
                   onChange={(v) => setSelectedSuiteId(v)}
                 />
@@ -359,7 +359,7 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
               onClick={() => void handleRunEval()}
             >
               {runningEval ? <Loader2 size={12} className="spin" /> : <Play size={12} />}
-              <span>{runningEval ? "评测中…" : "运行回归评测"}</span>
+              <span>{runningEval ? pick("评测中…", "Running…") : pick("运行回归评测", "Run Eval Suite")}</span>
             </button>
           </div>
         </div>
@@ -371,10 +371,10 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
                 <div className="ade-settings-label">
                   <strong>{latestReport.suite_name || latestReport.suite_id}</strong>
                   <span className="mono" style={{ fontVariantNumeric: "tabular-nums" }}>
-                    通过率 {Math.round(latestReport.pass_rate_pct)}% ({latestReport.passed_cases}/
-                    {latestReport.total_cases}) · 平均耗时 {latestReport.avg_duration_ms}ms · 工具准确率{" "}
-                    {Math.round(latestReport.tool_accuracy_pct)}% · 单成功消耗{" "}
-                    {Math.round(latestReport.cost_per_success_tokens)} tok
+                    {pick(
+                      `通过率 ${Math.round(latestReport.pass_rate_pct)}% (${latestReport.passed_cases}/${latestReport.total_cases}) · 平均耗时 ${latestReport.avg_duration_ms}ms · 工具准确率 ${Math.round(latestReport.tool_accuracy_pct)}% · 单成功消耗 ${Math.round(latestReport.cost_per_success_tokens)} tok`,
+                      `Pass ${Math.round(latestReport.pass_rate_pct)}% (${latestReport.passed_cases}/${latestReport.total_cases}) · Avg ${latestReport.avg_duration_ms}ms · Tool Acc ${Math.round(latestReport.tool_accuracy_pct)}% · ${Math.round(latestReport.cost_per_success_tokens)} tok/pass`
+                    )}
                   </span>
                 </div>
                 <span
@@ -394,7 +394,7 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
                   ) : (
                     <XCircle size={11} style={{ marginRight: 3 }} />
                   )}
-                  {latestReport.passed_cases}/{latestReport.total_cases} 通过
+                  {pick(`${latestReport.passed_cases}/${latestReport.total_cases} 通过`, `${latestReport.passed_cases}/${latestReport.total_cases} passed`)}
                 </span>
               </div>
               {latestReport.results.map((c) => (
@@ -417,7 +417,7 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
                       color: c.passed ? "var(--emerald)" : "var(--danger)",
                     }}
                   >
-                    {c.passed ? "PASS" : "FAIL"}
+                    {c.passed ? pick("通过", "PASS") : pick("失败", "FAIL")}
                   </span>
                 </div>
               ))}
@@ -425,9 +425,12 @@ export const HarnessGovernanceSection: React.FC<HarnessGovernanceSectionProps> =
           ) : (
             <div className="ade-settings-row">
               <div className="ade-settings-label">
-                <strong>尚未生成回归评测报告</strong>
+                <strong>{pick("尚未生成回归评测报告", "No Eval Report Yet")}</strong>
                 <span>
-                  点击右上角「运行回归评测」，在隔离临时沙箱中零费用验证轨迹响应、隐私防泄漏与确定性校验
+                  {pick(
+                    "点击右上角「运行回归评测」，在隔离临时沙箱中零费用验证轨迹响应、隐私防泄漏与确定性校验",
+                    "Click \"Run Eval Suite\" to verify trajectory responses, privacy guards, and deterministic checks in a sandbox"
+                  )}
                 </span>
               </div>
             </div>

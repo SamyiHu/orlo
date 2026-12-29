@@ -1807,6 +1807,36 @@ mod tests {
         assert!(blocked.is_err());
         assert!(blocked.unwrap_err().contains("PrivacyGate blocked"));
 
+        // 1b. Worktree-aware sensitive target scanner: allows clean runs/worktrees/, blocks traversal & non-worktree runs/
+        assert_eq!(
+            code_touches_sensitive_target("open('runs/worktrees/demo/a/src/lib.rs').read()"),
+            None
+        );
+        assert_eq!(
+            code_touches_sensitive_target(
+                r#"Get-Content "C:\Users\hu\AppData\Local\Orlo\runs\worktrees\demo\feat-1\src\lib.rs""#
+            ),
+            None
+        );
+        assert!(code_touches_sensitive_target("Get-Content runs/runtime.db").is_some());
+        assert!(code_touches_sensitive_target("Get-Content runs/logs/a.log").is_some());
+        assert!(code_touches_sensitive_target("open('runs/worktrees/../memory.db')").is_some());
+        assert!(
+            code_touches_sensitive_target("open('runs/worktrees/demo/../../privacy_audit.json')")
+                .is_some()
+        );
+        assert!(
+            code_touches_sensitive_target(
+                r#"Get-Content "C:\Users\hu\AppData\Local\Orlo\runs\worktrees\my proj\..\..\logs\a.log""#
+            )
+            .is_some()
+        );
+        assert!(code_touches_sensitive_target("open('runs/worktrees/demo/a/runs/secret.txt')").is_some());
+        assert!(code_touches_sensitive_target("open('runs/worktrees_evil/secret.txt')").is_some());
+        assert!(code_touches_sensitive_target(r#"cat runs/worktrees/a/".."/logs/x"#).is_some());
+        assert!(code_touches_sensitive_target(r#"cat "runs/worktrees/a"/../logs/x"#).is_some());
+        assert!(code_touches_sensitive_target("open('registry/local.overrides.json')").is_some());
+
         // 2. Large output (> default 4000 max_chars) is automatically offloaded even when PrivacyGate.max_string_chars == 1200
         let script = if cfg!(windows) {
             "1..220 | ForEach-Object { Write-Output ('LINE_' + $_ + '_PAYLOAD_ABCDEFGHJKLMNPQRST') }"

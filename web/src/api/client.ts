@@ -133,8 +133,9 @@ function isLocalTauriHosted(): boolean {
 
 function applyBackendEndpoint(ep: BackendEndpointInfo | null | undefined): boolean {
   if (!ep || !ep.base_url) return false;
-  (window as any).__ORLO_API_BASE__ = ep.base_url.replace(/\/+$/, "");
-  (window as any).__WF_API_BASE__ = (window as any).__ORLO_API_BASE__;
+  const normalizedBase = ep.base_url.replace(/\/+$/, "");
+  (window as any).__ORLO_API_BASE__ = normalizedBase;
+  (window as any).__WF_API_BASE__ = normalizedBase;
   if (ep.token) {
     (window as any).__ORLO_ACCESS_TOKEN__ = ep.token;
     (window as any).__WF_ACCESS_TOKEN__ = ep.token;
@@ -163,6 +164,63 @@ export function resolveApiUrl(url: string): string {
   const base = getApiBaseUrl();
   if (!base) return url;
   return url.startsWith("/") ? `${base}${url}` : `${base}/${url}`;
+}
+
+/**
+ * Rewrites a Tier 4 `client.js` plugin's relative `/<routePrefix>/*` or `/api/*` request URL
+ * onto the resolved backend API origin (`window.__WF_API_BASE__` in Tauri `tauri.localhost`,
+ * or same-origin relative path in Web mode). Returns `null` for external origins.
+ */
+export function resolveDshScopedUrl(
+  rawUrl: string,
+  windowOrigin: string,
+  pluginId: string,
+  routePrefix: string,
+  workspacePath = ""
+): string | null {
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(rawUrl, windowOrigin);
+  } catch {
+    return null;
+  }
+
+  const apiBase = getApiBaseUrl();
+  let apiOrigin = "";
+  if (apiBase) {
+    try {
+      apiOrigin = new URL(apiBase).origin;
+    } catch {
+      apiOrigin = "";
+    }
+  }
+
+  if (parsed.origin !== windowOrigin && (!apiOrigin || parsed.origin !== apiOrigin)) {
+    return null;
+  }
+
+  const cleanPrefix = routePrefix.replace(/^\/+|\/+$/g, "");
+  const prefixSlash = `/${cleanPrefix}/`;
+  const exactPrefix = `/${cleanPrefix}`;
+  if (cleanPrefix && (parsed.pathname.startsWith(prefixSlash) || parsed.pathname === exactPrefix)) {
+    const sub = parsed.pathname.startsWith(prefixSlash)
+      ? parsed.pathname.slice(prefixSlash.length)
+      : "";
+    const params = new URLSearchParams(parsed.search);
+    if (sub === "config" && !params.has("workspace") && workspacePath) {
+      params.set("workspace", workspacePath);
+    }
+    const qs = params.toString();
+    return resolveApiUrl(
+      `/api/plugins/${encodeURIComponent(pluginId)}/dsh/${sub}${qs ? `?${qs}` : ""}`
+    );
+  }
+
+  if (parsed.pathname === "/api" || parsed.pathname.startsWith("/api/")) {
+    return resolveApiUrl(`${parsed.pathname}${parsed.search}${parsed.hash}`);
+  }
+
+  return null;
 }
 
 export async function waitForBackendReady(timeoutMs = 15000): Promise<void> {
@@ -199,6 +257,29 @@ export async function waitForBackendReady(timeoutMs = 15000): Promise<void> {
   return _backendReadyPromise;
 }
 
+const MOBILE_TOKEN_STORAGE_KEY = "wf_mobile_scoped_token_v1";
+
+export function isMobileInboxPath(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.location.pathname === "/mobile-inbox";
+}
+
+export function setMobileAuthToken(token: string): void {
+  if (typeof window === "undefined") return;
+  const clean = token.trim();
+  (window as any).__ORLO_ACCESS_TOKEN__ = clean;
+  (window as any).__WF_ACCESS_TOKEN__ = clean;
+  try {
+    if (clean) {
+      window.sessionStorage.setItem(MOBILE_TOKEN_STORAGE_KEY, clean);
+    } else {
+      window.sessionStorage.removeItem(MOBILE_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function getAuthToken(): string {
   if (typeof window === "undefined") return "";
   try {
@@ -208,6 +289,17 @@ export function getAuthToken(): string {
       const tok = fromQuery.trim();
       (window as any).__ORLO_ACCESS_TOKEN__ = tok;
       (window as any).__WF_ACCESS_TOKEN__ = tok;
+      if (isMobileInboxPath()) {
+        try {
+          window.sessionStorage.setItem(MOBILE_TOKEN_STORAGE_KEY, tok);
+          qs.delete("token");
+          const cleanQs = qs.toString();
+          const nextUrl = `${window.location.pathname}${cleanQs ? `?${cleanQs}` : ""}${window.location.hash}`;
+          window.history.replaceState(null, "", nextUrl);
+        } catch {
+          // ignore
+        }
+      }
       return tok;
     }
   } catch {
@@ -215,6 +307,18 @@ export function getAuthToken(): string {
   }
   const injected = (window as any).__ORLO_ACCESS_TOKEN__ || (window as any).__WF_ACCESS_TOKEN__;
   if (typeof injected === "string" && injected.trim()) return injected.trim();
+  if (isMobileInboxPath()) {
+    try {
+      const saved = window.sessionStorage.getItem(MOBILE_TOKEN_STORAGE_KEY);
+      if (saved && saved.trim()) {
+        (window as any).__ORLO_ACCESS_TOKEN__ = saved.trim();
+        (window as any).__WF_ACCESS_TOKEN__ = saved.trim();
+        return saved.trim();
+      }
+    } catch {
+      // ignore
+    }
+  }
   return "";
 }
 
@@ -894,15 +998,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify(params),
     }),
-  revealLocalPath: (path: string) =>
+  revealLocalPath: (path: string, cwd?: string) =>
     apiFetch<{ ok: boolean; path: string; kind: "file" | "dir"; fallback_parent?: boolean; simulated?: boolean }>(
       "/api/fs/reveal",
       {
         method: "POST",
-        body: JSON.stringify({ path }),
+        body: JSON.stringify(cwd ? { path, cwd } : { path }),
       }
     ),
-  previewLocalFile: (path: string) =>
+  previewLocalFile: (path: string, cwd?: string) =>
     apiFetch<{
       ok: boolean;
       path: string;
@@ -914,7 +1018,21 @@ export const api = {
       is_truncated: boolean;
       total_lines: number;
       content: string;
-    }>(`/api/fs/preview?path=${encodeURIComponent(path)}`),
+    }>(
+      `/api/fs/preview?path=${encodeURIComponent(path)}${cwd ? `&cwd=${encodeURIComponent(cwd)}` : ""}`
+    ),
+  saveLocalFile: (path: string, content: string, cwd?: string) =>
+    apiFetch<{
+      ok: boolean;
+      path: string;
+      name: string;
+      size_bytes: number;
+      total_lines: number;
+      encoding: string;
+    }>("/api/fs/write", {
+      method: "POST",
+      body: JSON.stringify(cwd ? { path, content, cwd } : { path, content }),
+    }),
   revealRunArtifact: (runId: string, artifactId: string) =>
     apiFetch<{ ok: boolean; path: string; kind: "file" | "dir"; fallback_parent?: boolean; simulated?: boolean }>(
       `/api/runs/${encodeURIComponent(runId)}/artifacts/${encodeURIComponent(artifactId)}/reveal`,
@@ -1141,7 +1259,7 @@ export const api = {
     }),
   compactSession: (
     sessionId: string,
-    body?: { keep_recent_turns?: number; note?: string }
+    body?: { keep_recent_turns?: number; note?: string; mode?: "auto" | "native" | "rebuild" }
   ) =>
     apiFetch<import("../types").CompactSessionResponse>(
       `/api/supervisor/sessions/${encodeURIComponent(sessionId)}/compact`,
@@ -1508,6 +1626,53 @@ export const api = {
       body: JSON.stringify(opts || { all_alerts: true }),
     }),
 
+  // E3: Mobile Inbox Remote Access (LAN / Tailscale opt-in)
+  getRemoteAccessStatus: () =>
+    apiFetch<{
+      enabled: boolean;
+      bind_mode: "loopback" | "lan" | "tailscale";
+      remote_port?: number | null;
+      active_bind_addr?: string | null;
+      local_port: number;
+      default_lan_ip?: string | null;
+      lan_ips: string[];
+      tailscale_ips: string[];
+      mobile_token_active: boolean;
+      token_preview: string;
+      token_created_at?: string | null;
+      pairing_url: string;
+      loopback_preview_url: string;
+      listener_error?: string | null;
+    }>("/api/remote-access/status"),
+  updateRemoteAccessConfig: (body: {
+    enabled?: boolean;
+    bind_mode?: "loopback" | "lan" | "tailscale";
+    remote_port?: number | null;
+  }) =>
+    apiFetch<{
+      enabled: boolean;
+      bind_mode: "loopback" | "lan" | "tailscale";
+      remote_port?: number | null;
+      active_bind_addr?: string | null;
+      local_port: number;
+      default_lan_ip?: string | null;
+      lan_ips: string[];
+      tailscale_ips: string[];
+      mobile_token_active: boolean;
+      token_preview: string;
+      token_created_at?: string | null;
+      pairing_url: string;
+      loopback_preview_url: string;
+      listener_error?: string | null;
+    }>("/api/remote-access/config", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+  rotateRemoteAccessToken: () =>
+    apiFetch<any>("/api/remote-access/rotate-token", { method: "POST" }),
+  revokeRemoteAccessTokens: () =>
+    apiFetch<any>("/api/remote-access/revoke", { method: "POST" }),
+
   // E5: Lazy On-Demand ConPTY Terminal Drawer
   listPtySessions: () =>
     apiFetch<{
@@ -1760,12 +1925,29 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
-  gitSuggestCommitMessage: (projectId: string, worktreePath?: string) =>
-    apiFetch<{ message: string; from_staged: boolean; files: string[] }>(
+  gitSuggestCommitMessage: (
+    projectId: string,
+    worktreePath?: string,
+    opts?: { draft?: string; providerId?: string; useAi?: boolean }
+  ) =>
+    apiFetch<{
+      message: string;
+      from_staged: boolean;
+      files: string[];
+      source?: "ai" | "heuristic";
+      mode?: "polish" | "generate";
+      provider_id?: string | null;
+      fallback_reason?: string | null;
+    }>(
       `/api/projects/${encodeURIComponent(projectId)}/git/suggest-commit-message`,
       {
         method: "POST",
-        body: JSON.stringify({ worktree_path: worktreePath }),
+        body: JSON.stringify({
+          ...(worktreePath ? { worktree_path: worktreePath } : {}),
+          ...(opts?.draft !== undefined ? { draft: opts.draft } : {}),
+          ...(opts?.providerId ? { provider_id: opts.providerId } : {}),
+          ...(opts?.useAi !== undefined ? { use_ai: opts.useAi } : {}),
+        }),
       }
     ),
   gitMergeWorktree: (
@@ -1843,6 +2025,31 @@ export const api = {
       }),
       signal: opts?.signal,
     }),
+  searchThreadMessages: (
+    q: string,
+    opts?: { projectId?: string; scopeKind?: string; limit?: number; signal?: AbortSignal }
+  ) => {
+    const params = new URLSearchParams({ q });
+    if (opts?.projectId) params.set("project_id", opts.projectId);
+    if (opts?.scopeKind) params.set("scope_kind", opts.scopeKind);
+    if (opts?.limit) params.set("limit", String(opts.limit));
+    return apiFetch<{
+      query: string;
+      hits: Array<{
+        event_id: number;
+        session_id: string;
+        seq: number;
+        role: "user" | "assistant" | string;
+        thread_title: string;
+        project_id?: string | null;
+        provider_id: string;
+        snippet: string;
+        created_at: string;
+      }>;
+    }>(`/api/threads/search-messages?${params.toString()}`, {
+      signal: opts?.signal,
+    });
+  },
   renameThread: async (sessionId: string, title: string) => {
     const nativeRes = await invokeRustRenameThread<{ session: SupervisorSessionSummary }>(sessionId, title);
     if (nativeRes) return nativeRes;

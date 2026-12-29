@@ -18,7 +18,6 @@ use tokio::process::Command;
 
 pub const DEFAULT_SCRUBBED_ENV_EXACT: &[&str] = &[
     "ORLO_API_TOKEN",
-    "WORKFLOW_API_TOKEN",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",

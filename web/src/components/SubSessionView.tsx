@@ -1,24 +1,41 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowDown,
   ArrowLeft,
   Check,
+  ChevronLeft,
   ChevronRight,
   Copy,
+  CornerDownRight,
   FileText,
+  GitBranch,
   Loader2,
   MessageSquare,
   Square,
   XCircle,
 } from "lucide-react";
 import { api, appendAuthToken } from "../api/client";
+import { EMPTY_THREAD_DRAFT, useWorkbenchStore } from "../stores/workbenchStore";
 import type { DelegationItem, SupervisorMessage, SupervisorSessionDetail } from "../types";
 import { eventsToMessages, mergeSupervisorMessage, rawEventToMessage } from "../utils/supervisorEvents";
 import { groupMessagesForRender } from "../utils/messageGrouping";
+import {
+  cacheHitScopeLabel,
+  cacheHitToneHint,
+  extractCacheBreakdown,
+} from "../utils/usageBarLayout";
+import { parseUserMessageContent } from "../utils/userMessageContext";
 import type { TraceDisplayMode } from "../utils/uiPrefs";
-import { AgentMarkdown } from "./AgentMarkdown";
+import { AgentComposer, type ContextChip } from "./AgentComposer";
+import { AssistantMessageItem } from "./AssistantMessageItem";
+import { MiniRing } from "./ContextUsagePopover";
+import { HarnessAvatar } from "./HarnessAvatar";
+import { CacheIndicator } from "./MiniCacheMeter";
 import { SelectPopover } from "./SelectPopover";
 import { TurnTraceGroup } from "./TurnTraceGroup";
+import { UserMessageContextChips } from "./UserMessageContextChips";
+import { useI18n } from "../i18n";
 
 export interface SubSessionViewProps {
   parentSessionId: string | null;
@@ -27,6 +44,8 @@ export interface SubSessionViewProps {
   delegation: DelegationItem | null;
   siblings: DelegationItem[];
   traceDisplayMode: TraceDisplayMode;
+  projectId?: string;
+  worktreePath?: string;
   onBack: () => void;
   onSelectSibling: (subSessionId: string) => void;
   onStopDelegation: (dlg: DelegationItem) => Promise<void>;
@@ -45,13 +64,13 @@ function splitRoleInstruction(rawText: string): { instruction: string; task: str
   };
 }
 
-function formatStatusLabel(status: string): string {
+function formatStatusLabel(status: string, pick: (zh: string, en: string) => string): string {
   const s = String(status || "").toLowerCase();
-  if (s === "running") return "运行中";
-  if (s === "completed" || s === "ready" || s === "succeeded" || s === "done") return "已完成";
-  if (s === "failed" || s === "error") return "已失败";
-  if (s === "stopped" || s === "cancelled" || s === "canceled") return "已停止";
-  return status || "已完成";
+  if (s === "running") return pick("运行中", "Running");
+  if (s === "completed" || s === "ready" || s === "succeeded" || s === "done") return pick("已完成", "Done");
+  if (s === "failed" || s === "error") return pick("已失败", "Failed");
+  if (s === "stopped" || s === "cancelled" || s === "canceled") return pick("已停止", "Stopped");
+  return status || pick("已完成", "Done");
 }
 
 function extractModelFromDetail(
@@ -91,6 +110,44 @@ function formatElapsed(delegation: DelegationItem | null, nowMs: number): string
   return `${mins}m ${rem}s`;
 }
 
+function cleanRailPreview(raw: string): string {
+  const parsed = splitRoleInstruction(raw);
+  const src = parsed.task || raw;
+  return String(src || "")
+    .replace(/\r?\n+/g, " ")
+    .replace(/\*\*(.*?)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^#+\s*/g, "")
+    .trim();
+}
+
+function formatProviderAndModel(providerId: string, modelLabel: string): {
+  acp: string;
+  model: string;
+  combined: string;
+} {
+  const acp = String(providerId || "subagent").trim() || "subagent";
+  const model = String(modelLabel || "").trim();
+  const acpShort = acp.replace(/-acp$/i, "").toLowerCase();
+  const sameAsAcp = !model || model.toLowerCase() === acp.toLowerCase() || model.toLowerCase() === acpShort;
+  return {
+    acp,
+    model: sameAsAcp ? "" : model,
+    combined: sameAsAcp ? acp : `${acp} · ${model}`,
+  };
+}
+
+function formatTokCompact(n: number | null | undefined): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) return "--";
+  const abs = Math.abs(n);
+  if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (abs >= 1_000) {
+    const k = n / 1_000;
+    return k >= 100 ? `${Math.round(k)}K` : `${k.toFixed(1)}K`;
+  }
+  return `${Math.round(n)}`;
+}
+
 export const SubSessionView: React.FC<SubSessionViewProps> = ({
   parentSessionId,
   parentTitle,
@@ -98,11 +155,14 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
   delegation,
   siblings,
   traceDisplayMode,
+  projectId,
+  worktreePath,
   onBack,
   onSelectSibling,
   onStopDelegation,
   showToast,
 }) => {
+  const { isEn, pick } = useI18n();
   const [detail, setDetail] = useState<SupervisorSessionDetail | null>(null);
   const [messages, setMessages] = useState<SupervisorMessage[]>([]);
   const [liveThought, setLiveThought] = useState("");
@@ -113,19 +173,47 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
   const [instructionOpen, setInstructionOpen] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [autoFollow, setAutoFollow] = useState(true);
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [copiedRaw, setCopiedRaw] = useState(false);
+  const subDraftKey = `sub:${subSessionId}`;
+  const subDraft =
+    useWorkbenchStore((s) => s.composerDrafts[subDraftKey]) || EMPTY_THREAD_DRAFT;
+  const setThreadDraftText = useWorkbenchStore((s) => s.setThreadDraftText);
+  const setThreadDraftChips = useWorkbenchStore((s) => s.setThreadDraftChips);
+  const draft = subDraft.text;
+  const draftChips = subDraft.chips;
+  const setDraft = useCallback(
+    (next: string | ((prev: string) => string)) => setThreadDraftText(subDraftKey, next),
+    [subDraftKey, setThreadDraftText]
+  );
+  const setDraftChips = useCallback(
+    (next: ContextChip[] | ((prev: ContextChip[]) => ContextChip[])) =>
+      setThreadDraftChips(subDraftKey, next),
+    [subDraftKey, setThreadDraftChips]
+  );
+  const [steerMode, setSteerMode] = useState<"steer" | "queue">("steer");
+  const [sendingSteer, setSendingSteer] = useState(false);
+  const [localSteerLive, setLocalSteerLive] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [cachePopoverOpen, setCachePopoverOpen] = useState(false);
+  const [cacheCoords, setCacheCoords] = useState<{ bottom: number; left: number }>({ bottom: 48, left: 16 });
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const cacheTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const cachePopoverRef = useRef<HTMLDivElement | null>(null);
   const sessionObj = ((detail as any)?.session || detail) as Partial<SupervisorSessionDetail> | null;
   const isLive = Boolean((sessionObj as any)?.is_live ?? sessionObj?.live);
   const sessionStatus = String(sessionObj?.status || "").toUpperCase();
-  const isRunning = delegation?.status === "running" || sessionStatus === "RUNNING";
+  const isRunning = localSteerLive || delegation?.status === "running" || sessionStatus === "RUNNING";
   const resolvedStatus = isRunning
     ? "running"
-    : delegation?.status || (sessionStatus === "ERROR" ? "failed" : "completed");
+    : sessionStatus === "ERROR"
+      ? "failed"
+      : delegation?.status || "completed";
+  const providerId = String(delegation?.provider_id || sessionObj?.provider_id || "subagent").trim() || "subagent";
   const modelLabel = useMemo(() => extractModelFromDetail(detail, delegation), [detail, delegation]);
-  const roleLabel = delegation?.role || "子委派";
+  const identity = useMemo(() => formatProviderAndModel(providerId, modelLabel), [providerId, modelLabel]);
+  const roleLabel = delegation?.role || pick("子委派", "Subagent");
   const elapsed = formatElapsed(delegation, nowMs);
 
   // Initial snapshot load
@@ -137,8 +225,12 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
     setMessages([]);
     setLiveThought("");
     setLiveMessage("");
+    setLocalSteerLive(false);
     setInstructionOpen(false);
-    setAutoFollow(true);
+    setAutoFollow(delegation?.status === "running");
+    setShowJumpBottom(false);
+    const sc = scrollRef.current;
+    if (sc) sc.scrollTop = 0;
     void api
       .getSession(subSessionId)
       .then((res) => {
@@ -167,8 +259,8 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
     };
   }, [subSessionId]);
 
-  // Open SSE stream strictly while live or actively running (avoids 404 console errors on closed history)
-  const shouldStream = Boolean(subSessionId && (isRunning || isLive));
+  // Open SSE stream strictly while live, running, or actively steering (avoids 404 console errors on closed history)
+  const shouldStream = Boolean(subSessionId && (isRunning || isLive || localSteerLive));
   useEffect(() => {
     if (!shouldStream) return;
     let disposed = false;
@@ -207,6 +299,7 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
           if (nextSt !== "RUNNING") {
             setLiveThought("");
             setLiveMessage("");
+            setLocalSteerLive(false);
           }
           return;
         }
@@ -280,10 +373,10 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
   }, [messages]);
 
   useEffect(() => {
-    if (!autoFollow) return;
+    if (!autoFollow || !isRunning) return;
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [groupedBlocks.length, liveThought, liveMessage, rawLines.length, autoFollow, viewMode]);
+  }, [groupedBlocks.length, liveThought, liveMessage, rawLines.length, autoFollow, isRunning, viewMode]);
 
   const handleStop = useCallback(async () => {
     if (stopping) return;
@@ -294,13 +387,13 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
       } else {
         await api.stopDelegation(subSessionId, subSessionId);
       }
-      showToast("已发送停止指令到子会话", "info");
+      showToast(pick("已发送停止指令到子会话", "Sent stop signal to sub-session"), "info");
     } catch (err: any) {
-      showToast(err?.message || "停止子会话失败", "error");
+      showToast(err?.message || pick("停止子会话失败", "Failed to stop sub-session"), "error");
     } finally {
       setStopping(false);
     }
-  }, [stopping, delegation, onStopDelegation, subSessionId, showToast]);
+  }, [stopping, delegation, onStopDelegation, pick, subSessionId, showToast]);
 
   const handleCopyRaw = useCallback(() => {
     if (rawLines.length === 0) return;
@@ -310,102 +403,303 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
     });
   }, [rawLines]);
 
-  const usageUsed =
-    typeof sessionObj?.usage?.used === "number" && sessionObj.usage.used > 0
-      ? `${Math.round(sessionObj.usage.used / 1000)}K`
-      : typeof delegation?.usage?.used === "number" && delegation.usage.used > 0
-        ? `${Math.round(delegation.usage.used / 1000)}K`
-        : null;
-  const cachePctRaw =
-    sessionObj?.usage?.last_step_cache_hit_pct ??
-    sessionObj?.usage?.cache_hit_pct ??
-    delegation?.usage?.last_step_cache_hit_pct ??
-    delegation?.usage?.cache_hit_pct;
-  const cachePct = typeof cachePctRaw === "number" ? `${Math.round(cachePctRaw)}%` : null;
-
-  const siblingOptions = useMemo(
-    () =>
-      siblings
-        .filter((s) => Boolean(s.sub_session_id))
-        .map((s) => ({
-          value: s.sub_session_id as string,
-          label: `${s.role || "specialist"} · ${s.model || s.provider_id.replace(/-acp$/i, "")}`,
-          subtitle: `${formatStatusLabel(s.status)}${s.current_activity ? ` · ${s.current_activity}` : ""}`,
-        })),
-    [siblings]
+  const handleCopyAssistant = useCallback(
+    (text: string) => {
+      const clean = String(text || "").trim();
+      if (!clean) return;
+      void navigator.clipboard?.writeText(clean).then(() => {
+        showToast(pick("已复制到剪贴板", "Copied to clipboard"), "ok");
+      });
+    },
+    [pick, showToast]
   );
 
+  const handleCopyUser = useCallback(
+    (text: string) => {
+      const clean = String(text || "").trim();
+      if (!clean) return;
+      void navigator.clipboard?.writeText(clean).then(() => {
+        showToast(pick("已复制消息", "Message copied"), "ok");
+      });
+    },
+    [pick, showToast]
+  );
+
+  const handleSendSteer = useCallback(
+    async (composedText: string, rawText?: string, sentChips?: ContextChip[]) => {
+      const text = composedText.trim();
+      if (!text || sendingSteer || !subSessionId) return;
+      const originSubKey = `sub:${subSessionId}`;
+      setSendingSteer(true);
+      setLocalSteerLive(true);
+      setAutoFollow(true);
+      try {
+        const res = await api.steerSubagent(subSessionId, text, steerMode);
+        const nextSess = res?.session || null;
+        setDetail((prev) => ({
+          ...(prev || {}),
+          ...(nextSess || {}),
+          status: "RUNNING",
+          live: true,
+        }));
+        // Refresh snapshot once so the newly persisted user steer message appears immediately
+        try {
+          const snap = await api.getSession(subSessionId);
+          const sess = (snap as any)?.session || snap;
+          setDetail({ ...snap, ...sess, live: Boolean(sess?.is_live ?? sess?.live ?? true) });
+          const freshMsgs = Array.isArray(snap?.events)
+            ? eventsToMessages(snap.events)
+            : Array.isArray(snap?.messages)
+              ? snap.messages
+              : [];
+          if (freshMsgs.length > 0) setMessages(freshMsgs);
+        } catch {
+          // SSE stream will continue hydrating live events
+        }
+      } catch (err: any) {
+        const store = useWorkbenchStore.getState();
+        const cur = store.composerDrafts[originSubKey];
+        if (!cur || (!cur.text.trim() && cur.chips.length === 0)) {
+          if (rawText !== undefined && rawText) store.setThreadDraftText(originSubKey, rawText);
+          if (sentChips && sentChips.length > 0) store.setThreadDraftChips(originSubKey, sentChips);
+        }
+        setLocalSteerLive(false);
+        showToast(err?.message || "发送子会话修正指令失败", "error");
+      } finally {
+        setSendingSteer(false);
+      }
+    },
+    [sendingSteer, subSessionId, steerMode, showToast]
+  );
+
+  const activeUsage = sessionObj?.usage ?? delegation?.usage ?? null;
+  const usageUsedNum =
+    typeof activeUsage?.used === "number" && activeUsage.used > 0 ? activeUsage.used : null;
+  const usageSizeNum =
+    typeof activeUsage?.size === "number" && activeUsage.size > 0 ? activeUsage.size : null;
+  const usageUsed = usageUsedNum !== null ? formatTokCompact(usageUsedNum) : null;
+  const usagePct =
+    usageUsedNum !== null && usageSizeNum !== null
+      ? Math.min(100, Math.round((usageUsedNum / usageSizeNum) * 100))
+      : null;
+  const usageTone: "default" | "good" | "warn" | "danger" =
+    usagePct !== null ? (usagePct >= 85 ? "danger" : usagePct >= 65 ? "warn" : "default") : "default";
+  const cacheBreakdown = useMemo(
+    () => extractCacheBreakdown(sessionObj?.usage) ?? extractCacheBreakdown(delegation?.usage),
+    [sessionObj?.usage, delegation?.usage]
+  );
+  const cachePct = cacheBreakdown
+    ? cacheBreakdown.isWarmup
+      ? pick("预热", "Warm")
+      : `${Math.round(cacheBreakdown.pct)}%`
+    : null;
+  const composerHintText = isRunning
+    ? localSteerLive
+      ? pick("执行中 · 正在处理修正指令…", "Running · Applying steering input…")
+      : cleanRailPreview(delegation?.current_activity || "") ||
+        (steerMode === "steer"
+          ? pick("执行中 · 发送将插入引导", "Running · Send to steer immediately")
+          : pick("执行中 · 发送将排队追加", "Running · Send to queue next"))
+    : pick(
+        `已回传主会话「${parentTitle || "主会话"}」`,
+        `Returned to "${parentTitle || "Main Thread"}"`
+      );
+
+  useEffect(() => {
+    setCachePopoverOpen(false);
+  }, [subSessionId]);
+
+  const updateCachePopoverPos = useCallback(() => {
+    const el = cacheTriggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const popW = Math.min(292, window.innerWidth - 24);
+    const left = Math.max(10, Math.min(rect.left, window.innerWidth - popW - 10));
+    const bottom = Math.max(12, window.innerHeight - rect.top + 8);
+    setCacheCoords({ bottom, left });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!cachePopoverOpen) return;
+    updateCachePopoverPos();
+    const pop = cachePopoverRef.current;
+    if (pop && typeof (pop as any).showPopover === "function") {
+      try {
+        (pop as any).showPopover();
+      } catch {
+        // already open
+      }
+    }
+    const onResize = () => updateCachePopoverPos();
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onResize, true);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onResize, true);
+      if (pop && typeof (pop as any).hidePopover === "function") {
+        try {
+          (pop as any).hidePopover();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [cachePopoverOpen, updateCachePopoverPos]);
+
+  useEffect(() => {
+    if (!cachePopoverOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (
+        cachePopoverRef.current &&
+        !cachePopoverRef.current.contains(t) &&
+        cacheTriggerRef.current &&
+        !cacheTriggerRef.current.contains(t)
+      ) {
+        setCachePopoverOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setCachePopoverOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [cachePopoverOpen]);
+
+  const navigableSiblings = useMemo(
+    () => siblings.filter((s) => Boolean(s.sub_session_id)),
+    [siblings]
+  );
+  const showSiblingRail = navigableSiblings.length > 1;
+  const activeSiblingIdx = useMemo(
+    () => navigableSiblings.findIndex((s) => s.sub_session_id === subSessionId),
+    [navigableSiblings, subSessionId]
+  );
+  const railSummary = useMemo(() => {
+    let running = 0;
+    let done = 0;
+    let failed = 0;
+    for (const s of navigableSiblings) {
+      const st = String(s.status || "").toLowerCase();
+      if (st === "running") running += 1;
+      else if (st === "failed" || st === "error" || st === "stopped" || st === "cancelled" || st === "canceled") failed += 1;
+      else done += 1;
+    }
+    return { running, done, failed, total: navigableSiblings.length };
+  }, [navigableSiblings]);
+
+  // Promote first user delegation prompt (or delegation.prompt_preview fallback) into the top Mission Brief card
+  const briefData = useMemo(() => {
+    const firstBlock = groupedBlocks[0];
+    if (firstBlock && firstBlock.type === "user") {
+      const parsed = splitRoleInstruction(firstBlock.msg.content || "");
+      return {
+        promotedFirstUser: true,
+        instruction: parsed.instruction,
+        task: parsed.task || firstBlock.msg.content || delegation?.prompt_preview || "",
+      };
+    }
+    const fallbackPrompt = String(delegation?.prompt_preview || "").trim();
+    if (fallbackPrompt) {
+      const parsed = splitRoleInstruction(fallbackPrompt);
+      return {
+        promotedFirstUser: false,
+        instruction: parsed.instruction,
+        task: parsed.task || fallbackPrompt,
+      };
+    }
+    return {
+      promotedFirstUser: false,
+      instruction: "",
+      task: "",
+    };
+  }, [groupedBlocks, delegation?.prompt_preview]);
+
+  // Identify final assistant block to frame cleanly as the Handover Deliverable card
+  const lastAssistantBlockIdx = useMemo(() => {
+    for (let i = groupedBlocks.length - 1; i >= 0; i--) {
+      if (groupedBlocks[i].type === "assistant") return i;
+    }
+    return -1;
+  }, [groupedBlocks]);
+
+  const fallbackDeliverableText = useMemo(() => {
+    if (lastAssistantBlockIdx >= 0 || liveMessage) return "";
+    return String(delegation?.result_preview || "").trim();
+  }, [lastAssistantBlockIdx, liveMessage, delegation?.result_preview]);
+
+  const prevSibling = activeSiblingIdx > 0 ? navigableSiblings[activeSiblingIdx - 1] : null;
+  const nextSibling =
+    activeSiblingIdx >= 0 && activeSiblingIdx < navigableSiblings.length - 1
+      ? navigableSiblings[activeSiblingIdx + 1]
+      : null;
+
   return (
-    <div className="ade-subsession-view" data-testid="subsession-view">
+    <div
+      className={`ade-subsession-view${showSiblingRail ? " has-rail" : ""}`}
+      data-testid="subsession-view"
+    >
       <header className="ade-header ade-subsession-header">
         <div className="ade-header-left ade-subsession-header-left">
           <button
             type="button"
             className="btn btn-xs btn-ghost ade-subsession-back"
             data-testid="subsession-back-btn"
-            title={`返回主会话「${parentTitle || parentSessionId || "主会话"}」(Esc)`}
+            title={pick(
+              `返回主会话「${parentTitle || parentSessionId || "主会话"}」(Esc)`,
+              `Back to "${parentTitle || parentSessionId || "Main Thread"}" (Esc)`
+            )}
             onClick={onBack}
           >
             <ArrowLeft size={13.5} aria-hidden="true" />
-            <span>返回主会话</span>
+            <span>{pick("返回主会话", "Back to Thread")}</span>
           </button>
           <span className="ade-subsession-slash" aria-hidden="true">/</span>
-          <span className="ade-subsession-role">{roleLabel}</span>
-          <span className="ade-dlg-model-badge mono" title={`${delegation?.provider_id || ""} / ${modelLabel}`}>
-            {modelLabel}
-          </span>
+          <span className="ade-subsession-role" title={roleLabel}>{roleLabel}</span>
           <span
-            className={`ade-subsession-status-pill mono ${
-              isRunning ? "is-running" : resolvedStatus === "failed" || resolvedStatus === "stopped" ? "is-fail" : ""
+            className={`ade-subsession-meta-inline${
+              isRunning ? " is-running" : resolvedStatus === "failed" || resolvedStatus === "stopped" ? " is-fail" : ""
             }`}
+            title={`${identity.combined} · ${formatStatusLabel(resolvedStatus, pick)}${elapsed ? ` · ${elapsed}` : ""}`}
           >
-            {isRunning ? (
-              <Loader2 size={10} className="spin" aria-hidden="true" />
-            ) : resolvedStatus === "failed" || resolvedStatus === "stopped" ? (
-              <XCircle size={10} aria-hidden="true" />
-            ) : (
-              <Check size={10} aria-hidden="true" />
+            <span className="ade-subsession-meta-dot" aria-hidden="true">·</span>
+            <HarnessAvatar providerId={providerId} size={13.5} className="ade-subsession-header-avatar" />
+            <span className="ade-subsession-acp-text mono">{identity.acp}</span>
+            {identity.model && (
+              <>
+                <span className="ade-subsession-meta-dot" aria-hidden="true">/</span>
+                <span className="ade-subsession-model-text">{identity.model}</span>
+              </>
             )}
-            <span>
-              {formatStatusLabel(resolvedStatus)}
-              {elapsed ? ` · ${elapsed}` : ""}
+            <span className="ade-subsession-meta-dot" aria-hidden="true">·</span>
+            {isRunning && <Loader2 size={10.5} className="spin" aria-hidden="true" />}
+            {(resolvedStatus === "failed" || resolvedStatus === "stopped") && (
+              <XCircle size={10.5} aria-hidden="true" />
+            )}
+            <span className="ade-subsession-status-text mono">
+              {formatStatusLabel(resolvedStatus, pick)}
+              {elapsed ? ` ${elapsed}` : ""}
             </span>
           </span>
         </div>
 
         <div className="ade-header-right ade-subsession-header-right">
-          {siblingOptions.length > 1 && (
-            <SelectPopover
-              size="xs"
-              preferDirection="down"
-              minMenuWidth={240}
-              maxMenuWidth={340}
-              ariaLabel="切换同批委派子会话"
-              value={subSessionId}
-              options={siblingOptions}
-              onChange={(val) => {
-                if (val && val !== subSessionId) onSelectSibling(val);
-              }}
-            />
-          )}
-
-          {(usageUsed || cachePct) && (
-            <span className="ade-subsession-telemetry mono">
-              {usageUsed ? `上下文 ${usageUsed}` : ""}
-              {usageUsed && cachePct ? " · " : ""}
-              {cachePct ? `缓存 ${cachePct}` : ""}
-            </span>
-          )}
-
           <button
             type="button"
             className={`btn btn-xs btn-ghost ade-subsession-mode-btn ${viewMode === "raw" ? "ade-header-toggle-active" : ""}`}
             data-testid="subsession-view-mode-btn"
-            title={viewMode === "chat" ? "切换到原始日志视图" : "返回对话消息视图"}
+            title={viewMode === "chat" ? pick("切换到原始日志视图", "Switch to raw log view") : pick("返回对话消息视图", "Back to chat view")}
             onClick={() => setViewMode((m) => (m === "chat" ? "raw" : "chat"))}
           >
             {viewMode === "chat" ? <FileText size={12.5} /> : <MessageSquare size={12.5} />}
-            <span>{viewMode === "chat" ? "日志" : "对话"}</span>
+            <span>{viewMode === "chat" ? pick("日志", "Logs") : pick("对话", "Chat")}</span>
           </button>
 
           {isRunning && (
@@ -421,66 +715,165 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
               ) : (
                 <Square size={9} fill="currentColor" />
               )}
-              <span>停止</span>
+              <span>{pick("停止", "Stop")}</span>
             </button>
           )}
         </div>
       </header>
 
-      <div className="ade-chat-stage-wrap ade-subsession-stage">
-        <div
-          ref={scrollRef}
-          className="ade-chat-scroll ade-subsession-scroll"
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 64;
-            if (!nearBottom && autoFollow) setAutoFollow(false);
-            else if (nearBottom && !autoFollow) setAutoFollow(true);
-          }}
-        >
-          {viewMode === "raw" ? (
-            <div className="ade-chat-column ade-subsession-raw-wrap">
-              <div className="ade-subsession-raw-toolbar">
-                <span className="ade-subsession-raw-title mono">
-                  子会话原始日志 · {rawLines.length} 行
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-ghost"
-                  onClick={handleCopyRaw}
-                  disabled={rawLines.length === 0}
-                >
-                  {copiedRaw ? <Check size={11} /> : <Copy size={11} />}
-                  <span>{copiedRaw ? "已复制" : "复制"}</span>
-                </button>
-              </div>
-              <pre className="ade-subsession-raw mono" tabIndex={0} role="region" aria-label="子会话原始日志">
-                {rawLines.length > 0 ? rawLines.join("\n") : loading ? "正在读取子会话日志…" : "（暂无日志记录）"}
-              </pre>
+      <div className="ade-subsession-workspace">
+        {showSiblingRail && (
+          <aside
+            className="ade-subsession-rail"
+            data-testid="subsession-rail"
+            aria-label={pick("同批委派子智能体列表", "Sibling delegations")}
+          >
+            <div className="ade-subsession-rail-head">
+              <span className="ade-subsession-rail-title">
+                <GitBranch size={12} aria-hidden="true" />
+                <span>{pick("同批委派", "Delegations")}</span>
+                <span className="ade-subsession-rail-count mono">{railSummary.total}</span>
+              </span>
+              <span className="ade-subsession-rail-summary mono">
+                {railSummary.running > 0
+                  ? pick(`${railSummary.running} 运行`, `${railSummary.running} running`)
+                  : pick(`${railSummary.done} 完成`, `${railSummary.done} done`)}
+              </span>
             </div>
-          ) : (
-            <div className="ade-chat-column">
-              {loading && groupedBlocks.length === 0 ? (
-                <div className="ade-chat-empty">
-                  <Loader2 size={16} className="spin" style={{ color: "var(--accent)" }} />
-                  <div>正在加载子会话消息…</div>
-                </div>
-              ) : loadErr ? (
-                <div className="agent-error-card">
-                  <div style={{ fontWeight: 600, color: "var(--danger)" }}>读取子会话失败</div>
-                  <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>{loadErr}</div>
-                </div>
-              ) : groupedBlocks.length === 0 && !isRunning ? (
-                <div className="ade-chat-empty">
-                  <div>该委派子会话暂无消息记录。</div>
+
+            <div className="ade-subsession-rail-list" role="listbox" aria-label={pick("切换同批子智能体", "Switch sibling subagent")}>
+              {navigableSiblings.map((sib) => {
+                const sid = sib.sub_session_id as string;
+                const isActive = sid === subSessionId;
+                const sibStatus = String(sib.status || "").toLowerCase();
+                const sibRunning = sibStatus === "running";
+                const sibFailed =
+                  sibStatus === "failed" ||
+                  sibStatus === "error" ||
+                  sibStatus === "stopped" ||
+                  sibStatus === "cancelled" ||
+                  sibStatus === "canceled";
+                const sibIdInfo = formatProviderAndModel(sib.provider_id, sib.model || "");
+                const sibElapsed = formatElapsed(sib, nowMs);
+                const sibCache = extractCacheBreakdown(sib.usage);
+                const sibPreview = cleanRailPreview(
+                  (sibRunning ? sib.current_activity : sib.result_preview) ||
+                    sib.current_activity ||
+                    sib.prompt_preview ||
+                    ""
+                );
+
+                return (
+                  <button
+                    key={sid}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    className={`ade-subsession-rail-item${isActive ? " is-active" : ""}${sibRunning ? " is-running" : ""}`}
+                    data-testid={`subsession-rail-item-${sib.role || sid}`}
+                    title={`${sib.role || "specialist"} · ${sibIdInfo.combined} · ${formatStatusLabel(sib.status, pick)}`}
+                    onClick={() => {
+                      if (!isActive) onSelectSibling(sid);
+                    }}
+                  >
+                    <div className="ade-subsession-rail-row1">
+                      <span className="ade-subsession-rail-identity">
+                        {sibRunning ? (
+                          <Loader2 size={11} className="spin ade-dlg-ico-run" aria-hidden="true" />
+                        ) : sibFailed ? (
+                          <XCircle size={11} className="ade-dlg-ico-fail" aria-hidden="true" />
+                        ) : (
+                          <Check size={11} className="ade-subsession-rail-ok-ico" aria-hidden="true" />
+                        )}
+                        <span className="ade-subsession-rail-role" title={sib.role || "specialist"}>
+                          {sib.role || "specialist"}
+                        </span>
+                      </span>
+                      {sibElapsed && (
+                        <span className="ade-subsession-rail-time mono">{sibElapsed}</span>
+                      )}
+                    </div>
+
+                    <div className="ade-subsession-rail-row2">
+                      <span className="ade-subsession-rail-engine" title={sibIdInfo.combined}>
+                        <HarnessAvatar providerId={sib.provider_id} size={12} className="ade-subsession-rail-avatar" />
+                        <span className="ade-subsession-rail-acp mono">{sibIdInfo.acp}</span>
+                        {sibIdInfo.model && (
+                          <>
+                            <span className="ade-subsession-meta-dot" aria-hidden="true">·</span>
+                            <span className="ade-subsession-rail-model">{sibIdInfo.model}</span>
+                          </>
+                        )}
+                      </span>
+                      {sibCache && (
+                        <span className={`ade-subsession-rail-cache mono tone-${sibCache.tone}`}>
+                          <span>{Math.round(sibCache.pct)}%</span>
+                        </span>
+                      )}
+                    </div>
+
+                    {sibPreview && (
+                      <div className="ade-subsession-rail-preview" title={sibPreview}>
+                        {sibPreview}
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+        )}
+
+        <div className="ade-subsession-main">
+          <div className="ade-chat-stage-wrap ade-subsession-stage">
+            <div
+              ref={scrollRef}
+              className="ade-chat-scroll ade-subsession-scroll"
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+                const nearBottom = distFromBottom <= 64;
+                if (!nearBottom && autoFollow) setAutoFollow(false);
+                else if (nearBottom && !autoFollow && isRunning) setAutoFollow(true);
+                const shouldShowJump = distFromBottom > 140;
+                if (shouldShowJump !== showJumpBottom) setShowJumpBottom(shouldShowJump);
+              }}
+            >
+              {viewMode === "raw" ? (
+                <div className="ade-chat-column ade-subsession-raw-wrap">
+                  <div className="ade-subsession-raw-toolbar">
+                    <span className="ade-subsession-raw-title mono">
+                      {pick(`子会话原始日志 · ${rawLines.length} 行`, `Sub-Session Raw Log · ${rawLines.length} lines`)}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      onClick={handleCopyRaw}
+                      disabled={rawLines.length === 0}
+                    >
+                      {copiedRaw ? <Check size={11} /> : <Copy size={11} />}
+                      <span>{copiedRaw ? pick("已复制", "Copied") : pick("复制", "Copy")}</span>
+                    </button>
+                  </div>
+                  <pre className="ade-subsession-raw mono" tabIndex={0} role="region" aria-label={pick("子会话原始日志", "Sub-session raw log")}>
+                    {rawLines.length > 0
+                      ? rawLines.join("\n")
+                      : loading
+                        ? pick("正在读取子会话日志…", "Loading sub-session log…")
+                        : pick("（暂无日志记录）", "(No log records)")}
+                  </pre>
                 </div>
               ) : (
-                groupedBlocks.map((block, bIdx) => {
-                  if (block.type === "user") {
-                    const parsed = splitRoleInstruction(block.msg.content || "");
+                <div className="ade-chat-column ade-subsession-column">
+                  {briefData.task && !briefData.promotedFirstUser && (() => {
+                    const parsedBrief = parseUserMessageContent(briefData.task);
+                    const briefBody = parsedBrief.body.trim();
                     return (
-                      <div key={`sub-u-${block.origIdx}`} className="ade-msg-row user ade-subsession-user-row">
-                        {parsed.instruction && (
+                      <div
+                        className="ade-msg-row user ade-subsession-user-row"
+                        data-testid="subsession-brief-card"
+                      >
+                        {briefData.instruction && (
                           <div className="ade-subsession-inst-wrap">
                             <button
                               type="button"
@@ -496,139 +889,552 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
                               <span>角色指令</span>
                             </button>
                             {instructionOpen && (
-                              <pre className="ade-subsession-inst-body mono">{parsed.instruction}</pre>
+                              <pre className="ade-subsession-inst-body mono" tabIndex={0} role="region" aria-label="角色指令">
+                                {briefData.instruction}
+                              </pre>
                             )}
                           </div>
                         )}
                         <div className="ade-msg-user">
-                          <div className="ade-msg-user-text">{parsed.task || block.msg.content}</div>
+                          <div className="ade-msg-user-wrap">
+                            <UserMessageContextChips items={parsedBrief.items} onShowToast={showToast} />
+                            <div className="ade-msg-user-bubble-row">
+                              <div className="ade-msg-user-actions">
+                                <button
+                                  type="button"
+                                  className="ade-msg-action-btn"
+                                  title="复制消息"
+                                  aria-label="复制消息"
+                                  onClick={() => handleCopyUser(parsedBrief.body || briefData.task)}
+                                >
+                                  <Copy size={13} />
+                                </button>
+                              </div>
+                              {briefBody && (
+                                <div className="ade-msg-user-bubble">{parsedBrief.body}</div>
+                              )}
+                            </div>
+                          </div>
                         </div>
                       </div>
                     );
-                  }
-                  if (block.type === "trace") {
-                    const isTail = isRunning && bIdx === groupedBlocks.length - 1;
-                    return (
-                      <TurnTraceGroup
-                        key={block.id}
-                        items={block.items}
-                        startTs={block.startTs}
-                        endTs={block.endTs}
-                        isLive={isTail}
-                        isContinuation={Boolean(block.isTurnContinuation)}
-                        unified={block.unified}
-                        segments={block.segments}
-                        hasFinalReply={block.hasFinalReply}
-                        wasCancelled={block.wasCancelled}
-                        liveThought={isTail ? liveThought : ""}
-                        providerLabel={block.providerId || delegation?.provider_id || "subagent"}
+                  })()}
+
+                  {loading && groupedBlocks.length === 0 && !fallbackDeliverableText ? (
+                    <div className="ade-chat-empty">
+                      <Loader2 size={16} className="spin" style={{ color: "var(--accent)" }} />
+                      <div>正在加载子会话消息…</div>
+                    </div>
+                  ) : loadErr ? (
+                    <div className="agent-error-card">
+                      <div style={{ fontWeight: 600, color: "var(--danger)" }}>读取子会话失败</div>
+                      <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>{loadErr}</div>
+                    </div>
+                  ) : groupedBlocks.length === 0 && !fallbackDeliverableText && !isRunning ? (
+                    <div className="ade-chat-empty">
+                      <div>该委派子会话暂无执行输出记录。</div>
+                    </div>
+                  ) : (
+                    groupedBlocks.map((block, bIdx) => {
+                      if (block.type === "user") {
+                        const parsed = splitRoleInstruction(block.msg.content || "");
+                        const rawTask = parsed.task || block.msg.content || "";
+                        const parsedUser = parseUserMessageContent(rawTask);
+                        const userBody = parsedUser.body.trim();
+                        return (
+                          <div
+                            key={`sub-u-${block.origIdx}`}
+                            className="ade-msg-row user ade-subsession-user-row"
+                            data-testid={bIdx === 0 ? "subsession-brief-card" : undefined}
+                          >
+                            {parsed.instruction && (
+                              <div className="ade-subsession-inst-wrap">
+                                <button
+                                  type="button"
+                                  className="ade-subsession-inst-toggle"
+                                  aria-expanded={instructionOpen}
+                                  onClick={() => setInstructionOpen((v) => !v)}
+                                >
+                                  <ChevronRight
+                                    size={11}
+                                    className={instructionOpen ? "is-open" : ""}
+                                    aria-hidden="true"
+                                  />
+                                  <span>角色指令</span>
+                                </button>
+                                {instructionOpen && (
+                                  <pre className="ade-subsession-inst-body mono" tabIndex={0} role="region" aria-label="角色指令">
+                                    {parsed.instruction}
+                                  </pre>
+                                )}
+                              </div>
+                            )}
+                            <div className="ade-msg-user">
+                              <div className="ade-msg-user-wrap">
+                                <UserMessageContextChips items={parsedUser.items} onShowToast={showToast} />
+                                <div className="ade-msg-user-bubble-row">
+                                  <div className="ade-msg-user-actions">
+                                    <button
+                                      type="button"
+                                      className="ade-msg-action-btn"
+                                      title="复制消息"
+                                      aria-label="复制消息"
+                                      onClick={() => handleCopyUser(parsedUser.body || rawTask)}
+                                    >
+                                      <Copy size={13} />
+                                    </button>
+                                  </div>
+                                  {userBody && (
+                                    <div className="ade-msg-user-bubble">{parsedUser.body}</div>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
+                      if (block.type === "trace") {
+                        const isTail = isRunning && bIdx === groupedBlocks.length - 1;
+                        return (
+                          <React.Fragment key={block.id}>
+                            {block.isTurnStart && (
+                              <div className="ade-turn-provider-eyebrow">
+                                <span className="ade-ai-avatar">
+                                  <HarnessAvatar providerId={block.providerId || providerId} size={14} />
+                                </span>
+                                <span className="mono">{block.providerId || providerId}</span>
+                                {identity.model && (
+                                  <span className="ade-subsession-eyebrow-model">· {identity.model}</span>
+                                )}
+                              </div>
+                            )}
+                            <TurnTraceGroup
+                              items={block.items}
+                              startTs={block.startTs}
+                              endTs={block.endTs}
+                              isLive={isTail}
+                              isContinuation={Boolean(block.isTurnContinuation)}
+                              unified={block.unified}
+                              segments={block.segments}
+                              hasFinalReply={block.hasFinalReply}
+                              wasCancelled={block.wasCancelled}
+                              liveThought={isTail ? liveThought : ""}
+                              providerLabel={block.providerId || providerId}
+                            />
+                          </React.Fragment>
+                        );
+                      }
+                      if (block.type === "assistant") {
+                        const isDeliverable = bIdx === lastAssistantBlockIdx && !liveMessage;
+                        const effHideHeader = Boolean(block.isTurnContinuation || block.isIntermediate);
+                        return (
+                          <div
+                            key={`sub-a-${block.origIdx}`}
+                            data-testid={isDeliverable ? "subsession-deliverable-card" : undefined}
+                          >
+                            <AssistantMessageItem
+                              msgKey={`${subSessionId}-${block.msg.id ?? block.origIdx}`}
+                              providerId={block.providerId || providerId}
+                              content={block.msg.content}
+                              isIntermediate={Boolean(block.isIntermediate)}
+                              hideHeader={effHideHeader}
+                              onCopy={handleCopyAssistant}
+                            />
+                          </div>
+                        );
+                      }
+                      if (block.type === "error") {
+                        return (
+                          <div key={`sub-e-${block.origIdx}`} className="agent-error-card">
+                            <div className="mono" style={{ fontSize: 12, color: "var(--danger)" }}>
+                              {block.msg.content}
+                            </div>
+                          </div>
+                        );
+                      }
+                      return null;
+                    })
+                  )}
+
+                  {fallbackDeliverableText && (
+                    <div data-testid="subsession-deliverable-card">
+                      <AssistantMessageItem
+                        msgKey={`${subSessionId}-fallback`}
+                        providerId={providerId}
+                        content={fallbackDeliverableText}
+                        onCopy={handleCopyAssistant}
                       />
-                    );
-                  }
-                  if (block.type === "assistant") {
-                    return (
-                      <div key={`sub-a-${block.origIdx}`} className="ade-msg-row assistant">
-                        <div className="ade-msg-assistant-body">
-                          <AgentMarkdown content={block.msg.content} />
-                        </div>
-                      </div>
-                    );
-                  }
-                  if (block.type === "error") {
-                    return (
-                      <div key={`sub-e-${block.origIdx}`} className="agent-error-card">
-                        <div className="mono" style={{ fontSize: 12, color: "var(--danger)" }}>
-                          {block.msg.content}
-                        </div>
-                      </div>
-                    );
-                  }
-                  return null;
-                })
-              )}
+                    </div>
+                  )}
 
-              {isRunning && liveThought && groupedBlocks[groupedBlocks.length - 1]?.type !== "trace" && (
-                <TurnTraceGroup
-                  items={[]}
-                  isLive
-                  unified={traceDisplayMode === "unified"}
-                  liveThought={liveThought}
-                  providerLabel={delegation?.provider_id || "subagent"}
-                />
-              )}
+                  {isRunning && liveThought && groupedBlocks[groupedBlocks.length - 1]?.type !== "trace" && (
+                    <div className="ade-live-turn">
+                      <div className="ade-turn-provider-eyebrow">
+                        <span className="ade-ai-avatar">
+                          <HarnessAvatar providerId={providerId} size={14} />
+                        </span>
+                        <span className="mono">{providerId}</span>
+                        {identity.model && (
+                          <span className="ade-subsession-eyebrow-model">· {identity.model}</span>
+                        )}
+                      </div>
+                      <TurnTraceGroup
+                        items={[]}
+                        isLive
+                        unified={traceDisplayMode === "unified"}
+                        liveThought={liveThought}
+                        providerLabel={providerId}
+                      />
+                    </div>
+                  )}
 
-              {isRunning && liveMessage && (
-                <div className="ade-msg-row assistant">
-                  <div className="ade-msg-assistant-body">
-                    <AgentMarkdown content={liveMessage} />
-                  </div>
+                  {isRunning && liveMessage && (
+                    <div data-testid="subsession-deliverable-card">
+                      <AssistantMessageItem
+                        msgKey={`${subSessionId}-live`}
+                        providerId={providerId}
+                        content={liveMessage}
+                        isLive
+                        hideHeader={Boolean(liveThought || groupedBlocks[groupedBlocks.length - 1]?.type === "trace")}
+                        onCopy={handleCopyAssistant}
+                      />
+                    </div>
+                  )}
                 </div>
               )}
             </div>
-          )}
-        </div>
 
-        {!autoFollow && (
-          <button
-            type="button"
-            className="ade-bg-jump-bottom ade-subsession-jump-btn"
-            onClick={() => {
-              setAutoFollow(true);
-              const el = scrollRef.current;
-              if (el) el.scrollTop = el.scrollHeight;
-            }}
-          >
-            <ArrowDown size={11} aria-hidden="true" />
-            <span>回到底部</span>
-          </button>
-        )}
-      </div>
-
-      <footer className="ade-subsession-footer">
-        <div className="ade-subsession-footer-inner">
-          <div className="ade-subsession-footer-info">
-            {isRunning ? (
-              <>
-                <Loader2 size={12.5} className="spin ade-dlg-ico-run" aria-hidden="true" />
-                <span className="ade-subsession-footer-text ade-bg-shimmer-text">
-                  {delegation?.current_activity || "子会话正在执行中…"}
-                </span>
-              </>
-            ) : (
-              <>
-                {resolvedStatus === "failed" || resolvedStatus === "stopped" ? (
-                  <XCircle size={12.5} className="ade-dlg-ico-fail" aria-hidden="true" />
-                ) : (
-                  <Check size={12.5} className="ade-dlg-ico-ok" aria-hidden="true" />
-                )}
-                <span className="ade-subsession-footer-text">
-                  子委派{formatStatusLabel(resolvedStatus)} · 结果已回传主会话「{parentTitle || "主会话"}」
-                </span>
-              </>
-            )}
-          </div>
-          <div className="ade-subsession-footer-actions">
-            {isRunning && (
+            {showJumpBottom && (
               <button
                 type="button"
-                className="btn btn-xs btn-danger-tinted"
-                disabled={stopping}
-                onClick={() => void handleStop()}
+                className="ade-bg-jump-bottom ade-subsession-jump-btn"
+                onClick={() => {
+                  if (isRunning) setAutoFollow(true);
+                  setShowJumpBottom(false);
+                  const el = scrollRef.current;
+                  if (el) el.scrollTop = el.scrollHeight;
+                }}
               >
-                停止子任务
+                <ArrowDown size={11} aria-hidden="true" />
+                <span>回到底部</span>
               </button>
             )}
-            <button
-              type="button"
-              className="btn btn-xs btn-secondary"
-              onClick={onBack}
-            >
-              <ArrowLeft size={12} aria-hidden="true" />
-              <span>返回主会话</span>
-            </button>
+          </div>
+
+          {/* Unified Main-Chat Concentric Composer Dock for Live Sub-Agent Steering / Manual Correction */}
+          <div className="ade-composer-dock ade-subsession-composer-dock">
+            <div className="ade-composer-dock-inner">
+              <div className="ade-home-console is-active-chat">
+                <div className="ade-home-console-composer">
+                  <AgentComposer
+                    variant="main"
+                    contextMode="thread"
+                    projectId={projectId}
+                    worktreePath={worktreePath || (sessionObj as any)?.cwd || undefined}
+                    autoAttachSelectedNode={false}
+                    allowImages={false}
+                    slashCommands={[]}
+                    providerId={providerId}
+                    onChangeProvider={() => {}}
+                    turning={isRunning}
+                    disabled={sendingSteer}
+                    stopping={stopping}
+                    allowQueueWhileTurning
+                    draftKey={subDraftKey}
+                    draftText={draft}
+                    onDraftTextChange={setDraft}
+                    draftChips={draftChips}
+                    onDraftChipsChange={setDraftChips}
+                    inputTestId="subsession-composer-input"
+                    sendTestId="subsession-composer-send-btn"
+                    stopTestId="subsession-composer-stop-btn"
+                    sendTitle={
+                      steerMode === "steer"
+                        ? pick("发送修正或继续指令到子智能体 (Enter)", "Send steering or follow-up prompt (Enter)")
+                        : pick("追加补充指令到子智能体队列 (Enter)", "Queue follow-up prompt (Enter)")
+                    }
+                    queueSendTitle={
+                      steerMode === "steer"
+                        ? pick("运行中立即插队引导子智能体 (Enter)", "Steer active subagent immediately (Enter)")
+                        : pick("加入排队，当前轮结束后继续执行 (Enter)", "Queue message for next turn (Enter)")
+                    }
+                    stopTitle={pick("停止当前子智能体任务", "Stop active subagent task")}
+                    placeholder={
+                      isRunning
+                        ? pick(
+                            `运行中，输入指令修正或引导 ${roleLabel}，@ 引用上下文…`,
+                            `Running — steer ${roleLabel}, or @ to mention context…`
+                          )
+                        : pick(
+                            `向 ${roleLabel} 发送修正指令或补充要求，@ 引用上下文…`,
+                            `Send follow-up instructions to ${roleLabel}, or @ to mention context…`
+                          )
+                    }
+                    providerSlot={
+                      <span
+                        className="ade-subsession-engine-pill"
+                        data-testid="subsession-composer-engine"
+                        title={pick(`子智能体引擎：${identity.combined}`, `Subagent Engine: ${identity.combined}`)}
+                      >
+                        <HarnessAvatar providerId={providerId} size={13.5} />
+                        <span className="ade-subsession-engine-acp mono">{identity.acp}</span>
+                        {identity.model && (
+                          <>
+                            <span className="ade-subsession-meta-dot" aria-hidden="true">·</span>
+                            <span className="ade-subsession-composer-model">{identity.model}</span>
+                          </>
+                        )}
+                      </span>
+                    }
+                    extraFooterLeft={
+                      <SelectPopover
+                        size="pill"
+                        preferDirection="up"
+                        minMenuWidth={206}
+                        className="ade-subsession-mode-pill"
+                        testId="subsession-steer-mode-select"
+                        ariaLabel={pick("子会话指令投递方式", "Sub-session delivery mode")}
+                        title={
+                          steerMode === "steer"
+                            ? pick("插队引导：运行中立即修正方向，空闲时直接继续", "Steer: redirect immediately while running, or continue when idle")
+                            : pick("排队追加：等待当前轮完成后按序继续执行", "Queue: wait for current turn to finish before running")
+                        }
+                        leadingIcon={<CornerDownRight size={12.5} aria-hidden="true" />}
+                        value={steerMode}
+                        options={[
+                          {
+                            value: "steer",
+                            label: pick("插队引导", "Steer"),
+                            subtitle: pick("运行中立即修正方向，空闲时直接继续", "Redirect immediately while running"),
+                          },
+                          {
+                            value: "queue",
+                            label: pick("排队追加", "Queue"),
+                            subtitle: pick("等待当前轮完成后按序执行补充任务", "Run after the current turn finishes"),
+                          },
+                        ]}
+                        onChange={(val) => setSteerMode(val === "queue" ? "queue" : "steer")}
+                      />
+                    }
+                    extraFooterRight={
+                      <span
+                        className="ade-subsession-composer-hint"
+                        data-footer-flexible="true"
+                        title={composerHintText}
+                      >
+                        {composerHintText}
+                      </span>
+                    }
+                    onSend={(composed, raw, chips) => void handleSendSteer(composed, raw, chips)}
+                    onStop={() => void handleStop()}
+                  />
+                </div>
+              </div>
+
+              {/* Bottom Telemetry & Sibling Navigation Strip (mirrors main chat .ade-usage-bar) */}
+              <div className="ade-usage-bar ade-subsession-usage-bar">
+                <div className="ade-usage-bar-left">
+                  {usageUsed && (
+                    <span
+                      className="ade-subsession-ctx-metric mono"
+                      title={
+                        usageSizeNum !== null && usagePct !== null
+                          ? pick(
+                              `上下文窗口已用 ${formatTokCompact(usageUsedNum)} / ${formatTokCompact(usageSizeNum)} (${usagePct}%)`,
+                              `Context window ${formatTokCompact(usageUsedNum)} / ${formatTokCompact(usageSizeNum)} (${usagePct}%)`
+                            )
+                          : pick(`上下文窗口已用 ${usageUsed}`, `Context used ${usageUsed}`)
+                      }
+                    >
+                      {usagePct !== null && (
+                        <MiniRing percent={usagePct} size={14} strokeWidth={2.1} tone={usageTone} />
+                      )}
+                      <span>{pick("上下文", "Ctx")} {usageUsed}</span>
+                    </span>
+                  )}
+                  {cachePct && cacheBreakdown && (
+                    <button
+                      ref={cacheTriggerRef}
+                      type="button"
+                      className={`ade-usage-cache-pill tone-${cacheBreakdown.tone}${cachePopoverOpen ? " is-open" : ""}`}
+                      data-testid="subsession-cache-btn"
+                      aria-haspopup="dialog"
+                      aria-expanded={cachePopoverOpen}
+                      title={
+                        cacheBreakdown.isWarmup
+                          ? pick(
+                              `首轮前缀缓存预热 · ${cacheHitToneHint(cacheBreakdown.tone, isEn)} · 点击展开四桶缓存明细`,
+                              `Prefix cache warmup · ${cacheHitToneHint(cacheBreakdown.tone, isEn)} · Click for breakdown`
+                            )
+                          : pick(
+                              `${cacheHitScopeLabel(cacheBreakdown.scope, isEn)}缓存命中率 ${cacheBreakdown.pct}% · ${cacheHitToneHint(cacheBreakdown.tone, isEn)} · 点击展开四桶缓存明细`,
+                              `${cacheHitScopeLabel(cacheBreakdown.scope, isEn)} cache hit ${cacheBreakdown.pct}% · ${cacheHitToneHint(cacheBreakdown.tone, isEn)} · Click for breakdown`
+                            )
+                      }
+                      onClick={() => setCachePopoverOpen((v) => !v)}
+                    >
+                      <CacheIndicator
+                        tone={cacheBreakdown.tone}
+                        percent={cacheBreakdown.pct}
+                        variant="lattice"
+                        size={14}
+                      />
+                      <span className="ade-usage-pill-text">
+                        <span className="ade-usage-unit">{pick("缓存 ", "Cache ")}</span>
+                        <span className="ade-usage-cache-val">{cachePct}</span>
+                      </span>
+                    </button>
+                  )}
+                  {!usageUsed && !cachePct && (
+                    <span className="ade-usage-metric">
+                      {formatStatusLabel(resolvedStatus, pick)}
+                      {elapsed ? ` · ${elapsed}` : ""}
+                    </span>
+                  )}
+                </div>
+
+                <div className="ade-usage-bar-right">
+                  {showSiblingRail && (
+                    <div className="ade-subsession-pager mono" role="group" aria-label={pick("切换上下委派", "Navigate delegations")}>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost ade-subsession-pager-btn"
+                        disabled={!prevSibling}
+                        title={prevSibling ? pick(`上一个：${prevSibling.role}`, `Prev: ${prevSibling.role}`) : pick("已是第一个", "First item")}
+                        onClick={() => prevSibling?.sub_session_id && onSelectSibling(prevSibling.sub_session_id)}
+                      >
+                        <ChevronLeft size={12} aria-hidden="true" />
+                        <span>{pick("上一个", "Prev")}</span>
+                      </button>
+                      <span className="ade-subsession-pager-idx">
+                        {activeSiblingIdx >= 0 ? activeSiblingIdx + 1 : 1} / {navigableSiblings.length}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost ade-subsession-pager-btn"
+                        disabled={!nextSibling}
+                        title={nextSibling ? pick(`下一个：${nextSibling.role}`, `Next: ${nextSibling.role}`) : pick("已是最后一个", "Last item")}
+                        onClick={() => nextSibling?.sub_session_id && onSelectSibling(nextSibling.sub_session_id)}
+                      >
+                        <span>{pick("下一个", "Next")}</span>
+                        <ChevronRight size={12} aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
         </div>
-      </footer>
+      </div>
+
+      {cachePopoverOpen && cacheBreakdown && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={cachePopoverRef}
+              popover="manual"
+              role="dialog"
+              aria-label={pick("子会话提示词缓存明细", "Sub-session prompt cache details")}
+              data-testid="subsession-cache-popover"
+              className="ade-subsession-cache-popover is-above"
+              style={{ bottom: cacheCoords.bottom, left: cacheCoords.left }}
+            >
+              <div className="ade-usage-sec">
+                <div className="ade-usage-sec-head">
+                  <span>{pick("提示词缓存明细", "Prompt Cache Breakdown")}</span>
+                  <span className="ade-usage-est-tag">
+                    {cacheHitScopeLabel(cacheBreakdown.scope, isEn)}
+                  </span>
+                </div>
+
+                <div className="ade-ctx-summary">
+                  <strong className={`ade-ctx-pct cache-tone-${cacheBreakdown.tone}`}>
+                    {pick(`命中率 ${cacheBreakdown.pct}%`, `${cacheBreakdown.pct}% hit`)}
+                  </strong>
+                  <span className="ade-ctx-ratio mono">
+                    {cacheBreakdown.used !== null && cacheBreakdown.size !== null && cacheBreakdown.size > 0
+                      ? `${formatTokCompact(cacheBreakdown.used)} / ${formatTokCompact(cacheBreakdown.size)}`
+                      : cacheBreakdown.totalTokens !== null
+                        ? pick(`总消耗 ${formatTokCompact(cacheBreakdown.totalTokens)}`, `Total ${formatTokCompact(cacheBreakdown.totalTokens)}`)
+                        : roleLabel}
+                  </span>
+                </div>
+
+                {(() => {
+                  const cr = cacheBreakdown.cacheRead ?? 0;
+                  const cw = cacheBreakdown.cacheWrite ?? 0;
+                  const fr = cacheBreakdown.freshInput ?? 0;
+                  const sum = cr + cw + fr;
+                  const readPct = sum > 0 ? (cr / sum) * 100 : cacheBreakdown.pct;
+                  const writePct = sum > 0 ? (cw / sum) * 100 : 0;
+                  const freshPct = sum > 0 ? (fr / sum) * 100 : Math.max(0, 100 - cacheBreakdown.pct);
+                  return (
+                    <div className="ade-ctx-bar" aria-hidden="true">
+                      {readPct > 0 && (
+                        <div
+                          className={`ade-ctx-seg cache tone-${cacheBreakdown.tone}`}
+                          style={{ width: `${Math.max(readPct, 2)}%` }}
+                        />
+                      )}
+                      {writePct > 0 && (
+                        <div
+                          className="ade-ctx-seg instr"
+                          style={{ width: `${Math.max(writePct, 2)}%` }}
+                        />
+                      )}
+                      {freshPct > 0 && (
+                        <div
+                          className="ade-ctx-seg conv"
+                          style={{ width: `${Math.max(freshPct, 2)}%` }}
+                        />
+                      )}
+                    </div>
+                  );
+                })()}
+
+                <div className="ade-ctx-legend">
+                  <div className="ade-ctx-legend-row">
+                    <span className={`ade-ctx-dot cache tone-${cacheBreakdown.tone}`} />
+                    <span className="ade-ctx-legend-label">{pick("缓存命中读取", "Cache Read")}</span>
+                    <span className="ade-ctx-legend-val mono">
+                      {formatTokCompact(cacheBreakdown.cacheRead)}
+                    </span>
+                  </div>
+                  <div className="ade-ctx-legend-row">
+                    <span className="ade-ctx-dot instr" />
+                    <span className="ade-ctx-legend-label">{pick("缓存写入", "Cache Write")}</span>
+                    <span className="ade-ctx-legend-val mono">
+                      {formatTokCompact(cacheBreakdown.cacheWrite)}
+                    </span>
+                  </div>
+                  <div className="ade-ctx-legend-row">
+                    <span className="ade-ctx-dot conv" />
+                    <span className="ade-ctx-legend-label">{pick("新增未缓存输入", "Uncached Input")}</span>
+                    <span className="ade-ctx-legend-val mono">
+                      {formatTokCompact(cacheBreakdown.freshInput)}
+                    </span>
+                  </div>
+                  <div className="ade-ctx-legend-row">
+                    <span className="ade-ctx-dot free" />
+                    <span className="ade-ctx-legend-label">{pick("模型输出", "Output")}</span>
+                    <span className="ade-ctx-legend-val mono">
+                      {formatTokCompact(cacheBreakdown.output)}
+                    </span>
+                  </div>
+                </div>
+
+                {cacheBreakdown.scope !== "session" && cacheBreakdown.sessionPct !== null && (
+                  <div className="ade-subsession-cache-note mono">
+                    {pick(`会话累计命中率：${cacheBreakdown.sessionPct}%`, `Session hit rate: ${cacheBreakdown.sessionPct}%`)}
+                  </div>
+                )}
+
+                <div className="ade-subsession-cache-diag">{cacheBreakdown.diagnostic}</div>
+              </div>
+            </div>,
+            document.body
+          )
+        : null}
     </div>
   );
 };

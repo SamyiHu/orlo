@@ -17,6 +17,7 @@ import {
   DEFAULT_CUSTOM_COLORS,
   DEFAULT_THEME_WALLPAPER,
   getHomeLayoutOptions,
+  getUserBubbleStyleOptions,
   HOLIDAY_THEME_OPTIONS,
   isHolidayPreviewAllowed,
   type ChatWidthPreset,
@@ -26,6 +27,7 @@ import {
   type ThemeColorPalette,
   type TraceDisplayMode,
   type UiPrefs,
+  type UserBubbleStyle,
 } from "../../utils/uiPrefs";
 import { useI18n } from "../../i18n";
 import type {
@@ -207,7 +209,7 @@ function renderHomeLayoutWireframeSvg(id: HomeLayoutPreset) {
   );
 }
 
-export const ThemeTab: React.FC<ThemeTabProps> = ({
+export const ThemeTab: React.FC<ThemeTabProps> = React.memo(({
   section,
   tabPanelAnimClass,
   theme,
@@ -239,6 +241,7 @@ export const ThemeTab: React.FC<ThemeTabProps> = ({
 }) => {
   const { locale, t, pick } = useI18n();
   const homeLayoutOptions = getHomeLayoutOptions(locale);
+  const userBubbleOptions = getUserBubbleStyleOptions(locale);
 
   if (section === "appearance") {
     return (
@@ -336,6 +339,68 @@ export const ThemeTab: React.FC<ThemeTabProps> = ({
                       >
                         <div className={`ade-home-layout-wireframe is-${opt.id}`} aria-hidden="true">
                           {renderHomeLayoutWireframeSvg(opt.id)}
+                        </div>
+                        <div className="ade-home-layout-meta">
+                          <div className="ade-home-layout-head">
+                            <span className="ade-home-layout-name">{opt.label}</span>
+                            {active && (
+                              <span className="ade-home-layout-check" aria-hidden="true">
+                                <Check size={10.5} strokeWidth={2.7} />
+                              </span>
+                            )}
+                          </div>
+                          <span className="ade-home-layout-desc">{opt.subtitle}</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            <div className="ade-settings-col ade-bubble-style-section" data-testid="settings-bubble-style-row">
+              <div className="ade-settings-label">
+                <strong>{t("appearance.userBubbleStyle")}</strong>
+                <span>{t("appearance.userBubbleStyleDesc")}</span>
+              </div>
+              <div className="ade-bubble-style-picker-wrap">
+                <div
+                  className="ade-bubble-style-picker"
+                  role="radiogroup"
+                  aria-label={t("appearance.userBubbleStyle")}
+                  data-testid="settings-bubble-style-picker"
+                >
+                  {userBubbleOptions.map((opt) => {
+                    const active = (uiPrefs.userBubbleStyle || "soft_cloud") === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        data-testid={`settings-bubble-style-${opt.id}`}
+                        className={`ade-home-layout-card ade-bubble-style-card ${active ? "active" : ""}`}
+                        onClick={() => {
+                          patchUiPrefs({ userBubbleStyle: opt.id as UserBubbleStyle });
+                          showToast(
+                            pick(`已切换用户消息气泡：${opt.label}`, `User bubble style switched to ${opt.label}`),
+                            "ok"
+                          );
+                        }}
+                      >
+                        <div className="ade-bubble-style-stage" aria-hidden="true">
+                          <div className="ade-bubble-preview-user-row">
+                            <span className={`ade-bubble-preview-pill is-${opt.id}`}>
+                              {pick("空白概览测试", "Quick preview")}
+                            </span>
+                          </div>
+                          <div className="ade-bubble-preview-ai">
+                            <span className="ade-bubble-preview-ai-dot" />
+                            <div className="ade-bubble-preview-ai-lines">
+                              <span className="ade-bubble-preview-ai-line is-wide" />
+                              <span className="ade-bubble-preview-ai-line is-short" />
+                            </div>
+                          </div>
                         </div>
                         <div className="ade-home-layout-meta">
                           <div className="ade-home-layout-head">
@@ -602,12 +667,12 @@ export const ThemeTab: React.FC<ThemeTabProps> = ({
                         showToast(
                           opt.id === "auto"
                             ? pick("已恢复按日期自动匹配", "Restored automatic date detection")
-                            : pick(`测试预览：${opt.label}`, `Previewing: ${opt.label}`),
+                            : pick(`测试预览：${opt.label}`, `Previewing: ${opt.labelEn}`),
                           "info"
                         );
                       }}
                     >
-                      <span>{opt.label}</span>
+                      <span>{pick(opt.label, opt.labelEn)}</span>
                     </button>
                   ))}
                 </SlidingIndicatorTrack>
@@ -1096,4 +1161,4 @@ export const ThemeTab: React.FC<ThemeTabProps> = ({
     </div>
   </div>
   );
-};
+});

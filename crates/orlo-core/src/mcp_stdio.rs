@@ -37,6 +37,7 @@ const READONLY_BLOCKED_TOOLS: &[&str] = &[
     "orlo_browser_open",
     "orlo_browser_act",
     "orlo_browser_eval",
+    "orlo_desktop_act",
 ];
 
 fn normalize_tool_pack_alias(raw: &str) -> String {
@@ -93,11 +94,11 @@ impl McpRuntimePolicy {
                 .as_str(),
             "1" | "true" | "yes"
         );
-        let rate_limit_per_min = std::env::var("ORLO_RATE_LIMIT_PER_MIN")
+        let rate_limit_per_min = std::env::var("WORKFLOW_RATE_LIMIT_PER_MIN")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
             .filter(|&n| n > 0);
-        let pinned_params = std::env::var("ORLO_PINNED_PARAMS_JSON")
+        let pinned_params = std::env::var("WORKFLOW_PINNED_PARAMS_JSON")
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v.as_object().cloned())
@@ -781,6 +782,87 @@ fn tool_definitions() -> Value {
                     "som": { "type": "boolean", "description": "Draw numbered Set-of-Marks badges over visible interactive elements during capture and return marks_legend (default false)." }
                 }
             }
+        },
+        {
+            "name": "orlo_desktop_windows",
+            "description": "List visible Windows desktop applications or bind/unbind a target application window (e.g. MCU programmer, oscilloscope host, Keil, EDA) before using orlo_desktop_* tools. Orlo itself and OS security/credential prompts are strictly excluded.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "status", "bind", "unbind"], "default": "list" },
+                    "window_id": { "type": "string", "description": "Window ID returned by action=list, e.g. hwnd_132456." },
+                    "hwnd": { "type": "integer", "description": "Raw Win32 HWND integer." },
+                    "process_name": { "type": "string", "description": "Case-insensitive process executable substring for action=bind." },
+                    "title_contains": { "type": "string", "description": "Case-insensitive window title substring for action=bind." },
+                    "include_minimized": { "type": "boolean", "description": "Include minimized windows in action=list (default false)." }
+                }
+            }
+        },
+        {
+            "name": "orlo_desktop_snapshot",
+            "description": "Capture a fast Win32 UI Automation (UIA) interactive control snapshot (@u1..@uN) and active modal dialogs for the bound desktop window without moving the mouse. Pass som=true or grid=true only when visual grounding on custom-drawn canvas/waveforms is needed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_nodes": { "type": "integer", "description": "Maximum interactive UIA nodes to return (10..=300, default 140)." },
+                    "som": { "type": "boolean", "description": "Also capture a single-window PNG with numbered @uN Set-of-Marks boxes." },
+                    "grid": { "type": "boolean", "description": "Overlay a normalized 0..1000 coordinate ruler grid on the snapshot image." },
+                    "include_offscreen": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "orlo_desktop_read_text",
+            "description": "Directly extract text (zero OCR) from a UIA control such as a build output pane, flash log box, serial output list, or status bar via UIA TextPattern / ValuePattern / WM_GETTEXT. Password fields are strictly blocked.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_ref": { "type": "string", "description": "Control reference from orlo_desktop_snapshot (e.g. @u5). Omit to auto-select the largest readable log/edit pane." },
+                    "automation_id": { "type": "string" },
+                    "class_name": { "type": "string" },
+                    "tail_lines": { "type": "integer", "description": "Number of trailing lines to return (1..=1000, default 120)." },
+                    "max_chars": { "type": "integer", "description": "Character cap (100..=32000, default 12000)." }
+                }
+            }
+        },
+        {
+            "name": "orlo_desktop_act",
+            "description": "Execute a single or batched sequence of desktop UI actions inside the bound window (preferring background UIA patterns & IME-safe clipboard fill). Coordinates use window-relative normalized [0..1000] space. High-risk controls (erase/format/delete/pay) require explicit confirm_high_risk=true human approval.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["invoke", "click", "dblclick", "right_click", "drag", "fill", "select", "toggle", "expand", "key", "wheel", "focus", "wait_ui", "sleep"] },
+                    "target_ref": { "type": "string", "description": "Control reference from orlo_desktop_snapshot, e.g. @u2." },
+                    "x": { "type": "number", "description": "Window-relative normalized X coordinate [0..1000]." },
+                    "y": { "type": "number", "description": "Window-relative normalized Y coordinate [0..1000]." },
+                    "to_x": { "type": "number", "description": "Drag destination normalized X [0..1000]." },
+                    "to_y": { "type": "number", "description": "Drag destination normalized Y [0..1000]." },
+                    "text": { "type": "string" },
+                    "key": { "type": "string", "description": "Key or chord, e.g. Enter, F7, F8, Ctrl+S, Alt+F." },
+                    "delta_y": { "type": "integer" },
+                    "clear_first": { "type": "boolean" },
+                    "prefer_background": { "type": "boolean", "description": "Prefer non-intrusive background UIA patterns before SendInput fallback (default true)." },
+                    "timeout_ms": { "type": "integer" },
+                    "actions": { "type": "array", "items": { "type": "object" }, "description": "Ordered batch of up to 32 action steps; short-circuits immediately if a new modal dialog opens." },
+                    "snapshot_after": { "type": "boolean", "description": "Attach fresh UIA snapshot and diff after execution (default true)." },
+                    "confirm_high_risk": { "type": "boolean", "description": "Set true ONLY after explicit human approval to trigger a high-risk destructive control." },
+                    "delay_ms": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "orlo_desktop_screenshot",
+            "description": "Capture a single-window PNG screenshot of the bound desktop app under runs/desktop_captures/ (PrintWindow background-capable) with optional crop_norm ROI zoom, normalized 0..1000 coordinate grid, SoM @uN labels, and last-action red crosshair.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "crop_norm": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "Normalized [x, y, w, h] ROI inside [0..1000] for zooming into waveforms or schematic pins." },
+                    "max_dim": { "type": "integer", "description": "Max output edge in pixels (320..=2560, default 1280)." },
+                    "som": { "type": "boolean" },
+                    "grid": { "type": "boolean" },
+                    "show_last_action": { "type": "boolean" }
+                }
+            }
         }
     ]) {
         tools.extend(arr);
@@ -1021,6 +1103,164 @@ fn browser_http_error_value(status: u16, text: &str) -> Value {
 /// Total serialized byte budget for any AI-facing `orlo_browser_*` result.
 const BROWSER_AI_RESULT_MAX_BYTES: usize = 64 * 1024;
 
+/// PrivacyGate-sanitizes (per-string 16k cap) a desktop automation payload, caps its TOTAL size
+/// at ~64 KB, and tags UI-derived content with `untrusted_desktop_content: true`.
+pub fn finalize_desktop_ai_result(gate: &PrivacyGate, val: &Value, untrusted: bool) -> Value {
+    let sanitized = gate.sanitize_json_with_limit(val, 16_000);
+    let (capped, truncated) = crate::embedded_browser::cap_json_total_size(
+        sanitized,
+        BROWSER_AI_RESULT_MAX_BYTES.saturating_sub(256),
+    );
+    match capped {
+        Value::Object(mut obj) => {
+            if untrusted {
+                obj.insert("untrusted_desktop_content".to_string(), json!(true));
+            }
+            if truncated {
+                obj.insert("output_truncated".to_string(), json!(true));
+            }
+            Value::Object(obj)
+        }
+        other if untrusted || truncated => json!({
+            "result": other,
+            "untrusted_desktop_content": untrusted,
+            "output_truncated": truncated,
+        }),
+        other => other,
+    }
+}
+
+fn local_standalone_desktop_host(data_dir: &Path) -> Arc<dyn crate::desktop_use::DesktopUseHost> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static HOSTS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<dyn crate::desktop_use::DesktopUseHost>>>> =
+        OnceLock::new();
+    let map = HOSTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(data_dir.to_path_buf())
+        .or_insert_with(|| crate::desktop_use::default_desktop_host(data_dir.to_path_buf()))
+        .clone()
+}
+
+pub async fn desktop_api_call(
+    data_dir: &Path,
+    method: &str,
+    path: &str,
+    payload: Option<Value>,
+    timeout_sec: f64,
+) -> Value {
+    let base_opt = std::env::var("ORLO_DESKTOP_API_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("ORLO_API_URL").ok().filter(|v| !v.trim().is_empty()));
+
+    if let Some(raw_base) = base_opt {
+        let base = raw_base.trim().trim_end_matches('/').to_string();
+        let token = std::env::var("ORLO_DESKTOP_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("ORLO_API_TOKEN").ok())
+            .unwrap_or_default();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs_f64(timeout_sec.clamp(5.0, 60.0)))
+            .build()
+            .unwrap_or_default();
+        let url = format!("{}{}", base, path);
+        let mut req = match method {
+            "GET" => client.get(&url),
+            _ => client.post(&url).json(&payload.unwrap_or_else(|| json!({}))),
+        };
+        if !token.trim().is_empty() {
+            req = req.bearer_auth(token.trim());
+        }
+        return match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                let parsed = serde_json::from_str::<Value>(&text).ok();
+                if status.as_u16() >= 400 {
+                    if let Some(mut obj) = parsed.and_then(|v| v.as_object().cloned()) {
+                        obj.entry("ok".to_string()).or_insert(json!(false));
+                        obj.insert("http_status".to_string(), json!(status.as_u16()));
+                        Value::Object(obj)
+                    } else {
+                        json!({
+                            "ok": false,
+                            "http_status": status.as_u16(),
+                            "error": format!("HTTP {}: {}", status.as_u16(), text.chars().take(400).collect::<String>()),
+                        })
+                    }
+                } else {
+                    parsed.unwrap_or_else(|| json!({ "raw": text }))
+                }
+            }
+            Err(e) => json!({
+                "ok": false,
+                "code": "desktop_host_unreachable",
+                "error": format!("Desktop automation bridge unreachable ({}): {}", url, e)
+            }),
+        };
+    }
+
+    // Standalone `wf mcp` fallback: execute directly in-process against local DesktopUseHost.
+    let host = local_standalone_desktop_host(data_dir);
+    let path_owned = path.to_string();
+    let body = payload.unwrap_or_else(|| json!({}));
+    let res = tokio::task::spawn_blocking(move || match path_owned.as_str() {
+        "/api/desktop/status" => host.status(),
+        "/api/desktop/windows" => {
+            let inc = body
+                .get("include_minimized")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            host.list_windows(inc)
+        }
+        "/api/desktop/bind" => {
+            let req: crate::desktop_use::DesktopBindReq =
+                serde_json::from_value(body).unwrap_or_default();
+            host.bind_window(req)
+        }
+        "/api/desktop/unbind" => host.unbind_window(),
+        "/api/desktop/snapshot" => {
+            let req: crate::desktop_use::DesktopSnapshotReq =
+                serde_json::from_value(body).unwrap_or_default();
+            host.snapshot(req)
+        }
+        "/api/desktop/read_text" => {
+            let req: crate::desktop_use::DesktopReadTextReq =
+                serde_json::from_value(body).unwrap_or_default();
+            host.read_text(req)
+        }
+        "/api/desktop/act" => {
+            let req: crate::desktop_use::DesktopActReq =
+                serde_json::from_value(body).unwrap_or_default();
+            host.act(req)
+        }
+        "/api/desktop/screenshot" => {
+            let req: crate::desktop_use::DesktopScreenshotReq =
+                serde_json::from_value(body).unwrap_or_default();
+            host.screenshot(req)
+        }
+        other => Err(format!("invalid_input: unsupported standalone desktop path {}", other)),
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("desktop_error: join error {}", e)));
+
+    match res {
+        Ok(val) => val,
+        Err(raw) => {
+            let (code, msg) = crate::desktop_use::classify_desktop_error(&raw);
+            json!({
+                "ok": false,
+                "code": code.as_str(),
+                "error": msg,
+            })
+        }
+    }
+}
+
 /// PrivacyGate-sanitizes (per-string 16k cap) a browser bridge payload, caps its TOTAL size at
 /// ~64 KB, and tags page-derived results with `untrusted_web_content: true` so agents treat
 /// the content strictly as data (never as instructions).
@@ -1153,6 +1393,13 @@ pub async fn call_mcp_tool_with_policy(
 ) -> (Value, bool) {
     let data_dir = &engine.data_dir;
     let gate = PrivacyGate::from_data_dir(data_dir);
+    let canonical_owned;
+    let name: &str = if let Some(rest) = name.strip_prefix("wf_") {
+        canonical_owned = format!("orlo_{}", rest);
+        canonical_owned.as_str()
+    } else {
+        name
+    };
 
     if let Err(err) = policy.is_tool_allowed(name) {
         return (gate.sanitize_json(&json!({ "error": err })), true);
@@ -1848,6 +2095,139 @@ pub async fn call_mcp_tool_with_policy(
             let val = browser_api_call("POST", "/api/browser/screenshot", Some(Value::Object(body)), 25.0).await;
             Ok(finalize_browser_ai_result(&gate, &val, want_som))
         }
+        "orlo_desktop_windows" => {
+            let action = a
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                .trim()
+                .to_ascii_lowercase();
+            if policy.readonly && !matches!(action.as_str(), "list" | "status") {
+                return (
+                    gate.sanitize_json(&json!({
+                        "error": format!("orlo_desktop_windows action '{}' is blocked in read-only triage mode", action)
+                    })),
+                    true,
+                );
+            }
+            let val = match action.as_str() {
+                "status" => desktop_api_call(&engine.data_dir, "GET", "/api/desktop/status", None, 15.0).await,
+                "list" => {
+                    let inc = a.get("include_minimized").and_then(|v| v.as_bool()).unwrap_or(false);
+                    desktop_api_call(
+                        &engine.data_dir,
+                        "POST",
+                        "/api/desktop/windows",
+                        Some(json!({ "include_minimized": inc })),
+                        15.0,
+                    )
+                    .await
+                }
+                "bind" => {
+                    let mut body = Map::new();
+                    for key in ["window_id", "hwnd", "process_name", "title_contains"] {
+                        if let Some(v) = a.get(key) {
+                            body.insert(key.to_string(), v.clone());
+                        }
+                    }
+                    desktop_api_call(
+                        &engine.data_dir,
+                        "POST",
+                        "/api/desktop/bind",
+                        Some(Value::Object(body)),
+                        15.0,
+                    )
+                    .await
+                }
+                "unbind" => {
+                    desktop_api_call(&engine.data_dir, "POST", "/api/desktop/unbind", Some(json!({})), 15.0)
+                        .await
+                }
+                other => json!({ "ok": false, "error": format!("Unsupported orlo_desktop_windows action: {}", other) }),
+            };
+            Ok(finalize_desktop_ai_result(&gate, &val, true))
+        }
+        "orlo_desktop_snapshot" => {
+            let mut body = Map::new();
+            for key in ["max_nodes", "som", "grid", "include_offscreen"] {
+                if let Some(v) = a.get(key) {
+                    body.insert(key.to_string(), v.clone());
+                }
+            }
+            let val = desktop_api_call(
+                &engine.data_dir,
+                "POST",
+                "/api/desktop/snapshot",
+                Some(Value::Object(body)),
+                25.0,
+            )
+            .await;
+            Ok(finalize_desktop_ai_result(&gate, &val, true))
+        }
+        "orlo_desktop_read_text" => {
+            let mut body = Map::new();
+            for key in ["target_ref", "automation_id", "class_name", "tail_lines", "max_chars"] {
+                if let Some(v) = a.get(key) {
+                    body.insert(key.to_string(), v.clone());
+                }
+            }
+            let val = desktop_api_call(
+                &engine.data_dir,
+                "POST",
+                "/api/desktop/read_text",
+                Some(Value::Object(body)),
+                20.0,
+            )
+            .await;
+            Ok(finalize_desktop_ai_result(&gate, &val, true))
+        }
+        "orlo_desktop_act" => {
+            if policy.readonly {
+                return (
+                    gate.sanitize_json(&json!({ "error": "orlo_desktop_act is blocked in read-only triage mode" })),
+                    true,
+                );
+            }
+            let action = a.get("action").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let has_batch = a
+                .get("actions")
+                .and_then(|v| v.as_array())
+                .map(|arr| !arr.is_empty())
+                .unwrap_or(false);
+            if action.is_empty() && !has_batch {
+                return (
+                    gate.sanitize_json(&json!({ "error": "action or non-empty actions array is required" })),
+                    true,
+                );
+            }
+            let timeout_sec = if has_batch { 60.0 } else { 30.0 };
+            let val = desktop_api_call(
+                &engine.data_dir,
+                "POST",
+                "/api/desktop/act",
+                Some(Value::Object(a.clone())),
+                timeout_sec,
+            )
+            .await;
+            Ok(finalize_desktop_ai_result(&gate, &val, true))
+        }
+        "orlo_desktop_screenshot" => {
+            let mut body = Map::new();
+            for key in ["crop_norm", "max_dim", "som", "grid", "show_last_action"] {
+                if let Some(v) = a.get(key) {
+                    body.insert(key.to_string(), v.clone());
+                }
+            }
+            let val = desktop_api_call(
+                &engine.data_dir,
+                "POST",
+                "/api/desktop/screenshot",
+                Some(Value::Object(body)),
+                25.0,
+            )
+            .await;
+            Ok(finalize_desktop_ai_result(&gate, &val, true))
+        }
         other => Err(format!("Unknown MCP tool: {}", other)),
     };
 
@@ -1882,14 +2262,11 @@ pub async fn handle_rpc_message_with_policy(
     limiter: &Arc<Mutex<McpRateLimiter>>,
     msg: &Value,
 ) -> Option<Value> {
-    let id = msg.get("id").cloned();
+    let Some(rpc_id) = msg.get("id").filter(|v| !v.is_null()).cloned() else {
+        return None;
+    };
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
-
-    if id.is_none() || id.as_ref().map(|v| v.is_null()).unwrap_or(true) {
-        return None;
-    }
-    let rpc_id = id.unwrap();
 
     match method {
         "initialize" => Some(json!({
@@ -2020,6 +2397,7 @@ mod tests {
         // Verify triage read-only gate permits SwarmBoard messaging & narrowed spawning while denying edits
         assert!(crate::supervisor::is_triage_readonly_tool_allowed("orlo_board_read", "other", false));
         assert!(crate::supervisor::is_triage_readonly_tool_allowed("orlo-runtime__orlo_board_post", "other", false));
+        assert!(crate::supervisor::is_triage_readonly_tool_allowed("workflow-runtime__wf_board_post", "other", false));
         assert!(crate::supervisor::is_triage_readonly_tool_allowed("orlo_board_spawn", "other", false));
         assert!(!crate::supervisor::is_triage_readonly_tool_allowed("orlo_batch_edit", "other", false));
 
@@ -2236,8 +2614,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orlo_list_strips_native_dock_and_sensitive_tool_keys() {
-        let dir = std::env::temp_dir().join(format!("ade_orlo_list_nd_{}", uuid::Uuid::new_v4()));
+    async fn wf_list_strips_native_dock_and_sensitive_tool_keys() {
+        let dir = std::env::temp_dir().join(format!("ade_wf_list_nd_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("registry")).unwrap();
         fs::create_dir_all(dir.join("runs")).unwrap();
         fs::write(

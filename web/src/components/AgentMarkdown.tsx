@@ -3,16 +3,33 @@ import {
   Copy,
   ExternalLink,
   File,
+  FileArchive,
   FileCode2,
   FileJson,
   FileSpreadsheet,
   FileText,
   FolderOpen,
+  Globe,
 } from "lucide-react";
 import { api } from "../api/client";
 import { useRunStore } from "../stores/runStore";
-import { splitMarkdownFences } from "../utils/markdownStream";
+import { openUrlInBuiltinBrowser, openUrlInExternalBrowser } from "../utils/browserNav";
+import { setFileRefDragData } from "../utils/droppedFileRefs";
+import { parseWebAddressCandidate, splitInlineTextLinks } from "../utils/webLinks";
+import {
+  matchDisplayMathBlock,
+  parseInlineMathSpan,
+  splitMarkdownFences,
+} from "../utils/markdownStream";
+import { isAsciiDiagram } from "../utils/asciiDiagram";
+import {
+  AsciiDiagramBlock,
+  MermaidDiagramBlock,
+  SanitizedSvgDiagramBlock,
+} from "./DiagramBlock";
+import { BlockMathFormula, InlineMathFormula } from "./MathFormula";
 import { MorphActionButton } from "./MorphActionButton";
+import { useI18n } from "../i18n";
 
 interface ParsedFileHref {
   localPath: string;
@@ -54,25 +71,32 @@ function parseFileHref(rawHref: string): ParsedFileHref {
 }
 
 function renderFileLinkIcon(ext: string, isDir: boolean): React.ReactNode {
-  if (isDir) return <FolderOpen size={12} className="md-file-icon" />;
+  if (isDir) return <FolderOpen size={13.5} className="md-file-icon" aria-hidden="true" />;
   if (["xlsx", "xls", "csv", "tsv"].includes(ext)) {
-    return <FileSpreadsheet size={12} className="md-file-icon" />;
+    return <FileSpreadsheet size={13.5} className="md-file-icon" aria-hidden="true" />;
+  }
+  if (["zip", "tar", "gz", "tgz", "7z", "rar", "bz2", "xz"].includes(ext)) {
+    return <FileArchive size={13.5} className="md-file-icon" aria-hidden="true" />;
   }
   if (["json", "jsonl", "yaml", "yml", "toml", "xml", "svd"].includes(ext)) {
-    return <FileJson size={12} className="md-file-icon" />;
+    return <FileJson size={13.5} className="md-file-icon" aria-hidden="true" />;
   }
   if (
     ["rs", "ts", "tsx", "js", "jsx", "py", "c", "h", "cpp", "hpp", "css", "html", "sh", "ps1", "sql"].includes(ext)
   ) {
-    return <FileCode2 size={12} className="md-file-icon" />;
+    return <FileCode2 size={13.5} className="md-file-icon" aria-hidden="true" />;
   }
   if (["md", "txt", "log"].includes(ext)) {
-    return <FileText size={12} className="md-file-icon" />;
+    return <FileText size={13.5} className="md-file-icon" aria-hidden="true" />;
   }
-  return <File size={12} className="md-file-icon" />;
+  return <File size={13.5} className="md-file-icon" aria-hidden="true" />;
 }
 
+const BINARY_EXECUTABLE_EXTS = new Set(["exe", "msi", "dll", "sys", "bin", "iso", "dmg", "app"]);
+const BARE_FILE_URI_RE = /(file:\/\/\/[^\s<>)"'`]+)/gi;
+
 const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }) => {
+  const { pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const parsed = React.useMemo(() => parseFileHref(href), [href]);
   const cleanLabel = label.replace(/^`(.+)`$/, "$1").trim() || parsed.displayPath;
@@ -82,13 +106,14 @@ const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }
     if (e.shiftKey) {
       try {
         await navigator.clipboard?.writeText(parsed.displayPath);
-        showToast(`已复制路径：${cleanLabel}`, "ok");
+        showToast(pick(`已复制路径：${cleanLabel}`, `Copied path: ${cleanLabel}`), "ok");
       } catch {
-        showToast("复制路径失败", "error");
+        showToast(pick("复制路径失败", "Failed to copy path"), "error");
       }
       return;
     }
-    if (!e.altKey && !parsed.isDir) {
+    const isBinaryExec = BINARY_EXECUTABLE_EXTS.has(parsed.ext);
+    if (!e.altKey && !parsed.isDir && !isBinaryExec) {
       const ev = new CustomEvent("wf:preview-local-file", {
         cancelable: true,
         detail: {
@@ -105,19 +130,26 @@ const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }
       }
     }
     try {
-      const res = await api.revealLocalPath(href);
+      const activeCwd = (window as unknown as { __WF_ACTIVE_WORKSPACE_CWD__?: string })
+        .__WF_ACTIVE_WORKSPACE_CWD__;
+      const res = await api.revealLocalPath(href, activeCwd);
       showToast(
-        res.fallback_parent
-          ? `未找到原文件，已打开所在目录：${cleanLabel}`
-          : `已在资源管理器中定位：${cleanLabel}`,
-        "ok"
+        isBinaryExec
+          ? pick(
+              `出于安全限制不直接运行可执行文件，已在资源管理器中定位：${cleanLabel}`,
+              `Blocked direct execution for safety — revealed in Explorer: ${cleanLabel}`
+            )
+          : res.fallback_parent
+            ? pick(`未找到原文件，已打开所在目录：${cleanLabel}`, `File not found — opened parent folder: ${cleanLabel}`)
+            : pick(`已在资源管理器中定位：${cleanLabel}`, `Revealed in File Explorer: ${cleanLabel}`),
+        isBinaryExec ? "info" : "ok"
       );
     } catch {
       try {
         await navigator.clipboard?.writeText(parsed.displayPath);
-        showToast(`无法定位文件，已复制路径：${cleanLabel}`, "info");
+        showToast(pick(`无法定位文件，已复制路径：${cleanLabel}`, `Cannot reveal file — copied path: ${cleanLabel}`), "info");
       } catch {
-        showToast(`无法打开路径：${parsed.displayPath}`, "error");
+        showToast(pick(`无法打开路径：${parsed.displayPath}`, `Unable to open path: ${parsed.displayPath}`), "error");
       }
     }
   };
@@ -126,10 +158,33 @@ const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }
     <button
       type="button"
       className="md-file-link"
+      draggable
+      onDragStart={(e) => {
+        setFileRefDragData(
+          e.dataTransfer,
+          {
+            path: parsed.localPath,
+            label: cleanLabel,
+            lineTag: parsed.lineTag || undefined,
+          },
+          href
+        );
+      }}
       title={`${parsed.displayPath}${parsed.lineTag ? ` (${parsed.lineTag})` : ""}\n${
         parsed.isDir
-          ? "点击在资源管理器中打开 · Shift+点击复制路径"
-          : "点击在右侧内联预览代码 · Alt+点击在资源管理器定位 · Shift+点击复制路径"
+          ? pick(
+              "点击在资源管理器中打开 · 拖拽至输入框引用 · Shift+点击复制路径",
+              "Click to open in File Explorer · Drag to composer · Shift+Click to copy path"
+            )
+          : ["md", "mdx", "markdown"].includes(parsed.ext)
+            ? pick(
+                "点击在右侧渲染预览与编辑 Markdown · 拖拽至输入框引用 · Alt+点击定位 · Shift+点击复制路径",
+                "Click to preview/edit Markdown · Drag to composer · Alt+Click to reveal · Shift+Click to copy path"
+              )
+            : pick(
+                "点击在右侧内联预览代码 · 拖拽至输入框引用 · Alt+点击定位 · Shift+点击复制路径",
+                "Click to preview code · Drag to composer · Alt+Click to reveal · Shift+Click to copy path"
+              )
       }`}
       onClick={(e) => void handleClick(e)}
     >
@@ -137,6 +192,63 @@ const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }
       <span className="md-file-label">{cleanLabel}</span>
       {parsed.lineTag && <span className="md-file-line mono">{parsed.lineTag}</span>}
     </button>
+  );
+};
+
+const WebLinkInline: React.FC<{
+  href: string;
+  children: React.ReactNode;
+  codeChip?: boolean;
+  isBareUrl?: boolean;
+}> = ({ href, children, codeChip = false, isBareUrl = false }) => {
+  const { pick } = useI18n();
+  const showToast = useRunStore((s) => s.showToast);
+
+  const handlePrimaryClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    e.preventDefault();
+    if (e.shiftKey) {
+      void navigator.clipboard
+        ?.writeText(href)
+        .then(() => showToast(pick("已复制网址到剪贴板", "URL copied to clipboard"), "ok"))
+        .catch(() => showToast(pick("复制网址失败", "Failed to copy URL"), "error"));
+      return;
+    }
+    if (e.altKey || e.ctrlKey || e.metaKey) {
+      void openUrlInExternalBrowser(href);
+      return;
+    }
+    void openUrlInBuiltinBrowser(href);
+  };
+
+  return (
+    <span className={`md-web-link-group ${codeChip ? "is-chip" : ""}`}>
+      <a
+        href={href}
+        className={codeChip ? "md-addr-link mono" : `md-link ${isBareUrl ? "is-bare" : ""}`}
+        title={`${href}\n${pick(
+          "点击在内置浏览器中打开 · 点击右侧图标或 Alt+点击在外部浏览器打开 · Shift+点击复制",
+          "Click to open in built-in browser · Alt+Click or icon for external browser · Shift+Click to copy"
+        )}`}
+        onClick={handlePrimaryClick}
+      >
+        {codeChip && <Globe size={11.5} className="md-addr-icon" aria-hidden="true" />}
+        <span className="md-link-text">{children}</span>
+      </a>
+      <button
+        type="button"
+        className="md-link-ext-btn"
+        data-testid="md-link-ext-btn"
+        title={pick(`在外部浏览器中打开 ${href}`, `Open in external browser: ${href}`)}
+        aria-label={pick(`在外部浏览器中打开 ${href}`, `Open in external browser: ${href}`)}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void openUrlInExternalBrowser(href);
+        }}
+      >
+        <ExternalLink size={11} aria-hidden="true" />
+      </button>
+    </span>
   );
 };
 
@@ -163,26 +275,119 @@ function renderInline(text: string, depth = 0): React.ReactNode[] {
   let keySeq = 0;
 
   const flushPlain = () => {
-    if (plain) {
-      out.push(<React.Fragment key={`t-${depth}-${keySeq++}`}>{plain}</React.Fragment>);
-      plain = "";
+    if (!plain) return;
+    const segments = splitInlineTextLinks(plain);
+    for (const seg of segments) {
+      if (seg.type === "text") {
+        if (/file:\/\/\//i.test(seg.text)) {
+          let lastIdx = 0;
+          BARE_FILE_URI_RE.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = BARE_FILE_URI_RE.exec(seg.text)) !== null) {
+            if (m.index > lastIdx) {
+              out.push(
+                <React.Fragment key={`t-${depth}-${keySeq++}`}>
+                  {seg.text.slice(lastIdx, m.index)}
+                </React.Fragment>
+              );
+            }
+            const uri = m[1].replace(/[.,;!?]+$/, "");
+            const trimmedLen = m[1].length - uri.length;
+            const parsedUri = parseFileHref(uri);
+            const shortName =
+              parsedUri.displayPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ||
+              parsedUri.displayPath;
+            out.push(
+              <FileLinkChip key={`bf-${depth}-${keySeq++}`} label={shortName} href={uri} />
+            );
+            lastIdx = m.index + m[1].length - trimmedLen;
+          }
+          if (lastIdx < seg.text.length) {
+            out.push(
+              <React.Fragment key={`t-${depth}-${keySeq++}`}>
+                {seg.text.slice(lastIdx)}
+              </React.Fragment>
+            );
+          }
+        } else {
+          out.push(<React.Fragment key={`t-${depth}-${keySeq++}`}>{seg.text}</React.Fragment>);
+        }
+      } else {
+        out.push(
+          <WebLinkInline
+            key={`u-${depth}-${keySeq++}`}
+            href={seg.target.url}
+            codeChip={seg.target.kind === "address"}
+            isBareUrl={seg.target.kind === "url"}
+          >
+            {seg.target.display}
+          </WebLinkInline>
+        );
+      }
     }
+    plain = "";
   };
 
   while (i < text.length) {
     const ch = text[i];
 
-    // 1. Inline code `...`
+    // 1. Inline code `...` (clickable chip when content is a valid URL, host:port, or file:/// URI)
     if (ch === "`") {
       const end = text.indexOf("`", i + 1);
       if (end > i + 1) {
         flushPlain();
-        out.push(
-          <code key={`c-${depth}-${keySeq++}`} className="md-inline-code mono">
-            {text.slice(i + 1, end)}
-          </code>
-        );
+        const codeContent = text.slice(i + 1, end);
+        const trimmedCode = codeContent.trim();
+        if (/^file:\/\/\/\S+$/i.test(trimmedCode)) {
+          const parsedUri = parseFileHref(trimmedCode);
+          const shortName =
+            parsedUri.displayPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ||
+            parsedUri.displayPath;
+          out.push(
+            <FileLinkChip key={`cf-${depth}-${keySeq++}`} label={shortName} href={trimmedCode} />
+          );
+          i = end + 1;
+          continue;
+        }
+        const webTarget = parseWebAddressCandidate(codeContent);
+        if (webTarget) {
+          out.push(
+            <WebLinkInline
+              key={`cu-${depth}-${keySeq++}`}
+              href={webTarget.url}
+              codeChip
+            >
+              {webTarget.display}
+            </WebLinkInline>
+          );
+        } else {
+          out.push(
+            <code key={`c-${depth}-${keySeq++}`} className="md-inline-code mono">
+              {codeContent}
+            </code>
+          );
+        }
         i = end + 1;
+        continue;
+      }
+    }
+
+    // 1b. Escaped literal \$
+    if (ch === "\\" && text[i + 1] === "$") {
+      plain += "$";
+      i += 2;
+      continue;
+    }
+
+    // 1c. Inline math \(...\) or $...$
+    if (ch === "$" || (ch === "\\" && text[i + 1] === "(")) {
+      const mathHit = parseInlineMathSpan(text, i);
+      if (mathHit) {
+        flushPlain();
+        out.push(
+          <InlineMathFormula key={`m-${depth}-${keySeq++}`} tex={mathHit.tex} />
+        );
+        i = mathHit.endIdx;
         continue;
       }
     }
@@ -207,17 +412,9 @@ function renderInline(text: string, depth = 0): React.ReactNode[] {
           if (lowHref.startsWith("https://") || lowHref.startsWith("http://")) {
             flushPlain();
             out.push(
-              <a
-                key={`a-${depth}-${keySeq++}`}
-                href={rawHref}
-                target="_blank"
-                rel="noreferrer"
-                className="md-link"
-                title={rawHref}
-              >
-                <span>{renderInline(rawLabel, depth + 1)}</span>
-                <ExternalLink size={11} className="md-link-ext" />
-              </a>
+              <WebLinkInline key={`a-${depth}-${keySeq++}`} href={rawHref}>
+                {renderInline(rawLabel, depth + 1)}
+              </WebLinkInline>
             );
             i = closeParen + 1;
             continue;
@@ -306,7 +503,8 @@ function tableAlign(cell: string): "left" | "center" | "right" | undefined {
 const CODE_FOLD_THRESHOLD = 36;
 const CODE_FOLD_PREVIEW = 24;
 
-const FencedCode: React.FC<{ lang: string; code: string }> = React.memo(({ lang, code }) => {
+const PlainFencedCode: React.FC<{ lang: string; code: string }> = React.memo(({ lang, code }) => {
+  const { pick } = useI18n();
   const [copied, setCopied] = useState(false);
   const lines = React.useMemo(() => code.split("\n"), [code]);
   const isLong = lines.length > CODE_FOLD_THRESHOLD;
@@ -318,7 +516,7 @@ const FencedCode: React.FC<{ lang: string; code: string }> = React.memo(({ lang,
       <div className="code-block-head">
         <span className="mono">
           {lang || "text"}
-          {isLong ? ` · ${lines.length} 行` : ""}
+          {isLong ? pick(` · ${lines.length} 行`, ` · ${lines.length} lines`) : ""}
         </span>
         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
           {isLong && (
@@ -327,13 +525,15 @@ const FencedCode: React.FC<{ lang: string; code: string }> = React.memo(({ lang,
               className="btn btn-xs btn-ghost"
               onClick={() => setExpanded((e) => !e)}
             >
-              {expanded ? "折叠代码" : `展开全部 (${lines.length} 行)`}
+              {expanded
+                ? pick("折叠代码", "Collapse")
+                : pick(`展开全部 (${lines.length} 行)`, `Expand all (${lines.length} lines)`)}
             </button>
           )}
           <MorphActionButton
             status={copied ? "done" : "idle"}
-            idleLabel="复制"
-            doneLabel="已复制"
+            idleLabel={pick("复制", "Copy")}
+            doneLabel={pick("已复制", "Copied")}
             idleIcon={<Copy size={11} />}
             className="btn btn-xs btn-ghost"
             onClick={() => {
@@ -351,12 +551,34 @@ const FencedCode: React.FC<{ lang: string; code: string }> = React.memo(({ lang,
           className="code-fold-btn"
           onClick={() => setExpanded(true)}
         >
-          已折叠其余 {lines.length - CODE_FOLD_PREVIEW} 行 · 点击展开
+          {pick(
+            `已折叠其余 ${lines.length - CODE_FOLD_PREVIEW} 行 · 点击展开`,
+            `${lines.length - CODE_FOLD_PREVIEW} more lines hidden · Click to expand`
+          )}
         </button>
       )}
     </div>
   );
 });
+
+const FencedCode: React.FC<{ lang: string; code: string; open?: boolean }> = React.memo(
+  ({ lang, code, open = false }) => {
+    const normLang = (lang || "").trim().toLowerCase();
+    if (normLang === "mermaid") {
+      return <MermaidDiagramBlock code={code} open={open} />;
+    }
+    if (normLang === "svg" && !open) {
+      return <SanitizedSvgDiagramBlock code={code} />;
+    }
+    if (["math", "latex", "tex", "katex"].includes(normLang) && !open) {
+      return <BlockMathFormula tex={code} showHeader label={normLang} />;
+    }
+    if (!open && isAsciiDiagram(normLang, code)) {
+      return <AsciiDiagramBlock code={code} lang={normLang} />;
+    }
+    return <PlainFencedCode lang={lang} code={code} />;
+  }
+);
 
 const AgentMarkdownInner: React.FC<{ content: string }> = ({ content }) => {
   if (!content) return null;
@@ -366,7 +588,14 @@ const AgentMarkdownInner: React.FC<{ content: string }> = ({ content }) => {
     <div className="md-root">
       {segments.map((segment, segIdx) => {
         if (segment.type === "code") {
-          return <FencedCode key={segIdx} lang={segment.lang} code={segment.code} />;
+          return (
+            <FencedCode
+              key={segIdx}
+              lang={segment.lang}
+              code={segment.code}
+              open={segment.open}
+            />
+          );
         }
 
         const lines = segment.text.split("\n");
@@ -407,6 +636,17 @@ const AgentMarkdownInner: React.FC<{ content: string }> = ({ content }) => {
             flushList(key);
             nodes.push(<div key={key} className="md-hr" role="separator" />);
             return;
+          }
+
+          // Display math block: $$...$$ or \[...\]
+          if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
+            const mathBlock = matchDisplayMathBlock(lines, lineIdx);
+            if (mathBlock) {
+              flushList(key);
+              tableSkipUntil = mathBlock.endLineIdx;
+              nodes.push(<BlockMathFormula key={key} tex={mathBlock.tex} />);
+              return;
+            }
           }
 
           // GFM pipe table: header row + delimiter row (|---|---|) + body rows.

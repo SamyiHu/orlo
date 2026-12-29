@@ -1,0 +1,1229 @@
+/* ---- Unified Session Overview Board Popover ---- */
+.ade-ov-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-control, 8px);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ade-ov-trigger-ico-running {
+  color: var(--accent);
+}
+
+.ade-ov-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: min(272px, calc(100vw - 24px));
+  max-height: min(520px, calc(100vh - 84px));
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border-radius: var(--radius-popover, 12px);
+  background: var(--surface-popover, var(--bg-panel));
+  border: 1px solid var(--border-elevated, var(--border));
+  box-shadow: var(--inset-highlight), var(--shadow-lg);
+  color: var(--text);
+  overflow: hidden;
+  outline: none;
+  z-index: 9999;
+  transform-origin: top right;
+  animation: adePopInDown 180ms var(--ease-swift, var(--ease-out-quint));
+}
+
+.ade-ov-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 7px;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+  flex-shrink: 0;
+}
+
+.ade-ov-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ade-ov-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.ade-ov-mode-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 540;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ade-ov-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+}
+
+.ade-ov-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ade-ov-expand-block {
+  display: flex;
+  flex-direction: column;
+}
+
+.ade-ov-action-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6.5px 8px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 480;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+
+.ade-ov-action-row:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.ade-ov-action-row:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.ade-ov-action-ico {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.ade-ov-action-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ade-ov-action-meta {
+  font-size: 11px;
+  color: var(--text-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ade-ov-action-meta.is-accent {
+  color: var(--accent);
+}
+
+.ade-ov-chevron {
+  color: var(--text-subtle);
+  flex-shrink: 0;
+  transition: transform 150ms ease;
+}
+
+.ade-ov-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.ade-ov-orch-sublist {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 4px 4px 20px;
+  padding: 4px;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--text) 3.5%, transparent);
+  border: 1px solid var(--border-subtle, var(--border));
+}
+
+.ade-ov-orch-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5.5px 7px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.ade-ov-orch-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.ade-ov-orch-item.is-active {
+  background: var(--bg-elevated);
+  color: var(--text);
+}
+
+.ade-ov-orch-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1.5px;
+}
+
+.ade-ov-orch-item-name {
+  font-size: 12px;
+  font-weight: 540;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ade-ov-orch-item-desc {
+  font-size: 10.5px;
+  color: var(--text-subtle);
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ade-ov-orch-check {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.ade-ov-divider {
+  height: 1px;
+  margin: 5px 6px;
+  background: var(--border-subtle, var(--border));
+  flex-shrink: 0;
+}
+
+.ade-ov-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 2px 4px;
+}
+
+.ade-ov-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 6px;
+}
+
+.ade-ov-section-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ade-ov-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-subtle);
+  white-space: nowrap;
+}
+
+.ade-ov-section-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 560;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.ade-ov-empty {
+  padding: 5px 8px 6px;
+  font-size: 11.5px;
+  color: var(--text-subtle);
+}
+
+.ade-ov-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ade-ov-subagent-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6.5px 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 110ms ease, border-color 110ms ease;
+}
+
+.ade-ov-subagent-row:hover,
+.ade-ov-subagent-row.is-active {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.ade-ov-subagent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ade-ov-subagent-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ade-ov-popover .ade-dlg-model-badge {
+  max-width: 84px;
+}
+
+.ade-ov-subagent-role {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.ade-ov-subagent-activity {
+  padding-left: 16.5px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ade-ov-task-row {
+  display: flex;
+  align-items: center;
+  gap: 6.5px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+
+.ade-ov-task-row:hover {
+  background: var(--bg-hover);
+}
+
+.ade-ov-task-ico {
+  color: var(--text-subtle);
+  flex-shrink: 0;
+}
+
+.ade-ov-task-ico.is-running {
+  color: var(--accent);
+}
+
+.ade-ov-task-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ade-ov-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.ade-ov-row-status {
+  font-size: 10.5px;
+  color: var(--text-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ade-ov-row-status.is-running {
+  color: var(--accent);
+}
+
+.ade-ov-row-status.is-fail {
+  color: var(--danger);
+}
+
+.ade-ov-more-btn {
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.ade-ov-more-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+/* Shared delegation badge & icon tokens (used by Overview popover & SubSessionView) */
+.ade-dlg-model-badge {
+  display: inline-block;
+  vertical-align: middle;
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 2.5px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  max-width: 136px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ade-dlg-ico-run {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.ade-dlg-ico-ok {
+  color: var(--text-subtle);
+  flex-shrink: 0;
+}
+
+.ade-dlg-ico-fail {
+  color: var(--danger);
+  flex-shrink: 0;
+}
+
+/* Full-fidelity Child Sub-Session Mission Inspector (Scheme 2: Sibling Rail + Brief/Deliverable) */
+.ade-subsession-view {
+  container: ade-subsession / inline-size;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  background: var(--bg-panel);
+}
+
+.ade-subsession-workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.ade-subsession-rail {
+  width: clamp(198px, 24cqi, 240px);
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--border-subtle, var(--border));
+  /* Crisp primary canvas surface (avoids gray-on-gray contrast loss next to the app sidebar) */
+  background: var(--bg-panel);
+}
+
+.ade-subsession-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px 8px;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+  flex-shrink: 0;
+}
+
+.ade-subsession-rail-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.ade-subsession-rail-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ade-subsession-rail-summary {
+  font-size: 10.5px;
+  color: var(--text-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ade-subsession-rail-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ade-subsession-rail-item {
+  width: 100%;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control, 8px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  cursor: pointer;
+  min-width: 0;
+  transition: background-color 130ms ease, color 130ms ease;
+}
+
+.ade-subsession-rail-item:hover {
+  background: color-mix(in srgb, var(--bg-hover) 72%, transparent);
+}
+
+.ade-subsession-rail-item.is-active {
+  background: var(--bg-hover);
+}
+
+.ade-subsession-rail-row1,
+.ade-subsession-rail-row2 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ade-subsession-rail-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ade-subsession-rail-ok-ico {
+  color: var(--text-subtle);
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.ade-subsession-rail-role {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-subsession-rail-item.is-active .ade-subsession-rail-role {
+  font-weight: 620;
+}
+
+.ade-subsession-rail-time {
+  font-size: 10.5px;
+  color: var(--text-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ade-subsession-rail-engine {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.ade-subsession-rail-avatar {
+  flex-shrink: 0;
+}
+
+.ade-subsession-rail-acp {
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ade-subsession-rail-model {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-subsession-rail-cache {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  color: var(--text-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ade-subsession-rail-cache.tone-mid {
+  color: color-mix(in srgb, var(--amber) 80%, var(--text-muted));
+}
+
+[data-theme="dark"] .ade-subsession-rail-cache.tone-mid {
+  color: color-mix(in srgb, var(--amber) 88%, var(--text-muted));
+}
+
+.ade-subsession-rail-cache.tone-low {
+  color: color-mix(in srgb, var(--danger) 84%, var(--text-muted));
+}
+
+.ade-subsession-rail-preview {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-subsession-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ade-subsession-header-left {
+  gap: 7px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ade-subsession-header .ade-dlg-model-badge {
+  max-width: 168px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.ade-subsession-header-right {
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.ade-subsession-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 4px 8px;
+}
+
+.ade-subsession-slash {
+  color: var(--text-subtle);
+  opacity: 0.6;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.ade-subsession-role {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.35;
+}
+
+/* Quiet typographic model & status subtitle — no gray badge boxes or green pills */
+.ade-subsession-meta-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-subtle);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.ade-subsession-meta-inline.is-running {
+  color: var(--accent);
+}
+
+.ade-subsession-meta-inline.is-fail {
+  color: var(--danger);
+}
+
+.ade-subsession-meta-dot {
+  opacity: 0.45;
+  flex-shrink: 0;
+}
+
+.ade-subsession-header-avatar {
+  flex-shrink: 0;
+}
+
+.ade-subsession-acp-text {
+  font-size: 11.5px;
+  font-weight: 540;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ade-subsession-model-text {
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.35;
+  color: var(--text-muted);
+  font-weight: 450;
+}
+
+.ade-subsession-eyebrow-model {
+  font-size: 11.5px;
+  color: var(--text-subtle);
+  font-weight: 450;
+  white-space: nowrap;
+}
+
+.ade-subsession-status-text {
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.ade-subsession-telemetry {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ade-subsession-cache-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.ade-subsession-cache-btn:hover,
+.ade-subsession-cache-btn.is-open {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.ade-subsession-cache-btn.tone-low {
+  background: color-mix(in srgb, var(--danger) 7%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 22%, transparent);
+}
+
+.ade-subsession-cache.tone-mid {
+  color: color-mix(in srgb, var(--amber) 84%, var(--text));
+  font-weight: 540;
+}
+
+[data-theme="dark"] .ade-subsession-cache.tone-mid {
+  color: var(--amber);
+}
+
+.ade-subsession-cache.tone-low {
+  color: var(--danger);
+  font-weight: 580;
+}
+
+.ade-subsession-cache-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: min(292px, calc(100vw - 24px));
+  padding: 12px 13px;
+  border-radius: var(--radius-popover, 12px);
+  background: var(--surface-popover, var(--bg-panel));
+  border: 1px solid var(--border-elevated, var(--border));
+  box-shadow: var(--inset-highlight), var(--shadow-lg);
+  color: var(--text);
+  outline: none;
+  z-index: 9999;
+  transform-origin: top right;
+  animation: adePopInDown 160ms var(--ease-swift, var(--ease-out-quint));
+}
+
+.ade-subsession-cache-note {
+  margin-top: 6px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.ade-subsession-cache-diag {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  text-wrap: pretty;
+}
+
+.ade-subsession-mode-btn,
+.ade-subsession-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ade-subsession-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.ade-subsession-scroll {
+  height: 100%;
+  scrollbar-gutter: stable;
+}
+
+.ade-subsession-column {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-top: 18px;
+  padding-bottom: 32px;
+}
+
+.ade-subsession-cache-popover.is-above {
+  transform-origin: bottom left;
+}
+
+:root[data-has-wallpaper="chat"] .ade-subsession-view,
+:root[data-has-wallpaper="all"] .ade-subsession-view {
+  background: transparent;
+}
+
+:root[data-has-wallpaper="chat"] .ade-subsession-rail,
+:root[data-has-wallpaper="all"] .ade-subsession-rail {
+  background: color-mix(in srgb, var(--bg-panel) 84%, transparent);
+  backdrop-filter: blur(8px);
+}
+
+/* Unified Sub-Agent Composer Dock (reuses main chat .ade-home-console + AgentComposer visual DNA) */
+.ade-subsession-composer-dock {
+  padding: 10px 24px 14px;
+}
+
+.ade-subsession-engine-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-control, 8px);
+  background: color-mix(in srgb, var(--bg-hover) 62%, transparent);
+  border: 1px solid var(--border-subtle, var(--border));
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+  min-width: 0;
+  max-width: 240px;
+}
+
+.ade-subsession-engine-acp {
+  font-weight: 540;
+  color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ade-subsession-composer-model {
+  color: var(--text-muted);
+  min-width: 0;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.35;
+}
+
+.composer-footer[data-footer-tier="compact"] .ade-subsession-engine-pill {
+  height: 26px;
+  padding: 0 7px;
+  max-width: 170px;
+}
+
+.ade-subsession-composer-hint {
+  font-size: 11.5px;
+  color: var(--text-subtle);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@container composer (max-width: 520px) {
+  .ade-subsession-composer-hint {
+    display: none;
+  }
+}
+
+.ade-subsession-usage-bar {
+  padding-top: 6px;
+  padding-bottom: 2px;
+}
+
+.ade-subsession-ctx-metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.ade-subsession-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-subtle);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ade-subsession-pager-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ade-subsession-pager-idx {
+  padding: 0 4px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.ade-subsession-user-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.ade-subsession-user-row > .ade-msg-user {
+  width: 100%;
+}
+
+.ade-subsession-inst-wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.ade-subsession-inst-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: none;
+  background: transparent;
+  color: var(--text-subtle);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: var(--radius-xs);
+}
+
+.ade-subsession-inst-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-muted);
+}
+
+.ade-subsession-inst-toggle svg {
+  transition: transform 140ms ease;
+}
+
+.ade-subsession-inst-toggle svg.is-open {
+  transform: rotate(90deg);
+}
+
+.ade-subsession-inst-body {
+  width: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.ade-subsession-raw-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  padding-bottom: 24px;
+}
+
+.ade-subsession-raw-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ade-subsession-raw-title {
+  font-size: 11.5px;
+  color: var(--text-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.ade-subsession-raw {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+}
+
+.ade-subsession-jump-btn {
+  position: absolute;
+  bottom: 14px;
+  right: 22px;
+  z-index: 5;
+}
+
+.ade-subsession-footer {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border-subtle, var(--border));
+  background: var(--bg-panel);
+  padding: 9px 16px;
+}
+
+.ade-subsession-footer-inner {
+  max-width: var(--chat-max-width);
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ade-subsession-footer-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ade-subsession-footer-text {
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-subsession-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+@container ade-subsession (max-width: 640px) {
+  .ade-subsession-workspace {
+    flex-direction: column;
+  }
+
+  .ade-subsession-rail {
+    width: 100%;
+    border-right: none;
+    border-bottom: 1px solid var(--border-subtle, var(--border));
+  }
+
+  .ade-subsession-rail-head {
+    display: none;
+  }
+
+  .ade-subsession-rail-list {
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  .ade-subsession-rail-item {
+    width: auto;
+    flex-shrink: 0;
+    padding: 5px 9px;
+    gap: 0;
+  }
+
+  .ade-subsession-rail-row2,
+  .ade-subsession-rail-preview {
+    display: none;
+  }
+}
+
+@container ade-subsession (max-width: 560px) {
+  .ade-subsession-telemetry {
+    display: none;
+  }
+}
+
+@container ade-main (max-width: 680px) {
+  .ade-subsession-telemetry {
+    display: none;
+  }
+}
+

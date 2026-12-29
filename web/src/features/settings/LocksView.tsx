@@ -18,45 +18,33 @@ import { ModalDialog } from "../../components/ModalDialog";
 import { SelectPopover } from "../../components/SelectPopover";
 import { SlidingIndicatorTrack } from "../../components/SlidingIndicatorTrack";
 import { MorphActionButton, type MorphButtonStatus } from "../../components/MorphActionButton";
+import { useI18n } from "../../i18n";
 
-const LOCK_TTL_OPTIONS = [
-  { value: "600", label: "10 分钟", subtitle: "短时调试 / 临时互斥" },
-  { value: "1800", label: "30 分钟", subtitle: "常规任务 / 维护窗口（推荐）" },
-  { value: "3600", label: "1 小时", subtitle: "较长构建或独占测试" },
-  { value: "14400", label: "4 小时", subtitle: "半天环境维护锁" },
-  { value: "86400", label: "24 小时", subtitle: "全天隔离锁定" },
-];
-
-const LOCK_PRESETS = [
-  { label: "环境 env:staging", value: "env:staging", reason: "测试环境维护 / 防并发部署" },
-  { label: "分支 repo:main", value: "repo:main", reason: "主干分支发布窗口独占" },
-  { label: "端口 port:8080", value: "port:8080", reason: "本地服务调试端口占用" },
-  { label: "设备 device:node-01", value: "device:node-01", reason: "外部设备或实验台独占" },
-  { label: "配额 quota:external-api", value: "quota:external-api", reason: "外部限流槽位串行控制" },
-];
-
-function classifyResourceLock(resource: string): { label: string; cls: string } {
+function classifyResourceLock(
+  resource: string,
+  pick: (zh: string, en: string) => string
+): { label: string; cls: string } {
   const lower = String(resource || "").toLowerCase();
   if (lower.includes("env:") || lower.includes("stage") || lower.includes("prod") || lower.includes("deploy")) {
-    return { label: "运行环境", cls: "badge-violet" };
+    return { label: pick("运行环境", "Environment"), cls: "badge-violet" };
   }
   if (lower.includes("repo:") || lower.includes("branch:") || lower.includes("git:") || lower.includes("worktree")) {
-    return { label: "仓库/分支", cls: "badge-accent" };
+    return { label: pick("仓库/分支", "Repo / Branch"), cls: "badge-accent" };
   }
   if (lower.includes("port:") || lower.includes("device:") || lower.includes("usb") || lower.includes("com")) {
-    return { label: "端口/设备", cls: "badge-cyan" };
+    return { label: pick("端口/设备", "Port / Device"), cls: "badge-cyan" };
   }
   if (lower.includes("quota:") || lower.includes("api:") || lower.includes("slot:")) {
-    return { label: "配额槽位", cls: "badge-teal" };
+    return { label: pick("配额槽位", "Quota Slot"), cls: "badge-teal" };
   }
   if (lower.includes("file:") || lower.includes("dir:") || lower.includes("build:")) {
-    return { label: "目录/产物", cls: "badge-emerald" };
+    return { label: pick("目录/产物", "Dir / Artifact"), cls: "badge-emerald" };
   }
-  return { label: "独占资源", cls: "" };
+  return { label: pick("独占资源", "Exclusive"), cls: "" };
 }
 
-function formatRemainingSec(sec: number): string {
-  if (sec <= 0) return "已到期";
+function formatRemainingSec(sec: number, pick: (zh: string, en: string) => string): string {
+  if (sec <= 0) return pick("已到期", "Expired");
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   const m = Math.floor((sec % 3600) / 60);
@@ -68,6 +56,7 @@ function formatRemainingSec(sec: number): string {
 }
 
 export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
+  const { pick, t } = useI18n();
   const overview = useRunStore((s) => s.overview);
   const refreshOverview = useRunStore((s) => s.refreshOverview);
   const selectRun = useRunStore((s) => s.selectRun);
@@ -81,10 +70,32 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
   const [busyResource, setBusyResource] = useState<string | null>(null);
   const [pruning, setPruning] = useState(false);
 
+  const lockTtlOptions = useMemo(
+    () => [
+      { value: "600", label: pick("10 分钟", "10 minutes"), subtitle: pick("短时调试 / 临时互斥", "Short debug / temporary hold") },
+      { value: "1800", label: pick("30 分钟", "30 minutes"), subtitle: pick("常规任务 / 维护窗口（推荐）", "Standard task / maintenance (recommended)") },
+      { value: "3600", label: pick("1 小时", "1 hour"), subtitle: pick("较长构建或独占测试", "Long build or exclusive test") },
+      { value: "14400", label: pick("4 小时", "4 hours"), subtitle: pick("半天环境维护锁", "Half-day maintenance window") },
+      { value: "86400", label: pick("24 小时", "24 hours"), subtitle: pick("全天隔离锁定", "Full-day isolation lock") },
+    ],
+    [pick]
+  );
+
+  const lockPresets = useMemo(
+    () => [
+      { label: pick("环境 env:staging", "Env env:staging"), value: "env:staging", reason: pick("测试环境维护 / 防并发部署", "Staging maintenance / block concurrent deploys") },
+      { label: pick("分支 repo:main", "Branch repo:main"), value: "repo:main", reason: pick("主干分支发布窗口独占", "Main branch release window") },
+      { label: pick("端口 port:8080", "Port port:8080"), value: "port:8080", reason: pick("本地服务调试端口占用", "Local debug service port hold") },
+      { label: pick("设备 device:node-01", "Device device:node-01"), value: "device:node-01", reason: pick("外部设备或实验台独占", "Exclusive hardware bench / device hold") },
+      { label: pick("配额 quota:external-api", "Quota quota:external-api"), value: "quota:external-api", reason: pick("外部限流槽位串行控制", "Serialize rate-limited API slot") },
+    ],
+    [pick]
+  );
+
   // Acquire / Reserve Lock modal
   const [acquireOpen, setAcquireOpen] = useState(false);
   const [newResource, setNewResource] = useState("");
-  const [newReason, setNewReason] = useState("维护窗口 / 手动预占");
+  const [newReason, setNewReason] = useState(() => pick("维护窗口 / 手动预占", "Maintenance window / manual hold"));
   const [newTtl, setNewTtl] = useState("1800");
   const [newForce, setNewForce] = useState(false);
   const [acquireStatus, setAcquireStatus] = useState<MorphButtonStatus>("idle");
@@ -105,10 +116,10 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
       const totalSec = Number.isFinite(expMs) && Number.isFinite(acqMs) ? Math.max(1, (expMs - acqMs) / 1000) : null;
       const pct = remainingSec !== null && totalSec !== null ? Math.max(0, Math.min(100, (remainingSec / totalSec) * 100)) : 100;
       const isExpiring = remainingSec !== null && remainingSec <= 300;
-      const cat = classifyResourceLock(lk.resource);
+      const cat = classifyResourceLock(lk.resource, pick);
       return { lk, owner, isManual, remainingSec, pct, isExpiring, cat };
     });
-  }, [locks, nowMs]);
+  }, [locks, nowMs, pick]);
 
   const counts = useMemo(() => {
     let manual = 0;
@@ -142,10 +153,10 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
     setBusyResource(resource);
     try {
       await api.releaseLock(resource);
-      showToast(`已释放资源锁 ${resource}`, "ok");
+      showToast(pick(`已释放资源锁 ${resource}`, `Released lock ${resource}`), "ok");
       void refreshOverview();
     } catch (err: any) {
-      showToast(err?.message || "释放失败", "error");
+      showToast(err?.message || pick("释放失败", "Release failed"), "error");
     } finally {
       setBusyResource(null);
     }
@@ -155,10 +166,10 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
     setBusyResource(resource);
     try {
       await api.renewLock(resource, 1800);
-      showToast(`已为 ${resource} 续期 30 分钟`, "ok");
+      showToast(pick(`已为 ${resource} 续期 30 分钟`, `Renewed ${resource} for 30 minutes`), "ok");
       void refreshOverview();
     } catch (err: any) {
-      showToast(err?.message || "续期失败", "error");
+      showToast(err?.message || pick("续期失败", "Renewal failed"), "error");
     } finally {
       setBusyResource(null);
     }
@@ -168,10 +179,15 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
     setPruning(true);
     try {
       const res = await api.pruneLocks();
-      showToast(res.pruned > 0 ? `已清理 ${res.pruned} 条过期锁` : "当前无已过期资源锁", res.pruned > 0 ? "ok" : "info");
+      showToast(
+        res.pruned > 0
+          ? pick(`已清理 ${res.pruned} 条过期锁`, `Pruned ${res.pruned} expired lock(s)`)
+          : pick("当前无已过期资源锁", "No expired locks found"),
+        res.pruned > 0 ? "ok" : "info"
+      );
       void refreshOverview();
     } catch (err: any) {
-      showToast(err?.message || "清理过期锁失败", "error");
+      showToast(err?.message || pick("清理过期锁失败", "Failed to prune expired locks"), "error");
     } finally {
       setPruning(false);
     }
@@ -180,7 +196,10 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
   const handleAcquireSubmit = async () => {
     const resName = newResource.trim();
     if (!resName) {
-      showToast("请输入要锁定的资源标识（例如 env:staging 或 repo:main）", "error");
+      showToast(
+        pick("请输入要锁定的资源标识（例如 env:staging 或 repo:main）", "Enter a resource key to lock (e.g., env:staging or repo:main)"),
+        "error"
+      );
       return;
     }
     setAcquireStatus("loading");
@@ -188,13 +207,13 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
       const res = await api.acquireLock({
         resource: resName,
         owner: "manual",
-        reason: newReason.trim() || "手动预占 / 维护窗口",
+        reason: newReason.trim() || pick("手动预占 / 维护窗口", "Manual hold / maintenance window"),
         ttl_seconds: Number(newTtl) || 1800,
         force: newForce,
       });
       if (res.acquired) {
         setAcquireStatus("done");
-        showToast(`已锁定资源 ${resName}`, "ok");
+        showToast(pick(`已锁定资源 ${resName}`, `Acquired lock on ${resName}`), "ok");
         void refreshOverview();
         window.setTimeout(() => {
           setAcquireStatus("idle");
@@ -204,11 +223,11 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
         }, 650);
       } else {
         setAcquireStatus("idle");
-        showToast(res.error || "资源已被占用，可勾选强制接管", "error");
+        showToast(res.error || pick("资源已被占用，可勾选强制接管", "Resource is already held — enable force takeover to override"), "error");
       }
     } catch (err: any) {
       setAcquireStatus("idle");
-      showToast(err?.message || "创建预占锁失败", "error");
+      showToast(err?.message || pick("创建预占锁失败", "Failed to acquire lock"), "error");
     }
   };
 
@@ -219,9 +238,9 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
           <div>
             <h3 style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
               <Lock size={15} style={{ color: "var(--accent)" }} />
-              <span>资源锁与并发保护</span>
+              <span>{pick("资源锁与并发保护", "Resource Locks & Concurrency Guard")}</span>
             </h3>
-            <p>防止多个任务同时抢占同一串口、硬件设备、目录或共享环境，支持临时锁定、续期与一键释放。</p>
+            <p>{pick("防止多个任务同时抢占同一串口、硬件设备、目录或共享环境，支持临时锁定、续期与一键释放。", "Prevent concurrent tasks from contending over shared ports, hardware benches, directories, or environments.")}</p>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
             <button
@@ -231,11 +250,11 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
               onClick={() => void handlePrune()}
             >
               {pruning ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
-              <span>清理过期</span>
+              <span>{pick("清理过期", "Prune Expired")}</span>
             </button>
             <button type="button" className="btn btn-xs btn-secondary" onClick={() => void refreshOverview()}>
               <RefreshCw size={12} />
-              <span>刷新</span>
+              <span>{t("common.refresh")}</span>
             </button>
             <button
               type="button"
@@ -247,17 +266,15 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
               }}
             >
               <Plus size={12} />
-              <span>新建锁定</span>
+              <span>{pick("新建锁定", "Acquire Lock")}</span>
             </button>
           </div>
         </div>
       ) : (
         <div className="ade-clean-head" style={{ alignItems: "center" }}>
           <div style={{ flex: "1 1 360px", minWidth: 0 }}>
-            <h2 className="ade-clean-title">资源锁</h2>
-            <p className="ade-clean-subtitle">
-              防止多个任务同时抢占同一串口、硬件设备、目录或共享环境，支持临时锁定、续期与一键释放。
-            </p>
+            <h2 className="ade-clean-title">{t("locks.title")}</h2>
+            <p className="ade-clean-subtitle">{t("locks.subtitle")}</p>
           </div>
           <div className="ade-clean-actions" style={{ flexShrink: 0 }}>
             <button
@@ -267,11 +284,11 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
               onClick={() => void handlePrune()}
             >
               {pruning ? <Loader2 size={13} className="spin" /> : <Trash2 size={13} />}
-              <span>清理过期</span>
+              <span>{pick("清理过期", "Prune Expired")}</span>
             </button>
             <button type="button" className="btn btn-sm btn-secondary" onClick={() => void refreshOverview()}>
               <RefreshCw size={13} />
-              <span>刷新</span>
+              <span>{t("common.refresh")}</span>
             </button>
             <button
               type="button"
@@ -283,7 +300,7 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
               }}
             >
               <Plus size={13} />
-              <span>新建锁定</span>
+              <span>{pick("新建锁定", "Acquire Lock")}</span>
             </button>
           </div>
         </div>
@@ -292,32 +309,32 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
       {/* KPI Overview Strip */}
       <div className="bot-kpi-strip cols-4">
         <div className="bot-kpi-card">
-          <span className="bot-kpi-label">活跃资源锁</span>
+          <span className="bot-kpi-label">{pick("活跃资源锁", "Active Locks")}</span>
           <div className="bot-kpi-value mono">
             <span className={`dot ${counts.total > 0 ? "online" : ""}`} />
             <strong>{counts.total}</strong>
-            <span className="bot-kpi-sub">项独占受控</span>
+            <span className="bot-kpi-sub">{pick("项独占受控", "exclusive")}</span>
           </div>
         </div>
         <div className="bot-kpi-card">
-          <span className="bot-kpi-label">工作流持有</span>
+          <span className="bot-kpi-label">{pick("工作流持有", "Held by Workflows")}</span>
           <div className="bot-kpi-value mono">
             <strong>{counts.workflow}</strong>
-            <span className="bot-kpi-sub">自动并发互斥</span>
+            <span className="bot-kpi-sub">{pick("自动并发互斥", "auto-managed")}</span>
           </div>
         </div>
         <div className="bot-kpi-card">
-          <span className="bot-kpi-label">手动预占维护</span>
+          <span className="bot-kpi-label">{pick("手动预占维护", "Manual Reservations")}</span>
           <div className="bot-kpi-value mono">
             <strong>{counts.manual}</strong>
-            <span className="bot-kpi-sub">人工锁定窗口</span>
+            <span className="bot-kpi-sub">{pick("人工锁定窗口", "manual holds")}</span>
           </div>
         </div>
         <div className="bot-kpi-card">
-          <span className="bot-kpi-label">即将到期</span>
+          <span className="bot-kpi-label">{pick("即将到期", "Expiring Soon")}</span>
           <div className="bot-kpi-value mono">
             <strong style={counts.expiring > 0 ? { color: "var(--amber)" } : undefined}>{counts.expiring}</strong>
-            <span className="bot-kpi-sub">&lt; 5 分钟内过期</span>
+            <span className="bot-kpi-sub">{pick("< 5 分钟内过期", "< 5 min left")}</span>
           </div>
         </div>
       </div>
@@ -326,10 +343,10 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
         <SlidingIndicatorTrack activeKey={filterTab} className="ade-pill-tabs">
           {([
-            { id: "all", label: `全部 (${counts.total})` },
-            { id: "workflow", label: `工作流 (${counts.workflow})` },
-            { id: "manual", label: `手动预占 (${counts.manual})` },
-            { id: "expiring", label: `临期 (${counts.expiring})` },
+            { id: "all", label: pick(`全部 (${counts.total})`, `All (${counts.total})`) },
+            { id: "workflow", label: pick(`工作流 (${counts.workflow})`, `Workflow (${counts.workflow})`) },
+            { id: "manual", label: pick(`手动预占 (${counts.manual})`, `Manual (${counts.manual})`) },
+            { id: "expiring", label: pick(`临期 (${counts.expiring})`, `Expiring (${counts.expiring})`) },
           ] as const).map((tab) => (
             <button
               key={tab.id}
@@ -351,7 +368,7 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
             type="text"
             className="input"
             style={{ paddingLeft: 30, height: 32 }}
-            placeholder="搜索资源标识、持有者或原因..."
+            placeholder={pick("搜索资源标识、持有者或原因...", "Search resource, owner, or reason…")}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -362,12 +379,12 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
         <div className="bot-empty-panel">
           <Unlock size={18} style={{ color: "var(--text-muted)", marginBottom: 4 }} />
           <div className="bot-empty-title">
-            {locks.length === 0 ? "当前无活动资源锁" : "无匹配筛选条件的资源锁"}
+            {locks.length === 0 ? pick("当前无活动资源锁", "No Active Resource Locks") : pick("无匹配筛选条件的资源锁", "No Matching Resource Locks")}
           </div>
           <div className="bot-empty-desc">
             {locks.length === 0
-              ? "当前所有设备、端口与共享环境均空闲可用；如需临时独占维护，点击「新建锁定」。"
-              : "请调整筛选标签或搜索关键词。"}
+              ? pick("当前所有设备、端口与共享环境均空闲可用；如需临时独占维护，点击「新建锁定」。", "All devices, ports, and shared environments are currently free. Click \"Acquire Lock\" to reserve one.")
+              : pick("请调整筛选标签或搜索关键词。", "Try adjusting your filter tab or search query.")}
           </div>
         </div>
       ) : (
@@ -402,7 +419,7 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
                       className={`badge ${isManual ? "badge-amber" : "badge-emerald"}`}
                       style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}
                     >
-                      {isManual ? "手动预占" : "工作流"}
+                      {isManual ? pick("手动预占", "Manual") : pick("工作流", "Workflow")}
                     </span>
                   </div>
                 </div>
@@ -410,7 +427,7 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
                 <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--text-secondary)" }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={owner}>
-                      持有者：{owner}
+                      {pick(`持有者：${owner}`, `Owner: ${owner}`)}
                     </span>
                     {remainingSec !== null && (
                       <span
@@ -425,12 +442,16 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
                         }}
                       >
                         <Clock size={11} />
-                        <span>{remainingSec <= 0 ? "已到期" : `剩余 ${formatRemainingSec(remainingSec)}`}</span>
+                        <span>
+                          {remainingSec <= 0
+                            ? pick("已到期", "Expired")
+                            : pick(`剩余 ${formatRemainingSec(remainingSec, pick)}`, `${formatRemainingSec(remainingSec, pick)} left`)}
+                        </span>
                       </span>
                     )}
                   </div>
                   <div style={{ fontSize: 12, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={lk.step_id}>
-                    步骤 / 原因：{lk.step_id || "-"}
+                    {pick(`步骤 / 原因：${lk.step_id || "-"}`, `Step / Reason: ${lk.step_id || "-"}`)}
                   </div>
                 </div>
 
@@ -455,7 +476,7 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
                         }}
                       >
                         <ExternalLink size={11} />
-                        <span>查看运行</span>
+                        <span>{pick("查看运行", "View Run")}</span>
                       </button>
                     )}
                   </div>
@@ -467,7 +488,7 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
                       onClick={() => void handleRenew(lk.resource)}
                     >
                       <Clock size={11} />
-                      <span>续期 +30m</span>
+                      <span>{pick("续期 +30m", "Renew +30m")}</span>
                     </button>
                     <button
                       type="button"
@@ -476,7 +497,7 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
                       onClick={() => void handleRelease(lk.resource)}
                     >
                       <Unlock size={11} />
-                      <span>强制释放</span>
+                      <span>{pick("强制释放", "Force Release")}</span>
                     </button>
                   </div>
                 </div>
@@ -490,20 +511,20 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
       <ModalDialog
         open={acquireOpen}
         onClose={() => setAcquireOpen(false)}
-        ariaLabel="新建独占资源预占锁"
+        ariaLabel={pick("新建独占资源预占锁", "Acquire Exclusive Resource Lock")}
       >
         <div className="ade-prog-modal" style={{ width: 500 }} data-testid="acquire-lock-modal">
           <div className="ade-prog-section-head">
-            <strong style={{ fontSize: 15 }}>新建独占资源预占锁</strong>
+            <strong style={{ fontSize: 15 }}>{pick("新建独占资源预占锁", "Acquire Exclusive Resource Lock")}</strong>
             <button type="button" className="btn btn-xs btn-ghost" onClick={() => setAcquireOpen(false)}>
               <X size={14} />
             </button>
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>快速填入常见资源模板：</span>
+            <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{pick("快速填入常见资源模板：", "Quick resource presets:")}</span>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {LOCK_PRESETS.map((p) => (
+              {lockPresets.map((p) => (
                 <button
                   key={p.value}
                   type="button"
@@ -520,11 +541,11 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
           </div>
 
           <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
-            <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>资源标识（全局唯一键）</span>
+            <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>{pick("资源标识（全局唯一键）", "Resource Key (globally unique)")}</span>
             <input
               className="input mono"
               data-testid="acquire-lock-resource-input"
-              placeholder="例如：env:staging / repo:main / port:8080 / quota:build"
+              placeholder={pick("例如：env:staging / repo:main / port:8080 / quota:build", "e.g., env:staging / repo:main / port:8080 / quota:build")}
               value={newResource}
               onChange={(e) => setNewResource(e.target.value)}
             />
@@ -532,23 +553,23 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 160px", gap: 10 }}>
             <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
-              <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>锁定用途 / 备注</span>
+              <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>{pick("锁定用途 / 备注", "Reason / Notes")}</span>
               <input
                 className="input"
-                placeholder="说明为何锁定该资源..."
+                placeholder={pick("说明为何锁定该资源...", "Why is this resource locked…")}
                 value={newReason}
                 onChange={(e) => setNewReason(e.target.value)}
               />
             </label>
             <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
-              <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>自动过期租约</span>
+              <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>{pick("自动过期租约", "Auto-Expire Lease")}</span>
               <SelectPopover
                 value={newTtl}
-                options={LOCK_TTL_OPTIONS}
+                options={lockTtlOptions}
                 onChange={(val) => setNewTtl(val)}
                 size="md"
                 minMenuWidth={200}
-                ariaLabel="自动过期租约"
+                ariaLabel={pick("自动过期租约", "Auto-Expire Lease")}
                 testId="acquire-lock-ttl-select"
               />
             </div>
@@ -560,18 +581,18 @@ export const LocksView: React.FC<{ embedded?: boolean }> = ({ embedded = false }
               checked={newForce}
               onChange={(e) => setNewForce(e.target.checked)}
             />
-            <span>若该资源已被其他任务占用，强制接管锁所有权</span>
+            <span>{pick("若该资源已被其他任务占用，强制接管锁所有权", "Force takeover if currently held by another owner")}</span>
           </label>
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
             <button type="button" className="btn btn-sm btn-secondary" onClick={() => setAcquireOpen(false)}>
-              取消
+              {t("common.cancel")}
             </button>
             <MorphActionButton
               status={acquireStatus}
-              idleLabel="立即锁定"
-              loadingLabel="锁定中…"
-              doneLabel="已锁定"
+              idleLabel={pick("立即锁定", "Acquire Lock")}
+              loadingLabel={pick("锁定中…", "Acquiring…")}
+              doneLabel={pick("已锁定", "Locked")}
               idleIcon={<Lock size={13} />}
               className="btn btn-sm btn-primary"
               disabled={!newResource.trim()}

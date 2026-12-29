@@ -304,10 +304,11 @@ pub fn validate_wallpaper(wp: &ThemeWallpaper) -> Result<ThemeWallpaper, String>
         {
             return Err("Invalid or unsafe wallpaper image_url".to_string());
         }
-        let re_local = Regex::new(
-            r"^/api/themes/wallpapers/[a-zA-Z0-9._-]+\.(?:png|jpe?g|webp|gif)$",
-        )
-        .unwrap();
+        static RE_LOCAL: OnceLock<Regex> = OnceLock::new();
+        let re_local = RE_LOCAL.get_or_init(|| {
+            Regex::new(r"^/api/themes/wallpapers/[a-zA-Z0-9._-]+\.(?:png|jpe?g|webp|gif)$")
+                .expect("valid static local wallpaper url regex")
+        });
         if !re_local.is_match(&url) {
             return Err(
                 "Wallpaper image_url must be a locally uploaded /api/themes/wallpapers/<file> raster image"
@@ -433,7 +434,11 @@ pub fn resolve_wallpaper_path(
     filename: &str,
 ) -> Result<(std::path::PathBuf, &'static str), String> {
     let trimmed = filename.trim();
-    let re = Regex::new(r"^[a-zA-Z0-9._-]+\.(png|jpe?g|webp|gif)$").unwrap();
+    static RE_FILENAME: OnceLock<Regex> = OnceLock::new();
+    let re = RE_FILENAME.get_or_init(|| {
+        Regex::new(r"^[a-zA-Z0-9._-]+\.(png|jpe?g|webp|gif)$")
+            .expect("valid static wallpaper filename regex")
+    });
     if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') || !re.is_match(trimmed) {
         return Err("Invalid wallpaper filename".to_string());
     }
@@ -533,12 +538,23 @@ pub fn validate_css_token_value(key: &str, raw: &str) -> Result<String, String> 
         }
     }
 
-    let re_hex = Regex::new(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$").unwrap();
-    let re_func = Regex::new(
-        r"^(?:rgb|rgba|hsl|hsla|color-mix|clamp|min|max)\([0-9a-zA-Z#%,.\s/+\-]+\)$",
-    )
-    .unwrap();
-    let re_len = Regex::new(r"^\d+(?:\.\d+)?(?:px|rem|em|vw|vh|%)$").unwrap();
+    static RE_HEX: OnceLock<Regex> = OnceLock::new();
+    static RE_FUNC: OnceLock<Regex> = OnceLock::new();
+    static RE_LEN: OnceLock<Regex> = OnceLock::new();
+    let re_hex = RE_HEX.get_or_init(|| {
+        Regex::new(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+            .expect("valid static css hex regex")
+    });
+    let re_func = RE_FUNC.get_or_init(|| {
+        Regex::new(
+            r"^(?:rgb|rgba|hsl|hsla|color-mix|clamp|min|max)\([0-9a-zA-Z#%,.\s/+\-]+\)$",
+        )
+        .expect("valid static css func regex")
+    });
+    let re_len = RE_LEN.get_or_init(|| {
+        Regex::new(r"^\d+(?:\.\d+)?(?:px|rem|em|vw|vh|%)$")
+            .expect("valid static css length regex")
+    });
 
     if re_hex.is_match(trimmed) || re_func.is_match(trimmed) || re_len.is_match(trimmed) {
         Ok(trimmed.to_string())
@@ -573,7 +589,10 @@ pub fn validate_tokens(
 }
 
 pub fn normalize_theme_id(raw_id: Option<&str>, fallback_name: &str) -> Result<String, String> {
-    let re_slug = Regex::new(r"^[a-z0-9][a-z0-9_-]{0,47}$").unwrap();
+    static RE_SLUG: OnceLock<Regex> = OnceLock::new();
+    let re_slug = RE_SLUG.get_or_init(|| {
+        Regex::new(r"^[a-z0-9][a-z0-9_-]{0,47}$").expect("valid static theme slug regex")
+    });
     if let Some(raw) = raw_id.map(str::trim).filter(|s| !s.is_empty()) {
         let slug = raw.to_ascii_lowercase().replace(' ', "-");
         if RESERVED_THEME_IDS.contains(&slug.as_str()) {
@@ -923,9 +942,9 @@ pub fn reset_theme(data_dir: &Path) -> Result<ActiveTheme, String> {
     Ok(active)
 }
 
-/// Parses a fenced ```` ```orlo_theme_spec ... ``` ```` JSON object from an Agent response.
+/// Parses a fenced ```` ```wf_theme_spec ... ``` ```` JSON object from an Agent response.
 pub fn parse_theme_spec_from_text(text: &str) -> Option<Value> {
-    let re = Regex::new(r"(?s)```orlo_theme_spec\s*(\{.*?\})\s*```").ok()?;
+    let re = Regex::new(r"(?s)```wf_theme_spec\s*(\{.*?\})\s*```").ok()?;
     if let Some(cap) = re.captures(text) {
         if let Ok(val) = serde_json::from_str::<Value>(cap[1].trim()) {
             if val.is_object() {
@@ -1059,8 +1078,8 @@ mod tests {
         assert!(after_del.custom_theme_id.is_none());
         assert!(after_del.tokens.is_empty());
 
-        // Parse fenced orlo_theme_spec
-        let sample = "好的！\n```orlo_theme_spec\n{\"name\":\"Ocean\",\"mode\":\"dark\",\"tokens\":{\"--accent\":\"#38bdf8\"}}\n```";
+        // Parse fenced wf_theme_spec
+        let sample = "好的！\n```wf_theme_spec\n{\"name\":\"Ocean\",\"mode\":\"dark\",\"tokens\":{\"--accent\":\"#38bdf8\"}}\n```";
         let spec = parse_theme_spec_from_text(sample).unwrap();
         assert_eq!(spec["name"], "Ocean");
 

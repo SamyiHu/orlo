@@ -17,6 +17,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, DragDropEvent, Emitter, Manager, RunEvent, Theme, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_shell::ShellExt;
 
 /// Owned by the in-process pure-Rust Axum server.
 struct AppBackendState {
@@ -54,7 +55,7 @@ fn inject_backend_endpoint(app: &AppHandle) {
     if let Some(wv) = app.get_webview("main") {
         if let Ok(ep_json) = serde_json::to_string(&endpoint) {
             let js = format!(
-                "window.__ORLO_API_BASE__={0}.base_url;window.__ORLO_ACCESS_TOKEN__={0}.token;window.__onBackendReady&&window.__onBackendReady({0});",
+                "window.__ORLO_API_BASE__={0}.base_url;window.__WF_API_BASE__={0}.base_url;window.__ORLO_ACCESS_TOKEN__={0}.token;window.__WF_ACCESS_TOKEN__={0}.token;window.__onBackendReady&&window.__onBackendReady({0});",
                 ep_json
             );
             let _ = wv.eval(&js);
@@ -202,14 +203,64 @@ fn open_data_dir(app: AppHandle) -> bool {
     false
 }
 
+/// Safely opens an `http://` or `https://` URL in the user's system default external browser.
 #[tauri::command]
-fn send_desktop_notification(app: AppHandle, title: String, body: String) -> bool {
-    app.notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show()
-        .is_ok()
+fn open_external_url(app: AppHandle, url: String) -> Result<bool, String> {
+    let clean = url.trim();
+    if clean.is_empty() || clean.len() > 8192 {
+        return Err("无效的网址长度".to_string());
+    }
+    if clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("网址包含非法空白或控制字符".to_string());
+    }
+    let lower = clean.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err("仅允许在外部浏览器中打开 http:// 或 https:// 网址".to_string());
+    }
+    #[allow(deprecated)]
+    app.shell()
+        .open(clean, None)
+        .map_err(|e| format!("无法拉起外部浏览器: {}", e))?;
+    Ok(true)
+}
+
+fn restore_and_focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let was_top = win.is_always_on_top().unwrap_or(false);
+        if !was_top {
+            let _ = win.set_always_on_top(true);
+        }
+        let _ = win.set_focus();
+        if !was_top {
+            let _ = win.set_always_on_top(false);
+        }
+        native_dock::resync_current_bounds_async(app);
+        embedded_webview::resync_current_bounds(app);
+    }
+}
+
+#[tauri::command]
+fn focus_main_window(app: AppHandle) -> bool {
+    restore_and_focus_main_window(&app);
+    true
+}
+
+#[tauri::command]
+fn send_desktop_notification(
+    app: AppHandle,
+    title: String,
+    body: String,
+    nav_target: Option<serde_json::Value>,
+) -> bool {
+    let mut builder = app.notification().builder().title(title).body(body);
+    if let Some(nav) = nav_target {
+        if !nav.is_null() {
+            builder = builder.extra("nav", nav);
+        }
+    }
+    builder.show().is_ok()
 }
 
 #[tauri::command]
@@ -848,6 +899,8 @@ async fn embedded_webview_history(
     mgr.history(tab_id.as_deref(), &direction).await
 }
 
+/// Called every animation frame by the plugin host: `async` so it runs off the main thread, and
+/// `validate_plugin` is served from an mtime-keyed cache (no per-frame disk read / JSON parse).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn embedded_webview_sync_bounds(
@@ -860,6 +913,7 @@ async fn embedded_webview_sync_bounds(
     viewport_width: Option<f64>,
     viewport_height: Option<f64>,
     visible: bool,
+    seq: Option<u64>,
 ) -> Result<embedded_webview::EmbeddedWebviewState, String> {
     let mgr = require_embedded_mgr(&app, &plugin_id)?;
     let rect = match (x, y, width, height) {
@@ -873,7 +927,7 @@ async fn embedded_webview_sync_bounds(
         }),
         _ => None,
     };
-    Ok(mgr.sync_bounds(rect, visible))
+    Ok(mgr.sync_bounds_with_seq(rect, visible, seq))
 }
 
 #[tauri::command]
@@ -1083,6 +1137,53 @@ fn app_ready(app: AppHandle) {
     }
 }
 
+fn dispatch_drag_drop_to_main_webview(wv: &tauri::Webview<tauri::Wry>, ev: &DragDropEvent) {
+    let payload = match ev {
+        DragDropEvent::Enter { paths, position } => {
+            let list: Vec<String> = paths
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect();
+            serde_json::json!({
+                "kind": "enter",
+                "paths": list,
+                "x": position.x,
+                "y": position.y,
+            })
+        }
+        DragDropEvent::Over { position } => serde_json::json!({
+            "kind": "over",
+            "paths": [],
+            "x": position.x,
+            "y": position.y,
+        }),
+        DragDropEvent::Leave => serde_json::json!({
+            "kind": "leave",
+            "paths": [],
+        }),
+        DragDropEvent::Drop { paths, position } => {
+            let list: Vec<String> = paths
+                .iter()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect();
+            serde_json::json!({
+                "kind": "drop",
+                "paths": list,
+                "x": position.x,
+                "y": position.y,
+            })
+        }
+        _ => return,
+    };
+    if let Ok(js_payload) = serde_json::to_string(&payload) {
+        let script = format!(
+            "window.dispatchEvent(new CustomEvent('wf:native-drag',{{detail:{}}}));",
+            js_payload
+        );
+        let _ = wv.eval(&script);
+    }
+}
+
 pub fn run() {
     orlo_core::process_guard::init_process_guard();
     let acp_mgr = Arc::new(NativeAcpManager::new());
@@ -1091,9 +1192,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 match event {
-                    WindowEvent::Moved(_)
-                    | WindowEvent::Resized(_)
-                    | WindowEvent::ScaleFactorChanged { .. } => {
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                         native_dock::resync_current_bounds_async(window.app_handle());
                         embedded_webview::resync_current_bounds(window.app_handle());
                     }
@@ -1105,55 +1204,22 @@ pub fn run() {
                         native_dock::detach_all(window.app_handle(), false, false);
                         embedded_webview::hide_all_for_host(window.app_handle());
                     }
+                    WindowEvent::DragDrop(ev) => {
+                        if let Some(wv) = window.app_handle().get_webview("main") {
+                            dispatch_drag_drop_to_main_webview(&wv, ev);
+                        }
+                    }
                     _ => {}
                 }
             }
-            if let WindowEvent::DragDrop(ev) = event {
-                let payload = match ev {
-                    DragDropEvent::Enter { paths, position } => {
-                        let list: Vec<String> = paths
-                            .iter()
-                            .map(|p| p.to_string_lossy().replace('\\', "/"))
-                            .collect();
-                        serde_json::json!({
-                            "kind": "enter",
-                            "paths": list,
-                            "x": position.x,
-                            "y": position.y,
-                        })
-                    }
-                    DragDropEvent::Over { position } => serde_json::json!({
-                        "kind": "over",
-                        "paths": [],
-                        "x": position.x,
-                        "y": position.y,
-                    }),
-                    DragDropEvent::Leave => serde_json::json!({
-                        "kind": "leave",
-                        "paths": [],
-                    }),
-                    DragDropEvent::Drop { paths, position } => {
-                        let list: Vec<String> = paths
-                            .iter()
-                            .map(|p| p.to_string_lossy().replace('\\', "/"))
-                            .collect();
-                        serde_json::json!({
-                            "kind": "drop",
-                            "paths": list,
-                            "x": position.x,
-                            "y": position.y,
-                        })
-                    }
-                    _ => return,
-                };
-                if let Some(wv) = window.app_handle().get_webview(window.label()) {
-                    if let Ok(js_payload) = serde_json::to_string(&payload) {
-                        let script = format!(
-                            "window.dispatchEvent(new CustomEvent('wf:native-drag',{{detail:{}}}));",
-                            js_payload
-                        );
-                        let _ = wv.eval(&script);
-                    }
+        })
+        .on_webview_event(|webview, event| {
+            // Under Tauri v2 `unstable` multi-webview, child webviews (including `main`)
+            // receive OS drops via `WebviewEvent::DragDrop` instead of `WindowEvent::DragDrop`.
+            // Guard strictly on `label() == "main"` so embedded browser webviews never get host paths.
+            if webview.label() == "main" {
+                if let tauri::WebviewEvent::DragDrop(ev) = event {
+                    dispatch_drag_drop_to_main_webview(webview, ev);
                 }
             }
         })
@@ -1173,13 +1239,16 @@ pub fn run() {
         .manage(native_dock::NativeDockState::default())
         // Only the primary Studio webview (`main`) may invoke app commands. Embedded browser
         // child webviews (`emb_*`) must never reach privileged IPC such as
-        // `get_backend_endpoint` (master token) or `native_execute_graph_dag`.
+        // `get_backend_endpoint` (master token) or `native_execute_graph_dag`, even if a
+        // navigation guard is ever bypassed (defence in depth for the L2 human gate).
         .invoke_handler({
             let inner: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
                 Box::new(tauri::generate_handler![
             pick_directory,
             pick_file,
             open_data_dir,
+            open_external_url,
+            focus_main_window,
             send_desktop_notification,
             save_theme_pref,
             window_start_dragging,
@@ -1355,6 +1424,34 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             let _tray = tray_builder.build(app)?;
+
+            let app_for_notif = app.handle().clone();
+            let _ = app.notification().on_action(move |performed| {
+                let nav_val = performed
+                    .notification()
+                    .and_then(|n| n.extra().get("nav").cloned())
+                    .unwrap_or(serde_json::Value::Null);
+                let app_on_main = app_for_notif.clone();
+                let app_fallback = app_for_notif.clone();
+                let nav_for_main = nav_val.clone();
+                if app_for_notif
+                    .run_on_main_thread(move || {
+                        restore_and_focus_main_window(&app_on_main);
+                        if let Some(wv) = app_on_main.get_webview("main") {
+                            if let Ok(nav_json) = serde_json::to_string(&nav_for_main) {
+                                let js = format!(
+                                    "if(window.__onDesktopNotificationClick){{window.__onDesktopNotificationClick({0});}}else{{window.dispatchEvent(new CustomEvent('wf:notification-navigate',{{detail:{0}}}));}}",
+                                    nav_json
+                                );
+                                let _ = wv.eval(&js);
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    restore_and_focus_main_window(&app_fallback);
+                }
+            });
 
             Ok(())
         })

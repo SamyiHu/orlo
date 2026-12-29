@@ -16,10 +16,12 @@ import { api, type AppSettingsPayload } from "../../api/client";
 import { invokeRustStorageCleanup } from "../../utils/rustBridge";
 import type { UiPrefs } from "../../utils/uiPrefs";
 import { MorphActionButton, type MorphButtonStatus } from "../../components/MorphActionButton";
+import { RemoteAccessCard } from "../../components/RemoteAccessCard";
 import { LocksView } from "./LocksView";
+import { useI18n } from "../../i18n";
 
 export interface EnvRuntimeTabProps {
-  section: "env" | "locks";
+  section: "env" | "remote";
   tabPanelAnimClass: string;
   settings: AppSettingsPayload | null;
   uiPrefs: UiPrefs;
@@ -43,7 +45,7 @@ export interface EnvRuntimeTabProps {
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
 
-export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
+export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = React.memo(({
   section,
   tabPanelAnimClass,
   settings,
@@ -67,9 +69,11 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
   fetchSettings,
   showToast,
 }) => {
-  if (section === "locks") {
+  const { pick } = useI18n();
+  if (section === "remote") {
     return (
-      <div key="panel-locks" className={`ade-settings-grid ${tabPanelAnimClass}`.trim()}>
+      <div key="panel-remote" className={`ade-settings-grid ${tabPanelAnimClass}`.trim()}>
+        <RemoteAccessCard />
         <LocksView embedded />
       </div>
     );
@@ -79,7 +83,7 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
   <div key="panel-env" className={`ade-settings-grid ${tabPanelAnimClass}`.trim()}>
     <div className="ade-settings-section">
       <div className="ade-settings-section-bar">
-        <h3>本地 CLI 工具</h3>
+        <h3>{pick("本地 CLI 工具", "Local CLI Tools")}</h3>
         <button
           type="button"
           className="btn btn-xs btn-secondary"
@@ -87,30 +91,30 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
           onClick={() => void fetchSettings()}
         >
           <RefreshCw size={12} className={loading ? "spin" : ""} />
-          <span>重新探测</span>
+          <span>{pick("重新探测", "Re-probe")}</span>
         </button>
       </div>
       <section className="info-card ade-settings-card is-padded">
 
-      <div className="ade-cli-grid">
+      <div className="orlo-cli-grid">
         {cliToolEntries.map((item) => (
-          <div key={item.name} className={`ade-cli-card ${item.found ? "ok" : "miss"}`}>
-            <div className="ade-cli-head">
+          <div key={item.name} className={`orlo-cli-card ${item.found ? "ok" : "miss"}`}>
+            <div className="orlo-cli-head">
               <span className="mono" style={{ fontWeight: 600 }}>{item.name}</span>
               {item.found ? (
                 <span className="badge" style={{ color: "var(--emerald)" }}>
                   <CheckCircle2 size={11} style={{ marginRight: 3 }} />
-                  就绪
+                  {pick("就绪", "Ready")}
                 </span>
               ) : (
                 <span className="badge" style={{ color: "var(--text-subtle)" }}>
                   <XCircle size={11} style={{ marginRight: 3 }} />
-                  未找到
+                  {pick("未找到", "Missing")}
                 </span>
               )}
             </div>
-            <div className="ade-cli-path mono" title={item.path || "未在 PATH 中找到"}>
-              {item.path || "未在 PATH 中找到"}
+            <div className="orlo-cli-path mono" title={item.path || pick("未在 PATH 中找到", "Not found in PATH")}>
+              {item.path || pick("未在 PATH 中找到", "Not found in PATH")}
             </div>
           </div>
         ))}
@@ -120,12 +124,12 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
 
     <div className="ade-settings-section">
       <div className="ade-settings-section-bar">
-        <h3>附加 PATH 目录</h3>
+        <h3>{pick("附加 PATH 目录", "Extra PATH Directories")}</h3>
         <MorphActionButton
           status={saveEnvStatus}
-          idleLabel="保存并重探"
-          loadingLabel="探测中…"
-          doneLabel="已生效"
+          idleLabel={pick("保存并重探", "Save & Re-probe")}
+          loadingLabel={pick("探测中…", "Probing…")}
+          doneLabel={pick("已生效", "Applied")}
           idleIcon={<Save size={12.5} />}
           className="btn btn-xs btn-primary"
           disabled={saving}
@@ -147,7 +151,7 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
                 handleAddPath(newPathInput);
               }
             }}
-            placeholder="输入或选择目录路径，例如 C:\Tools\bin"
+            placeholder={pick("输入或选择目录路径，例如 C:\\Tools\\bin", "Enter or pick a directory, e.g. C:\\Tools\\bin")}
           />
           <button
             type="button"
@@ -155,7 +159,7 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
             onClick={() => void handleBrowsePath()}
           >
             <FolderOpen size={13} />
-            <span>浏览</span>
+            <span>{pick("浏览", "Browse")}</span>
           </button>
           <button
             type="button"
@@ -164,13 +168,13 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
             onClick={() => handleAddPath(newPathInput)}
           >
             <Plus size={13} />
-            <span>添加</span>
+            <span>{pick("添加", "Add")}</span>
           </button>
         </div>
 
         {extraPathList.length === 0 ? (
           <div className="ade-path-empty">
-            暂未追加自定义目录，当前直接使用系统默认 PATH。
+            {pick("暂未追加自定义目录，当前直接使用系统默认 PATH。", "No custom directories added; using system PATH directly.")}
           </div>
         ) : (
           <div className="ade-path-list">
@@ -181,7 +185,7 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
                 <button
                   type="button"
                   className="ade-path-del"
-                  title="移除该目录"
+                  title={pick("移除该目录", "Remove directory")}
                   onClick={() => handleRemovePath(dir)}
                 >
                   <X size={13} />
@@ -196,7 +200,7 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
 
     <div className="ade-settings-section">
       <div className="ade-settings-section-bar">
-        <h3>性能与存储</h3>
+        <h3>{pick("性能与存储", "Performance & Storage")}</h3>
         <button
           type="button"
           className="btn btn-xs btn-secondary"
@@ -204,22 +208,22 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
             openWindow({
               id: "perf-hud",
               kind: "perf",
-              title: "性能调试面板 (Ctrl+Shift+P)",
+              title: pick("性能调试面板 (Ctrl+Shift+P)", "Performance HUD (Ctrl+Shift+P)"),
               runId: "",
-              w: 620,
+              w: 680,
               h: 470,
             })
           }
         >
           <Activity size={12} />
-          <span>打开性能面板</span>
+          <span>{pick("打开性能面板", "Open Performance HUD")}</span>
         </button>
       </div>
       <section className="info-card ade-settings-card is-grouped">
         <div className="ade-settings-row" data-testid="sidebar-perf-hud-row">
           <div className="ade-settings-label">
-            <strong>侧边栏性能监控入口</strong>
-            <span>左下角显示快捷图标（随时可按 Ctrl+Shift+P 打开）</span>
+            <strong>{pick("侧边栏性能监控入口", "Sidebar Performance HUD Button")}</strong>
+            <span>{pick("左下角显示快捷图标（随时可按 Ctrl+Shift+P 打开）", "Show shortcut icon in bottom-left sidebar (or press Ctrl+Shift+P)")}</span>
           </div>
           <label className="ade-switch">
             <input
@@ -229,19 +233,21 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
               onChange={(e) => {
                 patchUiPrefs({ showSidebarPerfHud: e.target.checked });
                 showToast(
-                  e.target.checked ? "已在侧边栏底栏显示性能监控入口" : "已关闭侧边栏底栏性能监控入口",
+                  e.target.checked
+                    ? pick("已在侧边栏底栏显示性能监控入口", "Performance HUD button shown in sidebar")
+                    : pick("已关闭侧边栏底栏性能监控入口", "Performance HUD button hidden from sidebar"),
                   "info"
                 );
               }}
             />
-            <span>{uiPrefs.showSidebarPerfHud ? "已显示" : "已隐藏"}</span>
+            <span>{uiPrefs.showSidebarPerfHud ? pick("已显示", "Shown") : pick("已隐藏", "Hidden")}</span>
           </label>
         </div>
 
         <div className="ade-settings-row">
           <div className="ade-settings-label">
-            <strong>慢接口告警阈值 (ms)</strong>
-            <span>性能面板中标红超过该耗时的 /api/* 请求</span>
+            <strong>{pick("慢接口告警阈值 (ms)", "Slow API Threshold (ms)")}</strong>
+            <span>{pick("性能面板中标红超过该耗时的 /api/* 请求", "Highlight /api/* requests slower than this threshold in the HUD")}</span>
           </div>
           <input
             type="number"
@@ -257,8 +263,8 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
 
         <div className="ade-settings-row">
           <div className="ade-settings-label">
-            <strong>清理过期运行产物与旧日志</strong>
-            <span>删除 14 天前历史运行与轮转日志，不影响活跃会话与记忆库</span>
+            <strong>{pick("清理过期运行产物与旧日志", "Clean Up Stale Artifacts & Logs")}</strong>
+            <span>{pick("删除 14 天前历史运行与轮转日志，不影响活跃会话与记忆库", "Remove runs & rotated logs older than 14 days without touching threads or memory")}</span>
           </div>
           <button
             type="button"
@@ -270,17 +276,23 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
                 const nativeRes = await invokeRustStorageCleanup(14);
                 const res = nativeRes ?? (await api.cleanupStorage(14));
                 const mb = (res.freed_bytes / (1024 * 1024)).toFixed(2);
-                const via = nativeRes ? "（Rust 原生）" : "";
-                showToast(`已清理 ${res.removed_items} 项历史产物，释放 ${mb} MB${via}`, "ok");
+                const via = nativeRes ? pick("（Rust 原生）", " (Rust native)") : "";
+                showToast(
+                  pick(
+                    `已清理 ${res.removed_items} 项历史产物，释放 ${mb} MB${via}`,
+                    `Cleaned ${res.removed_items} stale items, freed ${mb} MB${via}`
+                  ),
+                  "ok"
+                );
               } catch (err: any) {
-                showToast(err?.message || "清理失败", "error");
+                showToast(err?.message || pick("清理失败", "Cleanup failed"), "error");
               } finally {
                 setCleaningStorage(false);
               }
             }}
           >
             {cleaningStorage ? <Loader2 size={12} className="spin" /> : <Trash2 size={12} />}
-            <span>一键清理</span>
+            <span>{pick("一键清理", "Clean Now")}</span>
           </button>
         </div>
       </section>
@@ -288,7 +300,7 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
 
     <div className="ade-settings-section">
       <div className="ade-settings-section-bar">
-        <h3>存储位置</h3>
+        <h3>{pick("存储位置", "Storage Locations")}</h3>
         <div style={{ display: "flex", gap: 6 }}>
           <button
             type="button"
@@ -296,7 +308,7 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
             onClick={() => void handleOpenDir("data")}
           >
             <FolderOpen size={12} />
-            <span>打开数据目录</span>
+            <span>{pick("打开数据目录", "Open Data Dir")}</span>
           </button>
           <button
             type="button"
@@ -304,27 +316,27 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
             onClick={() => void handleOpenDir("logs")}
           >
             <FileText size={12} />
-            <span>打开日志目录</span>
+            <span>{pick("打开日志目录", "Open Logs Dir")}</span>
           </button>
         </div>
       </div>
       <section className="info-card ade-settings-card is-padded">
         <div className="ade-kv-list">
           <div className="ade-kv-row">
-            <span className="ade-kv-key">数据目录</span>
+            <span className="ade-kv-key">{pick("数据目录", "Data Directory")}</span>
             <code className="ade-kv-val mono">{settings?.runtime.data_dir || settings?.runtime.root_dir || "-"}</code>
           </div>
           <div className="ade-kv-row">
-            <span className="ade-kv-key">状态数据库</span>
+            <span className="ade-kv-key">{pick("状态数据库", "State Database")}</span>
             <code className="ade-kv-val mono">{settings?.runtime.db_path || "-"}</code>
           </div>
           <div className="ade-kv-row">
-            <span className="ade-kv-key">日志目录</span>
+            <span className="ade-kv-key">{pick("日志目录", "Log Directory")}</span>
             <code className="ade-kv-val mono">{settings?.runtime.log_dir || "-"}</code>
           </div>
           {settings?.cli_probe?.sandbox && (
             <div className="ade-kv-row" data-testid="settings-sandbox-status-row">
-              <span className="ade-kv-key">OS 轻沙箱</span>
+              <span className="ade-kv-key">{pick("OS 轻沙箱", "OS Light Sandbox")}</span>
               <code className="ade-kv-val mono">
                 {settings.cli_probe.sandbox.sandbox_level || "env_scrubbed"}
                 {settings.cli_probe.sandbox.job_object_supported ? " · Win32 Job Object" : ""}
@@ -338,4 +350,4 @@ export const EnvRuntimeTab: React.FC<EnvRuntimeTabProps> = ({
     </div>
   </div>
   );
-};
+});

@@ -33,6 +33,7 @@ pub fn register_main_owner_hwnd(app: &AppHandle) {
             if let Ok(hwnd) = win.hwnd() {
                 let raw = hwnd.0 as isize;
                 MAIN_OWNER_HWND.store(raw, Ordering::Release);
+                orlo_core::desktop_use::register_protected_hwnd(raw);
             }
         }
     }

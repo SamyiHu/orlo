@@ -70,7 +70,7 @@ export function defaultBotDraft(): Record<string, any> {
       workflow_id: "pr_code_audit",
       params: {},
       provider_id: "dsh-acp",
-      project_id: "orlo-self",
+      project_id: "workflow-self",
       prompt_template: "",
     },
     delivery: {

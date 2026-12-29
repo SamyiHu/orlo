@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useI18n } from "../../i18n";
 
 export interface TurnMinimapItem {
   key: string;
@@ -31,6 +32,8 @@ const BURST_BUCKET_SIZE = 10;
 const MAX_CAPSULE_PILLS = 10;
 
 const WEEKDAYS_ZH = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
+const WEEKDAYS_EN = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const MONTHS_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
 const TRIVIAL_REPLY_RE = /^(?:是|是的|好|好的|可以|继续|ok|yes|no|a|b|c|1|2|3|嗯|行|确认)[。！!.、\s]*$/i;
 
 export function stripMarkdownForPreview(raw: string): string {
@@ -72,12 +75,13 @@ function formatHm(dt: Date): string {
   return `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
 }
 
-export function formatTurnTimestamp(iso?: string): string {
+export function formatTurnTimestamp(iso?: string, isEn = false): string {
   const dt = parseTurnDate(iso);
   if (!dt) return "";
   const y = dt.getFullYear();
   const m = dt.getMonth() + 1;
   const d = dt.getDate();
+  if (isEn) return `${MONTHS_EN[dt.getMonth()]} ${d}, ${y} ${formatHm(dt)}`;
   return `${y}年${m}月${d}日 ${formatHm(dt)}`;
 }
 
@@ -87,19 +91,34 @@ function formatTurnShortTime(iso?: string, fallbackIndex?: number): string {
   return fallbackIndex ? `#${fallbackIndex}` : "";
 }
 
-function formatGroupMeta(bucket: TurnMinimapItem[]): string {
-  const countText = `${bucket.length} 轮`;
+function formatGroupMeta(bucket: TurnMinimapItem[], isEn = false): string {
+  const countText = isEn ? `${bucket.length} ${bucket.length === 1 ? "turn" : "turns"}` : `${bucket.length} 轮`;
   const firstDt = bucket.map((t) => parseTurnDate(t.createdAt)).find(Boolean) || null;
   const lastDt = [...bucket].reverse().map((t) => parseTurnDate(t.createdAt)).find(Boolean) || null;
   if (!firstDt) {
     const start = bucket[0]?.index ?? 1;
     const end = bucket[bucket.length - 1]?.index ?? start;
+    if (isEn) return start === end ? `Turn ${start}` : `Turns ${start}–${end} · ${countText}`;
     return start === end ? `第 ${start} 轮` : `第 ${start}–${end} 轮 · ${countText}`;
   }
   const m1 = firstDt.getMonth() + 1;
   const d1 = firstDt.getDate();
-  const wd1 = WEEKDAYS_ZH[firstDt.getDay()];
   const hm1 = formatHm(firstDt);
+  if (isEn) {
+    const mon1 = MONTHS_EN[firstDt.getMonth()];
+    const wd1 = WEEKDAYS_EN[firstDt.getDay()];
+    if (!lastDt || firstDt.getTime() === lastDt.getTime()) {
+      return `${wd1}, ${mon1} ${d1}, ${hm1} · ${countText}`;
+    }
+    const hm2 = formatHm(lastDt);
+    if (localDayKey(firstDt) === localDayKey(lastDt)) {
+      return `${wd1}, ${mon1} ${d1}, ${hm1} – ${hm2} · ${countText}`;
+    }
+    const mon2 = MONTHS_EN[lastDt.getMonth()];
+    const d2 = lastDt.getDate();
+    return `${mon1} ${d1} ${hm1} – ${mon2} ${d2} ${hm2} · ${countText}`;
+  }
+  const wd1 = WEEKDAYS_ZH[firstDt.getDay()];
   if (!lastDt || firstDt.getTime() === lastDt.getTime()) {
     return `${m1}月${d1}日${wd1}, ${hm1} · ${countText}`;
   }
@@ -112,14 +131,14 @@ function formatGroupMeta(bucket: TurnMinimapItem[]): string {
   return `${m1}月${d1}日 ${hm1} – ${m2}月${d2}日 ${hm2} · ${countText}`;
 }
 
-function pickGroupHeadline(bucket: TurnMinimapItem[], threadTitle?: string): string {
+function pickGroupHeadline(bucket: TurnMinimapItem[], threadTitle?: string, isEn = false): string {
   const cleanThread = (threadTitle || "").trim();
   const meaningful = bucket.find(
     (t) => t.title.trim().length >= 5 && !TRIVIAL_REPLY_RE.test(t.title.trim())
   );
   if (meaningful) return meaningful.title;
   if (cleanThread) return cleanThread;
-  return bucket[0]?.title || "历史对话阶段";
+  return bucket[0]?.title || (isEn ? "Earlier Conversation" : "历史对话阶段");
 }
 
 function splitLargeBucket(bucket: TurnMinimapItem[], maxPerPill: number): TurnMinimapItem[][] {
@@ -314,6 +333,7 @@ export const TurnMinimap: React.FC<TurnMinimapProps> = ({
   threadTitle,
   onJumpToTurn,
 }) => {
+  const { isEn, pick } = useI18n();
   const [hoveredSlotId, setHoveredSlotId] = useState<string | null>(null);
   const [cardTop, setCardTop] = useState<number>(0);
 
@@ -409,14 +429,14 @@ export const TurnMinimap: React.FC<TurnMinimapProps> = ({
 
   if (turns.length < 2) return null;
 
-  const formattedTime = hoveredSlot ? formatTurnTimestamp(hoveredSlot.turn.createdAt) : "";
+  const formattedTime = hoveredSlot ? formatTurnTimestamp(hoveredSlot.turn.createdAt, isEn) : "";
   const lastPillIdx = slots.reduce((acc, s, idx) => (s.kind === "pill" ? idx : acc), -1);
 
   return (
     <nav
       ref={navRef}
       className="ade-turn-minimap"
-      aria-label="对话轮次快速导航"
+      aria-label={pick("对话轮次快速导航", "Conversation turn navigation")}
       onMouseEnter={cancelScheduledClose}
       onMouseLeave={() => {
         if (!scrubbingRef.current) scheduleClose();
@@ -468,8 +488,11 @@ export const TurnMinimap: React.FC<TurnMinimapProps> = ({
         const isLastPill = s.kind === "pill" && idx === lastPillIdx && idx < slots.length - 1;
         const rangeLabel =
           s.rangeStart === s.rangeEnd
-            ? `第 ${s.turn.index} 轮`
-            : `第 ${s.rangeStart}–${s.rangeEnd} 轮（共 ${s.turns.length} 轮）`;
+            ? pick(`第 ${s.turn.index} 轮`, `Turn ${s.turn.index}`)
+            : pick(
+                `第 ${s.rangeStart}–${s.rangeEnd} 轮（共 ${s.turns.length} 轮）`,
+                `Turns ${s.rangeStart}–${s.rangeEnd} (${s.turns.length} turns)`
+              );
         return (
           <button
             key={s.id}
@@ -478,7 +501,7 @@ export const TurnMinimap: React.FC<TurnMinimapProps> = ({
             }}
             type="button"
             className={`ade-turn-tick ${s.kind === "pill" ? "is-pill" : "is-dot"} ${isLastPill ? "is-group-end" : ""} ${s.isActive ? "is-active" : ""} ${isHovered ? "is-hovered" : ""}`}
-            aria-label={`跳转到${rangeLabel}：${s.turn.title}`}
+            aria-label={pick(`跳转到${rangeLabel}：${s.turn.title}`, `Jump to ${rangeLabel}: ${s.turn.title}`)}
             aria-current={s.isActive ? "true" : undefined}
             data-slot-kind={s.kind}
             onMouseEnter={() => {
@@ -507,7 +530,7 @@ export const TurnMinimap: React.FC<TurnMinimapProps> = ({
           ref={cardRef}
           className="ade-turn-card is-group"
           role="dialog"
-          aria-label="历史折叠对话轮次"
+          aria-label={pick("历史折叠对话轮次", "Collapsed earlier turns")}
           style={{ top: cardTop }}
           onMouseEnter={cancelScheduledClose}
           onMouseLeave={() => {
@@ -517,11 +540,11 @@ export const TurnMinimap: React.FC<TurnMinimapProps> = ({
           <div className="ade-turn-group-head">
             <div
               className="ade-turn-card-title"
-              title={pickGroupHeadline(hoveredSlot.turns, threadTitle)}
+              title={pickGroupHeadline(hoveredSlot.turns, threadTitle, isEn)}
             >
-              {pickGroupHeadline(hoveredSlot.turns, threadTitle)}
+              {pickGroupHeadline(hoveredSlot.turns, threadTitle, isEn)}
             </div>
-            <div className="ade-turn-group-meta">{formatGroupMeta(hoveredSlot.turns)}</div>
+            <div className="ade-turn-group-meta">{formatGroupMeta(hoveredSlot.turns, isEn)}</div>
           </div>
 
           <div className="ade-turn-group-list">
@@ -559,11 +582,13 @@ export const TurnMinimap: React.FC<TurnMinimapProps> = ({
           <div className="ade-turn-card-title">{hoveredSlot.turn.title}</div>
           <div className="ade-turn-card-body">
             {hoveredSlot.turn.replyPreview ||
-              (hoveredSlot.turn.isPending ? "正在生成回复…" : "暂无回复摘要")}
+              (hoveredSlot.turn.isPending
+                ? pick("正在生成回复…", "Generating reply…")
+                : pick("暂无回复摘要", "No reply summary"))}
           </div>
           <div className="ade-turn-card-foot">
             <span className="ade-turn-card-counter">
-              {`${hoveredSlot.turn.index} of ${turns.length}`}
+              {pick(`第 ${hoveredSlot.turn.index} / ${turns.length} 轮`, `${hoveredSlot.turn.index} of ${turns.length}`)}
             </span>
             {formattedTime && (
               <span className="ade-turn-card-time">{formattedTime}</span>

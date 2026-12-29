@@ -19,6 +19,7 @@ import type {
   DelegationItem,
   ProjectInfo,
 } from "../types";
+import { useI18n } from "../i18n";
 
 export interface SessionOverviewPopoverProps {
   open: boolean;
@@ -75,16 +76,16 @@ function formatTaskElapsed(task: BackgroundTaskItem, nowMs: number): string {
   return `${Math.floor(mins / 60)}h ${mins % 60}m`;
 }
 
-function statusText(status: string): string {
+function statusText(status: string, pick: (zh: string, en: string) => string): string {
   switch (status) {
     case "running":
-      return "运行中";
+      return pick("运行中", "Running");
     case "completed":
-      return "已完成";
+      return pick("已完成", "Done");
     case "failed":
-      return "已失败";
+      return pick("已失败", "Failed");
     case "stopped":
-      return "已停止";
+      return pick("已停止", "Stopped");
     default:
       return status;
   }
@@ -111,6 +112,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
   onRemoveBgTask,
   onClearFinishedBgTasks,
 }) => {
+  const { pick } = useI18n();
   const [scope, setScope] = useState<"session" | "all">("session");
   const [scriptsOpen, setScriptsOpen] = useState(false);
   const [showAllSubagents, setShowAllSubagents] = useState(false);
@@ -266,12 +268,18 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
   const displayedBgTasks = visibleBgTasks.slice(0, 3);
 
   const tooltipText = [
-    `会话概览`,
+    pick("会话概览", "Session Overview"),
     sessionDelegations.length > 0
-      ? `子智能体：${sessionDelegations.filter((d) => d.status === "running").length}/${sessionDelegations.length}`
+      ? pick(
+          `子智能体：${sessionDelegations.filter((d) => d.status === "running").length}/${sessionDelegations.length}`,
+          `Subagents: ${sessionDelegations.filter((d) => d.status === "running").length}/${sessionDelegations.length}`
+        )
       : null,
     sessionBgTasks.length > 0
-      ? `后台任务：${sessionBgTasks.filter((t) => t.status === "running").length}/${sessionBgTasks.length}`
+      ? pick(
+          `后台任务：${sessionBgTasks.filter((t) => t.status === "running").length}/${sessionBgTasks.length}`,
+          `Tasks: ${sessionBgTasks.filter((t) => t.status === "running").length}/${sessionBgTasks.length}`
+        )
       : null,
   ]
     .filter(Boolean)
@@ -282,17 +290,17 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
       ref={popoverRef}
       popover="manual"
       role="dialog"
-      aria-label="会话概览看板"
+      aria-label={pick("会话概览看板", "Session Overview")}
       data-testid="session-overview-popover"
       className="ade-ov-popover"
       style={{ top: coords.top, right: coords.right }}
     >
       <div className="ade-ov-head">
         <div className="ade-ov-head-left">
-          <span className="ade-ov-title">概览</span>
+          <span className="ade-ov-title">{pick("概览", "Overview")}</span>
         </div>
         {hasOtherScopeItems && (
-          <div className="ade-bg-scope-toggle" role="tablist" aria-label="概览统计范围">
+          <div className="ade-bg-scope-toggle" role="tablist" aria-label={pick("概览统计范围", "Overview scope")}>
             <button
               type="button"
               role="tab"
@@ -300,7 +308,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
               className={`ade-bg-scope-btn ${scope === "session" ? "active" : ""}`}
               onClick={() => setScope("session")}
             >
-              当前
+              {pick("当前", "Current")}
             </button>
             <button
               type="button"
@@ -309,7 +317,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
               className={`ade-bg-scope-btn ${scope === "all" ? "active" : ""}`}
               onClick={() => setScope("all")}
             >
-              全部
+              {pick("全部", "All")}
             </button>
           </div>
         )}
@@ -328,9 +336,9 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
               }}
             >
               <FileDiff size={14} className="ade-ov-action-ico" aria-hidden="true" />
-              <span className="ade-ov-action-label">审查</span>
+              <span className="ade-ov-action-label">{pick("审查", "Review")}</span>
               <span className="ade-ov-action-meta mono">
-                {diffFilesCount > 0 ? `${diffFilesCount} 个改动` : "工作区干净"}
+                {diffFilesCount > 0 ? pick(`${diffFilesCount} 个改动`, `${diffFilesCount} changed`) : pick("工作区干净", "Clean")}
               </span>
             </button>
           )}
@@ -345,9 +353,9 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
             }}
           >
             <SquareTerminal size={14} className="ade-ov-action-ico" aria-hidden="true" />
-            <span className="ade-ov-action-label">终端</span>
+            <span className="ade-ov-action-label">{pick("终端", "Terminal")}</span>
             <span className={`ade-ov-action-meta mono ${terminalOpen ? "is-accent" : ""}`}>
-              {terminalOpen ? "已打开" : "Ctrl+`"}
+              {terminalOpen ? pick("已打开", "Open") : "Ctrl+`"}
             </span>
           </button>
 
@@ -361,7 +369,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                 onClick={() => setScriptsOpen((v) => !v)}
               >
                 <Play size={14} className="ade-ov-action-ico" aria-hidden="true" />
-                <span className="ade-ov-action-label">快捷脚本</span>
+                <span className="ade-ov-action-label">{pick("快捷脚本", "Quick Scripts")}</span>
                 <span className="ade-ov-action-meta mono">{quickActions.length}</span>
                 <ChevronRight
                   size={12.5}
@@ -401,15 +409,17 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
 
         <div className="ade-ov-section" data-testid="overview-subagents-section">
           <div className="ade-ov-section-head">
-            <span className="ade-ov-section-title">子智能体</span>
-            <span className="ade-ov-section-count mono">
-              {runningDelegationCount > 0
-                ? `${runningDelegationCount}/${visibleDelegations.length}`
-                : visibleDelegations.length}
+            <span className="ade-ov-section-title-wrap">
+              <span className="ade-ov-section-title">{pick("子智能体", "Subagents")}</span>
+              <span className="ade-ov-section-count mono">
+                {runningDelegationCount > 0
+                  ? `${runningDelegationCount}/${visibleDelegations.length}`
+                  : visibleDelegations.length}
+              </span>
             </span>
           </div>
           {visibleDelegations.length === 0 ? (
-            <div className="ade-ov-empty">暂无委派子智能体</div>
+            <div className="ade-ov-empty">{pick("暂无委派子智能体", "No delegated subagents")}</div>
           ) : (
             <div className="ade-ov-list">
               {displayedDelegations.map((dlg) => {
@@ -419,7 +429,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                 const isActive = Boolean(activeSubSessionId && dlg.sub_session_id === activeSubSessionId);
                 const modelLabel = (dlg.model || shortProvider(dlg.provider_id)).trim();
                 const elapsed = formatDelegationElapsed(dlg, nowMs);
-                const activity = (dlg.current_activity || dlg.prompt_preview || "等待输出…").trim();
+                const activity = (dlg.current_activity || dlg.prompt_preview || pick("等待输出…", "Waiting for output…")).trim();
                 return (
                   <div
                     key={dlg.sub_session_id || dlg.delegation_id}
@@ -427,7 +437,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                     tabIndex={0}
                     className={`ade-ov-subagent-row ${isActive ? "is-active" : ""}`}
                     data-testid={`overview-subagent-${dlg.sub_session_id || dlg.delegation_id}`}
-                    title="点击进入子会话消息视图"
+                    title={pick("点击进入子会话消息视图", "Open subagent conversation")}
                     onClick={() => {
                       onOpenSubSession(dlg);
                       onOpenChange(false);
@@ -456,7 +466,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                       </span>
                       <span className="ade-ov-row-right">
                         <span className={`ade-ov-row-status mono ${isRun ? "is-running" : isFail ? "is-fail" : ""}`}>
-                          {statusText(dlg.status)}
+                          {statusText(dlg.status, pick)}
                           {elapsed ? ` · ${elapsed}` : ""}
                         </span>
                         {isRun && dlg.can_stop && (
@@ -464,8 +474,8 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                             type="button"
                             className="ade-bg-row-ico-btn is-danger"
                             data-testid={`delegation-stop-${dlg.delegation_id}`}
-                            aria-label={`停止 ${dlg.role || "子任务"}`}
-                            title="停止子会话"
+                            aria-label={pick(`停止 ${dlg.role || "子任务"}`, `Stop ${dlg.role || "subtask"}`)}
+                            title={pick("停止子会话", "Stop sub-session")}
                             disabled={isBusy}
                             onClick={(e) => {
                               e.stopPropagation();
@@ -479,7 +489,10 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                         <ChevronRight size={12} className="ade-bg-row-chevron" aria-hidden="true" />
                       </span>
                     </div>
-                    <div className={`ade-ov-subagent-activity ${isRun ? "ade-bg-shimmer-text" : ""}`}>
+                    <div
+                      className={`ade-ov-subagent-activity ${isRun ? "ade-bg-shimmer-text" : ""}`}
+                      title={activity}
+                    >
                       {activity}
                     </div>
                   </div>
@@ -491,7 +504,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                   className="ade-ov-more-btn"
                   onClick={() => setShowAllSubagents((v) => !v)}
                 >
-                  {showAllSubagents ? "收起" : `展开全部 (${visibleDelegations.length})`}
+                  {showAllSubagents ? pick("收起", "Collapse") : pick(`展开全部 (${visibleDelegations.length})`, `Show all (${visibleDelegations.length})`)}
                 </button>
               )}
             </div>
@@ -503,7 +516,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
         <div className="ade-ov-section" data-testid="overview-bgtasks-section">
           <div className="ade-ov-section-head">
             <span className="ade-ov-section-title-wrap">
-              <span className="ade-ov-section-title">后台任务</span>
+              <span className="ade-ov-section-title">{pick("后台任务", "Background Tasks")}</span>
               <span className="ade-ov-section-count mono">
                 {runningBgCount > 0 ? `${runningBgCount}/${visibleBgTasks.length}` : visibleBgTasks.length}
               </span>
@@ -517,12 +530,12 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                   void onClearFinishedBgTasks(scope === "session" && activeThreadId ? activeThreadId : undefined)
                 }
               >
-                清理
+                {pick("清理", "Clear")}
               </button>
             )}
           </div>
           {visibleBgTasks.length === 0 ? (
-            <div className="ade-ov-empty">暂无后台运行命令</div>
+            <div className="ade-ov-empty">{pick("暂无后台运行命令", "No background tasks")}</div>
           ) : (
             <div className="ade-ov-list">
               {displayedBgTasks.map((task) => {
@@ -536,7 +549,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                     tabIndex={0}
                     className="ade-ov-task-row"
                     data-testid={`overview-bgtask-${task.task_id}`}
-                    title="点击在右侧分屏查看实时输出"
+                    title={pick("点击在右侧分屏查看实时输出", "Click to view live output in split pane")}
                     onClick={() => {
                       onSelectBgTask(task.task_id);
                       onOpenChange(false);
@@ -562,7 +575,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                     </span>
                     <span className="ade-ov-row-right">
                       <span className={`ade-ov-row-status mono ${isRun ? "is-running" : ""}`}>
-                        {statusText(task.status)}
+                        {statusText(task.status, pick)}
                         {elapsed ? ` · ${elapsed}` : ""}
                       </span>
                       {isRun && task.can_stop ? (
@@ -570,8 +583,8 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                           type="button"
                           className="ade-bg-row-ico-btn is-danger"
                           data-testid={`bg-task-stop-${task.task_id}`}
-                          aria-label={`停止 ${task.title}`}
-                          title="停止任务"
+                          aria-label={pick(`停止 ${task.title}`, `Stop ${task.title}`)}
+                          title={pick("停止任务", "Stop task")}
                           disabled={isBusy}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -585,8 +598,8 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                         <button
                           type="button"
                           className="ade-bg-row-ico-btn"
-                          aria-label={`移除 ${task.title}`}
-                          title="移除记录"
+                          aria-label={pick(`移除 ${task.title}`, `Remove ${task.title}`)}
+                          title={pick("移除记录", "Remove entry")}
                           disabled={isBusy}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -611,7 +624,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
                   onOpenChange(false);
                 }}
               >
-                查看全部
+                {pick("查看全部", "View All")}
               </button>
             </div>
           )}
@@ -625,7 +638,7 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
       <button
         ref={triggerRef}
         type="button"
-        className={`btn btn-xs btn-ghost ade-ov-trigger ${open ? "ade-header-toggle-active" : ""}`}
+        className={`btn btn-xs btn-ghost ade-header-icon-btn ade-ov-trigger ${open ? "ade-header-toggle-active" : ""}`}
         data-testid="header-overview-btn"
         aria-haspopup="dialog"
         aria-expanded={open}
@@ -634,7 +647,8 @@ export const SessionOverviewPopover: React.FC<SessionOverviewPopoverProps> = ({
         onClick={() => onOpenChange(!open)}
       >
         <SquareMenu
-          size={14.5}
+          size={14}
+          strokeWidth={1.85}
           className={sessionRunningTotal > 0 ? "ade-ov-trigger-ico-running" : undefined}
           aria-hidden="true"
         />

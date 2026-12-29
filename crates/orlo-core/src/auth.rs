@@ -93,7 +93,7 @@ fn now_unix_f64() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Returns true when `data_dir` was initialized by `orlo serve --test-mode`.
+/// Returns true when `data_dir` was initialized by `wf serve --test-mode`.
 pub fn is_test_mode(data_dir: &Path) -> bool {
     data_dir.join(".orlo-test-mode").is_file()
 }
@@ -509,7 +509,7 @@ async fn run_cli_status_probe(binary: &Path, args: &[&str]) -> Option<(bool, Str
 async fn probe_single_target(data_dir: &Path, target: AuthTarget) -> AuthProviderStatus {
     let checked_at = now_unix_f64();
     let login_command = if target.is_mock {
-        "orlo mock-acp (builtin mock)".to_string()
+        "wf mock-acp (builtin mock)".to_string()
     } else if let Some(spec) = target.spec {
         spec.login_command.to_string()
     } else {

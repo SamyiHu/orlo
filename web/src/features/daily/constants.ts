@@ -277,6 +277,56 @@ export const POLICY_OPTIONS_EN = [
   },
 ] as const;
 
+export const THREAD_SLASH_COMMANDS_EN: SlashCommandDef[] = [
+  { cmd: "new", label: "New Thread", desc: "Start a fresh blank engineering thread", kind: "action" },
+  { cmd: "diff", label: "Open Diff Review", desc: "Open the Git Diff and changed-files drawer", kind: "action" },
+  { cmd: "run", label: "Run Workflow", desc: "Choose and launch a workflow run", kind: "action", argHint: "[workflow]", expectsArgs: true },
+  {
+    cmd: "swarm",
+    label: "Multi-Agent Fan-out",
+    desc: "Dispatch parallel subtasks by group or worker count",
+    argHint: "[group|count] <task>",
+    kind: "action",
+    expectsArgs: true,
+    subOptions: [
+      { value: "4 ", label: "4 <task>", desc: "Run 4 parallel sharded subtasks", execute: false },
+      { value: "2 ", label: "2 <task>", desc: "Run 2 parallel sharded subtasks", execute: false },
+    ],
+  },
+  { cmd: "memory", label: "Extract Memory", desc: "Distill durable knowledge from this thread into Memory", kind: "action" },
+  { cmd: "compact", label: "Compact Context", desc: "Archive takeaways and rebuild a compact high-cache context", kind: "action" },
+  { cmd: "evolve", label: "Evolve Playbook", desc: "Generate a sanitized playbook improvement proposal (L2 approval)", kind: "action" },
+  {
+    cmd: "theme",
+    label: "Switch or Customize Theme",
+    desc: "Pick a preset or describe a custom palette in natural language",
+    argHint: "[preset | custom prompt]",
+    kind: "action",
+    expectsArgs: true,
+    subOptions: [
+      { value: "dark", desc: "Switch to Dark mode", execute: true },
+      { value: "light", desc: "Switch to Light mode", execute: true },
+      { value: "apple", desc: "Visual preset · Apple HIG Minimal", execute: true },
+      { value: "google", desc: "Visual preset · Google Material 3", execute: true },
+      { value: "soft", desc: "Visual preset · Soft Cards", execute: true },
+      { value: "graphite", desc: "Visual preset · Graphite Engineering", execute: true },
+      { value: "reset", desc: "Reset to default theme", execute: true },
+    ],
+  },
+  { cmd: "reconnect", label: "Reconnect Session", desc: "Resume the offline ACP session connection", kind: "action" },
+  { cmd: "plugin", label: "Pin Plugin Widget", desc: "Pin a live plugin widget into the current thread", kind: "action", argHint: "[pluginId]", expectsArgs: true },
+  { cmd: "studio", label: "Open Studio", desc: "Switch to the Workflow Graph Studio view", kind: "action" },
+  { cmd: "clear", label: "Clear Draft", desc: "Clear composer text and attached context chips", kind: "action" },
+  { cmd: "status", label: "Project Status", desc: "Inspect workspace layout, git status, and key modules", kind: "template", template: "Give me a quick overview of the workspace layout, git changes, and core modules." },
+  { cmd: "review", label: "Code Review", desc: "Audit current git diff for bugs, races, and security risks", kind: "template", template: "Review the uncommitted git diff and highlight potential bugs, edge cases, or security risks." },
+  { cmd: "test", label: "Run Checks", desc: "Run tests/checks and summarize any failures", kind: "template", template: "Check the repository's test suite status, diagnose any failures, and propose fixes." },
+  { cmd: "ft", label: "FT Defect Triage", desc: "Analyze MCU FT / UART failures against local playbooks", kind: "template", template: "Analyze the current FT failure using local troubleshooting playbooks and list root causes and verification steps." },
+];
+
+export function getThreadSlashCommands(locale: ResolvedLocale): SlashCommandDef[] {
+  return locale === "en-US" ? THREAD_SLASH_COMMANDS_EN : THREAD_SLASH_COMMANDS;
+}
+
 export function getPolicyOptions(locale: ResolvedLocale) {
   return locale === "en-US" ? POLICY_OPTIONS_EN : POLICY_OPTIONS;
 }

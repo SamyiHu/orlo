@@ -9,23 +9,22 @@ $WebDir = Join-Path $RepoRoot "web"
 
 Write-Host "==> Orlo Quality Gate ($RepoRoot)" -ForegroundColor Cyan
 
-# 1. Theme CSS hygiene guard: forbid :root / [data-theme] token blocks outside tokens.css
-$ViewsCssDir = Join-Path $WebDir "src\styles\views"
-if (Test-Path $ViewsCssDir) {
-    $Violations = Get-ChildItem -Path $ViewsCssDir -Filter "*.css" -Recurse | Select-String -Pattern '^\s*(:root|\[data-theme=[^\]]+\])\s*\{'
-    if ($Violations) {
-        Write-Host "[FAIL] Theme token declarations must live only in web/src/styles/tokens.css:" -ForegroundColor Red
-        $Violations | ForEach-Object { Write-Host "  $($_.Path):$($_.LineNumber): $($_.Line.Trim())" -ForegroundColor Red }
-        exit 1
-    }
-    Write-Host "[OK] CSS token boundary check passed" -ForegroundColor Green
-}
+# 1. Zero-maintenance static contract & UI hygiene radar
+#    (CSS token boundary, thick border-left ban, zero native <select>, frontend <-> Rust /api/* route radar)
+$RadarScript = Join-Path $PSScriptRoot "verify-contracts.mjs"
+node $RadarScript
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 2. Frontend typecheck + Vite build
+# 2. Frontend unit tests + typecheck + Vite build
 if (-not $SkipFrontend) {
-    Write-Host "==> Running frontend typecheck & Vite build..." -ForegroundColor Cyan
     Push-Location $WebDir
     try {
+        Write-Host "==> Running frontend unit tests (web/tests/*.test.ts)..." -ForegroundColor Cyan
+        npm test
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Host "[OK] Frontend unit tests passed" -ForegroundColor Green
+
+        Write-Host "==> Running frontend typecheck & Vite build..." -ForegroundColor Cyan
         npm run build
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally {

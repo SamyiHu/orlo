@@ -7,13 +7,13 @@ import {
   FolderPlus,
   Keyboard,
   Loader2,
-  Lock,
   Palette,
   RefreshCw,
   Search,
   Settings,
   Shield,
   SlidersHorizontal,
+  Smartphone,
   Terminal,
   X,
   XCircle,
@@ -73,8 +73,8 @@ const SETTINGS_SEARCH_INDEX: Array<{
   { id: "layout", labelZh: "工作台布局（专注编码 / 完整控制台）", labelEn: "Workspace Layout (Focus Mode / Full Console)", keywords: "layout sidebar focus full 专注 完整 侧边栏 布局", tab: "general" },
   { id: "startup", labelZh: "默认启动页与运行结果视图", labelEn: "Default Landing View & Result Mode", keywords: "startup default tab view 本地 脱敏 启动", tab: "general" },
   { id: "send", labelZh: "发送快捷键与生成中发送方式（队列等待 / 直接发送）", labelEn: "Send Shortcut & Busy Send Mode (Queue / Send Now)", keywords: "enter ctrl send queue steer 发送 换行 快捷键 队列 排队 直接 插队", tab: "general" },
-  { id: "metric", labelZh: "底栏令牌指标与画布连线风格", labelEn: "Footer Token Metric & Canvas Edge Style", keywords: "token speed tps bezier ortho 令牌 速度 贝塞尔 连线", tab: "general" },
-  { id: "appearance", labelZh: "明暗模式、视觉风格与首页布局", labelEn: "Color Mode, Visual Preset & Home Layout", keywords: "light dark apple google soft graphite home classic antigravity codex 浅色 深色 风格 首页", tab: "appearance" },
+  { id: "metric", labelZh: "底栏状态条、显示项与画布连线风格", labelEn: "Footer Status Bar, Visible Items & Canvas Edge Style", keywords: "token speed tps cache quota context plugin dock footer hide show bezier ortho 令牌 速度 缓存 额度 上下文 插件小窗 底栏 状态栏 隐藏 显示 贝塞尔 连线", tab: "general" },
+  { id: "appearance", labelZh: "明暗模式、视觉风格、首页布局与用户消息气泡", labelEn: "Color Mode, Visual Preset, Home Layout & User Bubble", keywords: "light dark apple google soft graphite home classic antigravity codex bubble 浅色 深色 风格 首页 气泡 用户消息气泡 柔雾 琉璃 白瓷", tab: "appearance" },
   { id: "font", labelZh: "对话宽度、过程风格、字号密度与界面字体", labelEn: "Chat Width, Trace Style, UI Density & Font", keywords: "width density font trace inter noto serif mono 宽度 过程 思考 折叠 分段 聚合 字号 字体", tab: "appearance" },
   { id: "motion", labelZh: "界面微动效、节日特效与轻量性能模式", labelEn: "Micro-Animations, Seasonal Effects & Lite Mode", keywords: "motion holiday reduce lite 动效 节日 轻量 性能", tab: "appearance" },
   { id: "themes", labelZh: "我的主题库与浅/深自定义配色", labelEn: "Saved Themes Library & Custom Palettes", keywords: "theme color palette custom save 主题 配色 保存 色板", tab: "theme" },
@@ -86,7 +86,7 @@ const SETTINGS_SEARCH_INDEX: Array<{
   { id: "privacy", labelZh: "隐私模式、敏感词脱敏与拦截记录", labelEn: "Privacy Gate, Redaction Rules & Audit Log", keywords: "privacy redact secret key token audit 隐私 脱敏 密钥 拦截", tab: "security" },
   { id: "cli", labelZh: "本地 CLI 工具、OS 轻沙箱与附加 PATH 目录", labelEn: "Local CLI Tools, OS Light Sandbox & Extra PATH Dirs", keywords: "cli path env node python git rust sandbox job object 环境 目录 探测 沙箱", tab: "env" },
   { id: "storage", labelZh: "性能监控、慢接口阈值与存储位置", labelEn: "Performance Monitor, Slow API Threshold & Storage", keywords: "perf hud slow api cleanup storage db path 性能 清理 路径 存储", tab: "env" },
-  { id: "locks", labelZh: "硬件与资源锁", labelEn: "Hardware & Resource Locks", keywords: "lock hardware mutex lease 资源锁 硬件 锁", tab: "locks" },
+  { id: "remote", labelZh: "手机远程签批与硬件资源锁", labelEn: "Mobile Approvals & Hardware Resource Locks", keywords: "remote mobile tailscale lan lock 远程 手机 签批 资源锁", tab: "remote" },
   { id: "logs", labelZh: "日志策略与实时结构化日志", labelEn: "Logging Policy & Live Structured Logs", keywords: "log level filter export clear 日志 级别 排查 过滤", tab: "logs" },
 ];
 
@@ -99,7 +99,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const setActiveTab = useGraphStore((s) => s.setActiveTab);
   const projects = useWorkbenchStore((s) => s.projects);
   const setAddProjectOpen = useWorkbenchStore((s) => s.setAddProjectOpen);
-  const overview = useRunStore((s) => s.overview);
+  const acpProviders = useRunStore((s) => s.overview?.acp_providers);
+  const locksCount = useRunStore((s) => s.overview?.locks?.length ?? 0);
   const viewMode = useRunStore((s) => s.viewMode);
   const [modalProjectId, setModalProjectId] = useState<string | null>(null);
   const [settingsSearch, setSettingsSearch] = useState("");
@@ -140,7 +141,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     "agent",
     "security",
     "env",
-    "locks",
+    "remote",
     "logs",
   ];
   const [subTab, setSubTab] = useState<SettingsSubTab>(() => {
@@ -213,10 +214,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [uploadingWallpaper, setUploadingWallpaper] = useState(false);
   const wallpaperInputRef = useRef<HTMLInputElement | null>(null);
   const wallpaperSaveTimerRef = useRef<number | null>(null);
+  const wallpaperDomRafRef = useRef<number | null>(null);
+  const themesLoadedRef = useRef(false);
 
   const loadThemesLibrary = useCallback(async () => {
     try {
       const res = await api.listThemes();
+      themesLoadedRef.current = true;
       setSavedThemes(res.custom_themes || []);
       setActiveCustomThemeId(res.active?.custom_theme_id || null);
       if (res.active?.wallpaper) {
@@ -229,9 +233,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }, []);
 
   useEffect(() => {
-    void loadThemesLibrary();
     const onUpdated = () => {
-      void loadThemesLibrary();
+      if (themesLoadedRef.current || subTab === "theme") {
+        void loadThemesLibrary();
+      }
     };
     window.addEventListener("wf:theme_updated", onUpdated);
     return () => {
@@ -239,11 +244,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (wallpaperSaveTimerRef.current !== null) {
         window.clearTimeout(wallpaperSaveTimerRef.current);
       }
+      if (wallpaperDomRafRef.current !== null) {
+        window.cancelAnimationFrame(wallpaperDomRafRef.current);
+      }
     };
-  }, [loadThemesLibrary]);
+  }, [loadThemesLibrary, subTab]);
 
   useEffect(() => {
-    if (subTab === "theme") {
+    if (subTab === "theme" && !themesLoadedRef.current) {
       void loadThemesLibrary();
     }
   }, [subTab, loadThemesLibrary]);
@@ -251,7 +259,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const updateWallpaperLive = (patch: Partial<ThemeWallpaperConfig>, immediate = false) => {
     const next: ThemeWallpaperConfig = { ...wallpaper, ...patch };
     setWallpaper(next);
-    applyThemeWallpaperToDom(next);
+    if (wallpaperDomRafRef.current !== null) {
+      window.cancelAnimationFrame(wallpaperDomRafRef.current);
+    }
+    wallpaperDomRafRef.current = window.requestAnimationFrame(() => {
+      wallpaperDomRafRef.current = null;
+      applyThemeWallpaperToDom(next);
+    });
     if (wallpaperSaveTimerRef.current !== null) {
       window.clearTimeout(wallpaperSaveTimerRef.current);
       wallpaperSaveTimerRef.current = null;
@@ -259,12 +273,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const persist = () => {
       void api
         .applyTheme({ wallpaper: next })
-        .catch((err: any) => showToast(err?.message || "更新背景图配置失败", "error"));
+        .catch((err: any) => showToast(err?.message || pick("更新背景图配置失败", "Failed to update wallpaper settings"), "error"));
     };
     if (immediate) {
       persist();
     } else {
-      wallpaperSaveTimerRef.current = window.setTimeout(persist, 180);
+      wallpaperSaveTimerRef.current = window.setTimeout(persist, 220);
     }
   };
 
@@ -280,9 +294,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       applyThemeWallpaperToDom(nextWp);
       await api.applyTheme({ wallpaper: nextWp });
       await loadThemesLibrary();
-      showToast("背景图已上传并实时生效（可保存到「我的主题库」随时切换）", "ok");
+      showToast(
+        pick("背景图已上传并实时生效（可保存到「我的主题库」随时切换）", "Wallpaper uploaded and applied (save it to My Themes anytime)"),
+        "ok"
+      );
     } catch (err: any) {
-      showToast(err?.message || "上传背景图失败（仅支持 PNG/JPEG/WebP/GIF）", "error");
+      showToast(
+        err?.message || pick("上传背景图失败（仅支持 PNG/JPEG/WebP/GIF）", "Failed to upload wallpaper (PNG/JPEG/WebP/GIF only)"),
+        "error"
+      );
     } finally {
       setUploadingWallpaper(false);
     }
@@ -291,7 +311,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleSaveCurrentTheme = async () => {
     const cleanName = newThemeName.trim();
     if (!cleanName) {
-      showToast("请先输入主题名称，例如「深海护眼」或「我的壁纸主题」", "error");
+      showToast(pick("请先输入主题名称，例如「深海护眼」或「我的壁纸主题」", "Enter a theme name first"), "error");
       return;
     }
     setSavingTheme(true);
@@ -299,7 +319,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     try {
       const res = await api.saveTheme({
         name: cleanName,
-        description: newThemeDesc.trim() || `${theme === "dark" ? "深色" : "浅色"} · ${uiPrefs.uiStyle}${wallpaper.image_url ? " · 含背景图" : ""}`,
+        description:
+          newThemeDesc.trim() ||
+          `${theme === "dark" ? pick("深色", "Dark") : pick("浅色", "Light")} · ${uiPrefs.uiStyle}${wallpaper.image_url ? pick(" · 含背景图", " · Wallpaper") : ""}`,
         mode: theme,
         base_style: uiPrefs.uiStyle || "apple",
         custom_colors: uiPrefs.customColors,
@@ -316,10 +338,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await loadThemesLibrary();
       setSaveThemeStatus("done");
       window.setTimeout(() => setSaveThemeStatus("idle"), 1500);
-      showToast(`已保存主题「${res.theme.name}」到我的主题库并立即生效`, "ok");
+      showToast(pick(`已保存主题「${res.theme.name}」到我的主题库并立即生效`, `Saved and applied theme "${res.theme.name}"`), "ok");
     } catch (err: any) {
       setSaveThemeStatus("idle");
-      showToast(err?.message || "保存主题失败", "error");
+      showToast(err?.message || pick("保存主题失败", "Failed to save theme"), "error");
     } finally {
       setSavingTheme(false);
     }
@@ -335,9 +357,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (res?.active?.wallpaper) {
         setWallpaper({ ...DEFAULT_THEME_WALLPAPER, ...res.active.wallpaper });
       }
-      showToast(`已切换至主题「${t.name}」`, "ok");
+      showToast(pick(`已切换至主题「${t.name}」`, `Switched to theme "${t.name}"`), "ok");
     } catch (err: any) {
-      showToast(err?.message || "应用主题失败", "error");
+      showToast(err?.message || pick("应用主题失败", "Failed to apply theme"), "error");
     }
   };
 
@@ -348,9 +370,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         applyActiveThemeFromBackend(res.active);
       }
       await loadThemesLibrary();
-      showToast(`已删除自定义主题「${t.name}」`, "info");
+      showToast(pick(`已删除自定义主题「${t.name}」`, `Deleted custom theme "${t.name}"`), "info");
     } catch (err: any) {
-      showToast(err?.message || "删除主题失败", "error");
+      showToast(err?.message || pick("删除主题失败", "Failed to delete theme"), "error");
     }
   };
 
@@ -385,7 +407,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleTestPrivacySample = async () => {
     const sample = privacyTestText.trim();
     if (!sample) {
-      showToast("请先输入或填入测试文本", "info");
+      showToast(pick("请先输入或填入测试文本", "Enter or fill a sample text first"), "info");
       return;
     }
     setPrivacyTesting(true);
@@ -395,14 +417,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await loadPrivacyAudit();
       window.dispatchEvent(new CustomEvent("wf:privacy-audit-updated"));
       if (!res.enabled) {
-        showToast("当前隐私模式已关闭，未执行脱敏", "info");
+        showToast(pick("当前隐私模式已关闭，未执行脱敏", "Privacy Gate is currently off; no redaction applied"), "info");
       } else if (res.hit_count > 0) {
-        showToast(`已自动隐藏 ${res.hit_count} 处敏感内容并记录到下方列表`, "ok");
+        showToast(
+          pick(`已自动隐藏 ${res.hit_count} 处敏感内容并记录到下方列表`, `Redacted ${res.hit_count} sensitive match(es) and logged below`),
+          "ok"
+        );
       } else {
-        showToast("未命中任何敏感规则，原文可安全放行", "info");
+        showToast(pick("未命中任何敏感规则，原文可安全放行", "No sensitive rules matched; text is clean"), "info");
       }
     } catch (err: any) {
-      showToast(err?.message || "测试隐私规则失败", "error");
+      showToast(err?.message || pick("测试隐私规则失败", "Failed to test privacy rules"), "error");
     } finally {
       setPrivacyTesting(false);
     }
@@ -413,9 +438,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await api.clearPrivacyAudit();
       await loadPrivacyAudit();
       window.dispatchEvent(new CustomEvent("wf:privacy-audit-updated"));
-      showToast("已清空隐私保护记录", "info");
+      showToast(pick("已清空隐私保护记录", "Cleared privacy audit log"), "info");
     } catch (err: any) {
-      showToast(err?.message || "清空记录失败", "error");
+      showToast(err?.message || pick("清空记录失败", "Failed to clear audit log"), "error");
     }
   };
   const [maxStringChars, setMaxStringChars] = useState(1200);
@@ -443,7 +468,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const clean = dir.trim();
     if (!clean) return;
     if (extraPathList.includes(clean)) {
-      showToast("该目录已在列表中", "info");
+      showToast(pick("该目录已在列表中", "Directory is already in the list"), "info");
       return;
     }
     setExtraPathText([...extraPathList, clean].join("\n"));
@@ -459,7 +484,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (picked) {
       handleAddPath(picked);
     } else {
-      showToast("请直接在输入框粘贴目录路径（桌面端支持原生浏览）", "info");
+      showToast(pick("请直接在输入框粘贴目录路径（桌面端支持原生浏览）", "Paste a directory path directly (native picker available on desktop)"), "info");
     }
   };
 
@@ -517,18 +542,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const data = await Promise.race([
         api.getSettings(),
         new Promise<never>((_, reject) =>
-          window.setTimeout(() => reject(new Error("加载设置超时（后端未响应），请重试或重启应用")), 8000)
+          window.setTimeout(() => reject(new Error(pick("加载设置超时（后端未响应），请重试或重启应用", "Settings request timed out — please retry or restart"))), 8000)
         ),
       ]);
       hydrateDrafts(data);
     } catch (err: any) {
-      const msg = err?.message || "加载设置失败";
+      const msg = err?.message || pick("加载设置失败", "Failed to load settings");
       setLoadError(msg);
       showToast(msg, "error");
     } finally {
       setLoading(false);
     }
-  }, [hydrateDrafts, showToast]);
+  }, [hydrateDrafts, pick, showToast]);
 
   const fetchLogs = useCallback(
     async (silent = false) => {
@@ -542,12 +567,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         });
         setLogsData(res);
       } catch (err: any) {
-        if (!silent) showToast(err?.message || "读取日志失败", "error");
+        if (!silent) showToast(err?.message || pick("读取日志失败", "Failed to load logs"), "error");
       } finally {
         if (!silent) setLogsLoading(false);
       }
     },
-    [filterLevel, filterSource, filterSearch, showToast]
+    [filterLevel, filterSource, filterSearch, pick, showToast]
   );
 
   useEffect(() => {
@@ -565,8 +590,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }, [subTab, autoRefresh, fetchLogs]);
 
   const providerOptions: SelectOption[] = useMemo(() => {
-    const list: SelectOption[] = [{ value: "", label: "自动选择首个可用引擎" }];
-    for (const p of overview?.acp_providers || []) {
+    const list: SelectOption[] = [
+      { value: "", label: pick("自动选择首个可用引擎", "Auto-select first available engine") },
+    ];
+    for (const p of acpProviders || []) {
       const pid = p.provider_id || p.id || "";
       if (!pid) continue;
       list.push({
@@ -577,7 +604,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
     }
     return list;
-  }, [overview?.acp_providers]);
+  }, [acpProviders, pick]);
 
   const handleToggleMultiAgentApproval = async (nextVal: boolean) => {
     setMultiAgentApproval(nextVal);
@@ -589,13 +616,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       hydrateDrafts(updated);
       showToast(
         nextVal
-          ? "已开启多 Agent 审批开关 (Beta)：子任务委派前将弹出人工确认"
-          : "已关闭多 Agent 审批开关 (Beta)：允许主对话自动委派（仍受隐私模式与关键节点确认保护）",
+          ? pick(
+              "已开启多 Agent 审批开关 (Beta)：子任务委派前将弹出人工确认",
+              "Multi-Agent approval enabled (Beta): delegation requires confirmation"
+            )
+          : pick(
+              "已关闭多 Agent 审批开关 (Beta)：允许主对话自动委派（仍受隐私模式与关键节点确认保护）",
+              "Multi-Agent approval disabled (Beta): automatic delegation allowed (still guarded by Privacy Gate & L2 gates)"
+            ),
         "ok"
       );
     } catch (err: any) {
       setMultiAgentApproval(!nextVal);
-      showToast(err?.message || "保存多 Agent 审批开关失败", "error");
+      showToast(err?.message || pick("保存多 Agent 审批开关失败", "Failed to save Multi-Agent approval toggle"), "error");
     } finally {
       setTogglingMultiAgent(false);
     }
@@ -619,10 +652,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setUseWorktreeForNew(defaultUseWorktree);
       setSaveGeneralStatus("done");
       window.setTimeout(() => setSaveGeneralStatus("idle"), 1500);
-      showToast("常规偏好已保存并生效", "ok");
+      showToast(pick("常规偏好已保存并生效", "General preferences saved"), "ok");
     } catch (err: any) {
       setSaveGeneralStatus("idle");
-      showToast(err?.message || "保存失败", "error");
+      showToast(err?.message || pick("保存失败", "Save failed"), "error");
     } finally {
       setSaving(false);
     }
@@ -655,10 +688,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       );
       setSaveSecurityStatus("done");
       window.setTimeout(() => setSaveSecurityStatus("idle"), 1500);
-      showToast("隐私模式与通知配置已保存", "ok");
+      showToast(pick("隐私模式与通知配置已保存", "Privacy & notification settings saved"), "ok");
     } catch (err: any) {
       setSaveSecurityStatus("idle");
-      showToast(err?.message || "保存失败", "error");
+      showToast(err?.message || pick("保存失败", "Save failed"), "error");
     } finally {
       setSaving(false);
     }
@@ -681,10 +714,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       hydrateDrafts(updated);
       setSaveEnvStatus("done");
       window.setTimeout(() => setSaveEnvStatus("idle"), 1500);
-      showToast("环境变量配置已保存并重新探测 CLI", "ok");
+      showToast(pick("环境变量配置已保存并重新探测 CLI", "Environment config saved and CLI re-probed"), "ok");
     } catch (err: any) {
       setSaveEnvStatus("idle");
-      showToast(err?.message || "保存失败", "error");
+      showToast(err?.message || pick("保存失败", "Save failed"), "error");
     } finally {
       setSaving(false);
     }
@@ -702,10 +735,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         },
       });
       hydrateDrafts(updated);
-      showToast(`日志策略已更新（当前级别 ${updated.logging.level}）`, "ok");
+      showToast(pick(`日志策略已更新（当前级别 ${updated.logging.level}）`, `Logging policy updated (level: ${updated.logging.level})`), "ok");
       void fetchLogs(true);
     } catch (err: any) {
-      showToast(err?.message || "更新日志配置失败", "error");
+      showToast(err?.message || pick("更新日志配置失败", "Failed to update logging settings"), "error");
     } finally {
       setSaving(false);
     }
@@ -715,13 +748,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setTestingNotif(true);
     try {
       await notifyDesktop(
-        "Orlo · 通知测试",
-        "桌面原生通知已就绪，任务完成与待人工确认提醒将实时弹出。"
+        pick("Orlo · 通知测试", "Orlo · Test Notification"),
+        pick("桌面原生通知已就绪，点击可跳转至待办审批界面。", "Desktop notifications are ready. Click to open the Inbox."),
+        { force: true, navigateTo: { kind: "inbox", filter: "all" } }
       );
       await api.testNotification();
-      showToast("已发送桌面通知与后端测试通知", "ok");
+      showToast(pick("已发送桌面通知与后端测试通知", "Sent desktop and backend test notification"), "ok");
     } catch (err: any) {
-      showToast(err?.message || "测试通知发送失败", "error");
+      showToast(err?.message || pick("测试通知发送失败", "Failed to send test notification"), "error");
     } finally {
       setTestingNotif(false);
     }
@@ -730,19 +764,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleOpenDir = async (target: "data" | "logs") => {
     try {
       const res = await api.openLocalDir(target);
-      showToast(`已打开目录：${res.path}`, "ok");
+      showToast(pick(`已打开目录：${res.path}`, `Opened directory: ${res.path}`), "ok");
     } catch (err: any) {
-      showToast(err?.message || "无法打开目录", "error");
+      showToast(err?.message || pick("无法打开目录", "Unable to open directory"), "error");
     }
   };
 
   const handleClearLogs = async () => {
     try {
       await api.clearLogs();
-      showToast("日志已清空", "ok");
+      showToast(pick("日志已清空", "Logs cleared"), "ok");
       void fetchLogs(false);
     } catch (err: any) {
-      showToast(err?.message || "清空日志失败", "error");
+      showToast(err?.message || pick("清空日志失败", "Failed to clear logs"), "error");
     }
   };
 
@@ -829,7 +863,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             section={subTab}
             tabPanelAnimClass={tabPanelAnimClass}
             settings={settings}
-            overview={overview}
+            overview={null}
             viewMode={viewMode}
             setViewMode={setViewMode}
             uiPrefs={uiPrefs}
@@ -934,7 +968,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
         )}
 
-        {(subTab === "env" || subTab === "locks") && (
+        {(subTab === "env" || subTab === "remote") && (
           <EnvRuntimeTab
             section={subTab}
             tabPanelAnimClass={tabPanelAnimClass}
@@ -1153,14 +1187,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "locks" ? "active" : ""}`}
-                    data-testid="settings-tab-locks"
-                    onClick={() => handleSelectSection("locks")}
+                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "remote" ? "active" : ""}`}
+                    data-testid="settings-tab-remote"
+                    onClick={() => handleSelectSection("remote")}
                   >
-                    <Lock size={14} />
-                    <span>{t("settings.tab.locks")}</span>
-                    {(overview?.locks?.length || 0) > 0 && (
-                      <span className="ade-nav-count mono">{overview?.locks?.length}</span>
+                    <Smartphone size={14} />
+                    <span>{t("settings.tab.remote")}</span>
+                    {locksCount > 0 && (
+                      <span className="ade-nav-count mono">{locksCount}</span>
                     )}
                   </button>
                   <button

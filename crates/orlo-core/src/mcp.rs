@@ -431,14 +431,18 @@ pub fn upsert_external_plugin(
     if !tools_val.is_object() {
         *tools_val = Value::Object(Map::new());
     }
-    let tools_map = tools_val.as_object_mut().unwrap();
+    let Some(tools_map) = tools_val.as_object_mut() else {
+        return Err(McpError::internal("tools section is not a JSON object"));
+    };
     let entry_val = tools_map
         .entry(tid.clone())
         .or_insert_with(|| Value::Object(Map::new()));
     if !entry_val.is_object() {
         *entry_val = Value::Object(Map::new());
     }
-    let obj = entry_val.as_object_mut().unwrap();
+    let Some(obj) = entry_val.as_object_mut() else {
+        return Err(McpError::internal("tool entry is not a JSON object"));
+    };
 
     if let Some(enabled) = input.enabled {
         obj.insert("enabled".to_string(), json!(enabled));
@@ -652,7 +656,9 @@ pub fn import_external_plugins(
     if !tools_val.is_object() {
         *tools_val = Value::Object(Map::new());
     }
-    let tools_map = tools_val.as_object_mut().unwrap();
+    let Some(tools_map) = tools_val.as_object_mut() else {
+        return Err(McpError::internal("tools section is not a JSON object"));
+    };
 
     let mut imported_ids = Vec::with_capacity(entries.len());
     for (tid, cfg_obj) in entries {
@@ -1338,14 +1344,18 @@ pub fn patch_mcp_server(
     if !tools_val.is_object() {
         *tools_val = Value::Object(Map::new());
     }
-    let tools_map = tools_val.as_object_mut().unwrap();
+    let Some(tools_map) = tools_val.as_object_mut() else {
+        return Err(McpError::internal("tools section is not a JSON object"));
+    };
     let entry = tools_map
         .entry(name.to_string())
         .or_insert_with(|| Value::Object(Map::new()));
     if !entry.is_object() {
         *entry = Value::Object(Map::new());
     }
-    let obj = entry.as_object_mut().unwrap();
+    let Some(obj) = entry.as_object_mut() else {
+        return Err(McpError::internal("tool entry is not a JSON object"));
+    };
     if let Some(en) = patch.enabled {
         obj.insert("mcp_enabled".to_string(), json!(en));
     }
@@ -2174,6 +2184,99 @@ mod tests {
         // Delete custom plugin cleanly
         delete_external_plugin(&dir, "demo-web").unwrap();
         assert!(!load_tools_merged(&dir).contains_key("demo-web"));
+
+        // native_dock + header/split_pane UI fields round-trip across upsert, partial patch, and import
+        let nd_cfg = json!({
+            "exe_names": ["sample-app.exe"],
+            "window_classes": ["SampleWindowClass"],
+            "search_subpaths": ["Vendor/Sample/sample-app.exe"]
+        });
+        let ui_cfg = json!({
+            "surface": ["header", "split_pane", "dock", "floating"],
+            "renderer": "client_js",
+            "dock_enabled": true,
+            "dock_label": "示例",
+            "dock_action": "split_pane",
+            "header_enabled": true,
+            "header_icon": "globe",
+            "header_label": "示例工具",
+            "header_order": 15,
+            "header_action": "split_pane",
+            "split_pane_enabled": true,
+            "split_pane_title": "示例分栏",
+            "split_pane_default_width": 520
+        });
+        upsert_external_plugin(
+            &dir,
+            ExternalPluginUpsertInput {
+                tool_id: "sample-dock-plugin".to_string(),
+                label: Some("Sample Dock Plugin".to_string()),
+                enabled: Some(true),
+                ui: Some(ui_cfg.clone()),
+                native_dock: Some(nd_cfg.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Partial patch (toggle enabled only) MUST preserve native_dock and ui
+        patch_external_plugin(
+            &dir,
+            "sample-dock-plugin",
+            ExternalPluginPatchInput {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after_nd_patch = load_tools_merged(&dir);
+        assert_eq!(after_nd_patch["sample-dock-plugin"]["enabled"], false);
+        assert_eq!(after_nd_patch["sample-dock-plugin"]["native_dock"], nd_cfg);
+        assert_eq!(after_nd_patch["sample-dock-plugin"]["ui"], ui_cfg);
+
+        // Import JSON preserving native_dock & embedded_webview
+        let imp_nd = import_external_plugins(
+            &dir,
+            ExternalPluginImportInput {
+                json: Some(
+                    json!({
+                        "tool_id": "imported-dock",
+                        "label": "Imported Dock",
+                        "enabled": true,
+                        "ui": ui_cfg,
+                        "native_dock": nd_cfg,
+                        "embedded_webview": { "enabled": true }
+                    })
+                    .to_string(),
+                ),
+                path: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(imp_nd, vec!["imported-dock".to_string()]);
+        let merged_imp = load_tools_merged(&dir);
+        assert_eq!(merged_imp["imported-dock"]["native_dock"], nd_cfg);
+        assert_eq!(merged_imp["imported-dock"]["embedded_webview"], json!({ "enabled": true }));
+        assert_eq!(merged_imp["imported-dock"]["ui"]["header_action"], "split_pane");
+
+        // probe_plugins exposes boolean has_native_dock & has_embedded_webview without leaking raw native_dock paths
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let probed = rt.block_on(async {
+            let mgr = PluginProbeManager::new();
+            mgr.probe_plugins(&dir, false, false).await
+        });
+        let imp_entry = probed
+            .iter()
+            .find(|p| p["tool_id"] == "imported-dock")
+            .expect("imported-dock in probe_plugins");
+        assert_eq!(imp_entry["has_native_dock"], true);
+        assert_eq!(imp_entry["has_embedded_webview"], true);
+        assert!(imp_entry.get("native_dock").is_none());
+        let no_nd_entry = probed
+            .iter()
+            .find(|p| p["tool_id"] == "sample-builtin")
+            .expect("sample-builtin in probe_plugins");
+        assert_eq!(no_nd_entry["has_native_dock"], false);
+        assert_eq!(no_nd_entry["has_embedded_webview"], false);
 
         let _ = fs::remove_dir_all(&dir);
     }

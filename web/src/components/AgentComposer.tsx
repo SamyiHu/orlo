@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
 import {
   Activity,
@@ -27,6 +28,7 @@ import {
   RotateCcw,
   ScanSearch,
   Slash,
+  SlidersHorizontal,
   Sparkles,
   Square,
   SquarePen,
@@ -36,6 +38,11 @@ import {
   X,
 } from "lucide-react";
 import { api, appendAuthToken } from "../api/client";
+import {
+  extractDroppedFileRefs,
+  hasDroppableFileTransfer,
+  type DroppedFileRef,
+} from "../utils/droppedFileRefs";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
@@ -55,10 +62,27 @@ import {
 } from "../utils/composerFooterLayout";
 import { ModelPickerPopover } from "./ModelPickerPopover";
 import { CODE_ONLY_PROMPT_SENTINEL, FILE_ONLY_PROMPT_SENTINEL } from "../utils/userMessageContext";
+import { measureRelativeBox } from "../utils/measureOffset";
+import {
+  createDropDeduper,
+  normalizeTauriDragEvent,
+  physicalToCssCoords,
+  type NormalizedNativeDragPayload,
+} from "../utils/nativeDragDrop";
+import { useI18n } from "../i18n";
 
 const ACCEPTED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const MAX_ATTACHED_IMAGES = 8;
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_DROPPED_FILE_BYTES = 1024 * 1024 * 1024; // 1 GiB streaming cap
+
+function formatUploadBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
 
 function SlashCmdIcon({ cmd, size = 15 }: { cmd: string; size?: number }) {
   const key = cmd.toLowerCase();
@@ -152,13 +176,25 @@ interface AgentComposerProps {
   projectId?: string;
   worktreePath?: string;
   variant?: "dock" | "hero" | "main";
+  /** Optional locked/custom provider indicator slot replacing the editable provider SelectPopover. */
+  providerSlot?: React.ReactNode;
   extraFooterLeft?: React.ReactNode;
+  /** Optional quiet status or extra controls rendered in the right footer before send/stop. */
+  extraFooterRight?: React.ReactNode;
+  /** Optional testid overrides for focused composer surfaces (e.g. SubSessionView). */
+  inputTestId?: string;
+  sendTestId?: string;
+  stopTestId?: string;
+  /** Optional tooltip overrides for composer action buttons. */
+  sendTitle?: string;
+  queueSendTitle?: string;
+  stopTitle?: string;
   /** Optional controlled draft — lets the parent store persist unsent text/chips/attachments across threads & unmounts. */
   draftKey?: string;
   draftText?: string;
-  onDraftTextChange?: (text: string) => void;
+  onDraftTextChange?: (text: string | ((prev: string) => string)) => void;
   draftChips?: ContextChip[];
-  onDraftChipsChange?: (chips: ContextChip[]) => void;
+  onDraftChipsChange?: (chips: ContextChip[] | ((prev: ContextChip[]) => ContextChip[])) => void;
   draftAttachments?: ChatAttachment[];
   onDraftAttachmentsChange?: (
     attachments: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[])
@@ -193,7 +229,15 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   projectId,
   worktreePath,
   variant = "dock",
+  providerSlot,
   extraFooterLeft,
+  extraFooterRight,
+  inputTestId,
+  sendTestId,
+  stopTestId,
+  sendTitle,
+  queueSendTitle,
+  stopTitle,
   draftKey,
   draftText,
   onDraftTextChange,
@@ -207,6 +251,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   stopping = false,
   allowQueueWhileTurning = false,
 }) => {
+  const { isEn, pick } = useI18n();
   const activeGraph = useGraphStore((s) => s.activeGraph);
   const selectedNodeId = useGraphStore((s) => s.selectedNodeId);
   const skills = useGraphStore((s) => s.skills);
@@ -219,6 +264,8 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   const [innerChips, setInnerChips] = useState<ContextChip[]>([]);
   const [innerImages, setInnerImages] = useState<ChatAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
+  const draftKeyRef = useRef<string | undefined>(draftKey);
+  draftKeyRef.current = draftKey;
   const text = draftText !== undefined ? draftText : innerText;
   const chips = draftChips !== undefined ? draftChips : innerChips;
   const images = draftAttachments !== undefined ? draftAttachments : innerImages;
@@ -227,15 +274,22 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   const imagesRef = useRef<ChatAttachment[]>(images);
   imagesRef.current = images;
   const setText = (next: string | ((prev: string) => string)) => {
-    const value = typeof next === "function" ? next(text) : next;
-    if (onDraftTextChange) onDraftTextChange(value);
-    else setInnerText(value);
+    if (onDraftTextChange) {
+      onDraftTextChange(next);
+    } else {
+      setInnerText(next);
+    }
   };
   const setChips = (next: ContextChip[] | ((prev: ContextChip[]) => ContextChip[])) => {
-    const value = typeof next === "function" ? next(chipsRef.current) : next;
-    chipsRef.current = value;
-    if (onDraftChipsChange) onDraftChipsChange(value);
-    else setInnerChips(value);
+    if (onDraftChipsChange) {
+      onDraftChipsChange(next);
+    } else {
+      setInnerChips((prev) => {
+        const value = typeof next === "function" ? next(prev) : next;
+        chipsRef.current = value;
+        return value;
+      });
+    }
   };
   const setImages = (
     next: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[])
@@ -250,6 +304,33 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
       });
     }
   };
+  // Snapshot origin-scoped updaters at the start of async uploads/drops so switching threads
+  // mid-upload never reads or mutates the newly selected thread's draft.
+  const makeOriginDraftUpdaters = () => {
+    const originKey = draftKey;
+    const originOnChips = onDraftChipsChange;
+    const originOnImages = onDraftAttachmentsChange;
+    return {
+      appendChip: (chip: ContextChip) => {
+        const updater = (prev: ContextChip[]) =>
+          prev.some((c) => c.id === chip.id) ? prev : [...prev, chip];
+        if (originOnChips) {
+          originOnChips(updater);
+        } else if (draftKeyRef.current === originKey) {
+          setInnerChips(updater);
+        }
+      },
+      updateImages: (
+        next: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[])
+      ) => {
+        if (originOnImages) {
+          originOnImages(next);
+        } else if (draftKeyRef.current === originKey) {
+          setInnerImages(next);
+        }
+      },
+    };
+  };
   const [dismissedAutoNode, setDismissedAutoNode] = useState<string | null>(null);
   const [menuMode, setMenuMode] = useState<"none" | "mention" | "slash" | "slash_arg">("none");
   const [activeSlashCmd, setActiveSlashCmd] = useState("");
@@ -262,6 +343,12 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     visible: boolean;
     instant: boolean;
   }>({ y: 0, h: 0, visible: false, instant: true });
+  const [cmdHoverPill, setCmdHoverPill] = useState<{
+    y: number;
+    h: number;
+    visible: boolean;
+    instant: boolean;
+  }>({ y: 0, h: 36, visible: false, instant: true });
   const [sendShortcut, setSendShortcut] = useState<SendShortcutMode>(() => loadUiPrefs().sendShortcut || "enter");
   const [projectFiles, setProjectFiles] = useState<Array<{ path: string; name: string; dir: string; language: string }>>([]);
   const filesCacheRef = useRef<Map<string, Array<{ path: string; name: string; dir: string; language: string }>>>(new Map());
@@ -307,18 +394,42 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const suppressNextNewlineUntilRef = useRef<number>(0);
   const plusWrapRef = useRef<HTMLDivElement>(null);
+  const plusListRef = useRef<HTMLDivElement>(null);
   const footerRef = useRef<HTMLDivElement>(null);
   const footerMetricsRef = useRef<FooterFitMetrics>({ fullWidth: 0, minRowWidth: 0 });
   const footerTierRef = useRef<ComposerFooterTier>("full");
   const [footerTier, setFooterTier] = useState<ComposerFooterTier>("full");
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const [overflowCoords, setOverflowCoords] = useState<{ left: number; bottom: number } | null>(null);
+  const overflowBtnRef = useRef<HTMLButtonElement>(null);
+  const overflowPopRef = useRef<
+    (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null
+  >(null);
   const imgInputRef = useRef<HTMLInputElement>(null);
   const popoverListRef = useRef<HTMLDivElement>(null);
+  const popoverInnerRef = useRef<HTMLDivElement>(null);
   const composerCardRef = useRef<HTMLDivElement>(null);
   const blobUrlsRef = useRef<Set<string>>(new Set());
 
+  const syncPlusHoverPill = (el: HTMLElement) => {
+    const box = measureRelativeBox(el, plusListRef.current);
+    if (!box || box.height <= 0) return;
+    setPlusHoverPill((prev) => ({
+      y: Math.max(0, Math.round(box.y)),
+      h: Math.round(box.height),
+      visible: true,
+      instant: !prev.visible,
+    }));
+  };
+
   useEffect(() => {
+    setInnerText("");
+    setInnerChips([]);
+    setInnerImages([]);
+    setDismissedAutoNode(null);
     setMenuMode("none");
     setPlusMenuOpen(false);
+    setDragOver(false);
   }, [draftKey]);
 
   useEffect(() => {
@@ -328,37 +439,145 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     };
   }, []);
 
-  useEffect(() => {
-    if (menuMode === "none") return;
-    const activeEl = popoverListRef.current?.querySelector(".popover-item.active") as HTMLElement | null;
+  useLayoutEffect(() => {
+    if (menuMode === "none") {
+      setCmdHoverPill((p) => (p.visible ? { ...p, visible: false, instant: true } : p));
+      return;
+    }
+    const innerEl = popoverInnerRef.current;
+    const activeEl = innerEl?.querySelector(".popover-item.active") as HTMLElement | null;
     activeEl?.scrollIntoView({ block: "nearest" });
-  }, [activeIdx, menuMode]);
+    const box = measureRelativeBox(activeEl, innerEl);
+    if (!box || box.height <= 0) {
+      setCmdHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
+      return;
+    }
+    setCmdHoverPill((prev) => ({
+      y: Math.max(0, Math.round(box.y)),
+      h: Math.round(box.height),
+      visible: true,
+      instant: !prev.visible,
+    }));
+  }, [activeIdx, menuMode, menuQuery, projectFiles.length]);
 
-  const attachImageFiles = async (rawFiles: FileList | File[]) => {
+  const attachGeneralFile = async (
+    file: File,
+    opts?: { downgradedFromImage?: boolean; origin?: ReturnType<typeof makeOriginDraftUpdaters> }
+  ): Promise<boolean> => {
+    const origin = opts?.origin || makeOriginDraftUpdaters();
+    const nativePath =
+      typeof (file as any)?.path === "string" ? String((file as any).path).trim() : "";
+    if (nativePath) {
+      origin.appendChip({
+        id: `file:${nativePath}`,
+        kind: "file",
+        label: nativePath.split(/[\\/]/).pop() || file.name || nativePath,
+        value: nativePath,
+      });
+      if (opts?.downgradedFromImage) {
+        showToast(
+          pick(
+            `图片 ${file.name} 超过 20 MB，已自动降级为文件路径引用`,
+            `Image ${file.name} exceeds 20 MB — attached as file path reference`
+          ),
+          "info"
+        );
+      }
+      return true;
+    }
+    if (file.size === 0) {
+      showToast(
+        pick(
+          `无法读取空文件或目录「${file.name}」，请通过 + → 附加文件夹选择`,
+          `Cannot read empty file or folder "${file.name}" — use + → Attach Folder`
+        ),
+        "info"
+      );
+      return false;
+    }
+    if (file.size > MAX_DROPPED_FILE_BYTES) {
+      showToast(
+        pick(
+          `文件 ${file.name} (${formatUploadBytes(file.size)}) 超过 1 GB 浏览器上传上限，请改用 + → 附加文件 选择本地路径`,
+          `File ${file.name} (${formatUploadBytes(file.size)}) exceeds the 1 GB browser upload cap — use + → Attach File instead`
+        ),
+        "error"
+      );
+      return false;
+    }
+    if (opts?.downgradedFromImage) {
+      showToast(
+        pick(
+          `图片 ${file.name} (${formatUploadBytes(file.size)}) 超过 20 MB，正在按文件路径上传引用…`,
+          `Image ${file.name} (${formatUploadBytes(file.size)}) exceeds 20 MB — uploading as file reference…`
+        ),
+        "info"
+      );
+    } else if (file.size > MAX_IMAGE_BYTES) {
+      showToast(
+        pick(
+          `正在上传大文件 ${file.name} (${formatUploadBytes(file.size)})…`,
+          `Uploading large file ${file.name} (${formatUploadBytes(file.size)})…`
+        ),
+        "info"
+      );
+    }
+    try {
+      const uploaded = await api.uploadDroppedFile(file);
+      origin.appendChip({
+        id: `file:${uploaded.path}`,
+        kind: "file",
+        label: uploaded.name || file.name,
+        value: uploaded.path,
+      });
+      return true;
+    } catch (err: any) {
+      showToast(err?.message || pick(`添加文件 ${file.name} 失败`, `Failed to attach ${file.name}`), "error");
+      return false;
+    }
+  };
+
+  const attachImageFiles = async (
+    rawFiles: FileList | File[],
+    originOverride?: ReturnType<typeof makeOriginDraftUpdaters>
+  ) => {
     if (!allowImages) return;
+    const origin = originOverride || makeOriginDraftUpdaters();
     const files = Array.from(rawFiles || []).filter((f) => {
       if (ACCEPTED_IMAGE_TYPES.has(f.type)) return true;
       return /\.(png|jpe?g|webp|gif)$/i.test(f.name || "");
     });
     if (files.length === 0) {
-      showToast("仅支持 PNG / JPEG / WebP / GIF 图片格式", "error");
+      showToast(pick("仅支持 PNG / JPEG / WebP / GIF 图片格式", "Only PNG / JPEG / WebP / GIF images are supported"), "error");
       return;
     }
+    const inlineCandidates: File[] = [];
+    const oversizedImages: File[] = [];
+    for (const file of files) {
+      if (file.size > MAX_IMAGE_BYTES) {
+        oversizedImages.push(file);
+      } else {
+        inlineCandidates.push(file);
+      }
+    }
+    let downgradedAdded = 0;
+    for (const bigImg of oversizedImages) {
+      if (await attachGeneralFile(bigImg, { downgradedFromImage: true, origin })) {
+        downgradedAdded += 1;
+      }
+    }
+    if (downgradedAdded > 0) {
+      textareaRef.current?.focus();
+    }
+    if (inlineCandidates.length === 0) return;
+
     const remaining = Math.max(0, MAX_ATTACHED_IMAGES - images.length);
     if (remaining === 0) {
-      showToast(`单条消息最多附带 ${MAX_ATTACHED_IMAGES} 张图片`, "info");
+      showToast(pick(`单条消息最多附带 ${MAX_ATTACHED_IMAGES} 张图片`, `Up to ${MAX_ATTACHED_IMAGES} images per message`), "info");
       return;
     }
-    const batch = files.slice(0, remaining);
-    const updateOriginImages = onDraftAttachmentsChange
-      ? onDraftAttachmentsChange
-      : (next: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[])) =>
-          setInnerImages(next);
+    const batch = inlineCandidates.slice(0, remaining);
     for (const file of batch) {
-      if (file.size > MAX_IMAGE_BYTES) {
-        showToast(`图片 ${file.name} 超过 20 MB 限制`, "error");
-        continue;
-      }
       const tempId = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const previewUrl = URL.createObjectURL(file);
       blobUrlsRef.current.add(previewUrl);
@@ -372,10 +591,10 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         previewUrl,
         uploading: true,
       };
-      updateOriginImages((prev) => [...prev, placeholder]);
+      origin.updateImages((prev) => [...prev, placeholder]);
       try {
         const uploaded = await api.uploadChatAttachment(file);
-        updateOriginImages((prev) =>
+        origin.updateImages((prev) =>
           prev.map((item) =>
             item.id === tempId
               ? { ...uploaded, previewUrl: uploaded.url ? undefined : previewUrl, uploading: false }
@@ -389,8 +608,8 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
       } catch (err: any) {
         URL.revokeObjectURL(previewUrl);
         blobUrlsRef.current.delete(previewUrl);
-        updateOriginImages((prev) => prev.filter((item) => item.id !== tempId));
-        showToast(err?.message || `上传图片 ${file.name} 失败`, "error");
+        origin.updateImages((prev) => prev.filter((item) => item.id !== tempId));
+        showToast(err?.message || pick(`上传图片 ${file.name} 失败`, `Failed to upload image ${file.name}`), "error");
       }
     }
   };
@@ -398,99 +617,136 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   const isImageFileName = (name: string) => /\.(png|jpe?g|webp|gif)$/i.test(name || "");
 
   const attachDroppedFiles = async (rawFiles: FileList | File[]) => {
+    const origin = makeOriginDraftUpdaters();
     const all = Array.from(rawFiles || []);
     if (all.length === 0) return;
     const imageBatch: File[] = [];
+    const oversizedImageBatch: File[] = [];
     const generalBatch: File[] = [];
     for (const f of all) {
       if (allowImages && (ACCEPTED_IMAGE_TYPES.has(f.type) || isImageFileName(f.name))) {
-        imageBatch.push(f);
+        if (f.size > MAX_IMAGE_BYTES) {
+          oversizedImageBatch.push(f);
+        } else {
+          imageBatch.push(f);
+        }
       } else {
         generalBatch.push(f);
       }
     }
     if (imageBatch.length > 0) {
-      await attachImageFiles(imageBatch);
+      await attachImageFiles(imageBatch, origin);
     }
     let addedGeneral = 0;
-    for (const file of generalBatch) {
-      const nativePath = typeof (file as any)?.path === "string" ? String((file as any).path).trim() : "";
-      if (nativePath) {
-        addChip({
-          id: `file:${nativePath}`,
-          kind: "file",
-          label: nativePath.split(/[\\/]/).pop() || file.name || nativePath,
-          value: nativePath,
-        });
-        addedGeneral += 1;
-        continue;
-      }
-      if (file.size > MAX_IMAGE_BYTES) {
-        showToast(`文件 ${file.name} 超过 20 MB 限制`, "error");
-        continue;
-      }
-      if (file.size === 0) {
-        showToast(`无法读取空文件或目录「${file.name}」，请通过 + → 附加文件夹选择`, "info");
-        continue;
-      }
-      try {
-        const uploaded = await api.uploadDroppedFile(file);
-        addChip({
-          id: `file:${uploaded.path}`,
-          kind: "file",
-          label: uploaded.name || file.name,
-          value: uploaded.path,
-        });
-        addedGeneral += 1;
-      } catch (err: any) {
-        showToast(err?.message || `添加文件 ${file.name} 失败`, "error");
+    let addedDowngraded = 0;
+    for (const file of oversizedImageBatch) {
+      if (await attachGeneralFile(file, { downgradedFromImage: true, origin })) {
+        addedDowngraded += 1;
       }
     }
-    if (addedGeneral > 0) {
+    for (const file of generalBatch) {
+      if (await attachGeneralFile(file, { origin })) {
+        addedGeneral += 1;
+      }
+    }
+    if (addedGeneral > 0 || addedDowngraded > 0) {
       textareaRef.current?.focus();
-      showToast(`已附加 ${addedGeneral} 个文件到上下文`, "ok");
+      if (addedGeneral > 0) {
+        showToast(
+          pick(
+            `已附加 ${addedGeneral} 个文件到上下文`,
+            `Attached ${addedGeneral} ${addedGeneral === 1 ? "file" : "files"} to context`
+          ),
+          "ok"
+        );
+      }
     }
   };
 
-  const attachDroppedPathsRef = useRef<(paths: string[]) => Promise<void>>(async () => {});
-  attachDroppedPathsRef.current = async (rawPaths: string[]) => {
-    const cleaned = rawPaths.map((p) => p.trim()).filter(Boolean);
+  const attachDroppedFileRefsRef = useRef<(refs: DroppedFileRef[]) => Promise<void>>(async () => {});
+  attachDroppedFileRefsRef.current = async (rawRefs: DroppedFileRef[]) => {
+    const origin = makeOriginDraftUpdaters();
+    const cleaned = rawRefs
+      .map((r) => ({
+        path: (r.path || "").trim(),
+        label: r.label?.trim() || undefined,
+        lineTag: r.lineTag?.trim() || undefined,
+      }))
+      .filter((r) => Boolean(r.path));
     if (cleaned.length === 0) return;
     let addedChips = 0;
     let addedImgs = 0;
-    for (const rawPath of cleaned) {
-      if (allowImages && isImageFileName(rawPath)) {
+    const downgradedImages: string[] = [];
+    for (const ref of cleaned) {
+      const rawPath = ref.path;
+      if (allowImages && !ref.lineTag && isImageFileName(rawPath)) {
         if (images.length + addedImgs >= MAX_ATTACHED_IMAGES) {
-          showToast(`单条消息最多附带 ${MAX_ATTACHED_IMAGES} 张图片`, "info");
+          showToast(pick(`单条消息最多附带 ${MAX_ATTACHED_IMAGES} 张图片`, `Up to ${MAX_ATTACHED_IMAGES} images per message`), "info");
           continue;
         }
         try {
           const uploaded = await api.attachImageFromPath(rawPath);
-          setImages((prev) => [...prev, { ...uploaded, uploading: false }]);
+          origin.updateImages((prev) => [...prev, { ...uploaded, uploading: false }]);
           addedImgs += 1;
           continue;
-        } catch {
-          // If reading as image fails (e.g. directory named .png), fall back to path chip
+        } catch (err: any) {
+          const errMsg = String(err?.message || "");
+          if (/20\s*MB|超过|large|size/i.test(errMsg)) {
+            const nameOnly = rawPath.replace(/\\/g, "/").split("/").pop() || rawPath;
+            downgradedImages.push(nameOnly);
+          }
+          // Fall back to local path chip (oversized image or directory named .png)
         }
       }
       const norm = rawPath.replace(/\\/g, "/");
-      const label = norm.replace(/\/+$/, "").split("/").filter(Boolean).pop() || norm;
-      addChip({
-        id: `file:${norm}`,
+      const baseLabel = ref.label || norm.replace(/\/+$/, "").split("/").filter(Boolean).pop() || norm;
+      const chipLabel =
+        ref.lineTag && !baseLabel.includes(ref.lineTag)
+          ? `${baseLabel}:${ref.lineTag}`
+          : baseLabel;
+      const chipValue = ref.lineTag ? `${norm}#${ref.lineTag}` : norm;
+      origin.appendChip({
+        id: `file:${chipValue}`,
         kind: "file",
-        label,
-        value: norm,
+        label: chipLabel,
+        value: chipValue,
       });
       addedChips += 1;
     }
     if (addedChips > 0 || addedImgs > 0) {
       textareaRef.current?.focus();
       const total = addedChips + addedImgs;
-      showToast(`已拖入 ${total} 项到输入框上下文`, "ok");
+      if (downgradedImages.length > 0) {
+        const sample =
+          downgradedImages.length === 1
+            ? pick(`图片 ${downgradedImages[0]}`, `Image ${downgradedImages[0]}`)
+            : pick(`${downgradedImages.length} 张图片`, `${downgradedImages.length} images`);
+        showToast(
+          pick(
+            `${sample} 超过 20 MB，已自动降级为本地文件路径引用`,
+            `${sample} exceeds 20 MB — attached as local file path reference`
+          ),
+          "info"
+        );
+      } else {
+        showToast(
+          pick(
+            `已拖入 ${total} 项到输入框上下文`,
+            `Added ${total} ${total === 1 ? "item" : "items"} to composer context`
+          ),
+          "ok"
+        );
+      }
     }
   };
 
-  // Native Tauri v2 OS drag-and-drop bridge (WebView2 swallows HTML5 drop when dragDropEnabled=true)
+  const attachDroppedPathsRef = useRef<(paths: string[]) => Promise<void>>(async () => {});
+  attachDroppedPathsRef.current = async (rawPaths: string[]) => {
+    await attachDroppedFileRefsRef.current(rawPaths.map((p) => ({ path: p })));
+  };
+
+  // Native Tauri v2 OS drag-and-drop bridge (WebView2 swallows HTML5 drop when dragDropEnabled=true;
+  // under `unstable` multi-webview, drops arrive on WebviewEvent / `tauri://drag-*` instead of WindowEvent)
   useEffect(() => {
     const isDropTarget = (x?: number, y?: number): boolean => {
       const cardEl = composerCardRef.current;
@@ -501,9 +757,8 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
       if (cardRect.width <= 0 || cardRect.height <= 0) return false;
 
       if (typeof x === "number" && typeof y === "number") {
-        const dpr = window.devicePixelRatio || 1;
-        const cx = x / dpr;
-        const cy = y / dpr;
+        const cssZoom = parseFloat(document.documentElement.style.zoom || "1") || 1;
+        const { x: cx, y: cy } = physicalToCssCoords(x, y, window.devicePixelRatio || 1, cssZoom);
         const hitEl =
           (cardEl.closest(".ade-home-console") as HTMLElement | null) ||
           (cardEl.closest(".ade-composer-dock") as HTMLElement | null) ||
@@ -526,27 +781,101 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
       return true;
     };
 
-    const onNativeDrag = (e: Event) => {
-      const detail = (e as CustomEvent<{ kind?: string; paths?: string[]; x?: number; y?: number }>).detail;
-      if (!detail?.kind) return;
-      if (detail.kind === "leave") {
+    const shouldAcceptDrop = createDropDeduper(250);
+    const handleDragPayload = (item: NormalizedNativeDragPayload | null) => {
+      if (!item) return;
+      if (item.kind === "leave") {
         setDragOver(false);
         return;
       }
-      const hit = isDropTarget(detail.x, detail.y);
-      if (detail.kind === "enter" || detail.kind === "over") {
+      const hit = isDropTarget(item.x, item.y);
+      if (item.kind === "enter" || item.kind === "over") {
         setDragOver(hit);
         return;
       }
-      if (detail.kind === "drop") {
+      if (item.kind === "drop") {
         setDragOver(false);
-        if (hit && Array.isArray(detail.paths) && detail.paths.length > 0) {
-          void attachDroppedPathsRef.current(detail.paths);
+        if (hit && item.paths.length > 0 && shouldAcceptDrop(item.paths)) {
+          void attachDroppedPathsRef.current(item.paths);
         }
       }
     };
+
+    const onNativeDrag = (e: Event) => {
+      handleDragPayload(normalizeTauriDragEvent((e as CustomEvent).detail));
+    };
     window.addEventListener("wf:native-drag", onNativeDrag);
-    return () => window.removeEventListener("wf:native-drag", onNativeDrag);
+
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const trackUnlisten = (promise: unknown) => {
+      if (!promise || typeof (promise as Promise<unknown>).then !== "function") return;
+      void (promise as Promise<unknown>)
+        .then((fn) => {
+          if (typeof fn !== "function") return;
+          const unlisten = fn as () => void;
+          if (disposed) {
+            unlisten();
+          } else {
+            unlisteners.push(unlisten);
+          }
+        })
+        .catch(() => {
+          // Ignore when running in plain browser mode or capability unavailable
+        });
+    };
+
+    const tauriGlobal = (window as unknown as {
+      __TAURI__?: {
+        webview?: {
+          getCurrentWebview?: () => {
+            onDragDropEvent?: (cb: (ev: unknown) => void) => Promise<() => void>;
+          };
+        };
+        event?: {
+          listen?: (eventName: string, cb: (ev: { payload?: unknown }) => void) => Promise<() => void>;
+        };
+      };
+    }).__TAURI__;
+
+    const curWv = tauriGlobal?.webview?.getCurrentWebview?.();
+    if (typeof curWv?.onDragDropEvent === "function") {
+      trackUnlisten(
+        curWv.onDragDropEvent((ev) => {
+          handleDragPayload(normalizeTauriDragEvent(ev));
+        })
+      );
+    } else if (typeof tauriGlobal?.event?.listen === "function") {
+      for (const eventName of [
+        "tauri://drag-enter",
+        "tauri://drag-over",
+        "tauri://drag-drop",
+        "tauri://drag-leave",
+      ]) {
+        trackUnlisten(
+          tauriGlobal.event.listen(eventName, (ev) => {
+            handleDragPayload(
+              normalizeTauriDragEvent({
+                event: eventName,
+                payload: ev && typeof ev === "object" && "payload" in ev ? ev.payload : ev,
+              })
+            );
+          })
+        );
+      }
+    }
+
+    return () => {
+      disposed = true;
+      window.removeEventListener("wf:native-drag", onNativeDrag);
+      for (const unlisten of unlisteners) {
+        try {
+          unlisten();
+        } catch {
+          // ignore
+        }
+      }
+    };
   }, []);
 
   const removeImage = (id: string) => {
@@ -580,13 +909,17 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPlusMenuOpen(false);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setPlusMenuOpen(false);
+      }
     };
     document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     return () => {
       document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
     };
   }, [plusMenuOpen]);
 
@@ -630,8 +963,8 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         chips.length > 0 ||
         (autoAttachSelectedNode && selectedNode && dismissedAutoNode !== selectedNode.id)
     );
-    return `${variant}|${providerId}|${loadingModels ? 1 : 0}|${extraFooterLeft ? 1 : 0}|${turning ? 1 : 0}|${hasFooterSendable ? 1 : 0}|${optSig}`;
-  }, [variant, providerId, loadingModels, extraFooterLeft, turning, text, images, chips, autoAttachSelectedNode, selectedNode, dismissedAutoNode, configOptions]);
+    return `${variant}|${providerId}|${loadingModels ? 1 : 0}|${providerSlot ? 1 : 0}|${extraFooterLeft ? 1 : 0}|${extraFooterRight ? 1 : 0}|${turning ? 1 : 0}|${hasFooterSendable ? 1 : 0}|${optSig}`;
+  }, [variant, providerId, loadingModels, providerSlot, extraFooterLeft, extraFooterRight, turning, text, images, chips, autoAttachSelectedNode, selectedNode, dismissedAutoNode, configOptions]);
 
   // Measure actual required full width vs. icon-only + 1.5-char readability floor dynamically:
   // only compress when display space is genuinely insufficient to fit all options in full.
@@ -700,8 +1033,16 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         let rightChildrenFull = 0;
         let rightMin = 0;
         let rightCount = 0;
+        let hasFlexibleRight = false;
         if (rightEl) {
           for (const child of Array.from(rightEl.children) as HTMLElement[]) {
+            if (child.dataset.footerFlexible === "true") {
+              hasFlexibleRight = true;
+              continue;
+            }
+            if (child.dataset.footerOverflow === "true") {
+              continue;
+            }
             const rectW = Math.ceil(child.getBoundingClientRect().width);
             if (rectW <= 0) continue;
             rightCount += 1;
@@ -754,7 +1095,9 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
           ? Math.max(Math.ceil(leftEl.getBoundingClientRect().width), Math.ceil(leftChildrenFull))
           : 0;
         const rightFull = rightEl
-          ? Math.max(Math.ceil(rightEl.getBoundingClientRect().width), Math.ceil(rightChildrenFull))
+          ? hasFlexibleRight
+            ? Math.ceil(rightChildrenFull)
+            : Math.max(Math.ceil(rightEl.getBoundingClientRect().width), Math.ceil(rightChildrenFull))
           : 0;
         const fullWidth = Math.ceil(padX + leftFull + rightFull + fullGap);
         const minRowWidth = Math.ceil(compactPadX + leftMin + rightMin + groupGap + 4);
@@ -782,9 +1125,20 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
 
     measureAndApply(true);
 
+    let roRaf = 0;
+    let lastObservedWidth = Math.round(footerEl.clientWidth);
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(() => measureAndApply(false));
+      ro = new ResizeObserver(() => {
+        const w = Math.round(footerEl.clientWidth);
+        if (w === lastObservedWidth) return;
+        lastObservedWidth = w;
+        if (roRaf) window.cancelAnimationFrame(roRaf);
+        roRaf = window.requestAnimationFrame(() => {
+          roRaf = 0;
+          measureAndApply(false);
+        });
+      });
       ro.observe(footerEl);
     }
 
@@ -816,10 +1170,87 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
 
     return () => {
       cancelled = true;
+      if (roRaf) window.cancelAnimationFrame(roRaf);
       ro?.disconnect();
       mo?.disconnect();
     };
   }, [footerContentKey, isDock]);
+
+  // Auto-close the compact overflow popover when the composer widens back to 1-row inline pills
+  useEffect(() => {
+    if (footerTier !== "wrap" && overflowOpen) {
+      setOverflowOpen(false);
+    }
+  }, [footerTier, overflowOpen]);
+
+  // Top-layer positioning & dismissal for the single-row narrow tuning popover
+  useLayoutEffect(() => {
+    if (!overflowOpen) {
+      setOverflowCoords(null);
+      return;
+    }
+    const syncPos = () => {
+      const btn = overflowBtnRef.current;
+      if (!btn) return;
+      const r = btn.getBoundingClientRect();
+      const popW = 248;
+      const left = Math.max(10, Math.min(window.innerWidth - popW - 10, Math.round(r.right - popW)));
+      const bottom = Math.max(12, Math.round(window.innerHeight - r.top + 8));
+      setOverflowCoords({ left, bottom });
+    };
+    syncPos();
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node | null;
+      if (!t) return;
+      if (overflowBtnRef.current?.contains(t) || overflowPopRef.current?.contains(t)) return;
+      if (t instanceof Element && t.closest(".sp-popover")) return;
+      setOverflowOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      // Let an open inner SelectPopover handle Escape first
+      try {
+        if (document.querySelector(".sp-popover:popover-open")) return;
+      } catch {
+        // ignore unsupported selector
+      }
+      e.stopPropagation();
+      setOverflowOpen(false);
+      overflowBtnRef.current?.focus();
+    };
+    window.addEventListener("resize", syncPos);
+    window.addEventListener("scroll", syncPos, true);
+    document.addEventListener("mousedown", onDown, true);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("resize", syncPos);
+      window.removeEventListener("scroll", syncPos, true);
+      document.removeEventListener("mousedown", onDown, true);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [overflowOpen]);
+
+  // Promote the mounted overflow portal into the native browser Top Layer (also auto-hides WebView2)
+  const hasOverflowCoords = Boolean(overflowCoords);
+  useLayoutEffect(() => {
+    if (!overflowOpen || !hasOverflowCoords) return;
+    const popEl = overflowPopRef.current;
+    if (!popEl || typeof popEl.showPopover !== "function") return;
+    try {
+      if (!popEl.matches(":popover-open")) popEl.showPopover();
+    } catch {
+      // ignore if already open
+    }
+    return () => {
+      if (typeof popEl.hidePopover === "function") {
+        try {
+          if (popEl.matches(":popover-open")) popEl.hidePopover();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [overflowOpen, hasOverflowCoords]);
 
   // Auto-grow textarea cleanly (compact 30..96px in canvas dock, sleek 40..140px in main, 60..148px in classic hero)
   useEffect(() => {
@@ -828,8 +1259,105 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     const minH = isDock ? 30 : isHero ? 60 : 40;
     const maxH = isDock ? 96 : isHero ? 148 : 140;
     el.style.height = "auto";
-    el.style.height = `${Math.min(maxH, Math.max(minH, el.scrollHeight))}px`;
+    const contentH = el.scrollHeight;
+    el.style.height = `${Math.min(maxH, Math.max(minH, contentH))}px`;
+    el.style.overflowY = contentH > maxH ? "auto" : "hidden";
   }, [text, isDock, isHero]);
+
+  const localizeConfigOptionName = (rawName: string): string => {
+    const trimmed = (rawName || "").trim();
+    if (isEn) return trimmed;
+    const low = trimmed.toLowerCase();
+    const zhNameMap: Record<string, string> = {
+      "thinking level": "思考深度",
+      "reasoning effort": "思考深度",
+      "thinking effort": "思考深度",
+      "thought level": "思考深度",
+      effort: "思考深度",
+      mode: "模式",
+      model: "模型",
+    };
+    return zhNameMap[low] || trimmed;
+  };
+
+  const localizeConfigOptionLabel = (val: string, rawName: string): string => {
+    const trimmed = (rawName || "").trim();
+    const low = trimmed.toLowerCase();
+    if (isEn) {
+      if (val === "" && (low === "provider default" || low === "default")) return "Default";
+      return trimmed;
+    }
+    if (val === "" && (low === "provider default" || low === "default")) return "默认深度";
+    const zhEffortMap: Record<string, string> = {
+      "provider default": "默认深度",
+      default: "默认",
+      auto: "自动",
+      off: "关闭",
+      none: "无",
+      minimal: "极简",
+      low: "低",
+      medium: "中",
+      high: "高",
+      xhigh: "超高",
+      "extra high": "超高",
+      max: "最高",
+    };
+    return zhEffortMap[low] || trimmed;
+  };
+
+  const flattenConfigOptions = (opt: ConfigOptionItem): SelectOption[] => {
+    const isEffortOrModeLike =
+      opt.id !== "model" &&
+      opt.category !== "model" &&
+      /(?:effort|thought|reason|think|depth|level|mode)/i.test(`${opt.id || ""} ${opt.category || ""} ${opt.name || ""}`);
+    const flatOpts: SelectOption[] = [];
+    for (const entry of opt.options || []) {
+      if ("options" in entry && Array.isArray(entry.options)) {
+        for (const sub of entry.options) {
+          flatOpts.push({
+            value: sub.value,
+            label: isEffortOrModeLike ? localizeConfigOptionLabel(sub.value, sub.name) : sub.name,
+            subtitle: sub.description,
+            group: entry.name || entry.group,
+          });
+        }
+      } else {
+        const flat = entry as ConfigOptionValue;
+        flatOpts.push({
+          value: flat.value,
+          label: isEffortOrModeLike || (flat.value === "" && flat.name === "Provider default")
+            ? localizeConfigOptionLabel(flat.value, flat.name)
+            : flat.name,
+          subtitle: flat.description,
+        });
+      }
+    }
+    return flatOpts;
+  };
+
+  const secondaryConfigOptions = useMemo(
+    () =>
+      configOptions
+        .slice(0, 4)
+        .filter((opt) => opt.id !== "model" && opt.category !== "model"),
+    [configOptions]
+  );
+
+  const hasOverflowControls = providerSlot === undefined || secondaryConfigOptions.length > 0;
+
+  const overflowSummaryTitle = useMemo(() => {
+    const parts: string[] = [];
+    if (providerSlot === undefined && providerId) parts.push(providerId);
+    for (const opt of secondaryConfigOptions) {
+      const flat = flattenConfigOptions(opt);
+      const lbl =
+        flat.find((o) => o.value === (opt.currentValue || ""))?.label || opt.currentValue || "";
+      if (lbl) parts.push(lbl);
+    }
+    return parts.length > 0
+      ? pick(`引擎与参数（${parts.join(" · ")}）`, `Engine & Options (${parts.join(" · ")})`)
+      : pick("引擎与参数设置", "Engine & Options");
+  }, [providerSlot, providerId, secondaryConfigOptions, isEn, pick]);
 
   const effectiveChips = useMemo(() => {
     const list = [...chips];
@@ -855,7 +1383,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     if (contextMode === "canvas") {
       for (const n of activeGraph?.nodes || []) {
         if (!q || n.id.toLowerCase().includes(q) || n.name.toLowerCase().includes(q)) {
-          out.push({ id: `node:${n.id}`, kind: "node", label: n.name, value: n.id, sub: `节点 · ${n.kind}` });
+          out.push({ id: `node:${n.id}`, kind: "node", label: n.name, value: n.id, sub: `${pick("节点", "Node")} · ${n.kind}` });
         }
       }
     } else {
@@ -866,13 +1394,13 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
             kind: "file",
             label: f.name,
             value: f.path,
-            sub: f.dir ? `文件 · ${f.dir}` : "项目文件",
+            sub: f.dir ? `${pick("文件", "File")} · ${f.dir}` : pick("项目文件", "Project File"),
           });
         }
       }
       for (const wf of overview?.workflows || []) {
         if (!q || wf.id.toLowerCase().includes(q) || wf.name.toLowerCase().includes(q)) {
-          out.push({ id: `wf:${wf.id}`, kind: "workflow", label: wf.name, value: wf.id, sub: "工作流" });
+          out.push({ id: `wf:${wf.id}`, kind: "workflow", label: wf.name, value: wf.id, sub: pick("工作流", "Workflow") });
         }
       }
     }
@@ -883,11 +1411,11 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     }
     for (const tid of Object.keys(overview?.tools || {})) {
       if (!q || tid.toLowerCase().includes(q)) {
-        out.push({ id: `tool:${tid}`, kind: "tool", label: tid, value: tid, sub: "插件工具" });
+        out.push({ id: `tool:${tid}`, kind: "tool", label: tid, value: tid, sub: pick("插件工具", "Plugin Tool") });
       }
     }
     return out.slice(0, 20);
-  }, [activeGraph, contextMode, menuQuery, overview, projectFiles, projectId, skills]);
+  }, [activeGraph, contextMode, menuQuery, overview, pick, projectFiles, projectId, skills]);
 
   const filteredSlashes = useMemo(() => {
     const q = menuQuery.toLowerCase();
@@ -1104,7 +1632,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     let composed = clean;
     if (sentChips.length > 0) {
       const ctxLines = buildContextLines(sentChips);
-      const hasCodeChip = sentChips.some((c) => c.kind === "code");
+      const hasCodeChip = sentChips.some((c) => c.kind === "code" || c.kind === "browser");
       const fallbackPrompt = hasCodeChip ? CODE_ONLY_PROMPT_SENTINEL : FILE_ONLY_PROMPT_SENTINEL;
       composed = `【附加聚焦上下文】\n${ctxLines.join("\n")}\n\n${clean || fallbackPrompt}`;
     }
@@ -1136,20 +1664,63 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
           role="listbox"
           aria-label={
             menuMode === "mention"
-              ? "引用上下文"
+              ? pick("引用上下文", "Mention Context")
               : menuMode === "slash_arg"
-              ? `/${activeSlashCmd} 参数选项`
-              : "斜杠命令"
+              ? pick(`/${activeSlashCmd} 参数选项`, `/${activeSlashCmd} options`)
+              : pick("斜杠命令", "Slash Commands")
           }
         >
           <div className="composer-popover-list" ref={popoverListRef}>
-            {menuMode === "mention" ? (
-              mentionCandidates.length === 0 ? (
-                <div className="composer-popover-empty">无匹配项</div>
-              ) : (
-                mentionCandidates.map((item, idx) => (
+            <div
+              ref={popoverInnerRef}
+              className={`composer-popover-inner ${cmdHoverPill.visible ? "has-hover-pill" : ""}`}
+            >
+              <span
+                aria-hidden="true"
+                className={`sp-hover-pill ${cmdHoverPill.instant ? "is-instant" : ""}`}
+                style={{
+                  opacity: cmdHoverPill.visible ? 1 : 0,
+                  height: cmdHoverPill.h,
+                  transform: `translate3d(0, ${cmdHoverPill.y}px, 0)`,
+                }}
+              />
+              {menuMode === "mention" ? (
+                mentionCandidates.length === 0 ? (
+                  <div className="composer-popover-empty">{pick("无匹配项", "No matches")}</div>
+                ) : (
+                  mentionCandidates.map((item, idx) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === activeIdx}
+                      className={`popover-item ${idx === activeIdx ? "active" : ""}`}
+                      onMouseEnter={() => setActiveIdx(idx)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        pickMention(item);
+                      }}
+                    >
+                      <span className="popover-item-icon">
+                        {item.kind === "file" ? (
+                          <FileCode2 size={15} strokeWidth={1.7} />
+                        ) : item.kind === "skill" ? (
+                          <Sparkles size={15} strokeWidth={1.7} />
+                        ) : item.kind === "tool" ? (
+                          <Blocks size={15} strokeWidth={1.7} />
+                        ) : (
+                          <Workflow size={15} strokeWidth={1.7} />
+                        )}
+                      </span>
+                      <span className="popover-item-cmd">{item.label}</span>
+                      <span className="popover-item-desc">{item.sub}</span>
+                    </button>
+                  ))
+                )
+              ) : menuMode === "slash_arg" ? (
+                filteredSlashArgs.map((opt, idx) => (
                   <button
-                    key={item.id}
+                    key={`${activeSlashCmd}:${opt.value}`}
                     type="button"
                     role="option"
                     aria-selected={idx === activeIdx}
@@ -1157,75 +1728,46 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     onMouseEnter={() => setActiveIdx(idx)}
                     onMouseDown={(e) => {
                       e.preventDefault();
-                      pickMention(item);
+                      pickSlashArg(activeSlashCmd, opt);
                     }}
                   >
                     <span className="popover-item-icon">
-                      {item.kind === "file" ? (
-                        <FileCode2 size={15} strokeWidth={1.7} />
-                      ) : item.kind === "skill" ? (
-                        <Sparkles size={15} strokeWidth={1.7} />
-                      ) : item.kind === "tool" ? (
-                        <Blocks size={15} strokeWidth={1.7} />
-                      ) : (
-                        <Workflow size={15} strokeWidth={1.7} />
-                      )}
+                      <SlashCmdIcon cmd={activeSlashCmd} size={15} />
                     </span>
-                    <span className="popover-item-cmd">{item.label}</span>
-                    <span className="popover-item-desc">{item.sub}</span>
+                    <span className="popover-item-cmd">
+                      /{activeSlashCmd} {opt.label || opt.value.trim()}
+                    </span>
+                    <span className="popover-item-desc">{opt.desc}</span>
                   </button>
                 ))
-              )
-            ) : menuMode === "slash_arg" ? (
-              filteredSlashArgs.map((opt, idx) => (
-                <button
-                  key={`${activeSlashCmd}:${opt.value}`}
-                  type="button"
-                  role="option"
-                  aria-selected={idx === activeIdx}
-                  className={`popover-item ${idx === activeIdx ? "active" : ""}`}
-                  onMouseEnter={() => setActiveIdx(idx)}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    pickSlashArg(activeSlashCmd, opt);
-                  }}
-                >
-                  <span className="popover-item-icon">
-                    <SlashCmdIcon cmd={activeSlashCmd} size={15} />
-                  </span>
-                  <span className="popover-item-cmd">
-                    /{activeSlashCmd} {opt.label || opt.value.trim()}
-                  </span>
-                  <span className="popover-item-desc">{opt.desc}</span>
-                </button>
-              ))
-            ) : filteredSlashes.length === 0 ? (
-              <div className="composer-popover-empty">无匹配指令</div>
-            ) : (
-              filteredSlashes.map((item, idx) => (
-                <button
-                  key={item.cmd}
-                  type="button"
-                  role="option"
-                  aria-selected={idx === activeIdx}
-                  className={`popover-item ${idx === activeIdx ? "active" : ""}`}
-                  onMouseEnter={() => setActiveIdx(idx)}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    pickSlash(item);
-                  }}
-                >
-                  <span className="popover-item-icon">
-                    <SlashCmdIcon cmd={item.cmd} size={15} />
-                  </span>
-                  <span className="popover-item-cmd">
-                    /{item.cmd}
-                    {item.argHint ? <span className="popover-item-arg">{item.argHint}</span> : null}
-                  </span>
-                  <span className="popover-item-desc">{item.desc}</span>
-                </button>
-              ))
-            )}
+              ) : filteredSlashes.length === 0 ? (
+                <div className="composer-popover-empty">{pick("无匹配指令", "No matching commands")}</div>
+              ) : (
+                filteredSlashes.map((item, idx) => (
+                  <button
+                    key={item.cmd}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === activeIdx}
+                    className={`popover-item ${idx === activeIdx ? "active" : ""}`}
+                    onMouseEnter={() => setActiveIdx(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      pickSlash(item);
+                    }}
+                  >
+                    <span className="popover-item-icon">
+                      <SlashCmdIcon cmd={item.cmd} size={15} />
+                    </span>
+                    <span className="popover-item-cmd">
+                      /{item.cmd}
+                      {item.argHint ? <span className="popover-item-arg">{item.argHint}</span> : null}
+                    </span>
+                    <span className="popover-item-desc">{item.desc}</span>
+                  </button>
+                ))
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -1252,7 +1794,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         ref={composerCardRef}
         className={`composer-card ${turning ? "is-turning" : ""} ${dragOver ? "is-drag-over" : ""}`}
         onDragOver={(e) => {
-          if (Array.from(e.dataTransfer.types || []).includes("Files")) {
+          if (hasDroppableFileTransfer(e.dataTransfer)) {
             e.preventDefault();
             e.dataTransfer.dropEffect = "copy";
             if (!dragOver) setDragOver(true);
@@ -1264,10 +1806,16 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
           }
         }}
         onDrop={(e) => {
+          setDragOver(false);
+          const droppedRefs = extractDroppedFileRefs(e.dataTransfer);
+          if (droppedRefs.length > 0) {
+            e.preventDefault();
+            void attachDroppedFileRefsRef.current(droppedRefs);
+            return;
+          }
           const files = e.dataTransfer.files;
           if (files && files.length > 0) {
             e.preventDefault();
-            setDragOver(false);
             void attachDroppedFiles(files);
           }
         }}
@@ -1310,8 +1858,8 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                   <button
                     type="button"
                     className="composer-img-remove"
-                    title="移除图片"
-                    aria-label={`移除图片 ${img.name}`}
+                    title={pick("移除图片", "Remove image")}
+                    aria-label={pick(`移除图片 ${img.name}`, `Remove image ${img.name}`)}
                     onClick={() => removeImage(img.id)}
                   >
                     <X size={10} strokeWidth={2.4} />
@@ -1372,7 +1920,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                 <button
                   type="button"
                   className="ctx-chip-x"
-                  aria-label={`移除 ${chip.label}`}
+                  aria-label={pick(`移除 ${chip.label}`, `Remove ${chip.label}`)}
                   onClick={() => {
                     if (chip.id.startsWith("auto:")) {
                       setDismissedAutoNode(chip.value);
@@ -1392,6 +1940,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         <textarea
           ref={textareaRef}
           className="composer-textarea"
+          data-testid={inputTestId}
           rows={1}
           placeholder={placeholder}
           value={text}
@@ -1460,6 +2009,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
               }
               if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setMenuMode("none");
                 return;
               }
@@ -1489,7 +2039,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
               <button
                 type="button"
                 className={`composer-plus-btn ${plusMenuOpen ? "open" : ""}`}
-                title="添加上下文、文件或快捷指令"
+                title={pick("添加上下文、文件或快捷指令", "Add context, files, or slash commands")}
                 aria-expanded={plusMenuOpen}
                 onClick={() => {
                   setPlusHoverPill((p) => (p.visible ? { ...p, visible: false, instant: true } : p));
@@ -1507,7 +2057,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                   setPlusHoverPill((p) => (p.visible ? { ...p, visible: false } : p))
                 }
               >
-                <div className="composer-plus-menu-list">
+                <div ref={plusListRef} className="composer-plus-menu-list">
                   <span
                     aria-hidden="true"
                     className={`sp-hover-pill ${plusHoverPill.instant ? "is-instant" : ""}`}
@@ -1523,22 +2073,14 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                       className="composer-plus-item"
                       role="menuitem"
                       tabIndex={plusMenuOpen ? 0 : -1}
-                      onMouseEnter={(e) => {
-                        const el = e.currentTarget;
-                        setPlusHoverPill((prev) => ({
-                          y: el.offsetTop,
-                          h: el.offsetHeight,
-                          visible: true,
-                          instant: !prev.visible,
-                        }));
-                      }}
+                      onMouseEnter={(e) => syncPlusHoverPill(e.currentTarget)}
                       onClick={() => {
                         setPlusMenuOpen(false);
                         imgInputRef.current?.click();
                       }}
                     >
                       <ImagePlus size={14} strokeWidth={1.7} />
-                      <span className="composer-plus-item-label">添加图片</span>
+                      <span className="composer-plus-item-label">{pick("添加图片", "Add Image")}</span>
                       <span className="composer-plus-item-hint">Ctrl+V</span>
                     </button>
                   )}
@@ -1548,15 +2090,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     className="composer-plus-item"
                     role="menuitem"
                     tabIndex={plusMenuOpen ? 0 : -1}
-                    onMouseEnter={(e) => {
-                      const el = e.currentTarget;
-                      setPlusHoverPill((prev) => ({
-                        y: el.offsetTop,
-                        h: el.offsetHeight,
-                        visible: true,
-                        instant: !prev.visible,
-                      }));
-                    }}
+                    onMouseEnter={(e) => syncPlusHoverPill(e.currentTarget)}
                     onClick={() => {
                       setPlusMenuOpen(false);
                       setMenuMode("mention");
@@ -1566,7 +2100,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     }}
                   >
                     <AtSign size={13} />
-                    <span className="composer-plus-item-label">引用上下文</span>
+                    <span className="composer-plus-item-label">{pick("引用上下文", "Mention Context")}</span>
                     <span className="composer-plus-item-hint">@</span>
                   </button>
 
@@ -1576,15 +2110,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                       className="composer-plus-item"
                       role="menuitem"
                       tabIndex={plusMenuOpen ? 0 : -1}
-                      onMouseEnter={(e) => {
-                        const el = e.currentTarget;
-                        setPlusHoverPill((prev) => ({
-                          y: el.offsetTop,
-                          h: el.offsetHeight,
-                          visible: true,
-                          instant: !prev.visible,
-                        }));
-                      }}
+                      onMouseEnter={(e) => syncPlusHoverPill(e.currentTarget)}
                       onClick={() => {
                         setPlusMenuOpen(false);
                         setMenuMode("slash");
@@ -1594,7 +2120,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                       }}
                     >
                       <Slash size={13} />
-                      <span className="composer-plus-item-label">快捷编排指令</span>
+                      <span className="composer-plus-item-label">{pick("快捷编排指令", "Slash Commands")}</span>
                       <span className="composer-plus-item-hint">/</span>
                     </button>
                   )}
@@ -1604,19 +2130,11 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     className="composer-plus-item"
                     role="menuitem"
                     tabIndex={plusMenuOpen ? 0 : -1}
-                    onMouseEnter={(e) => {
-                      const el = e.currentTarget;
-                      setPlusHoverPill((prev) => ({
-                        y: el.offsetTop,
-                        h: el.offsetHeight,
-                        visible: true,
-                        instant: !prev.visible,
-                      }));
-                    }}
+                    onMouseEnter={(e) => syncPlusHoverPill(e.currentTarget)}
                     onClick={() => {
                       setPlusMenuOpen(false);
                       openFsPicker({
-                        title: "选择文件作为 AI 上下文",
+                        title: pick("选择文件作为 AI 上下文", "Select File as AI Context"),
                         mode: "file",
                         initialPath: worktreePath || undefined,
                         onPick: (picked) =>
@@ -1630,7 +2148,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     }}
                   >
                     <FileText size={13} />
-                    <span className="composer-plus-item-label">附加文件</span>
+                    <span className="composer-plus-item-label">{pick("附加文件", "Attach File")}</span>
                   </button>
 
                   <button
@@ -1638,19 +2156,11 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     className="composer-plus-item"
                     role="menuitem"
                     tabIndex={plusMenuOpen ? 0 : -1}
-                    onMouseEnter={(e) => {
-                      const el = e.currentTarget;
-                      setPlusHoverPill((prev) => ({
-                        y: el.offsetTop,
-                        h: el.offsetHeight,
-                        visible: true,
-                        instant: !prev.visible,
-                      }));
-                    }}
+                    onMouseEnter={(e) => syncPlusHoverPill(e.currentTarget)}
                     onClick={() => {
                       setPlusMenuOpen(false);
                       openFsPicker({
-                        title: "选择文件夹作为 AI 上下文",
+                        title: pick("选择文件夹作为 AI 上下文", "Select Folder as AI Context"),
                         mode: "dir",
                         initialPath: worktreePath || undefined,
                         onPick: (picked) =>
@@ -1664,35 +2174,39 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     }}
                   >
                     <FolderOpen size={13} />
-                    <span className="composer-plus-item-label">附加文件夹</span>
+                    <span className="composer-plus-item-label">{pick("附加文件夹", "Attach Folder")}</span>
                   </button>
                 </div>
               </div>
             </div>
 
-            <SelectPopover
-              size="pill"
-              mono
-              preferDirection="up"
-              minMenuWidth={196}
-              className="composer-provider-pill"
-              title={
-                providerId
-                  ? `会话引擎：${providerId}（切换自动保留界面历史）`
-                  : "切换当前会话引擎（自动保留界面历史）"
-              }
-              value={providerId}
-              options={providers.map((p): SelectOption => {
-                const pid = p.provider_id || p.id || "";
-                return {
-                  value: pid,
-                  label: pid,
-                  badge: p.available ? "就绪" : "未装",
-                  disabled: !p.available,
-                };
-              })}
-              onChange={(val) => onChangeProvider(val)}
-            />
+            {providerSlot !== undefined ? (
+              providerSlot
+            ) : (
+              <SelectPopover
+                size="pill"
+                mono
+                preferDirection="up"
+                minMenuWidth={196}
+                className="composer-provider-pill"
+                title={
+                  providerId
+                    ? pick(`会话引擎：${providerId}（切换自动保留界面历史）`, `Session Engine: ${providerId} (switching preserves visible history)`)
+                    : pick("切换当前会话引擎（自动保留界面历史）", "Switch session engine (preserves visible history)")
+                }
+                value={providerId}
+                options={providers.map((p): SelectOption => {
+                  const pid = p.provider_id || p.id || "";
+                  return {
+                    value: pid,
+                    label: pid,
+                    badge: p.available ? pick("就绪", "Ready") : pick("未装", "Missing"),
+                    disabled: !p.available,
+                  };
+                })}
+                onChange={(val) => onChangeProvider(val)}
+              />
+            )}
 
             {extraFooterLeft}
           </div>
@@ -1700,7 +2214,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
           <div className="composer-footer-right">
             {loadingModels && configOptions.length === 0 && (
               <span className="badge" style={{ height: 22, fontSize: 10.5 }}>
-                连接中...
+                {pick("连接中...", "Connecting…")}
               </span>
             )}
 
@@ -1719,30 +2233,12 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                       />
                     );
                   }
-                  const flatOpts: SelectOption[] = [];
-                  for (const entry of opt.options || []) {
-                    if ("options" in entry && Array.isArray(entry.options)) {
-                      for (const sub of entry.options) {
-                        flatOpts.push({
-                          value: sub.value,
-                          label: sub.name,
-                          subtitle: sub.description,
-                          group: entry.name || entry.group,
-                        });
-                      }
-                    } else {
-                      const flat = entry as ConfigOptionValue;
-                      flatOpts.push({
-                        value: flat.value,
-                        label: flat.value === "" && flat.name === "Provider default" ? "默认深度" : flat.name,
-                        subtitle: flat.description,
-                      });
-                    }
-                  }
+                  const flatOpts = flattenConfigOptions(opt);
                   const curOptLabel =
                     flatOpts.find((o) => o.value === (opt.currentValue || ""))?.label ||
                     opt.currentValue ||
                     "";
+                  const optDisplayName = localizeConfigOptionName(opt.name);
                   return (
                     <SelectPopover
                       key={opt.id}
@@ -1752,7 +2248,11 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                       maxMenuWidth={310}
                       className="composer-effort-pill"
                       style={{ "--effort-max-w": `${isDock ? 64 : 112}px` } as React.CSSProperties}
-                      title={curOptLabel ? `${opt.name}：${curOptLabel}` : `引擎原生选项 · ${opt.name}`}
+                      title={
+                        curOptLabel
+                          ? `${optDisplayName}: ${curOptLabel}`
+                          : pick(`引擎原生选项 · ${optDisplayName}`, `Engine Option · ${optDisplayName}`)
+                      }
                       value={opt.currentValue || ""}
                       options={flatOpts}
                       onChange={(val, chosen) => onChangeConfig?.(opt.id, val, chosen?.label || val)}
@@ -1762,13 +2262,37 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
               </div>
             )}
 
+            {extraFooterRight}
+
+            {hasOverflowControls && (
+              <button
+                ref={overflowBtnRef}
+                type="button"
+                className={`composer-overflow-btn ${overflowOpen ? "open" : ""}`}
+                data-footer-overflow="true"
+                data-testid="composer-overflow-btn"
+                aria-expanded={overflowOpen}
+                aria-label={pick("引擎与参数设置", "Engine & Options")}
+                title={overflowSummaryTitle}
+                onClick={() => setOverflowOpen((v) => !v)}
+              >
+                <SlidersHorizontal size={isDock ? 12 : 13.5} strokeWidth={1.85} />
+              </button>
+            )}
+
             {turning && allowQueueWhileTurning && hasSendableContent && !hasUploadingImages && !disabled ? (
               <button
                 key="queue-send"
                 type="button"
                 className="composer-send-btn is-queue-send"
-                data-testid="composer-queue-send-btn"
-                title="加入排队（本轮结束后自动发送；可在上方浮条右侧点发送插队）"
+                data-testid={sendTestId || "composer-queue-send-btn"}
+                title={
+                  queueSendTitle ||
+                  pick(
+                    "加入排队（本轮结束后自动发送；可在上方浮条右侧点发送插队）",
+                    "Queue message (sends automatically when this turn finishes)"
+                  )
+                }
                 onClick={submit}
               >
                 <ArrowUp size={isDock ? 13 : 15} strokeWidth={2.3} />
@@ -1778,9 +2302,14 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                 key="stop"
                 type="button"
                 className={`composer-send-btn stop${stopping ? " is-stopping" : ""}`}
-                data-testid="composer-stop-btn"
+                data-testid={stopTestId || "composer-stop-btn"}
                 disabled={false}
-                title={stopping ? "正在中止… 再次点击强制中断" : "中止当前连接或生成"}
+                title={
+                  stopTitle ||
+                  (stopping
+                    ? pick("正在中止… 再次点击强制中断", "Stopping… click again to force abort")
+                    : pick("中止当前连接或生成", "Stop current generation"))
+                }
                 onClick={onStop}
               >
                 <Square size={isDock ? 10 : 12} />
@@ -1790,12 +2319,13 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                 key="send"
                 type="button"
                 className="composer-send-btn"
-                data-testid="composer-send-btn"
+                data-testid={sendTestId || "composer-send-btn"}
                 disabled={!hasSendableContent || hasUploadingImages || disabled}
                 title={
-                  sendShortcut === "ctrl_enter"
-                    ? "发送 (Ctrl+Enter；Enter 换行；支持粘贴/拖入图片)"
-                    : "发送 (Enter；Shift+Enter 换行；支持粘贴/拖入图片)"
+                  sendTitle ||
+                  (sendShortcut === "ctrl_enter"
+                    ? pick("发送 (Ctrl+Enter；Enter 换行；支持粘贴/拖入图片)", "Send (Ctrl+Enter; Enter for newline; paste/drop images supported)")
+                    : pick("发送 (Enter；Shift+Enter 换行；支持粘贴/拖入图片)", "Send (Enter; Shift+Enter for newline; paste/drop images supported)"))
                 }
                 onClick={submit}
               >
@@ -1805,6 +2335,63 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
           </div>
         </div>
       </div>
+
+      {overflowOpen &&
+        overflowCoords &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={overflowPopRef}
+            popover="manual"
+            role="dialog"
+            aria-label={pick("引擎与参数设置", "Engine & Options")}
+            data-testid="composer-overflow-popover"
+            className="composer-overflow-popover"
+            style={{ left: overflowCoords.left, bottom: overflowCoords.bottom }}
+          >
+            <div className="composer-overflow-head">{pick("引擎与参数", "Engine & Options")}</div>
+            {providerSlot === undefined && (
+              <div className="composer-overflow-row">
+                <span className="composer-overflow-label">{pick("会话引擎", "Session Engine")}</span>
+                <SelectPopover
+                  size="sm"
+                  mono
+                  preferDirection="up"
+                  minMenuWidth={184}
+                  value={providerId}
+                  options={providers.map((p): SelectOption => {
+                    const pid = p.provider_id || p.id || "";
+                    return {
+                      value: pid,
+                      label: pid,
+                      badge: p.available ? pick("就绪", "Ready") : pick("未装", "Missing"),
+                      disabled: !p.available,
+                    };
+                  })}
+                  onChange={(val) => onChangeProvider(val)}
+                />
+              </div>
+            )}
+            {secondaryConfigOptions.map((opt) => {
+              const flatOpts = flattenConfigOptions(opt);
+              return (
+                <div key={opt.id} className="composer-overflow-row">
+                  <span className="composer-overflow-label">{localizeConfigOptionName(opt.name)}</span>
+                  <SelectPopover
+                    size="sm"
+                    preferDirection="up"
+                    minMenuWidth={196}
+                    maxMenuWidth={280}
+                    value={opt.currentValue || ""}
+                    options={flatOpts}
+                    onChange={(val, chosen) => onChangeConfig?.(opt.id, val, chosen?.label || val)}
+                  />
+                </div>
+              );
+            })}
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

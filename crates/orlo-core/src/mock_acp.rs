@@ -151,12 +151,59 @@ async fn call_client_permission<W: AsyncWrite + Unpin + Send>(
     })
     .await;
 
-    if waited.is_err() {
-        let mut st = state.lock().await;
-        st.pending.remove(&req_id);
-        return json!({ "outcome": { "outcome": "cancelled" } });
+    match waited {
+        Ok(val) => val,
+        Err(_) => {
+            let mut st = state.lock().await;
+            st.pending.remove(&req_id);
+            json!({ "outcome": { "outcome": "cancelled" } })
+        }
     }
-    waited.unwrap()
+}
+
+fn parse_chaos_ms(lower: &str, key: &str, default_ms: u64, min_ms: u64, max_ms: u64) -> u64 {
+    let prefix = format!("[chaos:{}=", key);
+    if let Some((_, rest)) = lower.split_once(&prefix) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(val) = digits.parse::<u64>() {
+            return val.clamp(min_ms, max_ms);
+        }
+    }
+    default_ms
+}
+
+async fn sleep_cancellable(cancel_flag: &AtomicBool, total_ms: u64) -> bool {
+    let mut remaining = total_ms;
+    while remaining > 0 {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return true;
+        }
+        let step = remaining.min(40);
+        tokio::time::sleep(Duration::from_millis(step)).await;
+        remaining -= step;
+    }
+    cancel_flag.load(Ordering::Relaxed)
+}
+
+async fn finish_cancelled_turn<W: AsyncWrite + Unpin + Send>(
+    writer: &Arc<Mutex<W>>,
+    sid: &str,
+    rpc_id: Value,
+) {
+    send_update(
+        writer,
+        sid,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "已响应取消指令并中断当前回合。" }
+        }),
+    )
+    .await;
+    send_json(
+        writer,
+        &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "stopReason": "cancelled" } }),
+    )
+    .await;
 }
 
 async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
@@ -265,9 +312,285 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
     let lower_full = full_text.to_lowercase();
     let is_structured_internal = lower_full.contains("wf_memory_extract_v1")
         || lower_full.contains("wf_memory_items")
-        || lower_full.contains("orlo_theme_generate_v1")
-        || lower_full.contains("orlo_theme_spec")
+        || lower_full.contains("wf_theme_generate_v1")
+        || lower_full.contains("wf_theme_spec")
         || lower_full.contains("wf_auto_title_v1");
+
+    // 1b. Zero-LLM chaos scripts for black-box, physics-sentinel, and FTS5 stress testing
+    if !is_structured_internal && lower_user.contains("[chaos:queue_hold]") {
+        let hold_ms = parse_chaos_ms(&lower_user, "hold_ms", 1400, 100, 5000);
+        let tc_id = format!("tc_chaos_hold_{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": format!("[chaos:queue_hold] Holding active turn for {}ms...", hold_ms) }
+            }),
+        )
+        .await;
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": tc_id,
+                "title": "cargo build --workspace",
+                "kind": "execute",
+                "rawInput": { "command": "cargo build --workspace", "hold_ms": hold_ms },
+                "status": "in_progress"
+            }),
+        )
+        .await;
+        if sleep_cancellable(&cancel_flag, hold_ms).await {
+            send_update(
+                &writer,
+                &sid,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tc_id,
+                    "status": "failed",
+                    "rawOutput": "cancelled"
+                }),
+            )
+            .await;
+            finish_cancelled_turn(&writer, &sid, rpc_id).await;
+            return;
+        }
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": tc_id,
+                "status": "completed",
+                "rawOutput": "build finished cleanly"
+            }),
+        )
+        .await;
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("[QUEUE_HOLD_DONE] {}", user_text.trim()) }
+            }),
+        )
+        .await;
+        send_update(
+            &writer,
+            &sid,
+            json!({ "sessionUpdate": "usage_update", "used": 2400, "size": 128000 }),
+        )
+        .await;
+        send_json(
+            &writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": { "inputTokens": 2200, "cachedReadTokens": 1800, "outputTokens": 200, "totalTokens": 2400 }
+                }
+            }),
+        )
+        .await;
+        return;
+    }
+
+    if !is_structured_internal && lower_user.contains("[chaos:marathon]") {
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "正在拆解硬件与软件联合排查任务..." }
+            }),
+        )
+        .await;
+        if sleep_cancellable(&cancel_flag, 40).await {
+            finish_cancelled_turn(&writer, &sid, rpc_id).await;
+            return;
+        }
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "已完成初步定位，接下来并行检索寄存器配置与测量参数。\n\n" }
+            }),
+        )
+        .await;
+        let tc1 = format!("tc_m1_{}", &uuid::Uuid::new_v4().simple().to_string()[..5]);
+        let tc2 = format!("tc_m2_{}", &uuid::Uuid::new_v4().simple().to_string()[..5]);
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": tc1,
+                "title": "orlo_batch_search",
+                "kind": "search",
+                "rawInput": { "pattern": "W6729 P1.4" },
+                "status": "pending"
+            }),
+        )
+        .await;
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": tc2,
+                "title": "read_file",
+                "kind": "read",
+                "rawInput": { "path": "docs/w6729_test.md" },
+                "status": "pending"
+            }),
+        )
+        .await;
+        if sleep_cancellable(&cancel_flag, 50).await {
+            finish_cancelled_turn(&writer, &sid, rpc_id).await;
+            return;
+        }
+        send_update(
+            &writer,
+            &sid,
+            json!({ "sessionUpdate": "tool_call_update", "toolCallId": tc1, "status": "completed", "rawOutput": "2 matches" }),
+        )
+        .await;
+        send_update(
+            &writer,
+            &sid,
+            json!({ "sessionUpdate": "tool_call_update", "toolCallId": tc2, "status": "completed", "rawOutput": "100 Ohm dummy load" }),
+        )
+        .await;
+
+        let default_stall = if lower_user.contains("[chaos:fast]") { 120 } else { 2700 };
+        let stall_ms = parse_chaos_ms(&lower_user, "stall_ms", default_stall, 0, 4000);
+        if sleep_cancellable(&cancel_flag, stall_ms).await {
+            finish_cancelled_turn(&writer, &sid, rpc_id).await;
+            return;
+        }
+
+        let chunks = [
+            "### 排查结果与参数计算\n\n假负载功耗 $P = U^2 / R = 9 / R$：\n\n",
+            "$$\\eta = \\frac{I_{\\text{LED}}}{I_{\\text{LED}} + I_{\\text{dummy}}} \\times 100\\%$$\n\n",
+            "```text\n+------------------+     +---------------------+\n| 稳压源 CH1 5.00V |--->| Pin 9 : VDD (W6729) |\n| 限流 100 mA      |    | Pin 21: P1.4 恒流   |\n+------------------+     +---------------------+\n```\n\n",
+            "| 阻值 | 电流 | 结论 |\n| --- | --- | --- |\n| 100 Ω | 30 mA | 黄金区间 |\n\n",
+            "结论：稳压源 CH1 5.00V 配合 100 Ω 假负载可覆盖 W6729 P1.4 恒流测试。",
+        ];
+        for (idx, chunk) in chunks.iter().enumerate() {
+            send_update(
+                &writer,
+                &sid,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": chunk }
+                }),
+            )
+            .await;
+            if idx + 1 < chunks.len() && sleep_cancellable(&cancel_flag, 45).await {
+                finish_cancelled_turn(&writer, &sid, rpc_id).await;
+                return;
+            }
+        }
+        send_update(
+            &writer,
+            &sid,
+            json!({ "sessionUpdate": "usage_update", "used": 12740, "size": 128000 }),
+        )
+        .await;
+        send_json(
+            &writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 12400,
+                        "cachedReadTokens": 10912,
+                        "outputTokens": 340,
+                        "totalTokens": 12740
+                    }
+                }
+            }),
+        )
+        .await;
+        return;
+    }
+
+    if !is_structured_internal && lower_user.contains("[chaos:dirty]") {
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "\u{1b}[33m[WARN]\u{1b}[0m 串口接收含非标准帧与超长日志..." }
+            }),
+        )
+        .await;
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "串口原始帧记录 (W6729_GBK_SIM: 温度=25.4℃ 电流=19.8mA [0xAA 0x55]):\n```c\nvoid uart_isr(void) {\n"
+                }
+            }),
+        )
+        .await;
+        if sleep_cancellable(&cancel_flag, 60).await {
+            finish_cancelled_turn(&writer, &sid, rpc_id).await;
+            return;
+        }
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "  SBUF = 0x5A;\n}\n```\n\n" }
+            }),
+        )
+        .await;
+        let long_line = "A1B2".repeat(2560); // 10,240 unbroken chars
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("```text\n{}\n```\n", long_line) }
+            }),
+        )
+        .await;
+        send_update(
+            &writer,
+            &sid,
+            json!({ "sessionUpdate": "usage_update", "used": 4800, "size": 128000 }),
+        )
+        .await;
+        send_json(
+            &writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 3200,
+                        "cachedReadTokens": 2400,
+                        "outputTokens": 1600,
+                        "totalTokens": 4800
+                    }
+                }
+            }),
+        )
+        .await;
+        return;
+    }
 
     // 2. Permission scenarios (storm > sensitive > safe_read > other_read > exec > edit/permission)
     let triggers_storm = !is_structured_internal && lower_user.contains("perm_storm");
@@ -1088,7 +1411,7 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
             items.len(),
             serde_json::to_string_pretty(&items).unwrap_or_default()
         ));
-    } else if lower_full.contains("orlo_theme_generate_v1") || lower_full.contains("orlo_theme_spec") {
+    } else if lower_full.contains("wf_theme_generate_v1") || lower_full.contains("wf_theme_spec") {
         let theme_req = full_text
             .split_once("THEME_REQUEST:")
             .map(|(_, rest)| rest.lines().next().unwrap_or("").trim())
@@ -1220,7 +1543,7 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
 
         reply_parts.clear();
         reply_parts.push(format!(
-            "已为你生成定制主题「{}」，并附带标准主题规范（Studio 将自动保存并应用）：\n\n```orlo_theme_spec\n{}\n```",
+            "已为你生成定制主题「{}」，并附带标准主题规范（Studio 将自动保存并应用）：\n\n```wf_theme_spec\n{}\n```",
             spec["name"].as_str().unwrap_or("定制主题"),
             serde_json::to_string_pretty(&spec).unwrap_or_default()
         ));
@@ -1367,7 +1690,7 @@ where
                         "result": {
                             "protocolVersion": 1,
                             "agentInfo": {
-                                "name": "orlo-mock-acp-rust",
+                                "name": "workflow-mock-acp-rust",
                                 "version": "2.0.0",
                                 "pid": std::process::id()
                             },
@@ -1576,4 +1899,129 @@ where
 /// Serves the built-in Mock ACP v1 server on process stdin/stdout (`wf mock-acp`).
 pub async fn serve_stdio() {
     serve_io(tokio::io::stdin(), tokio::io::stdout()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn run_mock_prompt(prompt_text: &str, cancel_after_ms: Option<u64>) -> (Vec<Value>, Value) {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (c_read, mut c_write) = tokio::io::split(client_io);
+        let (s_read, s_write) = tokio::io::split(server_io);
+        let server_task = tokio::spawn(async move {
+            serve_io(s_read, s_write).await;
+        });
+
+        let mut lines = BufReader::new(c_read).lines();
+        async fn write_rpc(w: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>, v: Value) {
+            let line = format!("{}\n", v);
+            w.write_all(line.as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+        }
+
+        write_rpc(&mut c_write, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })).await;
+        let _ = lines.next_line().await.unwrap().unwrap();
+
+        write_rpc(&mut c_write, json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} })).await;
+        let new_line: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let sid = new_line["result"]["sessionId"].as_str().unwrap().to_string();
+
+        write_rpc(
+            &mut c_write,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [{ "type": "text", "text": prompt_text }]
+                }
+            }),
+        )
+        .await;
+
+        let cancel_at = cancel_after_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+        let mut cancel_sent = false;
+        let mut updates = Vec::new();
+        let result = loop {
+            let next = if let Some(deadline) = cancel_at.filter(|_| !cancel_sent) {
+                match tokio::time::timeout_at(deadline, lines.next_line()).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        write_rpc(
+                            &mut c_write,
+                            json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": sid } }),
+                        )
+                        .await;
+                        cancel_sent = true;
+                        continue;
+                    }
+                }
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await.unwrap()
+            };
+            let line = next.unwrap().expect("unexpected EOF from mock_acp");
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("method").and_then(|v| v.as_str()) == Some("session/update") {
+                updates.push(msg);
+            } else if msg.get("id") == Some(&json!(3)) {
+                break msg;
+            }
+        };
+
+        drop(c_write);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        (updates, result)
+    }
+
+    #[tokio::test]
+    async fn chaos_marathon_fast_emits_thoughts_tools_math_diagram_and_usage() {
+        let (updates, res) = run_mock_prompt("[chaos:marathon] [chaos:fast]", None).await;
+        assert_eq!(res["result"]["stopReason"], "end_turn");
+        assert_eq!(res["result"]["usage"]["cachedReadTokens"], 10912);
+        let kinds: Vec<&str> = updates
+            .iter()
+            .filter_map(|u| u["params"]["update"]["sessionUpdate"].as_str())
+            .collect();
+        assert!(kinds.contains(&"agent_thought_chunk"));
+        assert!(kinds.contains(&"tool_call"));
+        assert!(kinds.contains(&"tool_call_update"));
+        assert!(kinds.contains(&"usage_update"));
+        let text: String = updates
+            .iter()
+            .filter(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+            .filter_map(|u| u["params"]["update"]["content"]["text"].as_str())
+            .collect();
+        assert!(text.contains("$P = U^2 / R = 9 / R$"));
+        assert!(text.contains("稳压源 CH1 5.00V"));
+        assert!(text.contains("黄金区间"));
+    }
+
+    #[tokio::test]
+    async fn chaos_dirty_emits_ansi_split_fence_and_10kb_line() {
+        let (updates, res) = run_mock_prompt("[chaos:dirty]", None).await;
+        assert_eq!(res["result"]["stopReason"], "end_turn");
+        let thought: String = updates
+            .iter()
+            .filter(|u| u["params"]["update"]["sessionUpdate"] == "agent_thought_chunk")
+            .filter_map(|u| u["params"]["update"]["content"]["text"].as_str())
+            .collect();
+        assert!(thought.contains("\u{1b}[33m"));
+        let text: String = updates
+            .iter()
+            .filter(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+            .filter_map(|u| u["params"]["update"]["content"]["text"].as_str())
+            .collect();
+        assert!(text.contains("void uart_isr(void)"));
+        assert!(text.contains("SBUF = 0x5A;"));
+        assert!(text.contains(&"A1B2".repeat(2560)));
+    }
+
+    #[tokio::test]
+    async fn chaos_queue_hold_honors_cancel() {
+        let (updates, res) = run_mock_prompt("[chaos:queue_hold] [chaos:hold_ms=3000]", Some(120)).await;
+        assert_eq!(res["result"]["stopReason"], "cancelled");
+        assert!(updates.iter().any(|u| u["params"]["update"]["status"] == "failed"));
+    }
 }

@@ -470,6 +470,10 @@ pub fn delete_thread(data_dir: &Path, session_id: &str) -> Result<Value, String>
     }
     let conn = open_readwrite_db(&db_path)?;
     let _ = conn.execute(
+        "DELETE FROM supervisor_messages_fts WHERE session_id = ?1",
+        [session_id],
+    );
+    let _ = conn.execute(
         "DELETE FROM supervisor_events WHERE session_id = ?1",
         [session_id],
     );
@@ -738,9 +742,22 @@ mod tests {
         assert!(!ok2);
         assert_eq!(holder.owner_run_id, "manual");
 
-        // Renew extends lease
+        // Renew extends lease additively from existing expires_at (never shrinks a longer lock)
         let renewed = renew_lock(&dir, "env:staging", 3600).unwrap().unwrap();
-        assert_ne!(renewed.expires_at, rec.expires_at);
+        assert!(
+            renewed.expires_at > rec.expires_at,
+            "renew should extend past original expiry ({} > {})",
+            renewed.expires_at,
+            rec.expires_at
+        );
+        // Renewing a ~70m lock by +1800s (+30m) must extend further (~100m), not reset to 30m
+        let renewed_again = renew_lock(&dir, "env:staging", 1800).unwrap().unwrap();
+        assert!(
+            renewed_again.expires_at > renewed.expires_at,
+            "additive +30m renewal must extend beyond previous expiry ({} > {})",
+            renewed_again.expires_at,
+            renewed.expires_at
+        );
 
         // Manually insert an expired lock and verify prune cleans only expired rows
         {

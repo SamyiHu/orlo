@@ -746,9 +746,10 @@
 }
 
 .ade-width-trigger {
-  width: 26px;
-  height: 26px;
-  padding: 0 !important;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-control, 8px);
   justify-content: center;
   color: var(--text-muted);
 }
@@ -773,6 +774,14 @@
   gap: 2px;
   animation: adePopInDown 180ms var(--ease-swift, var(--ease-out-quint));
   transform-origin: top right;
+}
+
+.ade-width-popover.ade-layout-prefs-popover {
+  position: fixed;
+  inset: auto;
+  left: auto;
+  bottom: auto;
+  margin: 0;
 }
 
 .ade-width-popover-head {
@@ -851,6 +860,10 @@
   font-weight: 600;
 }
 
+.ade-width-popover-list.has-hover-pill .ade-width-popover-item.active.is-hovered {
+  background: transparent;
+}
+
 .ade-width-popover-item.active .ade-width-popover-ico,
 .ade-width-popover-item.active .ade-width-popover-check {
   color: var(--text);
@@ -908,12 +921,12 @@
   color: var(--text-muted);
 }
 
-.ade-cli-head {
+.orlo-cli-head {
   gap: 8px;
   min-width: 0;
 }
 
-.ade-cli-head > span:first-child {
+.orlo-cli-head > span:first-child {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1025,6 +1038,7 @@
   background: color-mix(in srgb, var(--bg-panel) var(--wf-wallpaper-shell-pct, 74%), transparent) !important;
 }
 
+:root[data-has-wallpaper="all"] .ade-titlebar,
 :root[data-has-wallpaper="all"] .ade-sidebar,
 :root[data-has-wallpaper="all"] .ade-header {
   background: color-mix(in srgb, var(--shell-rail-bg, var(--bg-panel)) var(--wf-wallpaper-shell-pct, 78%), transparent) !important;

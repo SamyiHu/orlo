@@ -608,7 +608,7 @@ async fn r5_open_theme_api_validation_sse_generate_and_mcp_wf_theme_roundtrip() 
         }),
     )
     .await;
-    assert!(!is_err, "wf_theme save failed: {:?}", mcp_save);
+    assert!(!is_err, "orlo_theme save failed: {:?}", mcp_save);
     assert_eq!(mcp_save["ok"], true);
     assert_eq!(mcp_save["active"]["custom_theme_id"], "mcp-ocean");
 

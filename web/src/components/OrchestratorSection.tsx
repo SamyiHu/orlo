@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { AutoGrowTextarea } from "./AutoGrowTextarea";
 import {
-  ArrowRight,
   Check,
+  Gauge,
+  Layers,
   Pencil,
   Plus,
   RefreshCw,
   Save,
   ShieldAlert,
+  SlidersHorizontal,
   Trash2,
   X,
   Zap,
@@ -17,12 +19,22 @@ import { useRunStore } from "../stores/runStore";
 import { HarnessAvatar } from "./HarnessAvatar";
 import { ModalDialog } from "./ModalDialog";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
+import { useI18n } from "../i18n";
 import {
   ORCHESTRATOR_ICON_OPTIONS,
   OrchestratorProfileIcon,
   getOrchestratorModeMeta,
   resolveOrchestratorIconKey,
 } from "../utils/orchestratorIcons";
+import {
+  buildEffortSelectOptions,
+  flattenModelOption,
+  formatEffortMeta,
+  formatRawModelId,
+  isEffortConfigOption,
+  normalizeEffortValue,
+  resolveModelDisplay,
+} from "../utils/orchestratorFormat";
 import type {
   OrchestratorCatalog,
   OrchestratorGroupBinding,
@@ -31,8 +43,39 @@ import type {
   SwarmBoardPolicy,
 } from "../types";
 
-const DEFAULT_ROLES = ["planner", "coder", "researcher", "reviewer", "browser"] as const;
-const ROLE_ORDER = ["planner", "researcher", "coder", "backend", "frontend", "browser", "reviewer", "verifier"];
+/*
+ * Refactoring UI Constraint Brief:
+ * - Content hierarchy:
+ *   Primary: Selected preset title + structured Subagent Routing Matrix (Role | Engine | Model | Thinking Effort | Permission).
+ *   Secondary: Compact uniform Preset Selector Rail (icon, title, default pill, subagent count, unique engine stack) + hairline telemetry strip.
+ *   Tertiary: Profile ID, swarm board guardrails/queue metrics, subtle tooltips.
+ * - Action hierarchy: At most ONE .btn-primary per panel ("设为默认" when inactive; "编辑配置" when already default).
+ * - Tokens: All surfaces, radii, borders, and semantic colors strictly inherit tokens.css (--surface-card, --surface-rail,
+ *   --border, --border-subtle, --radius-card, --radius-control, --radius-chip, --accent, --emerald, --amber, --violet, --cyan).
+ * - Visual bans honored: Zero thick colored border-left stripes, zero native <select>, balanced headings, nowrap badges.
+ */
+
+const BUILTIN_ROLE_PRESETS = [
+  "planner",
+  "researcher",
+  "coder",
+  "backend",
+  "frontend",
+  "browser",
+  "reviewer",
+  "verifier",
+] as const;
+
+const ROLE_ORDER = [
+  "planner",
+  "researcher",
+  "coder",
+  "backend",
+  "frontend",
+  "browser",
+  "reviewer",
+  "verifier",
+];
 
 const DEFAULT_BOARD_POLICY: SwarmBoardPolicy = {
   max_members: 6,
@@ -45,14 +88,14 @@ const DEFAULT_BOARD_POLICY: SwarmBoardPolicy = {
 };
 
 const ROLE_LABELS: Record<string, string> = {
-  planner: "规划 / 架构 (planner)",
-  coder: "编码 / 实现 (coder)",
-  researcher: "检索 / 调研 (researcher)",
-  reviewer: "只读审阅 (reviewer)",
-  backend: "后端施工 (backend)",
-  frontend: "前端施工 (frontend)",
-  browser: "极速浏览器代理 (browser · 默认 Flash)",
-  verifier: "独立只读验收 (verifier)",
+  planner: "规划 / 架构",
+  coder: "编码 / 实现",
+  researcher: "检索 / 调研",
+  reviewer: "只读审阅",
+  backend: "后端施工",
+  frontend: "前端施工",
+  browser: "极速浏览器代理",
+  verifier: "独立只读验收",
 };
 
 const ROLE_META: Record<string, { short: string; tone: string }> = {
@@ -66,6 +109,9 @@ const ROLE_META: Record<string, { short: string; tone: string }> = {
   verifier: { short: "验收", tone: "role-emerald" },
 };
 
+const WRITABLE_BUILTIN_ROLES = new Set(["coder", "backend", "frontend", "browser"]);
+const HIGH_EFFORT_BUILTIN_ROLES = new Set(["planner", "coder", "backend", "frontend", "reviewer", "verifier"]);
+
 function getModeMeta(mode: string) {
   return getOrchestratorModeMeta(mode);
 }
@@ -74,7 +120,9 @@ function getRoleMeta(role: string): { short: string; tone: string } {
   return ROLE_META[role] || { short: role, tone: "role-slate" };
 }
 
-function sortRoleEntries(entries: Array<[string, OrchestratorRoleBinding]>): Array<[string, OrchestratorRoleBinding]> {
+function sortRoleEntries(
+  entries: Array<[string, OrchestratorRoleBinding]>
+): Array<[string, OrchestratorRoleBinding]> {
   return [...entries].sort(([a], [b]) => {
     const ia = ROLE_ORDER.indexOf(a);
     const ib = ROLE_ORDER.indexOf(b);
@@ -83,6 +131,18 @@ function sortRoleEntries(entries: Array<[string, OrchestratorRoleBinding]>): Arr
     if (ib === -1) return -1;
     return ia - ib;
   });
+}
+
+function EffortBars({ level }: { level: number }) {
+  return (
+    <span className="orch-effort-bars" aria-hidden="true">
+      {[1, 2, 3, 4].map((step) => {
+        const active =
+          level === 0 ? false : level >= 5 ? true : level === 1 ? step === 1 : step <= Math.min(4, level);
+        return <span key={step} className={`orch-effort-bar ${active ? "is-on" : ""}`} />;
+      })}
+    </span>
+  );
 }
 
 interface OrchestratorSectionProps {
@@ -96,6 +156,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
   onClearSearch,
   onMatchCountChange,
 }) => {
+  const { pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const overviewProviders = useRunStore((s) => s.overview?.acp_providers || []);
   const defaultOverviewPid = useRunStore((s) => s.overview?.default_provider_id || "");
@@ -103,6 +164,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
   const [loading, setLoading] = useState(false);
   const [multiAgentApproval, setMultiAgentApproval] = useState<boolean>(true);
   const [togglingApproval, setTogglingApproval] = useState(false);
+  const [selectedProfileId, setSelectedProfileId] = useState<string>("");
 
   // Editor modal state
   const [editing, setEditing] = useState<OrchestratorProfile | null>(null);
@@ -111,6 +173,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
   const [newRoleLabel, setNewRoleLabel] = useState("");
   const [newGroupName, setNewGroupName] = useState("");
   const [probedModelOptions, setProbedModelOptions] = useState<Record<string, any>>({});
+  const [probedEffortOptions, setProbedEffortOptions] = useState<Record<string, any>>({});
   const [probingProviders, setProbingProviders] = useState<Record<string, boolean>>({});
   const autoProbedRef = React.useRef<Set<string>>(new Set());
 
@@ -122,6 +185,14 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
       if (typeof res.multi_agent_approval_enabled === "boolean") {
         setMultiAgentApproval(res.multi_agent_approval_enabled);
       }
+      setSelectedProfileId((prev) => {
+        const list = res.profiles || [];
+        if (prev && list.some((p) => p.id === prev)) return prev;
+        if (res.default_profile && list.some((p) => p.id === res.default_profile)) {
+          return res.default_profile;
+        }
+        return list[0]?.id || "";
+      });
     } catch {
       // Ignore if backend not restarted yet
     } finally {
@@ -168,6 +239,9 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
     try {
       await api.deleteOrchestratorProfile(profileId);
       showToast("已删除编排预设", "info");
+      if (selectedProfileId === profileId) {
+        setSelectedProfileId("");
+      }
       await load();
     } catch (err: any) {
       showToast(err?.message || "删除失败", "error");
@@ -186,6 +260,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
       is_default: p.provider_id === defaultOverviewPid,
       default_model: null,
       model_config_option: null,
+      effort_config_option: null,
       modes: ["triage", "dev"],
     }));
   }, [catalog?.providers, overviewProviders, defaultOverviewPid]);
@@ -240,8 +315,8 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
 
   const supervisionSelectOptions = useMemo<SelectOption[]>(
     () => [
-      { value: "triage", label: "只读 (triage)", subtitle: "仅检索分析，不修改工作区文件", statusDot: "none" },
-      { value: "dev", label: "可写 (dev)", subtitle: "允许编辑工作区文件与执行命令", statusDot: "none" },
+      { value: "triage", label: "只读 (triage)", shortLabel: "只读", subtitle: "仅检索分析，不修改工作区文件", statusDot: "none" },
+      { value: "dev", label: "可写 (dev)", shortLabel: "可写", subtitle: "允许编辑工作区文件与执行命令", statusDot: "none" },
     ],
     []
   );
@@ -253,14 +328,17 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
         list.push({
           value: currentPid,
           label: currentPid,
+          shortLabel: currentPid,
           subtitle: "自定义/未登记引擎",
           statusDot: "none",
         });
       }
       for (const p of providers) {
+        const display = p.label && p.label !== p.provider_id ? p.label : p.provider_id;
         list.push({
           value: p.provider_id,
-          label: p.label && p.label !== p.provider_id ? p.label : p.provider_id,
+          label: display,
+          shortLabel: p.provider_id,
           subtitle: p.provider_id,
           badge: p.available === false ? "未就绪" : undefined,
           statusDot: "none",
@@ -305,6 +383,15 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
     [probedModelOptions, providers]
   );
 
+  const getProviderEffortConfig = useCallback(
+    (pid: string): any => {
+      if (probedEffortOptions[pid]) return probedEffortOptions[pid];
+      const hit = providers.find((p) => p.provider_id === pid);
+      return hit?.effort_config_option || null;
+    },
+    [probedEffortOptions, providers]
+  );
+
   const probeProviderModels = useCallback(
     async (pid: string, silent = false) => {
       const clean = (pid || "").trim();
@@ -319,17 +406,26 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
             Array.isArray(o?.options) &&
             o.options.length > 0
         );
+        const effortOpt = opts.find((o: any) => isEffortConfigOption(o));
         if (modelOpt) {
           setProbedModelOptions((prev) => ({ ...prev, [clean]: modelOpt }));
-          if (!silent) showToast(`已更新「${clean}」可用模型列表`, "ok");
+        }
+        if (effortOpt) {
+          setProbedEffortOptions((prev) => ({ ...prev, [clean]: effortOpt }));
+        }
+        if (modelOpt || effortOpt) {
+          if (!silent) {
+            const parts = [modelOpt ? "模型" : "", effortOpt ? "思考强度" : ""].filter(Boolean);
+            showToast(`已更新「${clean}」可用${parts.join("与")}列表`, "ok");
+          }
         } else if (!silent) {
           showToast(
-            res?.ok ? `「${clean}」未返回可选模型列表，请使用默认模型` : res?.error || `探测「${clean}」模型失败`,
+            res?.ok ? `「${clean}」未返回可选模型或思考档位，将使用默认项` : res?.error || `探测「${clean}」配置失败`,
             res?.ok ? "info" : "error"
           );
         }
       } catch (err: any) {
-        if (!silent) showToast(err?.message || `探测「${clean}」模型失败`, "error");
+        if (!silent) showToast(err?.message || `探测「${clean}」配置失败`, "error");
       } finally {
         setProbingProviders((prev) => ({ ...prev, [clean]: false }));
       }
@@ -337,58 +433,15 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
     [probingProviders, showToast]
   );
 
-  const flattenProviderModels = useCallback(
-    (providerId: string) => {
-      const opt = getProviderModelConfig(providerId);
-      const rawEntries = Array.isArray(opt?.options) ? opt.options : [];
-      const flat: Array<{
-        value: string;
-        label: string;
-        group?: string;
-        description?: string;
-      }> = [];
-      for (const entry of rawEntries) {
-        if (entry && typeof entry === "object" && Array.isArray(entry.options)) {
-          const groupName = String(entry.name || entry.group || "").trim();
-          for (const sub of entry.options) {
-            const val = String(sub?.value ?? "").trim();
-            if (!val) continue;
-            if (/(^|[/:])custom_model_/i.test(val)) continue;
-            flat.push({
-              value: val,
-              label: String(sub?.name || sub?.label || val).trim(),
-              group: groupName || undefined,
-              description: typeof sub?.description === "string" ? sub.description.trim() : undefined,
-            });
-          }
-        } else if (entry && typeof entry === "object") {
-          const val = String(entry.value ?? "").trim();
-          if (!val) continue;
-          if (/(^|[/:])custom_model_/i.test(val)) continue;
-          flat.push({
-            value: val,
-            label: String(entry.name || entry.label || val).trim(),
-            description: typeof entry.description === "string" ? entry.description.trim() : undefined,
-          });
-        }
-      }
-      const labelCounts = new Map<string, number>();
-      for (const it of flat) {
-        labelCounts.set(it.label, (labelCounts.get(it.label) || 0) + 1);
-      }
-      return { flat, labelCounts };
-    },
-    [getProviderModelConfig]
-  );
-
   const buildModelOptions = useCallback(
     (providerId: string, currentModel: string, roleName?: string): SelectOption[] => {
-      const { flat, labelCounts } = flattenProviderModels(providerId);
+      const { flat, labelCounts } = flattenModelOption(getProviderModelConfig(providerId));
       const out: SelectOption[] = [
         {
           value: "",
-          label: "默认模型",
-          subtitle: "留空，使用引擎当前默认模型",
+          label: "引擎默认模型",
+          shortLabel: "引擎默认",
+          subtitle: "留空，使用目标引擎当前默认模型",
           statusDot: "none",
         },
       ];
@@ -397,20 +450,22 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
         out.push({
           value: "auto:flash",
           label: "自动匹配极速 Flash 模型",
+          shortLabel: "自动 Flash",
           subtitle: "由当前引擎自动选择最快的 Flash 模型与最低思考深度",
           statusDot: "none",
         });
       }
       for (const it of flat) {
         const isDup = (labelCounts.get(it.label) || 0) > 1;
-        const sourceTag = it.group || (it.value !== it.label ? it.value : "");
+        const rawFmt = formatRawModelId(it.value);
+        const sourceTag = it.group || (rawFmt.detail || (it.value !== it.label ? it.value : ""));
         out.push({
           value: it.value,
           label: it.label,
-          shortLabel: isDup && sourceTag ? `${it.label} (${sourceTag})` : it.label,
+          shortLabel: isDup && it.group ? `${it.label} (${it.group})` : it.label,
           subtitle:
             it.description ||
-            (it.value !== it.label ? it.value : isDup && it.group ? it.group : undefined),
+            (sourceTag && sourceTag !== it.label ? sourceTag : undefined),
           badge: isDup && it.group ? it.group : undefined,
           group: it.group,
           statusDot: "none",
@@ -421,66 +476,71 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
         cleanCur.toLowerCase() !== "auto:flash" &&
         !flat.some((it) => it.value === cleanCur)
       ) {
+        const formatted = formatRawModelId(cleanCur);
         out.push({
           value: cleanCur,
-          label: cleanCur,
-          subtitle: "已保存配置（点击右侧刷新可探测最新模型）",
+          label: formatted.label,
+          shortLabel: formatted.label,
+          subtitle: formatted.detail
+            ? `${formatted.detail} · 已保存配置（可点刷新探测）`
+            : "已保存配置（点击右侧刷新可探测最新模型）",
           statusDot: "none",
         });
       }
       return out;
     },
-    [flattenProviderModels]
+    [getProviderModelConfig]
   );
 
-  const resolveDisplayModel = useCallback(
-    (providerId: string, rawModel?: string): string => {
-      const clean = (rawModel || "").trim();
-      if (!clean) return "";
-      if (clean.toLowerCase() === "auto:flash") return "自动 Flash";
-      const { flat, labelCounts } = flattenProviderModels(providerId);
-      const hit = flat.find((it) => it.value === clean);
-      if (!hit) return clean;
-      const isDup = (labelCounts.get(hit.label) || 0) > 1;
-      return isDup && hit.group ? `${hit.label} (${hit.group})` : hit.label;
+  const buildEffortOptionsForProvider = useCallback(
+    (providerId: string, currentEffort?: string, roleName?: string): SelectOption[] => {
+      const effOpt = getProviderEffortConfig(providerId);
+      return buildEffortSelectOptions(effOpt, currentEffort, roleName).map((it) => ({
+        value: it.value,
+        label: it.label,
+        shortLabel: it.shortLabel,
+        subtitle: it.subtitle,
+        badge: it.badge,
+        group: it.group,
+        statusDot: "none",
+      }));
     },
-    [flattenProviderModels]
+    [getProviderEffortConfig]
   );
 
   // Silently probe uncached available providers once when the editor opens
   useEffect(() => {
     if (!editing) return;
     const rolePids = Object.values(editing.roles || {}).map((r) => r.provider_id);
-    const uniquePids = Array.from(new Set(rolePids.filter(Boolean)));
+    const groupPids = (editing.groups || []).map((g) => g.provider_id);
+    const uniquePids = Array.from(new Set([...rolePids, ...groupPids].filter(Boolean)));
     for (const pid of uniquePids) {
       if (autoProbedRef.current.has(pid)) continue;
-      if (getProviderModelConfig(pid)) continue;
+      if (getProviderModelConfig(pid) && getProviderEffortConfig(pid)) continue;
       const info = providers.find((p) => p.provider_id === pid);
       if (info && info.available === false) continue;
       autoProbedRef.current.add(pid);
       void probeProviderModels(pid, true);
     }
-  }, [editing, providers, getProviderModelConfig, probeProviderModels]);
+  }, [editing, providers, getProviderModelConfig, getProviderEffortConfig, probeProviderModels]);
 
   const updateRoleField = (roleName: string, field: keyof OrchestratorRoleBinding, val: any) => {
     if (!editing) return;
     const prev = editing.roles?.[roleName] || {
       provider_id: preferredProviders[0]?.provider_id || "agy-acp",
       model: "",
-      effort: "default",
+      effort: "",
       supervision_mode: "triage",
     };
     let nextRole: OrchestratorRoleBinding = { ...prev, [field]: val };
     if (field === "provider_id" && val !== prev.provider_id) {
-      const { flat } = flattenProviderModels(String(val));
+      const nextPid = String(val);
+      const { flat } = flattenModelOption(getProviderModelConfig(nextPid));
       const keepAutoFlash = (prev.model || "").trim().toLowerCase() === "auto:flash";
-      if (!keepAutoFlash && prev.model && flat.length > 0 && !flat.some((it) => it.value === prev.model)) {
-        nextRole = { ...nextRole, model: "" };
-      } else if (!keepAutoFlash && prev.model && flat.length === 0) {
+      if (!keepAutoFlash && prev.model && (flat.length === 0 || !flat.some((it) => it.value === prev.model))) {
         nextRole = { ...nextRole, model: "" };
       }
-      const nextPid = String(val);
-      if (!autoProbedRef.current.has(nextPid) && !getProviderModelConfig(nextPid)) {
+      if (!autoProbedRef.current.has(nextPid) && (!getProviderModelConfig(nextPid) || !getProviderEffortConfig(nextPid))) {
         const info = providers.find((p) => p.provider_id === nextPid);
         if (!info || info.available !== false) {
           autoProbedRef.current.add(nextPid);
@@ -493,6 +553,35 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
       roles: {
         ...editing.roles,
         [roleName]: nextRole,
+      },
+    });
+  };
+
+  const addPresetRole = (roleName: string) => {
+    if (!editing || editing.roles?.[roleName]) return;
+    const defaultPid = preferredProviders[0]?.provider_id || "agy-acp";
+    const nextBinding: OrchestratorRoleBinding =
+      roleName === "browser"
+        ? {
+            label: "浏览器",
+            provider_id: defaultPid,
+            model: "auto:flash",
+            effort: "low",
+            supervision_mode: "dev",
+            warm_pool: true,
+          }
+        : {
+            label: getRoleMeta(roleName).short,
+            provider_id: defaultPid,
+            model: "",
+            effort: HIGH_EFFORT_BUILTIN_ROLES.has(roleName) ? "high" : "",
+            supervision_mode: WRITABLE_BUILTIN_ROLES.has(roleName) ? "dev" : "triage",
+          };
+    setEditing({
+      ...editing,
+      roles: {
+        ...(editing.roles || {}),
+        [roleName]: nextBinding,
       },
     });
   };
@@ -516,7 +605,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
           label: newRoleLabel.trim() || raw,
           provider_id: preferredProviders[0]?.provider_id || "agy-acp",
           model: "",
-          effort: "default",
+          effort: "",
           supervision_mode: "triage",
           warm_pool: true,
         },
@@ -526,7 +615,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
     setNewRoleLabel("");
   };
 
-  const removeCustomRole = (roleName: string) => {
+  const removeRole = (roleName: string) => {
     if (!editing) return;
     const next = { ...(editing.roles || {}) };
     delete next[roleName];
@@ -544,6 +633,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
       name: gname,
       provider_id: preferredProviders[0]?.provider_id || "agy-acp",
       model: "",
+      effort: "",
       supervision_mode: "triage",
       max_instances: 32,
       max_concurrency: 4,
@@ -555,7 +645,18 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
 
   const updateGroupField = (gid: string, field: keyof OrchestratorGroupBinding, val: any) => {
     if (!editing) return;
-    const next = (editing.groups || []).map((g) => (g.id === gid ? { ...g, [field]: val } : g));
+    const next = (editing.groups || []).map((g) => {
+      if (g.id !== gid) return g;
+      const updated: OrchestratorGroupBinding = { ...g, [field]: val };
+      if (field === "provider_id" && val !== g.provider_id) {
+        const nextPid = String(val);
+        const { flat } = flattenModelOption(getProviderModelConfig(nextPid));
+        if (g.model && (flat.length === 0 || !flat.some((it) => it.value === g.model))) {
+          updated.model = "";
+        }
+      }
+      return updated;
+    });
     setEditing({ ...editing, groups: next });
   };
 
@@ -584,37 +685,22 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
 
   const toggleRoleEnabled = (roleName: string) => {
     if (!editing) return;
-    const next = { ...(editing.roles || {}) };
-    if (next[roleName]) {
-      delete next[roleName];
+    if (editing.roles?.[roleName]) {
+      removeRole(roleName);
     } else {
-      next[roleName] =
-        roleName === "browser"
-          ? {
-              label: "浏览器",
-              provider_id: preferredProviders[0]?.provider_id || "agy-acp",
-              model: "auto:flash",
-              effort: "low",
-              supervision_mode: "dev",
-              warm_pool: true,
-            }
-          : {
-              provider_id: preferredProviders[0]?.provider_id || "agy-acp",
-              model: "",
-              effort: "default",
-              supervision_mode: roleName === "coder" ? "dev" : "triage",
-            };
+      addPresetRole(roleName);
     }
-    setEditing({ ...editing, roles: next });
   };
 
   const handleSave = async () => {
     if (!editing || !editing.id.trim()) return;
+    const savedId = editing.id.trim();
     setSaving(true);
     try {
-      await api.upsertOrchestratorProfile(editing.id.trim(), editing);
+      await api.upsertOrchestratorProfile(savedId, editing);
       showToast(`已保存编排预设「${editing.name}」`, "ok");
       setEditing(null);
+      setSelectedProfileId(savedId);
       await load();
     } catch (err: any) {
       showToast(err?.message || "保存预设失败", "error");
@@ -639,31 +725,138 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
     return profiles.filter((prof) => {
       const modeLabel = getModeMeta(prof.mode).label;
       const roleHay = Object.entries(prof.roles || {})
-        .map(([rn, rc]) => `${rn} ${getRoleMeta(rn).short} ${rc.provider_id} ${rc.model || ""}`)
+        .map(([rn, rc]) => {
+          const eff = formatEffortMeta(rc.effort, getProviderEffortConfig(rc.provider_id));
+          const mdl = resolveModelDisplay(rc.model, getProviderModelConfig(rc.provider_id));
+          return `${rn} ${rc.label || ""} ${getRoleMeta(rn).short} ${rc.provider_id} ${rc.model || ""} ${mdl.label} ${rc.effort || ""} ${eff.shortLabel}`;
+        })
         .join(" ");
       const hay = `${prof.name} ${prof.id} ${prof.mode} ${modeLabel} ${prof.description || ""} ${roleHay}`.toLowerCase();
       return hay.includes(queryLower);
     });
-  }, [profiles, queryLower]);
+  }, [profiles, queryLower, getProviderEffortConfig, getProviderModelConfig]);
 
   useEffect(() => {
     onMatchCountChange?.(filteredProfiles.length);
   }, [filteredProfiles.length, onMatchCountChange]);
 
+  const activeProfile = useMemo(() => {
+    if (filteredProfiles.length === 0) return null;
+    const hit = filteredProfiles.find((p) => p.id === selectedProfileId);
+    if (hit) return hit;
+    const defHit = filteredProfiles.find((p) => p.id === catalog?.default_profile);
+    return defHit || filteredProfiles[0];
+  }, [filteredProfiles, selectedProfileId, catalog?.default_profile]);
+
+  const renderRoleEditorRow = (
+    rname: string,
+    cfg: OrchestratorRoleBinding,
+    opts?: { allowRemove?: boolean }
+  ) => {
+    const rmeta = getRoleMeta(rname);
+    const effValue = normalizeEffortValue(cfg.effort);
+    const effMeta = formatEffortMeta(effValue, getProviderEffortConfig(cfg.provider_id));
+    const displayLabel = ROLE_LABELS[rname] || cfg.label || rname;
+    return (
+      <div key={rname} className="orch-editor-row is-enabled" data-testid={`orch-editor-role-${rname}`}>
+        <div className="orch-editor-row-head">
+          <div className="orch-editor-role-ident">
+            <span className={`orch-route-role ${rmeta.tone}`}>
+              {cfg.label || rmeta.short}
+            </span>
+            <span className="orch-editor-role-label">{displayLabel}</span>
+            <code className="orch-editor-role-id mono">@{rname}</code>
+          </div>
+          {opts?.allowRemove !== false && (
+            <button
+              type="button"
+              className="ade-dir-icon-btn danger"
+              title={`停用并移除角色 @${rname}`}
+              aria-label={`移除角色 ${rname}`}
+              onClick={() => removeRole(rname)}
+            >
+              <X size={12.5} />
+            </button>
+          )}
+        </div>
+        <div className="orch-editor-fields">
+          <SelectPopover
+            size="sm"
+            testId={`orch-role-provider-${rname}`}
+            value={cfg.provider_id}
+            options={buildProviderOptions(cfg.provider_id)}
+            minMenuWidth={220}
+            maxMenuWidth={320}
+            leadingIcon={<HarnessAvatar providerId={cfg.provider_id} size={13} />}
+            ariaLabel={`${rname} 目标 ACP 引擎`}
+            onChange={(val) => updateRoleField(rname, "provider_id", val)}
+          />
+          <div className="orch-model-picker-wrap">
+            <SelectPopover
+              size="sm"
+              testId={`orch-role-model-${rname}`}
+              value={cfg.model || ""}
+              options={buildModelOptions(cfg.provider_id, cfg.model || "", rname)}
+              minMenuWidth={240}
+              maxMenuWidth={360}
+              placeholder="引擎默认"
+              ariaLabel={`${rname} 目标模型`}
+              onChange={(val) => updateRoleField(rname, "model", val)}
+            />
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost orch-model-refresh-btn"
+              data-testid={`orch-role-model-refresh-${rname}`}
+              title="探测该引擎最新可用模型与思考强度"
+              aria-label={`刷新 ${cfg.provider_id} 模型与思考强度列表`}
+              disabled={Boolean(probingProviders[cfg.provider_id])}
+              onClick={() => void probeProviderModels(cfg.provider_id, false)}
+            >
+              <RefreshCw
+                size={12}
+                className={probingProviders[cfg.provider_id] ? "spin" : ""}
+              />
+            </button>
+          </div>
+          <SelectPopover
+            size="sm"
+            testId={`orch-role-effort-${rname}`}
+            value={effValue}
+            options={buildEffortOptionsForProvider(cfg.provider_id, effValue, rname)}
+            minMenuWidth={210}
+            maxMenuWidth={300}
+            leadingIcon={<EffortBars level={effMeta.level} />}
+            placeholder="引擎默认"
+            title={`思考强度：${effMeta.label}`}
+            ariaLabel={`${rname} 思考强度`}
+            onChange={(val) => updateRoleField(rname, "effort", val)}
+          />
+          <SelectPopover
+            size="sm"
+            testId={`orch-role-mode-${rname}`}
+            value={cfg.supervision_mode || "triage"}
+            options={supervisionSelectOptions}
+            minMenuWidth={180}
+            maxMenuWidth={240}
+            ariaLabel={`${rname} 权限模式`}
+            onChange={(val) => updateRoleField(rname, "supervision_mode", val)}
+          />
+        </div>
+      </div>
+    );
+  };
+
   return (
-    <section className="ade-dir-section">
-      <div
-        className="ade-dir-section-head"
-        style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}
-      >
-        <div>
+    <section className="ade-dir-section orch-stage-host">
+      <div className="ade-dir-section-head orch-section-head">
+        <div className="orch-section-head-copy">
           <h3>多 ACP 模型编排器</h3>
           <p>
             按角色在多个本机 ACP 引擎间协同规划、编码与只读审阅（共 {profiles.length} 套预设
             {defaultProfile ? ` · 默认：${defaultProfile.name}` : ""}）。
           </p>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+        <div className="orch-section-head-actions">
           <label
             className="ade-switch"
             style={{
@@ -690,7 +883,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
           <button
             type="button"
             className="btn btn-sm btn-secondary"
-            style={{ whiteSpace: "nowrap" }}
+            style={{ whiteSpace: "nowrap", flexShrink: 0 }}
             onClick={openNew}
           >
             <Plus size={13} />
@@ -711,51 +904,115 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
           )}
         </div>
       ) : (
-        <div className="orch-grid">
-          {filteredProfiles.map((prof) => {
-            const isDefault = catalog?.default_profile === prof.id;
-            const roleEntries = sortRoleEntries(Object.entries(prof.roles || {}));
-            const modeMeta = getModeMeta(prof.mode);
+        <div className="orch-workbench" data-testid="orch-workbench">
+          {/* Left Preset Rail: Uniform compact height regardless of how many subagents a preset has */}
+          <div className="orch-preset-rail" role="listbox" aria-label="编排预设列表">
+            {filteredProfiles.map((prof) => {
+              const isDefault = catalog?.default_profile === prof.id;
+              const isSelected = activeProfile?.id === prof.id;
+              const roleEntries = sortRoleEntries(Object.entries(prof.roles || {}));
+              const groupCount = prof.groups?.length || 0;
+              const modeMeta = getModeMeta(prof.mode);
+              const uniqueProviders = Array.from(
+                new Set([
+                  ...roleEntries.map(([, rc]) => rc.provider_id),
+                  ...(prof.groups || []).map((g) => g.provider_id),
+                ].filter(Boolean))
+              );
 
-            return (
-              <div
-                key={prof.id}
-                role="button"
-                tabIndex={0}
-                aria-pressed={isDefault}
-                data-testid={`orch-card-${prof.id}`}
-                title={isDefault ? "当前默认编排预设" : "点击切换为默认编排预设"}
-                className={`orch-card ${isDefault ? "is-default" : ""}`}
-                onClick={() => {
-                  if (!isDefault) void handleSetDefault(prof.id);
-                }}
-                onKeyDown={(e) => {
-                  if ((e.key === "Enter" || e.key === " ") && !isDefault) {
-                    e.preventDefault();
-                    void handleSetDefault(prof.id);
-                  }
-                }}
-              >
-                <div className="orch-card-head">
-                  <div className="orch-card-identity">
-                    <span className={`orch-mode-icon ${modeMeta.tone}`} aria-hidden="true">
-                      <OrchestratorProfileIcon icon={prof.icon} mode={prof.mode} size={16} />
-                    </span>
-                    <div className="orch-card-title-block">
-                      <div className="orch-card-name">{prof.name}</div>
-                      <div className="orch-card-sub">
-                        <span className="orch-mode-tag" title={prof.mode}>
-                          {modeMeta.label}
+              return (
+                <button
+                  key={prof.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  data-testid={`orch-card-${prof.id}`}
+                  className={`orch-preset-item ${isSelected ? "is-selected" : ""} ${isDefault ? "is-default" : ""}`}
+                  onClick={() => setSelectedProfileId(prof.id)}
+                >
+                  <span className={`orch-mode-icon is-compact ${modeMeta.tone}`} aria-hidden="true">
+                    <OrchestratorProfileIcon icon={prof.icon} mode={prof.mode} size={15} />
+                  </span>
+                  <div className="orch-preset-main">
+                    <div className="orch-preset-top">
+                      <span className="orch-preset-name" title={prof.name}>
+                        {prof.name}
+                      </span>
+                      {isDefault && (
+                        <span className="orch-rail-default-pill" title="当前默认编排预设">
+                          <span className="orch-active-dot" aria-hidden="true" />
+                          <span>默认</span>
                         </span>
+                      )}
+                    </div>
+                    <div className="orch-preset-meta">
+                      <span className="orch-preset-meta-text">
+                        <span>{modeMeta.label}</span>
                         <span className="orch-sub-dot" aria-hidden="true">·</span>
                         <span>
-                          {roleEntries.length > 0 ? `${roleEntries.length} 个角色` : "单引擎直连"}
-                          {(prof.groups?.length || 0) > 0 ? ` · ${prof.groups!.length} 分组` : ""}
+                          {roleEntries.length > 0 ? `${roleEntries.length} 子代理` : "直连"}
+                          {groupCount > 0 ? ` · ${groupCount} 组` : ""}
                         </span>
+                      </span>
+                      {uniqueProviders.length > 0 && (
+                        <span className="orch-avatar-stack" aria-hidden="true">
+                          {uniqueProviders.slice(0, 4).map((pid) => (
+                            <span key={pid} className="orch-avatar-chip" title={getProviderLabel(pid)}>
+                              <HarnessAvatar providerId={pid} size={13} />
+                            </span>
+                          ))}
+                          {uniqueProviders.length > 4 && (
+                            <span className="orch-avatar-more">+{uniqueProviders.length - 4}</span>
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Right Detail Stage: Scales cleanly to 0, 4, 8, or 16+ subagents with dedicated Thinking Effort column */}
+          {activeProfile && (() => {
+            const prof = activeProfile;
+            const isDefault = catalog?.default_profile === prof.id;
+            const roleEntries = sortRoleEntries(Object.entries(prof.roles || {}));
+            const groups = prof.groups || [];
+            const modeMeta = getModeMeta(prof.mode);
+            const writableCount = roleEntries.filter(([, rc]) => rc.supervision_mode === "dev").length;
+            const readonlyCount = roleEntries.length - writableCount;
+            const uniqueProviders = Array.from(
+              new Set([
+                ...roleEntries.map(([, rc]) => rc.provider_id),
+                ...groups.map((g) => g.provider_id),
+              ].filter(Boolean))
+            );
+
+            return (
+              <div className="orch-detail-panel" data-testid={`orch-detail-${prof.id}`}>
+                <div className="orch-detail-head">
+                  <div className="orch-detail-identity">
+                    <span className={`orch-mode-icon ${modeMeta.tone}`} aria-hidden="true">
+                      <OrchestratorProfileIcon icon={prof.icon} mode={prof.mode} size={17} />
+                    </span>
+                    <div className="orch-detail-title-wrap">
+                      <h4 className="orch-detail-title">{prof.name}</h4>
+                      <div className="orch-detail-sub">
+                        <span className="orch-mode-tag">{modeMeta.label}</span>
+                        <span className="orch-sub-dot" aria-hidden="true">·</span>
+                        <code className="orch-card-id mono">{prof.id}</code>
+                        {prof.auto_review_on_diff && (
+                          <>
+                            <span className="orch-sub-dot" aria-hidden="true">·</span>
+                            <span className="orch-auto-tag">Diff 自动审阅</span>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>
-                  <div className="orch-card-status" onClick={(e) => e.stopPropagation()}>
+
+                  <div className="orch-detail-actions">
                     {isDefault ? (
                       <span className="orch-active-pill">
                         <span className="orch-active-dot" aria-hidden="true" />
@@ -764,110 +1021,312 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                     ) : (
                       <button
                         type="button"
-                        className="orch-default-btn"
+                        className="btn btn-sm btn-primary"
+                        data-testid={`orch-set-default-${prof.id}`}
                         title="设为新建会话默认编排模式"
                         onClick={() => void handleSetDefault(prof.id)}
                       >
-                        <Check size={12} />
+                        <Check size={13} />
                         <span>设为默认</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${isDefault ? "btn-primary" : "btn-secondary"}`}
+                      data-testid={`orch-edit-btn-${prof.id}`}
+                      title="编辑角色路由与思考强度"
+                      onClick={() => setEditing(JSON.parse(JSON.stringify(prof)))}
+                    >
+                      <Pencil size={12.5} />
+                      <span>{isDefault ? "编辑配置" : "编辑"}</span>
+                    </button>
+                    {prof.id !== "single" && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost orch-del-btn"
+                        title="删除预设"
+                        aria-label={`删除预设 ${prof.name}`}
+                        onClick={() => void handleDelete(prof.id)}
+                      >
+                        <Trash2 size={13} />
                       </button>
                     )}
                   </div>
                 </div>
 
-                {prof.description && <p className="orch-card-desc">{prof.description}</p>}
+                {prof.description && <p className="orch-detail-desc">{prof.description}</p>}
 
-                <div className="orch-topology">
-                  {roleEntries.length > 0 ? (
-                    <div className="orch-route-list">
-                      {roleEntries.map(([rname, rcfg]) => {
-                        const rmeta = getRoleMeta(rname);
-                        const isWritable = rcfg.supervision_mode === "dev";
-                        const pLabel = getProviderLabel(rcfg.provider_id);
-                        return (
-                          <div
-                            key={rname}
-                            className="orch-route-row"
-                            title={`${rname} → ${pLabel} (${rcfg.provider_id})${rcfg.model ? ` / ${rcfg.model}` : ""} · ${
-                              isWritable ? "可写" : "只读"
-                            }`}
-                          >
-                            <span className={`orch-route-role ${rmeta.tone}`}>{rmeta.short}</span>
-                            <ArrowRight size={11} className="orch-route-arrow" aria-hidden="true" />
-                            <div className="orch-route-target">
-                              <HarnessAvatar providerId={rcfg.provider_id} size={14} className="orch-route-avatar" />
-                              <span className="orch-route-provider">{rcfg.provider_id}</span>
-                              {rcfg.model && (
-                                <span className="orch-route-model mono" title={rcfg.model}>
-                                  {resolveDisplayModel(rcfg.provider_id, rcfg.model)}
-                                </span>
-                              )}
-                            </div>
-                            <span className={`orch-perm-chip ${isWritable ? "writable" : "readonly"}`}>
-                              {isWritable ? "可写" : "只读"}
+                {/* Hairline-divided tabular-nums telemetry strip */}
+                <div className="orch-telemetry-strip">
+                  <div className="orch-tele-cell">
+                    <span className="orch-tele-label">子代理规模</span>
+                    <span className="orch-tele-value">
+                      {roleEntries.length > 0 ? (
+                        <>
+                          <strong>{roleEntries.length}</strong>
+                          <span className="orch-tele-sub">
+                            {writableCount} 写 / {readonlyCount} 读
+                            {groups.length > 0 ? ` · ${groups.length} 组` : ""}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="orch-tele-sub">单引擎直连</span>
+                      )}
+                    </span>
+                  </div>
+
+                  <div className="orch-tele-cell">
+                    <span className="orch-tele-label">协作引擎</span>
+                    <span className="orch-tele-value">
+                      {uniqueProviders.length > 0 ? (
+                        <span className="orch-tele-providers">
+                          {uniqueProviders.map((pid) => (
+                            <span key={pid} className="orch-tele-prov-pill" title={getProviderLabel(pid)}>
+                              <HarnessAvatar providerId={pid} size={12} />
+                              <span className="mono">{pid}</span>
                             </span>
-                          </div>
-                        );
-                      })}
+                          ))}
+                        </span>
+                      ) : (
+                        <span className="orch-tele-sub">跟随主会话</span>
+                      )}
+                    </span>
+                  </div>
+
+                  <div className="orch-tele-cell">
+                    <span className="orch-tele-label">
+                      {prof.mode === "swarm_board" ? "蜂群护栏" : "调度策略"}
+                    </span>
+                    <span className="orch-tele-value">
+                      {prof.mode === "swarm_board" ? (
+                        <span
+                          className="orch-tele-policy mono"
+                          data-testid={`orch-board-policy-chip-${prof.id}`}
+                          title="异构蜂群硬护栏：成员上限 · 总唤醒上限 · 乒乓互@上限"
+                        >
+                          成员 ≤{prof.board_policy?.max_members ?? DEFAULT_BOARD_POLICY.max_members} · 唤醒 ≤
+                          {prof.board_policy?.max_wakeups_total ?? DEFAULT_BOARD_POLICY.max_wakeups_total} · 乒乓 ≤
+                          {prof.board_policy?.max_ping_pong_pair ?? DEFAULT_BOARD_POLICY.max_ping_pong_pair}
+                        </span>
+                      ) : prof.mode !== "single" ? (
+                        <span className="orch-tele-policy mono">
+                          {pick(`队列 ${prof.max_tasks_per_turn || 32} · 并发 ${prof.max_concurrency || 4}`, `Queue ${prof.max_tasks_per_turn || 32} · Concurrency ${prof.max_concurrency || 4}`)}
+                          {prof.warm_pool !== false ? pick(" · 常驻热池", " · Warm") : ""}
+                        </span>
+                      ) : (
+                        <span className="orch-tele-sub">零委派开销</span>
+                      )}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Subagent Routing Matrix */}
+                <div className="orch-matrix-section">
+                  <div className="orch-matrix-bar">
+                    <span className="orch-matrix-title" id={`orch-matrix-heading-${prof.id}`}>
+                      <SlidersHorizontal size={12.5} aria-hidden="true" />
+                      <span>子代理路由表</span>
+                      <span className="orch-count-chip mono">{roleEntries.length}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      onClick={() => setEditing(JSON.parse(JSON.stringify(prof)))}
+                    >
+                      <Plus size={12} />
+                      <span>管理角色</span>
+                    </button>
+                  </div>
+
+                  {roleEntries.length > 0 ? (
+                    <div
+                      className="orch-matrix-scroll"
+                      role="region"
+                      aria-labelledby={`orch-matrix-heading-${prof.id}`}
+                      tabIndex={0}
+                    >
+                      <table className="orch-matrix">
+                        <caption className="sr-only">
+                          {prof.name} 的子代理角色路由、模型、思考强度与权限配置
+                        </caption>
+                        <thead>
+                          <tr>
+                            <th scope="col">子代理角色</th>
+                            <th scope="col">ACP 引擎</th>
+                            <th scope="col">模型</th>
+                            <th scope="col">思考强度</th>
+                            <th scope="col" className="is-right">权限</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {roleEntries.map(([rname, rcfg]) => {
+                            const rmeta = getRoleMeta(rname);
+                            const isWritable = rcfg.supervision_mode === "dev";
+                            const pLabel = getProviderLabel(rcfg.provider_id);
+                            const modelDisp = resolveModelDisplay(
+                              rcfg.model,
+                              getProviderModelConfig(rcfg.provider_id)
+                            );
+                            const effMeta = formatEffortMeta(
+                              rcfg.effort,
+                              getProviderEffortConfig(rcfg.provider_id)
+                            );
+                            return (
+                              <tr key={rname} data-testid={`orch-matrix-row-${rname}`}>
+                                <td data-label="子代理角色">
+                                  <div className="orch-cell-role">
+                                    <span className={`orch-route-role ${rmeta.tone}`}>
+                                      {rcfg.label || rmeta.short}
+                                    </span>
+                                    <span className="orch-cell-role-id mono" title={ROLE_LABELS[rname] || rname}>
+                                      @{rname}
+                                    </span>
+                                  </div>
+                                </td>
+                                <td data-label="ACP 引擎">
+                                  <div className="orch-cell-provider" title={`${pLabel} (${rcfg.provider_id})`}>
+                                    <HarnessAvatar
+                                      providerId={rcfg.provider_id}
+                                      size={14}
+                                      className="orch-route-avatar"
+                                    />
+                                    <span className="orch-route-provider">{rcfg.provider_id}</span>
+                                  </div>
+                                </td>
+                                <td data-label="模型">
+                                  <span
+                                    className={`orch-cell-model mono ${
+                                      modelDisp.isDefault
+                                        ? "is-default"
+                                        : modelDisp.isAutoFlash
+                                        ? "is-flash"
+                                        : ""
+                                    }`}
+                                    title={modelDisp.detail || modelDisp.label}
+                                  >
+                                    {modelDisp.label}
+                                  </span>
+                                </td>
+                                <td data-label="思考强度">
+                                  <span
+                                    className={`orch-effort-chip ${effMeta.tone}`}
+                                    data-testid={`orch-matrix-effort-${rname}`}
+                                    title={`思考强度：${effMeta.label}`}
+                                  >
+                                    <EffortBars level={effMeta.level} />
+                                    <span>{effMeta.shortLabel}</span>
+                                  </span>
+                                </td>
+                                <td data-label="权限" className="is-right">
+                                  <span className={`orch-perm-chip ${isWritable ? "writable" : "readonly"}`}>
+                                    {isWritable ? "可写" : "只读"}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
                     </div>
                   ) : (
                     <div className="orch-direct-bar">
                       <Zap size={13} className="orch-direct-icon" aria-hidden="true" />
-                      <span className="orch-direct-text">由当前会话所选 ACP 引擎直连执行</span>
+                      <span className="orch-direct-text">
+                        由当前会话所选 ACP 引擎直连执行；如需快速浏览器子代理可在编辑中按需开启。
+                      </span>
                       <span className="orch-direct-badge">零委派开销</span>
                     </div>
                   )}
                 </div>
 
-                <div className="orch-card-foot">
-                  <div className="orch-card-foot-meta">
-                    <span className="orch-card-id mono">{prof.id}</span>
-                    {prof.mode === "swarm_board" ? (
-                      <span
-                        className="orch-auto-tag mono"
-                        data-testid={`orch-board-policy-chip-${prof.id}`}
-                        title="异构蜂群硬护栏：成员上限 · 总唤醒上限 · 乒乓互@上限"
-                      >
-                        成员 ≤{prof.board_policy?.max_members ?? DEFAULT_BOARD_POLICY.max_members} · 唤醒 ≤
-                        {prof.board_policy?.max_wakeups_total ?? DEFAULT_BOARD_POLICY.max_wakeups_total} · 乒乓 ≤
-                        {prof.board_policy?.max_ping_pong_pair ?? DEFAULT_BOARD_POLICY.max_ping_pong_pair}
+                {/* Optional Swarm Groups Summary */}
+                {groups.length > 0 && (
+                  <div className="orch-matrix-section">
+                    <div className="orch-matrix-bar">
+                      <span className="orch-matrix-title" id={`orch-groups-heading-${prof.id}`}>
+                        <Layers size={12.5} aria-hidden="true" />
+                        <span>协作分组池</span>
+                        <span className="orch-count-chip mono">{groups.length}</span>
                       </span>
-                    ) : prof.mode !== "single" ? (
-                      <span className="orch-auto-tag">
-                        队列 {prof.max_tasks_per_turn || 32} · 并发 {prof.max_concurrency || 4}
-                        {prof.warm_pool !== false ? " · Warm" : ""}
-                      </span>
-                    ) : null}
-                    {prof.auto_review_on_diff && (
-                      <span className="orch-auto-tag">Diff 自动审阅</span>
-                    )}
-                  </div>
-                  <div className="orch-card-actions" onClick={(e) => e.stopPropagation()}>
-                    <button
-                      type="button"
-                      className="orch-foot-btn"
-                      data-testid={`orch-edit-btn-${prof.id}`}
-                      title="编辑角色路由表"
-                      onClick={() => setEditing(JSON.parse(JSON.stringify(prof)))}
+                    </div>
+                    <div
+                      className="orch-matrix-scroll"
+                      role="region"
+                      aria-labelledby={`orch-groups-heading-${prof.id}`}
+                      tabIndex={0}
                     >
-                      <Pencil size={12} />
-                      <span>编辑</span>
-                    </button>
-                    {prof.id !== "single" && (
-                      <button
-                        type="button"
-                        className="orch-foot-btn orch-del-btn"
-                        title="删除预设"
-                        onClick={() => void handleDelete(prof.id)}
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    )}
+                      <table className="orch-matrix">
+                        <caption className="sr-only">{prof.name} 的协作分组池配置</caption>
+                        <thead>
+                          <tr>
+                            <th scope="col">分组</th>
+                            <th scope="col">ACP 引擎</th>
+                            <th scope="col">模型</th>
+                            <th scope="col">思考强度</th>
+                            <th scope="col" className="is-right">配额 / 权限</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {groups.map((grp) => {
+                            const isWritable = grp.supervision_mode === "dev";
+                            const modelDisp = resolveModelDisplay(
+                              grp.model,
+                              getProviderModelConfig(grp.provider_id)
+                            );
+                            const effMeta = formatEffortMeta(
+                              grp.effort,
+                              getProviderEffortConfig(grp.provider_id)
+                            );
+                            return (
+                              <tr key={grp.id}>
+                                <td data-label="分组">
+                                  <div className="orch-cell-role">
+                                    <span className="orch-route-role role-slate">{grp.name}</span>
+                                    <span className="orch-cell-role-id mono">@{grp.id}</span>
+                                  </div>
+                                </td>
+                                <td data-label="ACP 引擎">
+                                  <div className="orch-cell-provider">
+                                    <HarnessAvatar providerId={grp.provider_id} size={14} className="orch-route-avatar" />
+                                    <span className="orch-route-provider">{grp.provider_id}</span>
+                                  </div>
+                                </td>
+                                <td data-label="模型">
+                                  <span
+                                    className={`orch-cell-model mono ${modelDisp.isDefault ? "is-default" : ""}`}
+                                    title={modelDisp.detail || modelDisp.label}
+                                  >
+                                    {modelDisp.label}
+                                  </span>
+                                </td>
+                                <td data-label="思考强度">
+                                  <span className={`orch-effort-chip ${effMeta.tone}`} title={`思考强度：${effMeta.label}`}>
+                                    <EffortBars level={effMeta.level} />
+                                    <span>{effMeta.shortLabel}</span>
+                                  </span>
+                                </td>
+                                <td data-label="配额 / 权限" className="is-right">
+                                  <div className="orch-cell-quota">
+                                    <span className="orch-auto-tag mono">
+                                      {grp.max_instances ?? 32}/{grp.max_concurrency ?? 4}
+                                      {grp.warm_pool !== false ? "·W" : ""}
+                                    </span>
+                                    <span className={`orch-perm-chip ${isWritable ? "writable" : "readonly"}`}>
+                                      {isWritable ? "可写" : "只读"}
+                                    </span>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
-                </div>
+                )}
               </div>
             );
-          })}
+          })()}
         </div>
       )}
 
@@ -878,333 +1337,292 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
         ariaLabel={editing ? `配置编排预设 · ${editing.name}` : "配置编排预设"}
         testId="orch-editor-modal"
       >
-        {editing && (
-          <div className="modal-card orch-editor-modal">
-            <div className="modal-header">
-              <h3 className="orch-editor-head-title" style={{ margin: 0, textWrap: "balance" }}>
-                <OrchestratorProfileIcon
-                  icon={editing.icon}
-                  mode={editing.mode}
-                  size={15}
-                  className="orch-editor-head-ico"
-                />
-                <span>配置编排预设 · {editing.name}</span>
-              </h3>
-              <button type="button" className="ade-icon-btn" aria-label="关闭" onClick={() => setEditing(null)}>
-                <X size={15} />
-              </button>
-            </div>
+        {editing && (() => {
+          const enabledRoleEntries = sortRoleEntries(Object.entries(editing.roles || {}));
+          const unenabledPresetRoles = BUILTIN_ROLE_PRESETS.filter((r) => !editing.roles?.[r]);
 
-            <div className="modal-body orch-editor-body">
-              <div className="orch-editor-grid">
+          return (
+            <div className="modal-card orch-editor-modal">
+              <div className="modal-header">
+                <h3 className="orch-editor-head-title" style={{ margin: 0, textWrap: "balance" }}>
+                  <OrchestratorProfileIcon
+                    icon={editing.icon}
+                    mode={editing.mode}
+                    size={15}
+                    className="orch-editor-head-ico"
+                  />
+                  <span>配置编排预设 · {editing.name}</span>
+                </h3>
+                <button type="button" className="ade-icon-btn" aria-label="关闭" onClick={() => setEditing(null)}>
+                  <X size={15} />
+                </button>
+              </div>
+
+              <div className="modal-body orch-editor-body">
+                <div className="orch-editor-grid">
+                  <div>
+                    <label className="field-label">预设名称</label>
+                    <input
+                      className="input orch-editor-input"
+                      value={editing.name}
+                      onChange={(e) => setEditing({ ...editing, name: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label">编排模式</label>
+                    <SelectPopover
+                      size="md"
+                      testId="orch-mode-select"
+                      value={editing.mode}
+                      options={modeSelectOptions}
+                      leadingIcon={<OrchestratorProfileIcon mode={editing.mode} size={13} />}
+                      minMenuWidth={240}
+                      maxMenuWidth={360}
+                      ariaLabel="编排模式"
+                      onChange={(val) =>
+                        setEditing({
+                          ...editing,
+                          mode: val,
+                          ...(val === "swarm_board" && !editing.board_policy
+                            ? { board_policy: { ...DEFAULT_BOARD_POLICY } }
+                            : {}),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+
+                {/* Configurable Mode / Profile Icon Picker */}
+                <div className="ade-orch-icon-picker-wrap">
+                  <div className="ade-orch-icon-picker-head">
+                    <label className="field-label" style={{ margin: 0 }}>
+                      模式图标（可为每套编排预设自定义独立图标）
+                    </label>
+                    {editing.icon && (
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-ghost"
+                        onClick={() => setEditing({ ...editing, icon: undefined })}
+                      >
+                        恢复模式默认
+                      </button>
+                    )}
+                  </div>
+                  <div
+                    className="ade-orch-icon-picker"
+                    role="radiogroup"
+                    aria-label="选择编排预设图标"
+                    data-testid="orch-icon-picker"
+                  >
+                    {ORCHESTRATOR_ICON_OPTIONS.map((opt) => {
+                      const activeKey = resolveOrchestratorIconKey(editing.icon, editing.mode);
+                      const isSelected = activeKey === opt.id;
+                      const IconC = opt.Icon;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={isSelected}
+                          data-testid={`orch-icon-opt-${opt.id}`}
+                          className={`ade-orch-icon-opt ${isSelected ? "active" : ""}`}
+                          title={`${opt.label} (${opt.id})`}
+                          onClick={() => setEditing({ ...editing, icon: opt.id })}
+                        >
+                          <IconC size={14} aria-hidden="true" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <div>
-                  <label className="field-label">预设名称</label>
+                  <label className="field-label">说明</label>
                   <input
                     className="input orch-editor-input"
-                    value={editing.name}
-                    onChange={(e) => setEditing({ ...editing, name: e.target.value })}
+                    value={editing.description || ""}
+                    onChange={(e) => setEditing({ ...editing, description: e.target.value })}
                   />
                 </div>
-                <div>
-                  <label className="field-label">编排模式</label>
-                  <SelectPopover
-                    size="md"
-                    testId="orch-mode-select"
-                    value={editing.mode}
-                    options={modeSelectOptions}
-                    leadingIcon={<OrchestratorProfileIcon mode={editing.mode} size={13} />}
-                    minMenuWidth={240}
-                    maxMenuWidth={360}
-                    ariaLabel="编排模式"
-                    onChange={(val) =>
-                      setEditing({
-                        ...editing,
-                        mode: val,
-                        ...(val === "swarm_board" && !editing.board_policy
-                          ? { board_policy: { ...DEFAULT_BOARD_POLICY } }
-                          : {}),
-                      })
-                    }
-                  />
-                </div>
-              </div>
 
-              {/* Configurable Mode / Profile Icon Picker */}
-              <div className="ade-orch-icon-picker-wrap">
-                <div className="ade-orch-icon-picker-head">
-                  <label className="field-label" style={{ margin: 0 }}>
-                    模式图标（可为每套编排预设自定义独立图标）
-                  </label>
-                  {editing.icon && (
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-ghost"
-                      onClick={() => setEditing({ ...editing, icon: undefined })}
-                    >
-                      恢复模式默认
-                    </button>
-                  )}
-                </div>
-                <div
-                  className="ade-orch-icon-picker"
-                  role="radiogroup"
-                  aria-label="选择编排预设图标"
-                  data-testid="orch-icon-picker"
-                >
-                  {ORCHESTRATOR_ICON_OPTIONS.map((opt) => {
-                    const activeKey = resolveOrchestratorIconKey(editing.icon, editing.mode);
-                    const isSelected = activeKey === opt.id;
-                    const IconC = opt.Icon;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={isSelected}
-                        data-testid={`orch-icon-opt-${opt.id}`}
-                        className={`ade-orch-icon-opt ${isSelected ? "active" : ""}`}
-                        title={`${opt.label} (${opt.id})`}
-                        onClick={() => setEditing({ ...editing, icon: opt.id })}
-                      >
-                        <IconC size={14} aria-hidden="true" />
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+                {editing.mode === "swarm_board" && (() => {
+                  const bp: SwarmBoardPolicy = {
+                    ...DEFAULT_BOARD_POLICY,
+                    ...(editing.board_policy || {}),
+                  };
+                  return (
+                    <div className="ade-orch-board-policy" data-testid="orch-board-policy-editor">
+                      <div className="ade-orch-board-policy-head">
+                        <span className="ade-orch-board-policy-title">
+                          <ShieldAlert size={13.5} style={{ color: "var(--accent)" }} aria-hidden="true" />
+                          <span>异构蜂群护栏（SwarmBoard 硬熔断策略）</span>
+                        </span>
+                        <span className="mono" style={{ fontSize: 11, color: "var(--text-subtle)" }}>
+                          防互怼 · 预算封顶 · 写隔离
+                        </span>
+                      </div>
 
-              <div>
-                <label className="field-label">说明</label>
-                <input
-                  className="input orch-editor-input"
-                  value={editing.description || ""}
-                  onChange={(e) => setEditing({ ...editing, description: e.target.value })}
-                />
-              </div>
+                      <div className="ade-orch-board-policy-grid">
+                        <label className="ade-orch-scale-field">
+                          <span>最大成员数 (1–16)</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={16}
+                            className="input mono"
+                            data-testid="orch-bp-max-members"
+                            value={bp.max_members}
+                            onChange={(e) =>
+                              updateBoardPolicyField(
+                                "max_members",
+                                Math.max(1, Math.min(16, Number(e.target.value) || DEFAULT_BOARD_POLICY.max_members))
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="ade-orch-scale-field">
+                          <span>总唤醒上限 (1–128)</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={128}
+                            className="input mono"
+                            data-testid="orch-bp-max-wakeups-total"
+                            value={bp.max_wakeups_total}
+                            onChange={(e) =>
+                              updateBoardPolicyField(
+                                "max_wakeups_total",
+                                Math.max(
+                                  1,
+                                  Math.min(128, Number(e.target.value) || DEFAULT_BOARD_POLICY.max_wakeups_total)
+                                )
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="ade-orch-scale-field">
+                          <span>单人唤醒上限 (1–32)</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={32}
+                            className="input mono"
+                            data-testid="orch-bp-max-wakeups-member"
+                            value={bp.max_wakeups_per_member}
+                            onChange={(e) =>
+                              updateBoardPolicyField(
+                                "max_wakeups_per_member",
+                                Math.max(
+                                  1,
+                                  Math.min(32, Number(e.target.value) || DEFAULT_BOARD_POLICY.max_wakeups_per_member)
+                                )
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="ade-orch-scale-field">
+                          <span>乒乓互@上限 (1–12)</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={12}
+                            className="input mono"
+                            data-testid="orch-bp-max-ping-pong"
+                            value={bp.max_ping_pong_pair}
+                            onChange={(e) =>
+                              updateBoardPolicyField(
+                                "max_ping_pong_pair",
+                                Math.max(
+                                  1,
+                                  Math.min(12, Number(e.target.value) || DEFAULT_BOARD_POLICY.max_ping_pong_pair)
+                                )
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="ade-orch-scale-field">
+                          <span>墙钟超时 (30–3600s)</span>
+                          <input
+                            type="number"
+                            min={30}
+                            max={3600}
+                            className="input mono"
+                            data-testid="orch-bp-wall-clock"
+                            value={bp.wall_clock_sec}
+                            onChange={(e) =>
+                              updateBoardPolicyField(
+                                "wall_clock_sec",
+                                Math.max(
+                                  30,
+                                  Math.min(3600, Number(e.target.value) || DEFAULT_BOARD_POLICY.wall_clock_sec)
+                                )
+                              )
+                            }
+                          />
+                        </label>
+                      </div>
 
-              {editing.mode === "swarm_board" && (() => {
-                const bp: SwarmBoardPolicy = {
-                  ...DEFAULT_BOARD_POLICY,
-                  ...(editing.board_policy || {}),
-                };
-                return (
-                  <div className="ade-orch-board-policy" data-testid="orch-board-policy-editor">
-                    <div className="ade-orch-board-policy-head">
-                      <span className="ade-orch-board-policy-title">
-                        <ShieldAlert size={13.5} style={{ color: "var(--accent)" }} aria-hidden="true" />
-                        <span>异构蜂群护栏（SwarmBoard 硬熔断策略）</span>
-                      </span>
-                      <span className="mono" style={{ fontSize: 11, color: "var(--text-subtle)" }}>
-                        防互怼 · 预算封顶 · 写隔离
-                      </span>
+                      <div className="ade-orch-board-policy-toggles">
+                        <label className="ade-orch-board-toggle">
+                          <input
+                            type="checkbox"
+                            data-testid="orch-bp-auto-worktree"
+                            checked={bp.auto_worktree_for_writers !== false}
+                            onChange={(e) =>
+                              updateBoardPolicyField("auto_worktree_for_writers", e.target.checked)
+                            }
+                          />
+                          <span>多写角色自动隔离 Git Worktree</span>
+                        </label>
+                        <label className="ade-orch-board-toggle">
+                          <input
+                            type="checkbox"
+                            data-testid="orch-bp-allow-peer-mentions"
+                            checked={bp.allow_peer_mentions !== false}
+                            onChange={(e) =>
+                              updateBoardPolicyField("allow_peer_mentions", e.target.checked)
+                            }
+                          />
+                          <span>允许成员横向 @mention 互相唤醒</span>
+                        </label>
+                      </div>
                     </div>
-
-                    <div className="ade-orch-board-policy-grid">
-                      <label className="ade-orch-scale-field">
-                        <span>最大成员数 (1–16)</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={16}
-                          className="input mono"
-                          data-testid="orch-bp-max-members"
-                          value={bp.max_members}
-                          onChange={(e) =>
-                            updateBoardPolicyField(
-                              "max_members",
-                              Math.max(1, Math.min(16, Number(e.target.value) || DEFAULT_BOARD_POLICY.max_members))
-                            )
-                          }
-                        />
-                      </label>
-                      <label className="ade-orch-scale-field">
-                        <span>总唤醒上限 (1–128)</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={128}
-                          className="input mono"
-                          data-testid="orch-bp-max-wakeups-total"
-                          value={bp.max_wakeups_total}
-                          onChange={(e) =>
-                            updateBoardPolicyField(
-                              "max_wakeups_total",
-                              Math.max(
-                                1,
-                                Math.min(128, Number(e.target.value) || DEFAULT_BOARD_POLICY.max_wakeups_total)
-                              )
-                            )
-                          }
-                        />
-                      </label>
-                      <label className="ade-orch-scale-field">
-                        <span>单人唤醒上限 (1–32)</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={32}
-                          className="input mono"
-                          data-testid="orch-bp-max-wakeups-member"
-                          value={bp.max_wakeups_per_member}
-                          onChange={(e) =>
-                            updateBoardPolicyField(
-                              "max_wakeups_per_member",
-                              Math.max(
-                                1,
-                                Math.min(32, Number(e.target.value) || DEFAULT_BOARD_POLICY.max_wakeups_per_member)
-                              )
-                            )
-                          }
-                        />
-                      </label>
-                      <label className="ade-orch-scale-field">
-                        <span>乒乓互@上限 (1–12)</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={12}
-                          className="input mono"
-                          data-testid="orch-bp-max-ping-pong"
-                          value={bp.max_ping_pong_pair}
-                          onChange={(e) =>
-                            updateBoardPolicyField(
-                              "max_ping_pong_pair",
-                              Math.max(
-                                1,
-                                Math.min(12, Number(e.target.value) || DEFAULT_BOARD_POLICY.max_ping_pong_pair)
-                              )
-                            )
-                          }
-                        />
-                      </label>
-                      <label className="ade-orch-scale-field">
-                        <span>墙钟超时 (30–3600s)</span>
-                        <input
-                          type="number"
-                          min={30}
-                          max={3600}
-                          className="input mono"
-                          data-testid="orch-bp-wall-clock"
-                          value={bp.wall_clock_sec}
-                          onChange={(e) =>
-                            updateBoardPolicyField(
-                              "wall_clock_sec",
-                              Math.max(
-                                30,
-                                Math.min(3600, Number(e.target.value) || DEFAULT_BOARD_POLICY.wall_clock_sec)
-                              )
-                            )
-                          }
-                        />
-                      </label>
-                    </div>
-
-                    <div className="ade-orch-board-policy-toggles">
-                      <label className="ade-orch-board-toggle">
-                        <input
-                          type="checkbox"
-                          data-testid="orch-bp-auto-worktree"
-                          checked={bp.auto_worktree_for_writers !== false}
-                          onChange={(e) =>
-                            updateBoardPolicyField("auto_worktree_for_writers", e.target.checked)
-                          }
-                        />
-                        <span>多写角色自动隔离 Git Worktree</span>
-                      </label>
-                      <label className="ade-orch-board-toggle">
-                        <input
-                          type="checkbox"
-                          data-testid="orch-bp-allow-peer-mentions"
-                          checked={bp.allow_peer_mentions !== false}
-                          onChange={(e) =>
-                            updateBoardPolicyField("allow_peer_mentions", e.target.checked)
-                          }
-                        />
-                        <span>允许成员横向 @mention 互相唤醒</span>
-                      </label>
-                    </div>
-                  </div>
-                );
-              })()}
+                  );
+                })()}
 
                 {editing.mode === "single" && (() => {
                   const cfg = editing.roles?.browser;
                   const rmeta = getRoleMeta("browser");
                   return (
-                    <div className="orch-editor-list" data-testid="orch-single-browser-role">
-                      <div className={`orch-editor-row ${cfg ? "is-enabled" : ""}`}>
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                          <label className="orch-editor-role-check">
-                            <input
-                              type="checkbox"
-                              className="orch-role-checkbox"
-                              checked={Boolean(cfg)}
-                              onChange={() => toggleRoleEnabled("browser")}
-                            />
-                            <span className={`orch-route-role ${rmeta.tone}`}>
-                              {cfg?.label || rmeta.short}
-                            </span>
-                            <span className="orch-editor-role-label">
-                              {ROLE_LABELS.browser}
-                            </span>
-                            {cfg && (
-                              <span className="orch-editor-role-avatar">
-                                <HarnessAvatar providerId={cfg.provider_id} size={14} />
-                              </span>
-                            )}
-                          </label>
-                        </div>
-                        {cfg && (
-                          <div className="orch-editor-fields">
-                            <SelectPopover
-                              size="md"
-                              value={cfg.provider_id}
-                              options={buildProviderOptions(cfg.provider_id)}
-                              minMenuWidth={220}
-                              maxMenuWidth={320}
-                              leadingIcon={<HarnessAvatar providerId={cfg.provider_id} size={13} />}
-                              ariaLabel="browser 目标 ACP 引擎"
-                              onChange={(val) => updateRoleField("browser", "provider_id", val)}
-                            />
-                            <div className="orch-model-picker-wrap">
-                              <SelectPopover
-                                size="md"
-                                testId="orch-role-model-browser"
-                                value={cfg.model || ""}
-                                options={buildModelOptions(cfg.provider_id, cfg.model || "", "browser")}
-                                minMenuWidth={240}
-                                maxMenuWidth={360}
-                                placeholder="默认模型"
-                                ariaLabel="browser 目标模型"
-                                onChange={(val) => updateRoleField("browser", "model", val)}
-                              />
-                              <button
-                                type="button"
-                                className="btn btn-xs btn-ghost orch-model-refresh-btn"
-                                data-testid="orch-role-model-refresh-browser"
-                                title="探测该引擎最新可用模型列表"
-                                aria-label={`刷新 ${cfg.provider_id} 模型列表`}
-                                disabled={Boolean(probingProviders[cfg.provider_id])}
-                                onClick={() => void probeProviderModels(cfg.provider_id, false)}
-                              >
-                                <RefreshCw
-                                  size={12.5}
-                                  className={probingProviders[cfg.provider_id] ? "spin" : ""}
-                                />
-                              </button>
-                            </div>
-                            <SelectPopover
-                              size="md"
-                              value={cfg.supervision_mode || "dev"}
-                              options={supervisionSelectOptions}
-                              minMenuWidth={180}
-                              maxMenuWidth={240}
-                              ariaLabel="browser 权限模式"
-                              onChange={(val) => updateRoleField("browser", "supervision_mode", val)}
-                            />
-                          </div>
-                        )}
+                    <div className="orch-editor-section" data-testid="orch-single-browser-role">
+                      <div className="orch-editor-section-head">
+                        <label className="field-label" style={{ margin: 0 }}>
+                          可选极速浏览器子代理（单引擎直连模式下也可按需开启）
+                        </label>
                       </div>
+                      {cfg ? (
+                        <div className="orch-role-editor-shell">
+                          <div className="orch-role-col-head" aria-hidden="true">
+                            <span>ACP 引擎</span>
+                            <span>模型</span>
+                            <span>思考强度</span>
+                            <span>权限</span>
+                          </div>
+                          {renderRoleEditorRow("browser", cfg, { allowRemove: true })}
+                        </div>
+                      ) : (
+                        <div className="orch-role-tray">
+                          <button
+                            type="button"
+                            className="orch-role-tray-chip"
+                            onClick={() => toggleRoleEnabled("browser")}
+                          >
+                            <Plus size={12} />
+                            <span className={`orch-route-role ${rmeta.tone}`}>{rmeta.short}</span>
+                            <span>开启极速浏览器代理（默认 Flash · 低思考）</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })()}
@@ -1283,116 +1701,65 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                       </label>
                     </div>
 
-                    {/* Roles (Built-in + Unlimited Custom Roles) */}
-                    <div>
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
+                    {/* Roles (Enabled Roles with 4-col Engine/Model/Effort/Permission + Quick-Add Tray) */}
+                    <div className="orch-editor-section">
+                      <div className="orch-editor-section-head">
                         <label className="field-label" style={{ margin: 0 }}>
-                          角色路由表（可自由增删自定义角色，对话中用 <code className="mono">@角色ID</code> 必触发）
+                          角色路由表（已启用 {enabledRoleEntries.length} 个 · 对话中用 <code className="mono">@角色ID</code> 必触发）
                         </label>
+                        <span className="orch-editor-hint">
+                          <Gauge size={11.5} aria-hidden="true" />
+                          <span>支持按子代理独立指定思考强度</span>
+                        </span>
                       </div>
-                      <div className="orch-editor-list">
-                        {Array.from(
-                          new Set([
-                            ...DEFAULT_ROLES,
-                            ...Object.keys(editing.roles || {}),
-                          ])
-                        ).map((rname) => {
-                          const cfg = editing.roles?.[rname];
-                          const isBuiltInRole = (DEFAULT_ROLES as readonly string[]).includes(rname);
-                          const rmeta = getRoleMeta(rname);
-                          return (
-                            <div key={rname} className={`orch-editor-row ${cfg ? "is-enabled" : ""}`}>
-                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                                <label className="orch-editor-role-check">
-                                  <input
-                                    type="checkbox"
-                                    className="orch-role-checkbox"
-                                    checked={Boolean(cfg)}
-                                    onChange={() => toggleRoleEnabled(rname)}
-                                  />
-                                  <span className={`orch-route-role ${rmeta.tone}`}>
-                                    {cfg?.label || rmeta.short}
-                                  </span>
-                                  <span className="orch-editor-role-label">
-                                    {ROLE_LABELS[rname] || `${cfg?.label || rname} (${rname})`}
-                                  </span>
-                                  {cfg && (
-                                    <span className="orch-editor-role-avatar">
-                                      <HarnessAvatar providerId={cfg.provider_id} size={14} />
-                                    </span>
-                                  )}
-                                </label>
-                                {!isBuiltInRole && (
-                                  <button
-                                    type="button"
-                                    className="ade-dir-icon-btn danger"
-                                    title={`删除自定义角色 ${rname}`}
-                                    onClick={() => removeCustomRole(rname)}
-                                  >
-                                    <Trash2 size={12} />
-                                  </button>
-                                )}
-                              </div>
-                              {cfg && (
-                                <div className="orch-editor-fields">
-                                  <SelectPopover
-                                    size="md"
-                                    value={cfg.provider_id}
-                                    options={buildProviderOptions(cfg.provider_id)}
-                                    minMenuWidth={220}
-                                    maxMenuWidth={320}
-                                    leadingIcon={<HarnessAvatar providerId={cfg.provider_id} size={13} />}
-                                    ariaLabel={`${rname} 目标 ACP 引擎`}
-                                    onChange={(val) => updateRoleField(rname, "provider_id", val)}
-                                  />
-                                  <div className="orch-model-picker-wrap">
-                                    <SelectPopover
-                                      size="md"
-                                      testId={`orch-role-model-${rname}`}
-                                      value={cfg.model || ""}
-                                      options={buildModelOptions(cfg.provider_id, cfg.model || "", rname)}
-                                      minMenuWidth={240}
-                                      maxMenuWidth={360}
-                                      placeholder="默认模型"
-                                      ariaLabel={`${rname} 目标模型`}
-                                      onChange={(val) => updateRoleField(rname, "model", val)}
-                                    />
-                                    <button
-                                      type="button"
-                                      className="btn btn-xs btn-ghost orch-model-refresh-btn"
-                                      data-testid={`orch-role-model-refresh-${rname}`}
-                                      title="探测该引擎最新可用模型列表"
-                                      aria-label={`刷新 ${cfg.provider_id} 模型列表`}
-                                      disabled={Boolean(probingProviders[cfg.provider_id])}
-                                      onClick={() => void probeProviderModels(cfg.provider_id, false)}
-                                    >
-                                      <RefreshCw
-                                        size={12.5}
-                                        className={probingProviders[cfg.provider_id] ? "spin" : ""}
-                                      />
-                                    </button>
-                                  </div>
-                                  <SelectPopover
-                                    size="md"
-                                    value={cfg.supervision_mode || "triage"}
-                                    options={supervisionSelectOptions}
-                                    minMenuWidth={180}
-                                    maxMenuWidth={240}
-                                    ariaLabel={`${rname} 权限模式`}
-                                    onChange={(val) => updateRoleField(rname, "supervision_mode", val)}
-                                  />
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
+
+                      {enabledRoleEntries.length > 0 ? (
+                        <div className="orch-role-editor-shell">
+                          <div className="orch-role-col-head" aria-hidden="true">
+                            <span>ACP 引擎</span>
+                            <span>模型</span>
+                            <span>思考强度</span>
+                            <span>权限</span>
+                          </div>
+                          <div className="orch-editor-list">
+                            {enabledRoleEntries.map(([rname, cfg]) => renderRoleEditorRow(rname, cfg))}
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="orch-empty-roles-hint">
+                          尚未启用任何子代理角色，可从下方快捷加入内置角色或添加自定义角色。
+                        </div>
+                      )}
+
+                      {/* Quick-Add Built-in Role Tray */}
+                      {unenabledPresetRoles.length > 0 && (
+                        <div className="orch-role-tray" data-testid="orch-role-quick-tray">
+                          <span className="orch-role-tray-label">快捷启用角色：</span>
+                          {unenabledPresetRoles.map((rname) => {
+                            const rmeta = getRoleMeta(rname);
+                            return (
+                              <button
+                                key={rname}
+                                type="button"
+                                className="orch-role-tray-chip"
+                                data-testid={`orch-quick-add-role-${rname}`}
+                                title={`启用 ${ROLE_LABELS[rname] || rname} (@${rname})`}
+                                onClick={() => addPresetRole(rname)}
+                              >
+                                <Plus size={11.5} />
+                                <span>{rmeta.short}</span>
+                                <span className="orch-tray-id mono">@{rname}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
 
                       {/* Add Custom Role Inline Bar */}
                       <div className="ade-orch-add-bar">
                         <input
                           className="input mono"
-                          style={{ flex: "1 1 130px" }}
+                          style={{ flex: "1 1 140px" }}
                           data-testid="orch-new-role-id"
                           placeholder="自定义角色 ID（如 security / qa_bot）"
                           value={newRoleId}
@@ -1419,109 +1786,137 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                           onClick={addCustomRole}
                         >
                           <Plus size={12} />
-                          <span>添加角色</span>
+                          <span>添加自定义角色</span>
                         </button>
                       </div>
                     </div>
 
-                    {/* Worker Groups (Swarm Pools with Per-Group Concurrency & Warm Pool) */}
-                    <div>
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
+                    {/* Worker Groups (Swarm Pools with Model, Effort, Per-Group Concurrency & Warm Pool) */}
+                    <div className="orch-editor-section">
+                      <div className="orch-editor-section-head">
                         <label className="field-label" style={{ margin: 0 }}>
                           协作分组（Swarm 分组池 · 可设每组 128 级队列上限与组内并发窗口）
                         </label>
                       </div>
                       {(editing.groups || []).length > 0 && (
-                        <div className="orch-editor-list" style={{ marginBottom: 8 }}>
-                          {(editing.groups || []).map((grp) => (
-                            <div key={grp.id} className="orch-editor-row is-enabled" data-testid={`orch-group-${grp.id}`}>
-                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                                  <input
-                                    className="input"
-                                    style={{ width: 130, height: 28, fontSize: 12 }}
-                                    value={grp.name}
-                                    placeholder="分组名"
-                                    onChange={(e) => updateGroupField(grp.id, "name", e.target.value)}
-                                  />
-                                  <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                    @{grp.id}
-                                  </span>
-                                </div>
-                                <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                                  <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11.5, cursor: "pointer" }}>
-                                    <input
-                                      type="checkbox"
-                                      checked={grp.warm_pool !== false}
-                                      onChange={(e) => updateGroupField(grp.id, "warm_pool", e.target.checked)}
+                        <div className="orch-role-editor-shell" style={{ marginBottom: 8 }}>
+                          <div className="orch-editor-list">
+                            {(editing.groups || []).map((grp) => {
+                              const effVal = normalizeEffortValue(grp.effort);
+                              const effMeta = formatEffortMeta(effVal, getProviderEffortConfig(grp.provider_id));
+                              return (
+                                <div key={grp.id} className="orch-editor-row is-enabled" data-testid={`orch-group-${grp.id}`}>
+                                  <div className="orch-editor-row-head">
+                                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                                      <input
+                                        className="input"
+                                        style={{ width: 140, height: 26, fontSize: 12 }}
+                                        value={grp.name}
+                                        placeholder="分组名"
+                                        onChange={(e) => updateGroupField(grp.id, "name", e.target.value)}
+                                      />
+                                      <code className="orch-editor-role-id mono">@{grp.id}</code>
+                                    </div>
+                                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                                      <label className="orch-inline-num-field" title="组内最大任务数（最高 256）">
+                                        <span>上限</span>
+                                        <input
+                                          type="number"
+                                          min={1}
+                                          max={256}
+                                          className="input mono"
+                                          value={grp.max_instances ?? 32}
+                                          onChange={(e) =>
+                                            updateGroupField(
+                                              grp.id,
+                                              "max_instances",
+                                              Math.max(1, Math.min(256, Number(e.target.value) || 32))
+                                            )
+                                          }
+                                        />
+                                      </label>
+                                      <label className="orch-inline-num-field" title="组内并发窗口（1-32）">
+                                        <span>并发</span>
+                                        <input
+                                          type="number"
+                                          min={1}
+                                          max={32}
+                                          className="input mono"
+                                          value={grp.max_concurrency ?? 4}
+                                          onChange={(e) =>
+                                            updateGroupField(
+                                              grp.id,
+                                              "max_concurrency",
+                                              Math.max(1, Math.min(32, Number(e.target.value) || 4))
+                                            )
+                                          }
+                                        />
+                                      </label>
+                                      <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11.5, cursor: "pointer" }}>
+                                        <input
+                                          type="checkbox"
+                                          checked={grp.warm_pool !== false}
+                                          onChange={(e) => updateGroupField(grp.id, "warm_pool", e.target.checked)}
+                                        />
+                                        <span>{pick("常驻热池", "Warm Pool")}</span>
+                                      </label>
+                                      <button
+                                        type="button"
+                                        className="ade-dir-icon-btn danger"
+                                        title="删除分组"
+                                        onClick={() => removeGroup(grp.id)}
+                                      >
+                                        <Trash2 size={12} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                  <div className="orch-editor-fields">
+                                    <SelectPopover
+                                      size="sm"
+                                      value={grp.provider_id}
+                                      options={buildProviderOptions(grp.provider_id)}
+                                      minMenuWidth={200}
+                                      maxMenuWidth={300}
+                                      leadingIcon={<HarnessAvatar providerId={grp.provider_id} size={13} />}
+                                      ariaLabel={`${grp.name} 引擎`}
+                                      onChange={(val) => updateGroupField(grp.id, "provider_id", val)}
                                     />
-                                    <span>Warm</span>
-                                  </label>
-                                  <button
-                                    type="button"
-                                    className="ade-dir-icon-btn danger"
-                                    title="删除分组"
-                                    onClick={() => removeGroup(grp.id)}
-                                  >
-                                    <Trash2 size={12} />
-                                  </button>
+                                    <SelectPopover
+                                      size="sm"
+                                      value={grp.model || ""}
+                                      options={buildModelOptions(grp.provider_id, grp.model || "")}
+                                      minMenuWidth={220}
+                                      maxMenuWidth={340}
+                                      placeholder="引擎默认"
+                                      ariaLabel={`${grp.name} 模型`}
+                                      onChange={(val) => updateGroupField(grp.id, "model", val)}
+                                    />
+                                    <SelectPopover
+                                      size="sm"
+                                      testId={`orch-group-effort-${grp.id}`}
+                                      value={effVal}
+                                      options={buildEffortOptionsForProvider(grp.provider_id, effVal)}
+                                      minMenuWidth={200}
+                                      maxMenuWidth={280}
+                                      leadingIcon={<EffortBars level={effMeta.level} />}
+                                      placeholder="引擎默认"
+                                      ariaLabel={`${grp.name} 思考强度`}
+                                      onChange={(val) => updateGroupField(grp.id, "effort", val)}
+                                    />
+                                    <SelectPopover
+                                      size="sm"
+                                      value={grp.supervision_mode || "triage"}
+                                      options={supervisionSelectOptions}
+                                      minMenuWidth={160}
+                                      maxMenuWidth={220}
+                                      ariaLabel={`${grp.name} 权限`}
+                                      onChange={(val) => updateGroupField(grp.id, "supervision_mode", val)}
+                                    />
+                                  </div>
                                 </div>
-                              </div>
-                              <div className="orch-editor-fields" style={{ gridTemplateColumns: "1.2fr 1fr 0.7fr 0.7fr" }}>
-                                <SelectPopover
-                                  size="sm"
-                                  value={grp.provider_id}
-                                  options={buildProviderOptions(grp.provider_id)}
-                                  minMenuWidth={200}
-                                  maxMenuWidth={300}
-                                  leadingIcon={<HarnessAvatar providerId={grp.provider_id} size={13} />}
-                                  ariaLabel={`${grp.name} 引擎`}
-                                  onChange={(val) => updateGroupField(grp.id, "provider_id", val)}
-                                />
-                                <SelectPopover
-                                  size="sm"
-                                  value={grp.supervision_mode || "triage"}
-                                  options={supervisionSelectOptions}
-                                  minMenuWidth={160}
-                                  maxMenuWidth={220}
-                                  ariaLabel={`${grp.name} 权限`}
-                                  onChange={(val) => updateGroupField(grp.id, "supervision_mode", val)}
-                                />
-                                <input
-                                  type="number"
-                                  min={1}
-                                  max={256}
-                                  className="input mono"
-                                  title="组内最大任务数（最高 256）"
-                                  placeholder="上限"
-                                  value={grp.max_instances ?? 32}
-                                  onChange={(e) =>
-                                    updateGroupField(
-                                      grp.id,
-                                      "max_instances",
-                                      Math.max(1, Math.min(256, Number(e.target.value) || 32))
-                                    )
-                                  }
-                                />
-                                <input
-                                  type="number"
-                                  min={1}
-                                  max={32}
-                                  className="input mono"
-                                  title="组内并发窗口（1-32）"
-                                  placeholder="并发"
-                                  value={grp.max_concurrency ?? 4}
-                                  onChange={(e) =>
-                                    updateGroupField(
-                                      grp.id,
-                                      "max_concurrency",
-                                      Math.max(1, Math.min(32, Number(e.target.value) || 4))
-                                    )
-                                  }
-                                />
-                              </div>
-                            </div>
-                          ))}
+                              );
+                            })}
+                          </div>
                         </div>
                       )}
                       <div className="ade-orch-add-bar">
@@ -1576,7 +1971,8 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                 </button>
               </div>
             </div>
-        )}
+          );
+        })()}
       </ModalDialog>
     </section>
   );

@@ -16,6 +16,7 @@ import {
   type ShortcutScope,
 } from "../../utils/shortcuts";
 import type { UiPrefs } from "../../utils/uiPrefs";
+import { useI18n } from "../../i18n";
 
 export interface ShortcutsTabProps {
   tabPanelAnimClass: string;
@@ -26,12 +27,14 @@ export interface ShortcutsTabProps {
 
 const SCOPE_ORDER: readonly ShortcutScope[] = ["global", "daily", "studio"];
 
-export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
+export const ShortcutsTab: React.FC<ShortcutsTabProps> = React.memo(({
   tabPanelAnimClass,
   uiPrefs,
   patchUiPrefs,
   showToast,
 }) => {
+  const { pick } = useI18n();
+  const unboundLabel = pick("未绑定", "Unbound");
   const keybindings = uiPrefs.keybindings || {};
   const [query, setQuery] = useState("");
   const [recordingId, setRecordingId] = useState<ShortcutId | null>(null);
@@ -86,12 +89,22 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
       setRecordingId(null);
       setRecordError("");
 
-      const pretty = formatComboDisplay(check.combo);
+      const pretty = formatComboDisplay(check.combo, false, unboundLabel);
+      const defName = pick(def.label, def.labelEn);
       if (conflicts.length > 0) {
-        const names = conflicts.map((c) => `「${c.label}」`).join("、");
-        showToast(`已将「${def.label}」设为 ${pretty}（注意：与 ${names} 存在冲突）`, "info");
+        const names = conflicts.map((c) => pick(`「${c.label}」`, `"${c.labelEn}"`)).join(pick("、", ", "));
+        showToast(
+          pick(
+            `已将「${def.label}」设为 ${pretty}（注意：与 ${names} 存在冲突）`,
+            `Set "${defName}" to ${pretty} (conflicts with ${names})`
+          ),
+          "info"
+        );
       } else {
-        showToast(`已将「${def.label}」快捷键更新为 ${pretty}`, "ok");
+        showToast(
+          pick(`已将「${def.label}」快捷键更新为 ${pretty}`, `Updated "${defName}" shortcut to ${pretty}`),
+          "ok"
+        );
       }
     };
 
@@ -106,7 +119,7 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
       window.removeEventListener("keydown", onCapture, true);
       window.removeEventListener("blur", onBlur);
     };
-  }, [recordingId, keybindings, patchUiPrefs, showToast]);
+  }, [recordingId, keybindings, patchUiPrefs, showToast, pick, unboundLabel]);
 
   const handleClearShortcut = (def: ShortcutDef) => {
     const next: Record<string, string> = { ...keybindings, [def.id]: "" };
@@ -115,7 +128,7 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
       setRecordingId(null);
       setRecordError("");
     }
-    showToast(`已解绑「${def.label}」快捷键`, "info");
+    showToast(pick(`已解绑「${def.label}」快捷键`, `Unbound "${def.labelEn}" shortcut`), "info");
   };
 
   const handleResetOne = (def: ShortcutDef) => {
@@ -126,14 +139,20 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
       setRecordingId(null);
       setRecordError("");
     }
-    showToast(`已恢复「${def.label}」为默认快捷键 ${formatComboDisplay(def.defaultCombo)}`, "ok");
+    showToast(
+      pick(
+        `已恢复「${def.label}」为默认快捷键 ${formatComboDisplay(def.defaultCombo)}`,
+        `Reset "${def.labelEn}" to ${formatComboDisplay(def.defaultCombo, false, unboundLabel)}`
+      ),
+      "ok"
+    );
   };
 
   const handleResetAll = () => {
     patchUiPrefs({ keybindings: {} });
     setRecordingId(null);
     setRecordError("");
-    showToast("已将全部快捷键恢复为默认配置", "ok");
+    showToast(pick("已将全部快捷键恢复为默认配置", "Reset all shortcuts to defaults"), "ok");
   };
 
   const normalizedQuery = query.trim().toLowerCase();
@@ -146,11 +165,14 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
         const effective = getEffectiveShortcut(def.id, keybindings);
         const hay = [
           def.label,
+          def.labelEn,
           def.detail,
+          def.detailEn,
           def.defaultCombo,
           effective,
-          formatComboDisplay(effective),
+          formatComboDisplay(effective, false, unboundLabel),
           SHORTCUT_SCOPE_META[scope].title,
+          SHORTCUT_SCOPE_META[scope].titleEn,
         ]
           .join(" ")
           .toLowerCase();
@@ -158,7 +180,7 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
       });
       return { scope, meta: SHORTCUT_SCOPE_META[scope], items };
     }).filter((g) => g.items.length > 0);
-  }, [normalizedQuery, keybindings]);
+  }, [normalizedQuery, keybindings, unboundLabel]);
 
   return (
     <div
@@ -169,9 +191,12 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
       <div className="ade-shortcuts-top">
         <div className="ade-shortcuts-head">
           <div className="ade-shortcuts-head-copy">
-            <h3>快捷键</h3>
+            <h3>{pick("快捷键", "Keyboard Shortcuts")}</h3>
             <p>
-              查看并自定义全局导航、日常会话与工作流画布快捷键；点击右侧键位后直接按下新的组合键即可修改。
+              {pick(
+                "查看并自定义全局导航、日常会话与工作流画布快捷键；点击右侧键位后直接按下新的组合键即可修改。",
+                "View and customize global, chat, and canvas shortcuts. Click any keycap and press a new key combination."
+              )}
             </p>
           </div>
           <button
@@ -182,7 +207,11 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
             onClick={handleResetAll}
           >
             <RotateCcw size={13} />
-            <span>{customCount > 0 ? `恢复全部默认 (${customCount})` : "恢复全部默认"}</span>
+            <span>
+              {customCount > 0
+                ? pick(`恢复全部默认 (${customCount})`, `Reset All (${customCount})`)
+                : pick("恢复全部默认", "Reset All Defaults")}
+            </span>
           </button>
         </div>
 
@@ -192,7 +221,7 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
             type="text"
             className="ade-shortcuts-search-input"
             data-testid="shortcuts-search-input"
-            placeholder="搜索快捷键名称、说明或按键组合…"
+            placeholder={pick("搜索快捷键名称、说明或按键组合…", "Search shortcuts by action or key combo…")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -200,7 +229,7 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
             <button
               type="button"
               className="ade-shortcuts-search-clear"
-              aria-label="清空搜索"
+              aria-label={pick("清空搜索", "Clear search")}
               onClick={() => setQuery("")}
             >
               <X size={13} />
@@ -218,22 +247,22 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
 
       {groupedItems.length === 0 ? (
         <div className="ade-shortcuts-empty">
-          <span>未找到匹配「{query}」的快捷键</span>
+          <span>{pick(`未找到匹配「${query}」的快捷键`, `No shortcuts match "${query}"`)}</span>
           <button
             type="button"
             className="btn btn-xs btn-secondary"
             onClick={() => setQuery("")}
           >
-            清空筛选
+            {pick("清空筛选", "Clear Filter")}
           </button>
         </div>
       ) : (
         <div className="ade-shortcuts-groups">
           {groupedItems.map(({ scope, meta, items }) => (
-            <section key={scope} className="ade-shortcuts-group" aria-label={meta.title}>
+            <section key={scope} className="ade-shortcuts-group" aria-label={pick(meta.title, meta.titleEn)}>
               <div className="ade-shortcuts-group-head">
-                <h4>{meta.title}</h4>
-                <span>{meta.subtitle}</span>
+                <h4>{pick(meta.title, meta.titleEn)}</h4>
+                <span>{pick(meta.subtitle, meta.subtitleEn)}</span>
               </div>
               <div className="ade-shortcuts-ledger">
                 {items.map((def) => {
@@ -243,6 +272,8 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
                   const conflicts = effective
                     ? findShortcutConflicts(def.id, effective, keybindings)
                     : [];
+                  const defLabel = pick(def.label, def.labelEn);
+                  const defDetail = pick(def.detail, def.detailEn);
 
                   return (
                     <div
@@ -252,24 +283,29 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
                     >
                       <div className="ade-shortcut-info">
                         <div className="ade-shortcut-title-line">
-                          <span className="ade-shortcut-label">{def.label}</span>
+                          <span className="ade-shortcut-label">{defLabel}</span>
                           {customized && effective && (
-                            <span className="ade-shortcut-tag">已自定义</span>
+                            <span className="ade-shortcut-tag">{pick("已自定义", "Customized")}</span>
                           )}
                           {!effective && (
-                            <span className="ade-shortcut-tag is-muted">已禁用</span>
+                            <span className="ade-shortcut-tag is-muted">{pick("已禁用", "Disabled")}</span>
                           )}
                           {conflicts.length > 0 && (
                             <span
                               className="ade-shortcut-tag is-conflict"
-                              title={`与 ${conflicts.map((c) => c.label).join("、")} 键位冲突`}
+                              title={pick(
+                                `与 ${conflicts.map((c) => c.label).join("、")} 键位冲突`,
+                                `Conflicts with ${conflicts.map((c) => c.labelEn).join(", ")}`
+                              )}
                             >
                               <AlertTriangle size={11} />
-                              <span>与「{conflicts[0].label}」冲突</span>
+                              <span>
+                                {pick(`与「${conflicts[0].label}」冲突`, `Conflicts with "${conflicts[0].labelEn}"`)}
+                              </span>
                             </span>
                           )}
                         </div>
-                        <span className="ade-shortcut-detail">{def.detail}</span>
+                        <span className="ade-shortcut-detail">{defDetail}</span>
                       </div>
 
                       <div className="ade-shortcut-controls">
@@ -281,8 +317,11 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
                           data-testid={`shortcut-keycap-${def.id}`}
                           title={
                             isRecording
-                              ? "请按下新组合键，按 Esc 取消"
-                              : `点击修改快捷键（默认：${formatComboDisplay(def.defaultCombo)}）`
+                              ? pick("请按下新组合键，按 Esc 取消", "Press a new key combo, or Esc to cancel")
+                              : pick(
+                                  `点击修改快捷键（默认：${formatComboDisplay(def.defaultCombo)}）`,
+                                  `Click to rebind (Default: ${formatComboDisplay(def.defaultCombo, false, unboundLabel)})`
+                                )
                           }
                           onClick={() => {
                             setRecordError("");
@@ -292,10 +331,10 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
                           {isRecording ? (
                             <>
                               <span className="ade-shortcut-rec-dot" aria-hidden="true" />
-                              <span>按下组合键…</span>
+                              <span>{pick("按下组合键…", "Press keys…")}</span>
                             </>
                           ) : (
-                            <span>{formatComboDisplay(effective)}</span>
+                            <span>{formatComboDisplay(effective, false, unboundLabel)}</span>
                           )}
                         </button>
 
@@ -304,8 +343,11 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
                           className={`ade-shortcut-iconbtn ${customized ? "is-visible" : ""}`}
                           data-testid={`shortcut-reset-${def.id}`}
                           disabled={!customized}
-                          title={`恢复默认（${formatComboDisplay(def.defaultCombo)}）`}
-                          aria-label={`恢复「${def.label}」为默认快捷键`}
+                          title={pick(
+                            `恢复默认（${formatComboDisplay(def.defaultCombo)}）`,
+                            `Reset to default (${formatComboDisplay(def.defaultCombo, false, unboundLabel)})`
+                          )}
+                          aria-label={pick(`恢复「${def.label}」为默认快捷键`, `Reset "${def.labelEn}" shortcut`)}
                           onClick={() => handleResetOne(def)}
                         >
                           <RotateCcw size={13} />
@@ -316,8 +358,12 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
                           className="ade-shortcut-iconbtn"
                           data-testid={`shortcut-clear-${def.id}`}
                           disabled={!effective}
-                          title={effective ? "解绑（禁用此快捷键）" : "当前未绑定"}
-                          aria-label={`解绑「${def.label}」快捷键`}
+                          title={
+                            effective
+                              ? pick("解绑（禁用此快捷键）", "Unbind (disable shortcut)")
+                              : pick("当前未绑定", "Currently unbound")
+                          }
+                          aria-label={pick(`解绑「${def.label}」快捷键`, `Unbind "${def.labelEn}" shortcut`)}
                           onClick={() => handleClearShortcut(def)}
                         >
                           <Trash2 size={13} />
@@ -333,4 +379,4 @@ export const ShortcutsTab: React.FC<ShortcutsTabProps> = ({
       )}
     </div>
   );
-};
+});

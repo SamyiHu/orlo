@@ -6,7 +6,7 @@ export const CODE_ONLY_PROMPT_SENTINEL =
   "请结合上述引用内容进行分析。";
 
 export interface ParsedUserContextItem {
-  kind: "file" | "skill" | "workflow" | "node" | "tool" | "code";
+  kind: "file" | "skill" | "workflow" | "node" | "tool" | "code" | "browser";
   label: string;
   value: string;
   ext?: string;
@@ -15,6 +15,8 @@ export interface ParsedUserContextItem {
   lineRange?: string;
   language?: string;
   snippet?: string;
+  /** Browser quote flavour: picked page element (default) or captured console/network log. */
+  browserKind?: "element" | "console";
 }
 
 export interface ParsedUserMessage {
@@ -38,14 +40,26 @@ function parseContextBullet(line: string): ParsedUserContextItem | null {
   const trimmed = line.trim();
   if (!trimmed.startsWith("- ")) return null;
 
-  // - 关联本地路径: `path`
+  // - 关联本地路径: `path` (supports optional `#L10` / `#L10-L20` line range suffix)
   const fileMatch = trimmed.match(/^-\s*关联本地路径:\s*`([^`]+)`$/);
   if (fileMatch) {
     const val = fileMatch[1].trim();
-    const isDir = /[\\/]$/.test(val);
-    const label = basenameOfPath(val);
+    const hashIdx = val.lastIndexOf("#L");
+    const hasLineTag = hashIdx > 0 && /^L\d+(?:-L?\d+)?$/i.test(val.slice(hashIdx + 1));
+    const rawPath = hasLineTag ? val.slice(0, hashIdx) : val;
+    const lineRange = hasLineTag ? val.slice(hashIdx + 1) : undefined;
+    const isDir = !hasLineTag && /[\\/]$/.test(rawPath);
+    const label = basenameOfPath(rawPath);
     const ext = isDir ? "" : extOfName(label);
-    return { kind: "file", label, value: val, ext, isDir };
+    return {
+      kind: "file",
+      label,
+      value: val,
+      path: rawPath,
+      lineRange,
+      ext,
+      isDir,
+    };
   }
 
   // - 挂载/参考本地 Skill: `val`
@@ -56,7 +70,9 @@ function parseContextBullet(line: string): ParsedUserContextItem | null {
   }
 
   // - 关联工作流: `val` (label)
-  const wfMatch = trimmed.match(/^-\s*关联工作流:\s*`([^`]+)`(?:\s*\(([^)]+)\))?$/);
+  // Labels may legitimately contain parentheses (CSS `:nth-child(2)`, `浏览器日志 (15 条)`),
+  // so the optional `(label)` suffix greedily matches up to the LAST closing paren.
+  const wfMatch = trimmed.match(/^-\s*关联工作流:\s*`([^`]+)`(?:\s*\((.+)\))?$/);
   if (wfMatch) {
     const val = wfMatch[1].trim();
     const label = (wfMatch[2] || val).trim();
@@ -64,7 +80,7 @@ function parseContextBullet(line: string): ParsedUserContextItem | null {
   }
 
   // - 聚焦画布节点: `val` (label)
-  const nodeMatch = trimmed.match(/^-\s*聚焦画布节点:\s*`([^`]+)`(?:\s*\(([^)]+)\))?$/);
+  const nodeMatch = trimmed.match(/^-\s*聚焦画布节点:\s*`([^`]+)`(?:\s*\((.+)\))?$/);
   if (nodeMatch) {
     const val = nodeMatch[1].trim();
     const label = (nodeMatch[2] || val).trim();
@@ -79,7 +95,7 @@ function parseContextBullet(line: string): ParsedUserContextItem | null {
   }
 
   // - 引用代码片段: `path#L30` (Config.h · L30)
-  const codeMatch = trimmed.match(/^-\s*引用代码片段:\s*`([^`]+)`(?:\s*\(([^)]+)\))?$/);
+  const codeMatch = trimmed.match(/^-\s*引用代码片段:\s*`([^`]+)`(?:\s*\((.+)\))?$/);
   if (codeMatch) {
     const val = codeMatch[1].trim();
     const hashIdx = val.lastIndexOf("#L");
@@ -97,6 +113,22 @@ function parseContextBullet(line: string): ParsedUserContextItem | null {
       path: looksLikeFile && rawPath !== "terminal" ? rawPath : undefined,
       lineRange,
       ext: looksLikeFile ? extOfName(basenameOfPath(rawPath)) : undefined,
+    };
+  }
+
+  // - 引用网页元素: `https://...` (button#submit)
+  // - 引用浏览器日志: `https://...` (浏览器日志 (15 条))
+  const browserMatch = trimmed.match(
+    /^-\s*引用(网页元素|浏览器日志):\s*`([^`]+)`(?:\s*\((.+)\))?$/
+  );
+  if (browserMatch) {
+    const val = browserMatch[2].trim();
+    const label = (browserMatch[3] || val).trim();
+    return {
+      kind: "browser",
+      label,
+      value: val,
+      browserKind: browserMatch[1] === "浏览器日志" ? "console" : "element",
     };
   }
 
@@ -122,8 +154,8 @@ export function parseUserMessageContent(raw: string): ParsedUserMessage {
     const parsed = parseContextBullet(lines[idx]);
     if (!parsed) break;
     idx += 1;
-    // Consume optional 2-space-indented fenced snippet attached strictly to a code-quote bullet
-    if (parsed.kind === "code" && idx < lines.length) {
+    // Consume optional 2-space-indented fenced snippet attached strictly to a code/browser quote bullet
+    if ((parsed.kind === "code" || parsed.kind === "browser") && idx < lines.length) {
       const fenceOpen = lines[idx].match(/^  ```([^\s`]*)\s*$/);
       if (fenceOpen) {
         parsed.language = fenceOpen[1] || undefined;
@@ -164,7 +196,10 @@ export function parseUserMessageContent(raw: string): ParsedUserMessage {
 
 export function contextItemsToChips(items: ParsedUserContextItem[]): ContextChip[] {
   return items.map((it) => ({
-    id: `${it.kind}:${it.value}`,
+    id:
+      it.kind === "browser" && it.browserKind === "console"
+        ? `browser:console:${it.value}`
+        : `${it.kind}:${it.value}`,
     kind: it.kind,
     label: it.label,
     value: it.value,

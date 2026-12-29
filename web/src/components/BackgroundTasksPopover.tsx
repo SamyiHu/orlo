@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from "react-dom";
 import { ChevronRight, Layers, Loader2, Square, Trash2 } from "lucide-react";
 import type { BackgroundTaskItem } from "../types";
+import { useI18n } from "../i18n";
 
 export interface BackgroundTasksPopoverProps {
   tasks: BackgroundTaskItem[];
@@ -27,26 +28,30 @@ function formatElapsed(startedAtMs: number, finishedAt?: string | null, nowMs = 
   return `${hrs}h ${mins % 60}m`;
 }
 
-function metaSummary(task: BackgroundTaskItem, nowMs: number): string {
+function metaSummary(
+  task: BackgroundTaskItem,
+  nowMs: number,
+  pick: (zh: string, en: string) => string
+): string {
   const kind =
     task.is_daemon || task.kind === "daemon"
-      ? "常驻"
+      ? pick("常驻", "Daemon")
       : task.kind === "build"
-        ? "编译"
+        ? pick("编译", "Build")
         : task.kind === "delegation"
-          ? "子任务"
-          : "后台";
+          ? pick("子任务", "Subtask")
+          : pick("后台", "Bg");
   const elapsed = formatElapsed(task.started_at_ms, task.finished_at, nowMs);
   if (task.status === "running") {
-    return elapsed ? `${kind} · ${elapsed}` : `${kind} · 运行中`;
+    return elapsed ? `${kind} · ${elapsed}` : `${kind} · ${pick("运行中", "Running")}`;
   }
   const st =
     task.status === "completed"
-      ? "已完成"
+      ? pick("已完成", "Done")
       : task.status === "failed"
-        ? "已失败"
+        ? pick("已失败", "Failed")
         : task.status === "stopped"
-          ? "已停止"
+          ? pick("已停止", "Stopped")
           : task.status;
   return elapsed ? `${st} · ${elapsed}` : st;
 }
@@ -62,6 +67,7 @@ export const BackgroundTasksPopover: React.FC<BackgroundTasksPopoverProps> = ({
   onRemoveTask,
   onClearFinished,
 }) => {
+  const { pick } = useI18n();
   const [scope, setScope] = useState<"session" | "all">("session");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -179,21 +185,21 @@ export const BackgroundTasksPopover: React.FC<BackgroundTasksPopoverProps> = ({
       ref={popoverRef}
       popover="manual"
       role="dialog"
-      aria-label="后台任务"
+      aria-label={pick("后台任务", "Background Tasks")}
       data-testid="bg-tasks-popover"
       className="ade-bg-tasks-popover"
       style={{ top: coords.top, right: coords.right }}
     >
       <div className="ade-bg-popover-head">
         <div className="ade-bg-popover-title-wrap">
-          <span className="ade-bg-popover-title">后台任务</span>
+          <span className="ade-bg-popover-title">{pick("后台任务", "Background Tasks")}</span>
           <span className="ade-bg-count-pill mono">
             {runningCount > 0 ? runningCount : visibleTasks.length}
           </span>
         </div>
         <div className="ade-bg-popover-head-actions">
           {hasOtherTasks && (
-            <div className="ade-bg-scope-toggle" role="tablist" aria-label="任务筛选范围">
+            <div className="ade-bg-scope-toggle" role="tablist" aria-label={pick("任务筛选范围", "Task filter scope")}>
               <button
                 type="button"
                 role="tab"
@@ -201,7 +207,7 @@ export const BackgroundTasksPopover: React.FC<BackgroundTasksPopoverProps> = ({
                 className={`ade-bg-scope-btn ${scope === "session" ? "active" : ""}`}
                 onClick={() => setScope("session")}
               >
-                当前
+                {pick("当前", "Current")}
               </button>
               <button
                 type="button"
@@ -210,7 +216,7 @@ export const BackgroundTasksPopover: React.FC<BackgroundTasksPopoverProps> = ({
                 className={`ade-bg-scope-btn ${scope === "all" ? "active" : ""}`}
                 onClick={() => setScope("all")}
               >
-                全部
+                {pick("全部", "All")}
               </button>
             </div>
           )}
@@ -223,7 +229,7 @@ export const BackgroundTasksPopover: React.FC<BackgroundTasksPopoverProps> = ({
                 void onClearFinished(scope === "session" && activeThreadId ? activeThreadId : undefined)
               }
             >
-              清理
+              {pick("清理", "Clear")}
             </button>
           )}
         </div>
@@ -231,7 +237,7 @@ export const BackgroundTasksPopover: React.FC<BackgroundTasksPopoverProps> = ({
 
       <div className="ade-bg-popover-list">
         {visibleTasks.length === 0 ? (
-          <div className="ade-bg-popover-empty">当前会话暂无后台任务</div>
+          <div className="ade-bg-popover-empty">{pick("当前会话暂无后台任务", "No background tasks in this thread")}</div>
         ) : (
           visibleTasks.map((task) => {
             const isRunning = task.status === "running";
@@ -244,7 +250,7 @@ export const BackgroundTasksPopover: React.FC<BackgroundTasksPopoverProps> = ({
                 tabIndex={0}
                 className={`ade-bg-row ${isSelected ? "is-selected" : ""}`}
                 data-testid={`bg-task-row-${task.task_id}`}
-                title="点击在右侧分屏查看实时输出"
+                title={pick("点击在右侧分屏查看实时输出", "Click to inspect live output in split pane")}
                 onClick={() => {
                   onSelectTask(task.task_id);
                   onOpenChange(false);
@@ -264,7 +270,7 @@ export const BackgroundTasksPopover: React.FC<BackgroundTasksPopoverProps> = ({
                   >
                     {task.title}
                   </span>
-                  <span className="ade-bg-row-meta mono">{metaSummary(task, nowMs)}</span>
+                  <span className="ade-bg-row-meta mono">{metaSummary(task, nowMs, pick)}</span>
                 </div>
                 <div className="ade-bg-row-actions">
                   {isRunning && task.can_stop ? (
@@ -272,8 +278,8 @@ export const BackgroundTasksPopover: React.FC<BackgroundTasksPopoverProps> = ({
                       type="button"
                       className="ade-bg-row-ico-btn is-danger"
                       data-testid={`bg-task-stop-${task.task_id}`}
-                      aria-label={`停止 ${task.title}`}
-                      title="停止任务"
+                      aria-label={pick(`停止 ${task.title}`, `Stop ${task.title}`)}
+                      title={pick("停止任务", "Stop task")}
                       disabled={isBusy}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -291,8 +297,8 @@ export const BackgroundTasksPopover: React.FC<BackgroundTasksPopoverProps> = ({
                     <button
                       type="button"
                       className="ade-bg-row-ico-btn"
-                      aria-label={`移除 ${task.title}`}
-                      title="移除记录"
+                      aria-label={pick(`移除 ${task.title}`, `Remove ${task.title}`)}
+                      title={pick("移除记录", "Remove entry")}
                       disabled={isBusy}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -324,14 +330,17 @@ export const BackgroundTasksPopover: React.FC<BackgroundTasksPopoverProps> = ({
         aria-expanded={open}
         title={
           runningCount > 0
-            ? `${runningCount} 个后台任务运行中（点击选择并在右侧分屏查看实时输出）`
-            : `后台任务（共 ${tasks.length} 条记录）`
+            ? pick(
+                `${runningCount} 个后台任务运行中（点击选择并在右侧分屏查看实时输出）`,
+                `${runningCount} background task(s) running — click to view live output`
+              )
+            : pick(`后台任务（共 ${tasks.length} 条记录）`, `Background Tasks (${tasks.length})`)
         }
         onClick={() => onOpenChange(!open)}
       >
         <Layers size={13} aria-hidden="true" />
         <span className={`ade-bg-tasks-trigger-label ${runningCount > 0 ? "ade-bg-shimmer-text" : ""}`}>
-          后台任务
+          {pick("后台任务", "Tasks")}
         </span>
         <span className="ade-bg-trigger-count mono">
           {runningCount > 0 ? runningCount : tasks.length}

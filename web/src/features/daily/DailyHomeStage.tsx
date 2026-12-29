@@ -1,4 +1,4 @@
-import React, { useId, useMemo } from "react";
+import React, { useId, useMemo, useRef } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -7,7 +7,6 @@ import {
   Compass,
   FolderGit2,
   GitBranch,
-  GitFork,
   Loader2,
   LogIn,
   MessageSquare,
@@ -43,6 +42,7 @@ import type {
   WorkflowMeta,
 } from "../../types";
 import type { HolidayThemeId, HomeLayoutPreset, SendShortcutMode } from "../../utils/uiPrefs";
+import { measureRelativeBox } from "../../utils/measureOffset";
 import { formatRelativeTimeI18n, useI18n } from "../../i18n";
 import { getHeroStarters, type HeroStarterItem } from "./constants";
 
@@ -90,7 +90,7 @@ export interface DailyHomeStageProps {
   effectiveWorktreePath?: string;
   permissionControl: React.ReactNode;
   connecting: boolean;
-  composerDraftKey?: string;
+  draftKey?: string;
   composerDraft: string;
   setComposerDraft: React.Dispatch<React.SetStateAction<string>>;
   composerDraftChips?: ContextChip[];
@@ -187,7 +187,7 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
   effectiveWorktreePath,
   permissionControl,
   connecting,
-  composerDraftKey,
+  draftKey,
   composerDraft,
   setComposerDraft,
   composerDraftChips,
@@ -236,13 +236,14 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
   }, [threads, archivedThreadIds, activeProject?.id]);
 
   const sendHintLabel = sendShortcut === "ctrl_enter" ? t("daily.sendHintCtrlEnter") : t("daily.sendHintEnter");
+  const mcpListRef = useRef<HTMLDivElement | null>(null);
 
   const renderScopeControls = (mode: "centered" | "inline" | "docked" = "centered") => {
     const popoverDir = mode === "docked" ? "up" : "down";
     return (
       <div className={`ade-hero-options is-${mode}`}>
         <div
-          className="ade-opt-chip"
+          className="ade-opt-chip is-project-chip"
           style={{ padding: "0 4px" }}
           title={t("daily.scopeTip")}
         >
@@ -266,12 +267,12 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
         {activeProject?.is_git && (
           <button
             type="button"
-            className={`ade-opt-chip toggle ${useWorktreeForNew ? "active" : ""}`}
+            className={`ade-opt-chip toggle is-worktree-chip ${useWorktreeForNew ? "active" : ""}`}
             title={t("daily.worktreeTip")}
             onClick={() => setUseWorktreeForNew(!useWorktreeForNew)}
           >
             <GitBranch size={12} />
-            <span>{useWorktreeForNew ? t("daily.worktreeBranch") : t("daily.currentDir")}</span>
+            <span className="ade-opt-chip-label">{useWorktreeForNew ? t("daily.worktreeBranch") : t("daily.currentDir")}</span>
           </button>
         )}
 
@@ -279,9 +280,9 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
           const curProf = orchProfiles.find((p) => p.id === orchProfileId);
           return (
             <div
-              className="ade-opt-chip"
+              className="ade-opt-chip is-orch-chip"
               style={{ padding: "0 4px 0 8px" }}
-              title="选择多 ACP 模型编排模式"
+              title={pick("选择多 ACP 模型编排模式", "Select multi-ACP orchestration profile")}
             >
               <OrchestratorProfileIcon
                 icon={curProf?.icon}
@@ -294,7 +295,7 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
                 preferDirection={popoverDir}
                 minMenuWidth={280}
                 maxMenuWidth={380}
-                ariaLabel="选择模型编排模式"
+                ariaLabel={pick("选择模型编排模式", "Select orchestration profile")}
                 style={{
                   border: "none",
                   background: "transparent",
@@ -317,14 +318,14 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
         })()}
 
         {mcpServers.length > 0 && (
-          <div ref={mcpPopoverRef} style={{ position: "relative" }}>
+          <div ref={mcpPopoverRef} className="ade-mcp-chip-wrap" style={{ position: "relative" }}>
             <button
               type="button"
-              className={`ade-opt-chip toggle ${mcpPopoverOpen ? "is-open" : ""}`}
+              className={`ade-opt-chip toggle is-mcp-chip ${mcpPopoverOpen ? "is-open" : ""}`}
               data-testid="daily-mcp-toggle-chip"
               aria-expanded={mcpPopoverOpen}
               aria-haspopup="menu"
-              title="按需开关挂载给 Agent 的 MCP 服务"
+              title={pick("按需开关挂载给 Agent 的 MCP 服务", "Toggle MCP servers mounted for the Agent")}
               onClick={() => {
                 setMcpHoverPill((p) => ({ ...p, visible: false, instant: true }));
                 setMcpPopoverOpen((v) => !v);
@@ -332,7 +333,10 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
             >
               <Server size={12} />
               <span>
-                MCP {mcpServers.filter((s) => s.enabled).length}/{mcpServers.length}
+                <span className="ade-mcp-word">MCP </span>
+                <span className="mono">
+                  {mcpServers.filter((s) => s.enabled).length}/{mcpServers.length}
+                </span>
               </span>
               <ChevronDown size={11} className="sp-chevron" />
             </button>
@@ -343,10 +347,11 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
                 role="menu"
               >
                 <div className="ade-mcp-popover-head">
-                  <strong>MCP 工具挂载开关</strong>
-                  <span>新会话与重连时生效</span>
+                  <strong>{pick("MCP 工具挂载开关", "Mounted MCP Servers")}</strong>
+                  <span>{pick("新会话与重连时生效", "Applies on new chat & reconnect")}</span>
                 </div>
                 <div
+                  ref={mcpListRef}
                   className="ade-mcp-popover-list"
                   onMouseLeave={() =>
                     setMcpHoverPill((p) => (p.visible ? { ...p, visible: false } : p))
@@ -366,10 +371,11 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
                       key={srv.name}
                       className="ade-mcp-popover-row"
                       onMouseEnter={(e) => {
-                        const el = e.currentTarget;
+                        const box = measureRelativeBox(e.currentTarget, mcpListRef.current);
+                        if (!box || box.height <= 0) return;
                         setMcpHoverPill((prev) => ({
-                          y: el.offsetTop,
-                          h: el.offsetHeight,
+                          y: Math.max(0, Math.round(box.y)),
+                          h: Math.round(box.height),
                           visible: true,
                           instant: !prev.visible,
                         }));
@@ -382,11 +388,11 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
                         <div className="ade-mcp-popover-cmd mono">{srv.name}</div>
                       </div>
                       {srv.builtin ? (
-                        <span className="ade-dir-tag accent">内置</span>
+                        <span className="ade-dir-tag accent">{pick("内置", "Built-in")}</span>
                       ) : (
                         <label
                           className="ade-switch"
-                          title={srv.enabled ? "已启用" : "已停用"}
+                          title={srv.enabled ? pick("已启用", "Enabled") : pick("已停用", "Disabled")}
                         >
                           <input
                             type="checkbox"
@@ -421,7 +427,7 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
           }}
         >
           <AlertCircle size={14} />
-          <span>连接 {defaultPid} 失败</span>
+          <span>{pick(`连接 ${defaultPid} 失败`, `Failed to connect to ${defaultPid}`)}</span>
         </div>
         <div
           className="mono"
@@ -437,7 +443,7 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
               onClick={() => void onQuickAuthLogin(defaultPid)}
             >
               <LogIn size={11} />
-              <span>检查登录 / 一键登录</span>
+              <span>{pick("检查登录 / 一键登录", "Check / Sign In")}</span>
             </button>
           )}
           {fallbackProviders.slice(0, 2).map((alt) => (
@@ -451,7 +457,7 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
               }}
             >
               <RefreshCw size={11} />
-              <span>切换至 {alt}</span>
+              <span>{pick(`切换至 ${alt}`, `Switch to ${alt}`)}</span>
             </button>
           ))}
           <button
@@ -459,7 +465,7 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
             className="btn btn-xs"
             onClick={() => setActiveTab("plugins")}
           >
-            <span>前往引擎诊断</span>
+            <span>{pick("前往引擎诊断", "Engine Diagnostics")}</span>
           </button>
         </div>
       </div>
@@ -497,7 +503,7 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
     return (
       <div className="agent-thinking-bar" style={{ marginTop: 10 }}>
         <Loader2 size={13} className="spin" style={{ color: "var(--accent)", flexShrink: 0 }} />
-        <span>正在连接本机 {defaultPid} 并初始化工作区会话…</span>
+        <span>{pick(`正在连接本机 ${defaultPid} 并初始化工作区会话…`, `Connecting to local ${defaultPid} and initializing session…`)}</span>
         <LiveElapsedBadge
           active={connecting}
           className="mono"
@@ -509,7 +515,7 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
           style={{ marginLeft: 8, color: "var(--danger)" }}
           onClick={onStop}
         >
-          取消连接
+          {pick("取消连接", "Cancel")}
         </button>
       </div>
     );
@@ -531,7 +537,7 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
       extraFooterLeft={permissionControl}
       turning={connecting}
       disabled={connecting}
-      draftKey={composerDraftKey}
+      draftKey={draftKey}
       draftText={composerDraft}
       onDraftTextChange={setComposerDraft}
       draftChips={composerDraftChips}

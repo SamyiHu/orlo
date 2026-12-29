@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ApiError, parseApiResponse } from "../src/api/client.ts";
+import { ApiError, parseApiResponse, resolveDshScopedUrl } from "../src/api/client.ts";
 
 describe("parseApiResponse (single-consumption response parser)", () => {
   it("handles HTTP 500 plain text without throwing body stream already read", async () => {
@@ -91,5 +91,48 @@ describe("parseApiResponse (single-consumption response parser)", () => {
     const emptyRes = new Response(null, { status: 204 });
     const emptyData = await parseApiResponse(emptyRes);
     assert.deepEqual(emptyData, {});
+  });
+});
+
+describe("resolveDshScopedUrl (Tauri tauri.localhost -> 127.0.0.1 backend routing)", () => {
+  it("routes plugin /<id>/* and /api/* requests to window.__WF_API_BASE__ in Tauri Desktop", () => {
+    const prevWin = (globalThis as any).window;
+    (globalThis as any).window = { __WF_API_BASE__: "http://127.0.0.1:54321/" };
+    try {
+      assert.equal(
+        resolveDshScopedUrl("/computer-use/op", "http://tauri.localhost", "computer-use", "computer-use"),
+        "http://127.0.0.1:54321/api/plugins/computer-use/dsh/op"
+      );
+      assert.equal(
+        resolveDshScopedUrl(
+          "/computer-use/config",
+          "http://tauri.localhost",
+          "computer-use",
+          "computer-use",
+          "C:/Work/Demo"
+        ),
+        "http://127.0.0.1:54321/api/plugins/computer-use/dsh/config?workspace=C%3A%2FWork%2FDemo"
+      );
+      assert.equal(
+        resolveDshScopedUrl(
+          "/computer-use/captures/dcap_1.png",
+          "http://tauri.localhost",
+          "computer-use",
+          "computer-use"
+        ),
+        "http://127.0.0.1:54321/api/plugins/computer-use/dsh/captures/dcap_1.png"
+      );
+      assert.equal(
+        resolveDshScopedUrl("/api/desktop/status", "http://tauri.localhost", "computer-use", "computer-use"),
+        "http://127.0.0.1:54321/api/desktop/status"
+      );
+      assert.equal(
+        resolveDshScopedUrl("https://example.com/foo", "http://tauri.localhost", "computer-use", "computer-use"),
+        null
+      );
+    } finally {
+      if (prevWin === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = prevWin;
+    }
   });
 });

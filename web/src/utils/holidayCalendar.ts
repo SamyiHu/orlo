@@ -10,15 +10,16 @@ export type HolidayThemeChoice = "auto" | HolidayThemeId;
 export interface HolidayThemeMeta {
   id: HolidayThemeChoice;
   label: string;
+  labelEn: string;
 }
 
 export const HOLIDAY_THEME_OPTIONS: readonly HolidayThemeMeta[] = [
-  { id: "auto", label: "自动" },
-  { id: "christmas", label: "圣诞" },
-  { id: "new_year", label: "元旦" },
-  { id: "lunar_eve", label: "除夕" },
-  { id: "spring_festival", label: "春节" },
-  { id: "lantern_festival", label: "元宵" },
+  { id: "auto", label: "自动", labelEn: "Auto" },
+  { id: "christmas", label: "圣诞", labelEn: "Christmas" },
+  { id: "new_year", label: "元旦", labelEn: "New Year" },
+  { id: "lunar_eve", label: "除夕", labelEn: "Lunar Eve" },
+  { id: "spring_festival", label: "春节", labelEn: "Spring" },
+  { id: "lantern_festival", label: "元宵", labelEn: "Lantern" },
 ] as const;
 
 /**
@@ -85,11 +86,11 @@ export function getChineseNewYearDate(year: number): Date | null {
 
 /**
  * Detects whether `now` falls inside one of the supported seasonal holidays:
- * - 圣诞 (christmas): Dec 20 – Dec 28
- * - 元旦 (new_year): Dec 30 – Jan 3
- * - 除夕 (lunar_eve): 1–2 days before Chinese New Year (腊月廿九 / 除夕)
- * - 春节 (spring_festival): 正月初一 – 正月初七 (offset 0..6)
- * - 元宵 (lantern_festival): 正月十四 – 正月十六 (offset 13..15)
+ * - 圣诞 (christmas): Dec 24 – Dec 26 (平安夜 – 节礼日)
+ * - 元旦 (new_year): Dec 31 – Jan 2 (跨年夜 – 元旦次日)
+ * - 除夕 (lunar_eve): 除夕当天 (offset -1)
+ * - 春节 (spring_festival): 正月初一 – 正月初五 (offset 0..4)
+ * - 元宵 (lantern_festival): 正月十五当天 (offset 14)
  */
 export function detectHolidayForDate(now: Date = new Date()): HolidayThemeId | null {
   const y = now.getFullYear();
@@ -101,14 +102,14 @@ export function detectHolidayForDate(now: Date = new Date()): HolidayThemeId | n
     const cny = getChineseNewYearDate(candidateYear);
     if (!cny) continue;
     const offset = diffLocalDays(now, cny);
-    if (offset >= -2 && offset <= -1) return "lunar_eve";
-    if (offset >= 0 && offset <= 6) return "spring_festival";
-    if (offset >= 13 && offset <= 15) return "lantern_festival";
+    if (offset === -1) return "lunar_eve";
+    if (offset >= 0 && offset <= 4) return "spring_festival";
+    if (offset === 14) return "lantern_festival";
   }
 
   // 2. Gregorian winter holidays
-  if (m === 12 && d >= 20 && d <= 28) return "christmas";
-  if ((m === 12 && d >= 30) || (m === 1 && d <= 3)) return "new_year";
+  if (m === 12 && d >= 24 && d <= 26) return "christmas";
+  if ((m === 12 && d === 31) || (m === 1 && d <= 2)) return "new_year";
 
   return null;
 }
@@ -133,7 +134,7 @@ export function resolveNearestHolidayForDate(now: Date = new Date()): HolidayThe
     if (offset > 10 && offset <= 22) return "lantern_festival";
   }
 
-  if (m === 12 && d >= 29) return "new_year";
+  if (m === 12 && d >= 27) return "new_year";
   if (m === 1 && d <= 10) return "new_year";
   return "christmas";
 }

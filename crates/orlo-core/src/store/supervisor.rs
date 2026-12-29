@@ -3,8 +3,331 @@ use super::{
     SupervisorEventRow, SupervisorSessionRow,
 };
 use crate::settings::utc_now_iso;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageSearchHit {
+    pub event_id: i64,
+    pub session_id: String,
+    pub seq: i64,
+    pub role: String,
+    pub thread_title: String,
+    pub project_id: Option<String>,
+    pub provider_id: String,
+    pub snippet: String,
+    pub created_at: String,
+}
+
+fn strip_workflow_context_blocks(raw: &str) -> String {
+    let start_tag = "[WORKFLOW_CONTEXT_ITEMS]";
+    let end_tag = "[/WORKFLOW_CONTEXT_ITEMS]";
+    let mut text = raw.to_string();
+    while let Some(s) = text.find(start_tag) {
+        if let Some(rel_e) = text[s + start_tag.len()..].find(end_tag) {
+            let end_idx = s + start_tag.len() + rel_e + end_tag.len();
+            text.replace_range(s..end_idx, " ");
+        } else {
+            break;
+        }
+    }
+    text.trim().to_string()
+}
+
+fn extract_searchable_event_text(kind: &str, payload: &Value) -> Option<(&'static str, String)> {
+    let role = match kind {
+        "user_message" => "user",
+        "assistant_message" => "assistant",
+        _ => return None,
+    };
+    let raw = payload.get("text").and_then(|v| v.as_str())?;
+    let cleaned = strip_workflow_context_blocks(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some((role, cleaned))
+}
+
+fn index_event_into_fts(
+    conn: &Connection,
+    event_id: i64,
+    session_id: &str,
+    seq: i64,
+    kind: &str,
+    payload: &Value,
+) {
+    let Some((role, body)) = extract_searchable_event_text(kind, payload) else {
+        return;
+    };
+    let exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM supervisor_messages_fts WHERE event_id = ?1 LIMIT 1",
+            [event_id],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if exists {
+        return;
+    }
+    let fts_tokens = crate::memory::tokenize_for_fts(&body);
+    let _ = conn.execute(
+        "INSERT INTO supervisor_messages_fts(event_id, session_id, seq, role, body, fts_tokens) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![event_id, session_id, seq, role, body, fts_tokens],
+    );
+}
+
+fn sync_supervisor_messages_fts(conn: &Connection) {
+    let last_synced: i64 = conn
+        .query_row(
+            "SELECT last_event_id FROM supervisor_fts_sync WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let max_event_id: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(event_id), 0) FROM supervisor_events",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if max_event_id <= last_synced {
+        return;
+    }
+    let pending: Vec<(i64, String, i64, String, String)> = match conn.prepare(
+        "SELECT event_id, session_id, seq, kind, payload_json \
+         FROM supervisor_events \
+         WHERE event_id > ?1 AND kind IN ('user_message', 'assistant_message') \
+         ORDER BY event_id ASC",
+    ) {
+        Ok(mut stmt) => stmt
+            .query_map([last_synced], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "{}".to_string()),
+                ))
+            })
+            .map(|iter| iter.flatten().collect())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let _ = conn.execute_batch("BEGIN IMMEDIATE");
+    for (event_id, session_id, seq, kind, payload_raw) in pending {
+        let payload = parse_json_or(Some(payload_raw), json!({}));
+        index_event_into_fts(conn, event_id, &session_id, seq, &kind, &payload);
+    }
+    let _ = conn.execute(
+        "INSERT INTO supervisor_fts_sync(id, last_event_id) VALUES (1, ?1) \
+         ON CONFLICT(id) DO UPDATE SET last_event_id = MAX(last_event_id, excluded.last_event_id)",
+        [max_event_id],
+    );
+    let _ = conn.execute_batch("COMMIT");
+}
+
+fn build_fts_match_expr(query: &str) -> Option<String> {
+    let raw_tokens = crate::memory::tokenize_for_fts(query);
+    let mut seen = HashSet::new();
+    let mut parts = Vec::new();
+    for tok in raw_tokens.split_whitespace() {
+        let cleaned = tok.replace('"', "");
+        if cleaned.is_empty() || !seen.insert(cleaned.clone()) {
+            continue;
+        }
+        if cleaned.bytes().all(|b| b.is_ascii_alphanumeric()) && cleaned.len() >= 2 {
+            parts.push(format!("\"{}\"*", cleaned));
+        } else {
+            parts.push(format!("\"{}\"", cleaned));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" AND "))
+    }
+}
+
+fn build_message_snippet(body: &str, query: &str, max_chars: usize) -> String {
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = collapsed.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    if chars.len() <= max_chars {
+        return collapsed;
+    }
+    let lower_body = collapsed.to_lowercase();
+    let q_trim = query.trim().to_lowercase();
+    let match_byte = lower_body.find(&q_trim).or_else(|| {
+        q_trim
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .find_map(|tok| lower_body.find(tok))
+    });
+    let match_char_idx = match_byte
+        .map(|bi| lower_body[..bi].chars().count())
+        .unwrap_or(0);
+    let lead = max_chars / 3;
+    let start = match_char_idx.saturating_sub(lead);
+    let mut end = (start + max_chars).min(chars.len());
+    let start = if end == chars.len() {
+        chars.len().saturating_sub(max_chars)
+    } else {
+        start
+    };
+    if end < start {
+        end = start;
+    }
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    for ch in &chars[start..end] {
+        out.push(*ch);
+    }
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+pub fn search_supervisor_messages(
+    data_dir: &Path,
+    query: &str,
+    project_id: Option<&str>,
+    scope_kind: Option<&str>,
+    limit: usize,
+) -> Result<Vec<MessageSearchHit>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let db_path = data_dir.join("runs").join("runtime.db");
+    if !db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let conn = ensure_supervisor_tables(data_dir)?;
+    sync_supervisor_messages_fts(&conn);
+
+    let scope = scope_kind
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("thread");
+    let proj_filter = project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let lim = limit.clamp(1, 50);
+    let mut hits: Vec<MessageSearchHit> = Vec::new();
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+
+    if let Some(match_expr) = build_fts_match_expr(q) {
+        let sql = if proj_filter.is_some() {
+            "SELECT e.event_id, f.session_id, CAST(f.seq AS INTEGER), f.role, \
+                    COALESCE(s.title, ''), s.project_id, COALESCE(s.provider_id, ''), f.body, e.created_at \
+             FROM supervisor_messages_fts f \
+             JOIN supervisor_events e ON e.event_id = CAST(f.event_id AS INTEGER) \
+             JOIN supervisor_sessions s ON s.session_id = f.session_id \
+             WHERE f.fts_tokens MATCH ?1 AND s.scope_kind = ?2 AND s.project_id = ?3 \
+             ORDER BY bm25(supervisor_messages_fts) ASC, e.event_id DESC LIMIT ?4"
+        } else {
+            "SELECT e.event_id, f.session_id, CAST(f.seq AS INTEGER), f.role, \
+                    COALESCE(s.title, ''), s.project_id, COALESCE(s.provider_id, ''), f.body, e.created_at \
+             FROM supervisor_messages_fts f \
+             JOIN supervisor_events e ON e.event_id = CAST(f.event_id AS INTEGER) \
+             JOIN supervisor_sessions s ON s.session_id = f.session_id \
+             WHERE f.fts_tokens MATCH ?1 AND s.scope_kind = ?2 \
+             ORDER BY bm25(supervisor_messages_fts) ASC, e.event_id DESC LIMIT ?3"
+        };
+        let row_mapper = |r: &rusqlite::Row<'_>| {
+            let body: String = r.get(7)?;
+            Ok(MessageSearchHit {
+                event_id: r.get(0)?,
+                session_id: r.get(1)?,
+                seq: r.get(2)?,
+                role: r.get(3)?,
+                thread_title: r.get(4)?,
+                project_id: r.get(5)?,
+                provider_id: r.get(6)?,
+                snippet: build_message_snippet(&body, q, 120),
+                created_at: r.get(8)?,
+            })
+        };
+        if let Ok(mut stmt) = conn.prepare(sql) {
+            let rows_res = if let Some(pid) = proj_filter {
+                stmt.query_map(rusqlite::params![match_expr, scope, pid, lim as i64], row_mapper)
+            } else {
+                stmt.query_map(rusqlite::params![match_expr, scope, lim as i64], row_mapper)
+            };
+            if let Ok(iter) = rows_res {
+                for hit in iter.flatten() {
+                    if seen_ids.insert(hit.event_id) {
+                        hits.push(hit);
+                    }
+                }
+            }
+        }
+    }
+
+    if hits.len() < lim {
+        let q_lower = q.to_lowercase();
+        let sql = if proj_filter.is_some() {
+            "SELECT e.event_id, f.session_id, CAST(f.seq AS INTEGER), f.role, \
+                    COALESCE(s.title, ''), s.project_id, COALESCE(s.provider_id, ''), f.body, e.created_at \
+             FROM supervisor_messages_fts f \
+             JOIN supervisor_events e ON e.event_id = CAST(f.event_id AS INTEGER) \
+             JOIN supervisor_sessions s ON s.session_id = f.session_id \
+             WHERE instr(lower(f.body), ?1) > 0 AND s.scope_kind = ?2 AND s.project_id = ?3 \
+             ORDER BY e.event_id DESC LIMIT ?4"
+        } else {
+            "SELECT e.event_id, f.session_id, CAST(f.seq AS INTEGER), f.role, \
+                    COALESCE(s.title, ''), s.project_id, COALESCE(s.provider_id, ''), f.body, e.created_at \
+             FROM supervisor_messages_fts f \
+             JOIN supervisor_events e ON e.event_id = CAST(f.event_id AS INTEGER) \
+             JOIN supervisor_sessions s ON s.session_id = f.session_id \
+             WHERE instr(lower(f.body), ?1) > 0 AND s.scope_kind = ?2 \
+             ORDER BY e.event_id DESC LIMIT ?3"
+        };
+        let row_mapper = |r: &rusqlite::Row<'_>| {
+            let body: String = r.get(7)?;
+            Ok(MessageSearchHit {
+                event_id: r.get(0)?,
+                session_id: r.get(1)?,
+                seq: r.get(2)?,
+                role: r.get(3)?,
+                thread_title: r.get(4)?,
+                project_id: r.get(5)?,
+                provider_id: r.get(6)?,
+                snippet: build_message_snippet(&body, q, 120),
+                created_at: r.get(8)?,
+            })
+        };
+        if let Ok(mut stmt) = conn.prepare(sql) {
+            let rows_res = if let Some(pid) = proj_filter {
+                stmt.query_map(rusqlite::params![q_lower, scope, pid, lim as i64], row_mapper)
+            } else {
+                stmt.query_map(rusqlite::params![q_lower, scope, lim as i64], row_mapper)
+            };
+            if let Ok(iter) = rows_res {
+                for hit in iter.flatten() {
+                    if seen_ids.insert(hit.event_id) {
+                        hits.push(hit);
+                        if hits.len() >= lim {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(hits)
+}
 pub fn list_supervisor_sessions_for_run(
     data_dir: &Path,
     run_id: &str,
@@ -297,6 +620,7 @@ pub fn append_supervisor_event(
     )
     .map_err(|e| format!("append supervisor_event failed: {}", e))?;
     let event_id = conn.last_insert_rowid();
+    index_event_into_fts(&conn, event_id, session_id, next_seq, kind, payload);
     Ok(SupervisorEventRow {
         event_id,
         session_id: session_id.to_string(),
@@ -408,6 +732,91 @@ pub fn list_latest_supervisor_events(
     Ok((out, total, has_more))
 }
 
+/// Fetches the most recent `limit` conversational message events (`user_message`,
+/// `assistant_message`, `agent_message`) in ascending `seq` order, bypassing tool-call
+/// noise on long tool-heavy threads.
+pub fn list_recent_supervisor_message_events(
+    data_dir: &Path,
+    session_id: &str,
+    limit: usize,
+) -> Result<Vec<SupervisorEventRow>, String> {
+    let db_path = data_dir.join("runs").join("runtime.db");
+    if !db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let conn = open_readonly_db(&db_path)?;
+    let lim = limit.clamp(1, 500) as i64;
+    let mut stmt = match conn.prepare(
+        "SELECT event_id, session_id, run_id, step_id, seq, kind, payload_json, created_at \
+         FROM ( \
+           SELECT event_id, session_id, run_id, step_id, seq, kind, payload_json, created_at \
+           FROM supervisor_events \
+           WHERE session_id = ?1 \
+             AND kind IN ('user_message', 'assistant_message', 'agent_message') \
+           ORDER BY seq DESC LIMIT ?2 \
+         ) ORDER BY seq ASC",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let rows = stmt
+        .query_map(rusqlite::params![session_id, lim], |row| {
+            let payload_raw: Option<String> = row.get(6)?;
+            Ok(SupervisorEventRow {
+                event_id: row.get(0)?,
+                session_id: row.get(1)?,
+                run_id: row.get(2)?,
+                step_id: row.get(3)?,
+                seq: row.get(4)?,
+                kind: row.get(5)?,
+                payload: parse_json_or(payload_raw, json!({})),
+                created_at: row.get(7)?,
+            })
+        })
+        .map_err(|e| format!("query recent message supervisor_events failed: {}", e))?;
+    Ok(rows.flatten().collect())
+}
+
+/// Finds the earliest substantive `user_message` in a session so semantic compaction
+/// preserves the thread's original goal instead of a late short ack like "继续".
+pub fn find_first_substantive_user_goal(data_dir: &Path, session_id: &str) -> Option<String> {
+    let db_path = data_dir.join("runs").join("runtime.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = open_readonly_db(&db_path).ok()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT payload_json FROM supervisor_events \
+             WHERE session_id = ?1 AND kind = 'user_message' \
+             ORDER BY seq ASC LIMIT 12",
+        )
+        .ok()?;
+    let mut first_any: Option<String> = None;
+    let rows = stmt
+        .query_map([session_id], |row| row.get::<_, Option<String>>(0))
+        .ok()?;
+    for raw in rows.flatten().flatten() {
+        let payload = parse_json_or(Some(raw), json!({}));
+        let txt = payload
+            .get("text")
+            .or_else(|| payload.get("content"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if txt.is_empty() {
+            continue;
+        }
+        if first_any.is_none() {
+            first_any = Some(txt.to_string());
+        }
+        if !crate::memory::is_trivial_greeting_or_ack(txt) && txt.chars().count() >= 6 {
+            return Some(txt.to_string());
+        }
+    }
+    first_any
+}
+
 /// Fetches up to `limit` earlier events strictly before `before_seq` (returned ascending).
 pub fn list_supervisor_events_before(
     data_dir: &Path,
@@ -473,6 +882,10 @@ pub fn delete_supervisor_events_from(
             rusqlite::params![session_id, from_seq],
         )
         .map_err(|e| format!("delete supervisor_events failed: {}", e))?;
+    let _ = conn.execute(
+        "DELETE FROM supervisor_messages_fts WHERE session_id = ?1 AND CAST(seq AS INTEGER) >= ?2",
+        rusqlite::params![session_id, from_seq],
+    );
     Ok(affected)
 }
 
@@ -485,6 +898,10 @@ pub fn delete_supervisor_session_checked(
         return Ok(false);
     }
     let conn = open_readwrite_db(&db_path)?;
+    let _ = conn.execute(
+        "DELETE FROM supervisor_messages_fts WHERE session_id = ?1",
+        [session_id],
+    );
     let _ = conn.execute(
         "DELETE FROM supervisor_events WHERE session_id = ?1",
         [session_id],
@@ -610,5 +1027,135 @@ pub fn list_latest_provider_config_options(
         }
     }
     out
+}
+
+pub fn list_latest_provider_effort_options(
+    data_dir: &Path,
+) -> std::collections::HashMap<String, Value> {
+    let mut out = std::collections::HashMap::new();
+    let db_path = data_dir.join("runs").join("runtime.db");
+    if !db_path.is_file() {
+        return out;
+    }
+    let Ok(conn) = open_readonly_db(&db_path) else {
+        return out;
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT provider_id, config_options_json \
+         FROM supervisor_sessions \
+         WHERE config_options_json IS NOT NULL AND config_options_json != '' AND config_options_json != '[]' \
+         ORDER BY updated_at DESC LIMIT 200",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    }) else {
+        return out;
+    };
+    for (pid, cfg_raw) in rows.flatten() {
+        if out.contains_key(&pid) {
+            continue;
+        }
+        let parsed = parse_json_or(cfg_raw, json!([]));
+        if let Some(eff_opt) = crate::supervisor::extract_effort_option_from_config(&parsed) {
+            out.insert(pid, eff_opt);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{delete_thread, save_supervisor_session};
+    use std::fs;
+
+    #[test]
+    fn fts5_message_search_supports_cjk_substring_backfill_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!("ade_msg_fts_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("runs")).unwrap();
+
+        let mut sess = SupervisorSessionRow {
+            session_id: "thr_fts_1".to_string(),
+            run_id: None,
+            step_id: None,
+            scope_kind: "thread".to_string(),
+            title: "W6729 测试".to_string(),
+            project_id: Some("proj-a".to_string()),
+            cwd: None,
+            worktree_path: None,
+            provider_id: "mock-acp".to_string(),
+            acp_session_id: None,
+            status: "IDLE".to_string(),
+            permission_policy: "ask_all".to_string(),
+            supervision_mode: "dev".to_string(),
+            agent_info: json!({}),
+            config_options: json!([]),
+            usage: json!({}),
+            error: None,
+            created_at: "2026-12-28T00:00:00Z".to_string(),
+            updated_at: "2026-12-28T00:00:00Z".to_string(),
+            closed_at: None,
+        };
+        save_supervisor_session(&dir, &mut sess).unwrap();
+
+        append_supervisor_event(
+            &dir,
+            "thr_fts_1",
+            None,
+            None,
+            "user_message",
+            &json!({ "text": "[WORKFLOW_CONTEXT_ITEMS]\nignore_me\n[/WORKFLOW_CONTEXT_ITEMS]\n请检查 W6729 恒流输出电流" }),
+        )
+        .unwrap();
+        let ev2 = append_supervisor_event(
+            &dir,
+            "thr_fts_1",
+            None,
+            None,
+            "assistant_message",
+            &json!({ "text": "已核对 Pin 21 P1.4 恒流输出实测约 20mA，建议 100 Ω 假负载" }),
+        )
+        .unwrap();
+
+        // Simulate legacy unindexed row in supervisor_events before FTS existed
+        {
+            let conn = open_readwrite_db(&dir.join("runs").join("runtime.db")).unwrap();
+            conn.execute(
+                "INSERT INTO supervisor_events (session_id, run_id, step_id, seq, kind, payload_json, created_at) \
+                 VALUES ('thr_fts_1', NULL, NULL, 99, 'assistant_message', ?1, '2026-12-28T01:00:00Z')",
+                [json!({ "text": "历史补建索引标记 LegacyMarker987" }).to_string()],
+            )
+            .unwrap();
+        }
+
+        // CJK search strips wrapper block
+        let cjk = search_supervisor_messages(&dir, "恒流输出", None, None, 10).unwrap();
+        assert_eq!(cjk.len(), 2);
+        assert!(cjk.iter().all(|h| !h.snippet.contains("ignore_me")));
+
+        // Mid-word substring fallback ("6729" -> "W6729")
+        let sub = search_supervisor_messages(&dir, "6729", None, None, 10).unwrap();
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].role, "user");
+
+        // Lazy backfill finds pre-existing row
+        let legacy = search_supervisor_messages(&dir, "LegacyMarker987", None, None, 10).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].seq, 99);
+
+        // Rewind cleanup removes seq >= ev2.seq
+        delete_supervisor_events_from(&dir, "thr_fts_1", ev2.seq).unwrap();
+        assert!(search_supervisor_messages(&dir, "100 Ω", None, None, 10).unwrap().is_empty());
+        assert!(search_supervisor_messages(&dir, "LegacyMarker987", None, None, 10).unwrap().is_empty());
+        assert_eq!(search_supervisor_messages(&dir, "恒流输出", None, None, 10).unwrap().len(), 1);
+
+        // Thread delete removes remaining indexed messages
+        delete_thread(&dir, "thr_fts_1").unwrap();
+        assert!(search_supervisor_messages(&dir, "恒流输出", None, None, 10).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 

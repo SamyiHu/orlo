@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { NO_PROJECT_ID } from "../stores/workbenchStore";
 import { useI18n } from "../i18n";
+import { measureRelativeBox } from "../utils/measureOffset";
 import type { ProjectInfo } from "../types";
 
 export interface ProjectPickerPopoverProps {
@@ -145,28 +146,26 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
         const listEl = listRef.current;
         const optEl = itemRefs.current[idx];
         setFootHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
-        if (!listEl || !optEl) {
+        const box = measureRelativeBox(optEl, listEl);
+        if (!box || box.height <= 0) {
           setListHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
           return;
         }
-        const listRect = listEl.getBoundingClientRect();
-        const optRect = optEl.getBoundingClientRect();
-        const y = optRect.top - listRect.top + listEl.scrollTop;
-        const h = optEl.offsetHeight;
-        setListHoverPill((prev) => ({ y, h, visible: h > 0, instant: instant || !prev.visible }));
+        const y = Math.max(0, Math.round(box.y));
+        const h = Math.round(box.height);
+        setListHoverPill((prev) => ({ y, h, visible: true, instant: instant || !prev.visible }));
       } else if (idx >= projCount && idx < projCount + 2) {
         const footEl = footerRef.current;
         const optEl = itemRefs.current[idx];
         setListHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
-        if (!footEl || !optEl) {
+        const box = measureRelativeBox(optEl, footEl);
+        if (!box || box.height <= 0) {
           setFootHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
           return;
         }
-        const footRect = footEl.getBoundingClientRect();
-        const optRect = optEl.getBoundingClientRect();
-        const y = optRect.top - footRect.top;
-        const h = optEl.offsetHeight;
-        setFootHoverPill((prev) => ({ y, h, visible: h > 0, instant: instant || !prev.visible }));
+        const y = Math.max(0, Math.round(box.y));
+        const h = Math.round(box.height);
+        setFootHoverPill((prev) => ({ y, h, visible: true, instant: instant || !prev.visible }));
       } else {
         setListHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
         setFootHoverPill((p) => (p.visible ? { ...p, visible: false } : p));
@@ -348,7 +347,7 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
 
             <div
               ref={listRef}
-              className="sp-list pp-list"
+              className={`sp-list pp-list ${listHoverPill.visible ? "has-hover-pill" : ""}`}
               onMouseLeave={() => setListHoverPill((p) => (p.visible ? { ...p, visible: false } : p))}
             >
               {filteredProjects.length > 0 && (
@@ -385,7 +384,10 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
                       role="option"
                       aria-selected={isSel}
                       className={`sp-option pp-project-option ${isSel ? "selected" : ""} ${isHi ? "highlighted" : ""}`}
-                      onMouseEnter={() => setHighlightIdx(idx)}
+                      onMouseEnter={() => {
+                        setHighlightIdx(idx);
+                        syncHoverPill(idx, false);
+                      }}
                       onClick={() => commitEntry({ kind: "project", project: proj })}
                     >
                       <RowIcon size={13.5} className="pp-row-ico" />
@@ -408,7 +410,7 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
 
             <div
               ref={footerRef}
-              className="pp-footer"
+              className={`pp-footer ${footHoverPill.visible ? "has-hover-pill" : ""}`}
               onMouseLeave={() => setFootHoverPill((p) => (p.visible ? { ...p, visible: false } : p))}
             >
               <div
@@ -431,7 +433,10 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
                 data-action="pick-new-folder"
                 aria-selected={false}
                 className={`sp-option pp-action-option ${highlightIdx === filteredProjects.length ? "highlighted" : ""}`}
-                onMouseEnter={() => setHighlightIdx(filteredProjects.length)}
+                onMouseEnter={() => {
+                  setHighlightIdx(filteredProjects.length);
+                  syncHoverPill(filteredProjects.length, false);
+                }}
                 onClick={() => commitEntry({ kind: "pick-new" })}
               >
                 <FolderPlus size={13.5} className="pp-action-ico is-accent" />
@@ -447,7 +452,10 @@ export const ProjectPickerPopover: React.FC<ProjectPickerPopoverProps> = ({
                 data-action="no-project"
                 aria-selected={isNoProject}
                 className={`sp-option pp-action-option ${isNoProject ? "selected" : ""} ${highlightIdx === filteredProjects.length + 1 ? "highlighted" : ""}`}
-                onMouseEnter={() => setHighlightIdx(filteredProjects.length + 1)}
+                onMouseEnter={() => {
+                  setHighlightIdx(filteredProjects.length + 1);
+                  syncHoverPill(filteredProjects.length + 1, false);
+                }}
                 onClick={() => commitEntry({ kind: "no-project" })}
               >
                 <FolderX size={13.5} className="pp-action-ico" />

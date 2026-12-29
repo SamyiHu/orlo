@@ -1050,6 +1050,10 @@ struct EmbeddedInner {
     viewport: BrowserViewportConfig,
     resize_probe_gen: u64,
     next_seq: u64,
+    last_bounds_seq: u64,
+    last_applied_active: Option<String>,
+    last_applied_bounds: Option<(i32, i32, u32, u32)>,
+    last_applied_visible: bool,
     last_download: Option<EmbeddedDownloadInfo>,
     next_download_seq: u64,
 }
@@ -1082,6 +1086,10 @@ impl EmbeddedInner {
             viewport: BrowserViewportConfig::default(),
             resize_probe_gen: 0,
             next_seq: 1,
+            last_bounds_seq: 0,
+            last_applied_active: None,
+            last_applied_bounds: None,
+            last_applied_visible: false,
             last_download: None,
             next_download_seq: 1,
         }
@@ -1584,7 +1592,19 @@ impl EmbeddedWebviewManager {
         let scale = main_owner_client_metrics(&self.app)
             .map(|(_, _, s, _)| if s.is_finite() && s > 0.0 { s } else { 1.0 })
             .unwrap_or(1.0);
-        let (active_tab_id, active_label, all_labels, last_rect, want_visible, vp_snapshot, active_overflow, prev_zoom) = {
+        let (
+            active_tab_id,
+            active_label,
+            all_labels,
+            last_rect,
+            want_visible,
+            vp_snapshot,
+            active_overflow,
+            prev_zoom,
+            prev_applied_active,
+            prev_applied_bounds,
+            prev_applied_visible,
+        ) = {
             let g = self.lock_inner();
             let active = g.active_tab();
             let active_id = active.map(|t| t.tab_id.clone());
@@ -1592,11 +1612,24 @@ impl EmbeddedWebviewManager {
             let overflow = active.and_then(|t| t.measured_overflow_width);
             let pzoom = active.and_then(|t| t.last_applied_zoom);
             let all: Vec<String> = g.tabs.iter().map(|t| t.label.clone()).collect();
-            (active_id, active_lbl, all, g.last_rect, g.visible, g.viewport.clone(), overflow, pzoom)
+            (
+                active_id,
+                active_lbl,
+                all,
+                g.last_rect,
+                g.visible,
+                g.viewport.clone(),
+                overflow,
+                pzoom,
+                g.last_applied_active.clone(),
+                g.last_applied_bounds,
+                g.last_applied_visible,
+            )
         };
 
         let bounds_opt = last_rect.and_then(|r| self.compute_physical_bounds(r));
         let can_show = want_visible && bounds_opt.map(|(_, vis)| vis).unwrap_or(false);
+        let next_phys_bounds = bounds_opt.map(|(b, _)| b);
 
         let mut target_zoom = 1.0;
         let mut slot_dims: Option<(u32, u32)> = None;
@@ -1641,6 +1674,30 @@ impl EmbeddedWebviewManager {
                     }
                 }
             }
+            g.last_applied_active = active_label.clone();
+            g.last_applied_bounds = if can_show { next_phys_bounds } else { None };
+            g.last_applied_visible = can_show;
+        }
+
+        // Fast path: active tab and visibility unchanged — only update active WebView2 bounds
+        // when physical coordinates actually changed (avoids per-frame show/hide churn across tabs).
+        if can_show
+            && prev_applied_visible
+            && prev_applied_active == active_label
+            && !need_zoom_update
+        {
+            if prev_applied_bounds == next_phys_bounds {
+                return;
+            }
+            if let (Some(ref lbl), Some((px, py, pw, ph))) = (&active_label, next_phys_bounds) {
+                if let Some(wv) = self.app.get_webview(lbl) {
+                    let _ = wv.set_bounds(Rect {
+                        position: Position::Physical(PhysicalPosition::new(px, py)),
+                        size: Size::Physical(PhysicalSize::new(pw, ph)),
+                    });
+                }
+            }
+            return;
         }
 
         for lbl in &all_labels {
@@ -1649,7 +1706,7 @@ impl EmbeddedWebviewManager {
             };
             let is_active = active_label.as_deref() == Some(lbl.as_str());
             if is_active && can_show {
-                if let Some(((px, py, pw, ph), _)) = bounds_opt {
+                if let Some((px, py, pw, ph)) = next_phys_bounds {
                     let _ = wv.set_bounds(Rect {
                         position: Position::Physical(PhysicalPosition::new(px, py)),
                         size: Size::Physical(PhysicalSize::new(pw, ph)),
@@ -1722,8 +1779,23 @@ impl EmbeddedWebviewManager {
     }
 
     pub fn sync_bounds(&self, rect: Option<LogicalRect>, visible: bool) -> EmbeddedWebviewState {
+        self.sync_bounds_with_seq(rect, visible, None)
+    }
+
+    pub fn sync_bounds_with_seq(
+        &self,
+        rect: Option<LogicalRect>,
+        visible: bool,
+        seq: Option<u64>,
+    ) -> EmbeddedWebviewState {
         let prev_slot_w = {
             let mut g = self.lock_inner();
+            if let Some(s) = seq {
+                if s < g.last_bounds_seq {
+                    return self.status_snapshot();
+                }
+                g.last_bounds_seq = s;
+            }
             let prev = g.viewport.slot_width;
             if let Some(r) = rect {
                 g.last_rect = Some(r);

@@ -90,3 +90,127 @@ export function computeLiveHandoffSeed(
     fromLive: true,
   };
 }
+
+export interface InlineMathMatch {
+  tex: string;
+  endIdx: number;
+}
+
+const PURE_NUMBER_RE = /^\d[\d,._]*$/;
+const SHELL_VAR_RE = /^[A-Z_][A-Z0-9_]*$/;
+
+/**
+ * Matches inline math starting at `startIdx`:
+ * - `\(...\)` (always treated as inline math when non-empty and single-line)
+ * - `$...$` with strict anti-currency and anti-shell-variable guards so prices
+ *   (`$5 and $10`, `$100`) and env vars (`$HOME`) stay literal prose.
+ */
+export function parseInlineMathSpan(text: string, startIdx: number): InlineMathMatch | null {
+  if (!text || startIdx < 0 || startIdx >= text.length) return null;
+
+  // 1. \(...\)
+  if (text[startIdx] === "\\" && text[startIdx + 1] === "(") {
+    if (startIdx > 0 && text[startIdx - 1] === "\\") return null;
+    const close = text.indexOf("\\)", startIdx + 2);
+    if (close > startIdx + 2) {
+      const tex = text.slice(startIdx + 2, close).trim();
+      if (tex && !tex.includes("\n")) {
+        return { tex, endIdx: close + 2 };
+      }
+    }
+    return null;
+  }
+
+  // 2. $...$
+  if (text[startIdx] !== "$") return null;
+  if (text[startIdx + 1] === "$") return null; // block $$...$$ handled at block level
+  if (startIdx > 0 && text[startIdx - 1] === "\\") return null; // escaped \$
+  const prev = startIdx > 0 ? text[startIdx - 1] : "";
+  if (prev && /[A-Za-z0-9]/.test(prev)) return null; // foo$bar
+  const firstAfter = text[startIdx + 1] || "";
+  if (!firstAfter || /\s/.test(firstAfter)) return null; // "$ 100"
+
+  let close = -1;
+  for (let j = startIdx + 1; j < text.length; j++) {
+    const ch = text[j];
+    if (ch === "\n") return null;
+    if (ch === "\\") {
+      j += 1; // skip escaped char such as \$
+      continue;
+    }
+    if (ch === "$") {
+      close = j;
+      break;
+    }
+  }
+  if (close <= startIdx + 1) return null;
+  if (text[close + 1] === "$") return null;
+  const charBeforeClose = text[close - 1];
+  if (!charBeforeClose || /\s/.test(charBeforeClose)) return null; // "$5 + $10"
+  const charAfterClose = text[close + 1] || "";
+  if (charAfterClose && /\d/.test(charAfterClose)) return null; // "$5~$10"
+
+  const rawTex = text.slice(startIdx + 1, close);
+  const trimmed = rawTex.trim();
+  if (!trimmed) return null;
+  if (PURE_NUMBER_RE.test(trimmed)) return null;
+  if (SHELL_VAR_RE.test(trimmed) && trimmed.length >= 2) return null;
+  // Require at least one math signal or single-variable symbol when ambiguous prose follows
+  const hasMathSignal =
+    /[=^_{}\\]/.test(trimmed) ||
+    /[+\-*/<>≤≥≈≠±×÷∑∫√∞πΩαβγδθλμρσφω]/.test(trimmed) ||
+    /^[A-Za-z]$/.test(trimmed);
+  if (!hasMathSignal) return null;
+
+  return { tex: trimmed, endIdx: close + 1 };
+}
+
+export interface DisplayMathMatch {
+  tex: string;
+  endLineIdx: number;
+}
+
+/**
+ * Matches block display math (`$$...$$` or `\[...\]`) starting at `lines[lineIdx]`.
+ */
+export function matchDisplayMathBlock(lines: string[], lineIdx: number): DisplayMathMatch | null {
+  const firstRaw = lines[lineIdx];
+  if (firstRaw === undefined) return null;
+  const trimmed = firstRaw.trim();
+
+  for (const [openTok, closeTok] of [
+    ["$$", "$$"],
+    ["\\[", "\\]"],
+  ] as const) {
+    if (!trimmed.startsWith(openTok)) continue;
+    const afterOpen = trimmed.slice(openTok.length);
+    // Single-line form: $$ E = mc^2 $$
+    const sameLineClose = afterOpen.indexOf(closeTok);
+    if (sameLineClose >= 0) {
+      const restAfterClose = afterOpen.slice(sameLineClose + closeTok.length).trim();
+      if (!restAfterClose) {
+        const tex = afterOpen.slice(0, sameLineClose).trim();
+        if (tex) return { tex, endLineIdx: lineIdx };
+      }
+      continue;
+    }
+    // Multi-line form
+    const bodyLines: string[] = [];
+    if (afterOpen.trim()) bodyLines.push(afterOpen);
+    for (let j = lineIdx + 1; j < lines.length; j++) {
+      const curTrim = lines[j].trim();
+      const closePos = curTrim.indexOf(closeTok);
+      if (closePos >= 0) {
+        const beforeClose = curTrim.slice(0, closePos);
+        const afterClose = curTrim.slice(closePos + closeTok.length).trim();
+        if (afterClose) return null;
+        if (beforeClose.trim()) bodyLines.push(beforeClose);
+        const tex = bodyLines.join("\n").trim();
+        if (tex) return { tex, endLineIdx: j };
+        return null;
+      }
+      bodyLines.push(lines[j]);
+    }
+  }
+  return null;
+}

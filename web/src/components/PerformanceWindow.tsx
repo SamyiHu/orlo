@@ -9,6 +9,7 @@ import {
   type RustNativePerfStats,
 } from "../utils/rustBridge";
 import { loadUiPrefs, subscribeUiPrefs } from "../utils/uiPrefs";
+import { useI18n } from "../i18n";
 
 type PerfTab = "api" | "boot" | "system";
 
@@ -19,6 +20,7 @@ function fmtBytes(bytes: number): string {
 }
 
 export const PerformanceWindow: React.FC = () => {
+  const { pick, t } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const [tab, setTab] = useState<PerfTab>("api");
   const [onlySlow, setOnlySlow] = useState(false);
@@ -80,9 +82,15 @@ export const PerformanceWindow: React.FC = () => {
         const reapedTotal = r
           ? r.warm_workers + r.sessions + r.pools + r.copilot_sessions + r.plugin_bridges + r.swarm_runs
           : 0;
-        const reapNote = reapedTotal > 0 ? `，回收 ${reapedTotal} 个空闲资源` : "";
+        const reapNote =
+          reapedTotal > 0
+            ? pick(`，回收 ${reapedTotal} 个空闲资源`, `, reaped ${reapedTotal} idle resource(s)`)
+            : "";
         showToast(
-          `已压缩物理内存：Rust ${apiRep.host_before_mb}→${apiRep.host_after_mb}MB${reapNote}`,
+          pick(
+            `已压缩物理内存：Rust ${apiRep.host_before_mb}→${apiRep.host_after_mb}MB${reapNote}`,
+            `Trimmed physical memory: Rust ${apiRep.host_before_mb}→${apiRep.host_after_mb}MB${reapNote}`
+          ),
           "ok"
         );
         void fetchBackend();
@@ -90,15 +98,21 @@ export const PerformanceWindow: React.FC = () => {
       }
       const rep = await invokeRustTrimMemory();
       if (!rep) {
-        showToast("内存工作集压缩仅在桌面端（Tauri）可用", "info");
+        showToast(pick("内存工作集压缩仅在桌面端（Tauri）可用", "Working-set trim is only available in the desktop app"), "info");
         return;
       }
-      showToast(`已压缩物理内存：Rust ${rep.host_before_mb}→${rep.host_after_mb}MB`, "ok");
+      showToast(
+        pick(
+          `已压缩物理内存：Rust ${rep.host_before_mb}→${rep.host_after_mb}MB`,
+          `Trimmed physical memory: Rust ${rep.host_before_mb}→${rep.host_after_mb}MB`
+        ),
+        "ok"
+      );
       void fetchBackend();
     } finally {
       setTrimming(false);
     }
-  }, [fetchBackend, showToast]);
+  }, [fetchBackend, pick, showToast]);
 
   useEffect(() => {
     void fetchBackend();
@@ -146,9 +160,9 @@ export const PerformanceWindow: React.FC = () => {
     };
     try {
       await navigator.clipboard.writeText(JSON.stringify(snapshot, null, 2));
-      showToast("已复制性能诊断快照（JSON）", "ok");
+      showToast(pick("已复制性能诊断快照（JSON）", "Copied performance snapshot (JSON)"), "ok");
     } catch {
-      showToast("复制失败，请检查剪贴板权限", "error");
+      showToast(pick("复制失败，请检查剪贴板权限", "Copy failed — check clipboard permissions"), "error");
     }
   };
 
@@ -157,11 +171,11 @@ export const PerformanceWindow: React.FC = () => {
       {/* Top KPI Strip */}
       <div className="wf-perf-kpis">
         <div className="wf-perf-kpi">
-          <span className="wf-perf-kpi-label">帧率 (FPS)</span>
+          <span className="wf-perf-kpi-label">{pick("帧率 (FPS)", "Frame Rate (FPS)")}</span>
           <strong className={`wf-perf-kpi-val mono ${fps < 45 ? "warn" : "ok"}`}>{fps}</strong>
         </div>
         <div className="wf-perf-kpi">
-          <span className="wf-perf-kpi-label">接口 P95</span>
+          <span className="wf-perf-kpi-label">{pick("接口 P95", "API P95")}</span>
           <strong className={`wf-perf-kpi-val mono ${summary.p95 >= slowThreshold ? "err" : ""}`}>
             {summary.p95}ms
           </strong>
@@ -170,12 +184,15 @@ export const PerformanceWindow: React.FC = () => {
           className="wf-perf-kpi"
           title={
             typeof (rustStats?.host_private_mb ?? backend?.private_mb) === "number"
-              ? `工作集 (含 OS 共享 DLL): ${rustStats?.host_rss_mb ?? backend?.rss_mb ?? "--"}MB · 实际私有堆: ${rustStats?.host_private_mb ?? backend?.private_mb}MB`
+              ? pick(
+                  `工作集 (含 OS 共享 DLL): ${rustStats?.host_rss_mb ?? backend?.rss_mb ?? "--"}MB · 实际私有堆: ${rustStats?.host_private_mb ?? backend?.private_mb}MB`,
+                  `Working Set (incl. shared DLLs): ${rustStats?.host_rss_mb ?? backend?.rss_mb ?? "--"}MB · Private Heap: ${rustStats?.host_private_mb ?? backend?.private_mb}MB`
+                )
               : undefined
           }
         >
           <span className="wf-perf-kpi-label">
-            {rustStats ? "Rust / JS 内存" : "后端 / 前端内存"}
+            {rustStats ? pick("Rust / JS 内存", "Rust / JS Memory") : pick("后端 / 前端内存", "Backend / UI Memory")}
           </span>
           <strong className="wf-perf-kpi-val mono">
             {rustStats
@@ -184,7 +201,7 @@ export const PerformanceWindow: React.FC = () => {
           </strong>
         </div>
         <div className="wf-perf-kpi">
-          <span className="wf-perf-kpi-label">事件循环延迟</span>
+          <span className="wf-perf-kpi-label">{pick("事件循环延迟", "Event Loop Lag")}</span>
           <strong
             className={`wf-perf-kpi-val mono ${(backend?.event_loop_lag_ms ?? 0) > 80 ? "warn" : ""}`}
           >
@@ -202,7 +219,7 @@ export const PerformanceWindow: React.FC = () => {
             onClick={() => setTab("api")}
           >
             <Activity size={12} />
-            <span>接口追踪 ({summary.slowCount} 慢)</span>
+            <span>{pick(`接口追踪 (${summary.slowCount} 慢)`, `API Trace (${summary.slowCount} slow)`)}</span>
           </button>
           <button
             type="button"
@@ -210,7 +227,7 @@ export const PerformanceWindow: React.FC = () => {
             onClick={() => setTab("boot")}
           >
             <Gauge size={12} />
-            <span>启动瀑布流</span>
+            <span>{pick("启动瀑布流", "Boot Waterfall")}</span>
           </button>
           <button
             type="button"
@@ -218,7 +235,7 @@ export const PerformanceWindow: React.FC = () => {
             onClick={() => setTab("system")}
           >
             <Cpu size={12} />
-            <span>进程与存储</span>
+            <span>{pick("进程与存储", "Process & Storage")}</span>
           </button>
         </div>
 
@@ -226,17 +243,17 @@ export const PerformanceWindow: React.FC = () => {
           <button
             type="button"
             className="btn btn-xs btn-secondary"
-            title="回收空闲 ACP/桥接/预热资源并裁剪 Rust 进程物理内存工作集"
+            title={pick("回收空闲 ACP/桥接/预热资源并裁剪 Rust 进程物理内存工作集", "Reap idle ACP/bridge/warm resources and trim Rust working set")}
             disabled={trimming}
             onClick={() => void handleTrimMemory()}
           >
             <Minimize2 size={12} />
-            <span>{trimming ? "压缩中" : "压缩内存"}</span>
+            <span>{trimming ? pick("压缩中", "Trimming…") : pick("压缩内存", "Trim Memory")}</span>
           </button>
           <button
             type="button"
             className="btn btn-xs btn-ghost"
-            title="刷新后端指标"
+            title={pick("刷新后端指标", "Refresh backend metrics")}
             onClick={() => void fetchBackend()}
           >
             <RefreshCw size={12} className={loading ? "spin" : ""} />
@@ -244,11 +261,11 @@ export const PerformanceWindow: React.FC = () => {
           <button
             type="button"
             className="btn btn-xs btn-secondary"
-            title="复制 JSON 性能报告"
+            title={pick("复制 JSON 性能报告", "Copy JSON diagnostics snapshot")}
             onClick={() => void copySnapshot()}
           >
             <Copy size={12} />
-            <span>复制快照</span>
+            <span>{pick("复制快照", "Copy Snapshot")}</span>
           </button>
         </div>
       </div>
@@ -264,10 +281,13 @@ export const PerformanceWindow: React.FC = () => {
                   checked={onlySlow}
                   onChange={(e) => setOnlySlow(e.target.checked)}
                 />
-                <span>仅看慢请求 (≥ {slowThreshold}ms)</span>
+                <span>{pick(`仅看慢请求 (≥ ${slowThreshold}ms)`, `Slow only (≥ ${slowThreshold}ms)`)}</span>
               </label>
               <span className="mono" style={{ fontSize: 11, color: "var(--text-subtle)" }}>
-                共 {summary.total} 次 · 均值 {summary.avg}ms · LongTasks {summary.longTaskCount}
+                {pick(
+                  `共 ${summary.total} 次 · 均值 ${summary.avg}ms · LongTasks ${summary.longTaskCount}`,
+                  `${summary.total} reqs · avg ${summary.avg}ms · LongTasks ${summary.longTaskCount}`
+                )}
               </span>
               <button
                 type="button"
@@ -275,12 +295,12 @@ export const PerformanceWindow: React.FC = () => {
                 onClick={() => perfMonitor.clearApiRecords()}
               >
                 <Trash2 size={11} />
-                <span>清空</span>
+                <span>{t("common.clear")}</span>
               </button>
             </div>
             <div className="wf-perf-list mono">
               {records.length === 0 ? (
-                <div className="wf-perf-empty">暂无符合条件的接口记录</div>
+                <div className="wf-perf-empty">{pick("暂无符合条件的接口记录", "No matching API requests")}</div>
               ) : (
                 records.map((r) => {
                   const isSlow = r.durationMs >= slowThreshold;
@@ -302,11 +322,11 @@ export const PerformanceWindow: React.FC = () => {
           <div className="wf-perf-waterfall">
             {backend?.boot_metrics && (
               <div className="wf-perf-section">
-                <div className="wf-perf-section-title">后端引擎启动阶段</div>
+                <div className="wf-perf-section-title">{pick("后端引擎启动阶段", "Backend Engine Startup")}</div>
                 {[
-                  { label: "环境 PATH 补齐", ms: backend.boot_metrics.env_probe_ms },
-                  { label: "Axum 引擎装配", ms: backend.boot_metrics.create_app_ms },
-                  { label: "端口就绪总计", ms: backend.boot_metrics.ready_ms },
+                  { label: pick("环境 PATH 补齐", "Env PATH Probe"), ms: backend.boot_metrics.env_probe_ms },
+                  { label: pick("Axum 引擎装配", "Axum App Assembly"), ms: backend.boot_metrics.create_app_ms },
+                  { label: pick("端口就绪总计", "Total Port Ready"), ms: backend.boot_metrics.ready_ms },
                 ].map((item) => {
                   const pct = Math.min(100, Math.max(4, Math.round((item.ms / Math.max(backend.boot_metrics.ready_ms, 100)) * 100)));
                   return (
@@ -323,13 +343,31 @@ export const PerformanceWindow: React.FC = () => {
             )}
 
             <div className="wf-perf-section">
-              <div className="wf-perf-section-title">前端首屏渲染时间线</div>
+              <div className="wf-perf-section-title">{pick("前端首屏渲染时间线", "Frontend First-Paint Timeline")}</div>
               {bootMilestones.map((m) => {
                 const maxMs = Math.max(bootMilestones[bootMilestones.length - 1]?.ms || 500, 100);
                 const pct = Math.min(100, Math.max(4, Math.round((m.ms / maxMs) * 100)));
+                const milestoneLabel = (() => {
+                  switch (m.key) {
+                    case "html_loaded":
+                      return pick("首屏 HTML 加载", "HTML Loaded");
+                    case "dom_interactive":
+                      return pick("DOM 解析完成", "DOM Interactive");
+                    case "app_mount":
+                      return pick("React 应用挂载", "React Mounted");
+                    case "workbench_ready":
+                      return pick("会话与项目就绪", "Workbench Ready");
+                    case "overview_ready":
+                      return pick("全局总览就绪", "Overview Ready");
+                    case "boot_mask_hidden":
+                      return pick("首屏遮罩淡出（可交互）", "Boot Mask Hidden (Interactive)");
+                    default:
+                      return m.label;
+                  }
+                })();
                 return (
                   <div key={m.key} className="wf-perf-bar-row">
-                    <span className="wf-perf-bar-label">{m.label}</span>
+                    <span className="wf-perf-bar-label">{milestoneLabel}</span>
                     <div className="wf-perf-bar-track">
                       <div className="wf-perf-bar-fill emerald" style={{ width: `${pct}%` }} />
                     </div>
@@ -344,27 +382,35 @@ export const PerformanceWindow: React.FC = () => {
         {tab === "system" && (
           <div className="wf-perf-sys-grid">
             <div className="wf-perf-sys-card">
-              <div className="wf-perf-section-title">运行时状态</div>
-              <div className="wf-perf-kv"><span>后端 PID</span><code className="mono">{backend?.pid ?? rustStats?.host_pid ?? "--"}</code></div>
-              <div className="wf-perf-kv"><span>物理工作集 / 私有堆</span><code className="mono">{`${rustStats?.host_rss_mb ?? backend?.rss_mb ?? "--"}MB / ${rustStats?.host_private_mb ?? backend?.private_mb ?? "--"}MB`}</code></div>
-              <div className="wf-perf-kv"><span>运行时长</span><code className="mono">{backend ? `${backend.uptime_sec}s` : "--"}</code></div>
-              <div className="wf-perf-kv"><span>后端线程数</span><code className="mono">{backend?.threads ?? "--"}</code></div>
-              <div className="wf-perf-kv"><span>活跃 ACP / 连接池 / 副驾</span><code className="mono">{`${backend?.lifecycle?.live_sessions ?? backend?.active_acp_sessions ?? 0} / ${backend?.lifecycle?.pooled_connections ?? 0} / ${backend?.lifecycle?.copilot_sessions ?? 0}`}</code></div>
-              <div className="wf-perf-kv"><span>预热池 / 插件桥接 / Swarm</span><code className="mono">{`${backend?.lifecycle?.warm_workers ?? 0} / ${backend?.lifecycle?.plugin_bridges ?? 0} / ${backend?.lifecycle?.swarm_runs ?? 0}`}</code></div>
-              <div className="wf-perf-kv"><span>SSE 活跃订阅</span><code className="mono">{backend?.sse_subscribers ?? 0}</code></div>
-              <div className="wf-perf-kv"><span>DOM 节点数</span><code className="mono">{domNodes}</code></div>
-              <div className="wf-perf-kv"><span>主线程卡顿 (&gt;50ms)</span><code className="mono">{summary.longTaskCount} 次（峰值 {summary.maxLongTaskMs}ms）</code></div>
+              <div className="wf-perf-section-title">{pick("运行时状态", "Runtime Status")}</div>
+              <div className="wf-perf-kv"><span>{pick("后端 PID", "Backend PID")}</span><code className="mono">{backend?.pid ?? rustStats?.host_pid ?? "--"}</code></div>
+              <div className="wf-perf-kv"><span>{pick("物理工作集 / 私有堆", "Working Set / Private")}</span><code className="mono">{`${rustStats?.host_rss_mb ?? backend?.rss_mb ?? "--"}MB / ${rustStats?.host_private_mb ?? backend?.private_mb ?? "--"}MB`}</code></div>
+              <div className="wf-perf-kv"><span>{pick("运行时长", "Uptime")}</span><code className="mono">{backend ? `${backend.uptime_sec}s` : "--"}</code></div>
+              <div className="wf-perf-kv"><span>{pick("后端线程数", "Backend Threads")}</span><code className="mono">{backend?.threads ?? "--"}</code></div>
+              <div className="wf-perf-kv"><span>{pick("活跃 ACP / 连接池 / 副驾", "Active ACP / Pool / Copilot")}</span><code className="mono">{`${backend?.lifecycle?.live_sessions ?? backend?.active_acp_sessions ?? 0} / ${backend?.lifecycle?.pooled_connections ?? 0} / ${backend?.lifecycle?.copilot_sessions ?? 0}`}</code></div>
+              <div className="wf-perf-kv"><span>{pick("预热池 / 插件桥接 / Swarm", "Warm Pool / Bridges / Swarm")}</span><code className="mono">{`${backend?.lifecycle?.warm_workers ?? 0} / ${backend?.lifecycle?.plugin_bridges ?? 0} / ${backend?.lifecycle?.swarm_runs ?? 0}`}</code></div>
+              <div className="wf-perf-kv"><span>{pick("SSE 活跃订阅", "Active SSE Subscribers")}</span><code className="mono">{backend?.sse_subscribers ?? 0}</code></div>
+              <div className="wf-perf-kv"><span>{pick("DOM 节点数", "DOM Nodes")}</span><code className="mono">{domNodes}</code></div>
+              <div className="wf-perf-kv">
+                <span>{pick("主线程卡顿 (>50ms)", "Main-Thread LongTasks (>50ms)")}</span>
+                <code className="mono">
+                  {pick(
+                    `${summary.longTaskCount} 次（峰值 ${summary.maxLongTaskMs}ms）`,
+                    `${summary.longTaskCount} (peak ${summary.maxLongTaskMs}ms)`
+                  )}
+                </code>
+              </div>
             </div>
 
             <div className="wf-perf-sys-card">
               <div className="wf-perf-section-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <HardDrive size={12} />
-                <span>本地存储占用</span>
+                <span>{pick("本地存储占用", "Local Storage Footprint")}</span>
               </div>
-              <div className="wf-perf-kv"><span>运行产物 (runs/)</span><code className="mono">{fmtBytes(backend?.storage.runs_bytes ?? rustStats?.storage.runs_bytes ?? 0)}</code></div>
-              <div className="wf-perf-kv"><span>轮转日志 (logs/)</span><code className="mono">{fmtBytes(backend?.storage.logs_bytes ?? rustStats?.storage.logs_bytes ?? 0)}</code></div>
-              <div className="wf-perf-kv"><span>记忆镜像 (memory/)</span><code className="mono">{fmtBytes(backend?.storage.memory_bytes ?? rustStats?.storage.memory_bytes ?? 0)}</code></div>
-              <div className="wf-perf-kv"><strong>总计</strong><strong className="mono">{fmtBytes(backend?.storage.total_bytes ?? rustStats?.storage.total_bytes ?? 0)}</strong></div>
+              <div className="wf-perf-kv"><span>{pick("运行产物 (runs/)", "Run Artifacts (runs/)")}</span><code className="mono">{fmtBytes(backend?.storage.runs_bytes ?? rustStats?.storage.runs_bytes ?? 0)}</code></div>
+              <div className="wf-perf-kv"><span>{pick("轮转日志 (logs/)", "Rotated Logs (logs/)")}</span><code className="mono">{fmtBytes(backend?.storage.logs_bytes ?? rustStats?.storage.logs_bytes ?? 0)}</code></div>
+              <div className="wf-perf-kv"><span>{pick("记忆镜像 (memory/)", "Memory Mirror (memory/)")}</span><code className="mono">{fmtBytes(backend?.storage.memory_bytes ?? rustStats?.storage.memory_bytes ?? 0)}</code></div>
+              <div className="wf-perf-kv"><strong>{pick("总计", "Total")}</strong><strong className="mono">{fmtBytes(backend?.storage.total_bytes ?? rustStats?.storage.total_bytes ?? 0)}</strong></div>
             </div>
           </div>
         )}

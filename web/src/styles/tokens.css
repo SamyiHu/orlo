@@ -179,6 +179,7 @@
   --bg-hover: #222736;
   --bg-input: #0e1017;
   --bg-code: #090b10;
+  --bg-inline-code: rgba(255, 255, 255, 0.075);
 
   --surface: #12151d;
   --surface-canvas: #0b0d12;
@@ -199,6 +200,7 @@
   --border: rgba(255, 255, 255, 0.08);
   --border-elevated: rgba(255, 255, 255, 0.13);
   --border-strong: rgba(255, 255, 255, 0.14);
+  --border-control: rgba(255, 255, 255, 0.44);
   --border-focus: rgba(255, 255, 255, 0.24);
 
   /* Text */
@@ -244,10 +246,22 @@
   --focus-ring: 0 0 0 3px rgba(255, 255, 255, 0.10);
   --grid-dot: rgba(255, 255, 255, 0.09);
 
+  /* Toast HUD (Elevated Frosted Capsule in Dark Mode) */
+  --toast-bg: rgba(30, 35, 48, 0.94);
+  --toast-text: #f3f6fc;
+  --toast-muted: rgba(243, 246, 252, 0.68);
+  --toast-border: rgba(255, 255, 255, 0.14);
+  --toast-shadow: 0 14px 36px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --toast-action-bg: rgba(255, 255, 255, 0.12);
+  --toast-action-hover: rgba(255, 255, 255, 0.22);
+  --toast-icon-ok: #34d399;
+  --toast-icon-error: #f87171;
+  --toast-icon-info: #60a5fa;
+
   /* Scrollbars */
-  --scrollbar-thumb-idle: rgba(255, 255, 255, 0.14);
-  --scrollbar-thumb: rgba(255, 255, 255, 0.25);
-  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.42);
+  --scrollbar-thumb-idle: transparent;
+  --scrollbar-thumb: rgba(255, 255, 255, 0.20);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.36);
 
   color-scheme: dark;
 }
@@ -270,6 +284,7 @@
   --bg-hover: #f0f2f5;
   --bg-input: #f5f6f8;
   --bg-code: #f5f6f8;
+  --bg-inline-code: rgba(15, 23, 42, 0.052);
 
   --surface: #ffffff;
   --surface-canvas: #fafbfc;
@@ -290,6 +305,7 @@
   --border: rgba(15, 23, 42, 0.075);
   --border-elevated: rgba(15, 23, 42, 0.12);
   --border-strong: rgba(15, 23, 42, 0.12);
+  --border-control: rgba(15, 23, 42, 0.46);
   --border-focus: rgba(15, 23, 42, 0.24);
 
   /* Text */
@@ -335,10 +351,22 @@
   --focus-ring: 0 0 0 3px rgba(15, 23, 42, 0.08);
   --grid-dot: rgba(100, 116, 139, 0.18);
 
+  /* Toast HUD (Luminous Frosted White Glass Capsule in Light Mode) */
+  --toast-bg: rgba(255, 255, 255, 0.92);
+  --toast-text: #0f172a;
+  --toast-muted: #64748b;
+  --toast-border: rgba(15, 23, 42, 0.11);
+  --toast-shadow: 0 8px 24px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --toast-action-bg: rgba(15, 23, 42, 0.055);
+  --toast-action-hover: rgba(15, 23, 42, 0.10);
+  --toast-icon-ok: #059669;
+  --toast-icon-error: #dc2626;
+  --toast-icon-info: #2563eb;
+
   /* Scrollbars */
-  --scrollbar-thumb-idle: rgba(15, 23, 42, 0.14);
-  --scrollbar-thumb: rgba(15, 23, 42, 0.26);
-  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.44);
+  --scrollbar-thumb-idle: transparent;
+  --scrollbar-thumb: rgba(15, 23, 42, 0.20);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.36);
 
   color-scheme: light;
 }

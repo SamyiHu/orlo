@@ -49,8 +49,10 @@ fn remember_patterns() -> &'static [Regex] {
     static PATS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATS.get_or_init(|| {
         vec![
-            Regex::new(r"(?i)(?:记住|请记住|帮我记住|记一下|以后都|以后统一|默认用|默认使用|不要再|千万不要|约定一下)[：:，,\s]*(.+)").unwrap(),
-            Regex::new(r"(?i)\b(?:remember that|remember to|always use|never use|prefer to|from now on)\b[:,\s]*(.+)").unwrap(),
+            Regex::new(r"(?i)(?:记住|请记住|帮我记住|记一下|以后都|以后统一|默认用|默认使用|不要再|千万不要|约定一下)[：:，,\s]*(.+)")
+                .expect("valid static remember zh regex"),
+            Regex::new(r"(?i)\b(?:remember that|remember to|always use|never use|prefer to|from now on)\b[:,\s]*(.+)")
+                .expect("valid static remember en regex"),
         ]
     })
 }
@@ -59,7 +61,8 @@ fn decision_patterns() -> &'static [Regex] {
     static PATS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATS.get_or_init(|| {
         vec![
-            Regex::new(r"(?:最终决定|结论是|已确认|统一改为|切换为|已切换|约定为|规范为|已采用|最终方案|已修复|核心原因|根因)[：:，,\s]*(.+)").unwrap(),
+            Regex::new(r"(?:最终决定|结论是|已确认|统一改为|切换为|已切换|约定为|规范为|已采用|最终方案|已修复|核心原因|根因)[：:，,\s]*(.+)")
+                .expect("valid static decision zh regex"),
         ]
     })
 }
@@ -175,6 +178,94 @@ fn default_top_k() -> usize {
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+/// Returns true for empty text or bare conversational greetings/acks ("你好", "继续", "ok",
+/// synthetic "你好！有什么可以帮你的吗？") that should never pollute long-term Memory Bank.
+pub fn is_trivial_greeting_or_ack(raw: &str) -> bool {
+    let mut s = raw.trim();
+    for prefix in [
+        "USER:",
+        "ASSISTANT:",
+        "Agent 提取:",
+        "补充要点:",
+        "操作员:",
+        "助手:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    // Strip one more nested prefix (e.g. "Agent 提取: USER: 你好")
+    for prefix in ["USER:", "ASSISTANT:"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    let clean: String = s
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    *c,
+                    '!' | '！' | '?' | '？' | '.' | '。' | ',' | '，' | ';' | '；' | ':' | '：' | '~' | '～'
+                )
+        })
+        .collect();
+    if clean.is_empty() {
+        return true;
+    }
+    let lower = clean.to_ascii_lowercase();
+    const EXACT_NOISE: &[&str] = &[
+        "你好",
+        "您好",
+        "嗨",
+        "哈喽",
+        "在吗",
+        "在不在",
+        "hi",
+        "hello",
+        "hey",
+        "yo",
+        "ok",
+        "okay",
+        "yes",
+        "no",
+        "yep",
+        "nope",
+        "好",
+        "好的",
+        "好哒",
+        "好嘞",
+        "行",
+        "可以",
+        "收到",
+        "明白",
+        "继续",
+        "继续吧",
+        "谢谢",
+        "感谢",
+        "thanks",
+        "thankyou",
+        "thx",
+        "push",
+        "嗯",
+        "哦",
+        "1",
+        "2",
+    ];
+    if EXACT_NOISE.contains(&lower.as_str()) {
+        return true;
+    }
+    if clean.chars().count() <= 24
+        && (clean.contains("有什么可以帮你")
+            || clean.contains("有什么可以帮您")
+            || clean.contains("请问有什么")
+            || lower.contains("howcanihelpyou"))
+    {
+        return true;
+    }
+    false
 }
 
 pub fn tokenize_for_fts(text: &str) -> String {
@@ -1517,7 +1608,7 @@ pub fn build_memory_preamble(
 
     let mut items: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut push_unique = |cand: Value| {
+    let push_unique = |items: &mut Vec<Value>, seen: &mut HashSet<String>, cand: Value| {
         if items.len() >= max_items {
             return;
         }
@@ -1532,7 +1623,19 @@ pub fn build_memory_preamble(
         if let Ok(res) = list_memories(data_dir, Some("global"), None, Some(kd), false, 3) {
             if let Some(arr) = res["memories"].as_array() {
                 for cand in arr {
-                    push_unique(cand.clone());
+                    push_unique(&mut items, &mut seen, cand.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        for kd in ["directive", "preference"] {
+            if let Ok(res) = list_memories(data_dir, Some("project"), Some(pid), Some(kd), false, 3) {
+                if let Some(arr) = res["memories"].as_array() {
+                    for cand in arr {
+                        push_unique(&mut items, &mut seen, cand.clone());
+                    }
                 }
             }
         }
@@ -1550,13 +1653,16 @@ pub fn build_memory_preamble(
             },
         ) {
             for cand in matched {
-                push_unique(cand);
+                push_unique(&mut items, &mut seen, cand);
             }
         }
-    } else if let Ok(res) = list_memories(data_dir, None, project_id, None, false, max_items) {
-        if let Some(arr) = res["memories"].as_array() {
-            for cand in arr {
-                push_unique(cand.clone());
+    }
+    if items.len() < max_items {
+        if let Ok(res) = list_memories(data_dir, None, project_id, None, false, max_items) {
+            if let Some(arr) = res["memories"].as_array() {
+                for cand in arr {
+                    push_unique(&mut items, &mut seen, cand.clone());
+                }
             }
         }
     }
@@ -1595,6 +1701,80 @@ pub fn build_memory_preamble(
     lines.join("\n")
 }
 
+/// Builds a compact incremental memory sync block for resumed ACP sessions (`acp_resume`/`acp_load`)
+/// containing active global/project memories created or updated strictly after `since_iso`.
+pub fn build_incremental_memory_sync(
+    data_dir: &Path,
+    project_id: Option<&str>,
+    since_iso: &str,
+    max_items: usize,
+    max_chars: usize,
+) -> String {
+    let since_clean = since_iso.trim();
+    if since_clean.is_empty() {
+        return String::new();
+    }
+    let db_path = data_dir.join("runs").join("memory.db");
+    if !db_path.is_file() {
+        return String::new();
+    }
+    let Ok(res) = list_memories(data_dir, None, project_id, None, false, 40) else {
+        return String::new();
+    };
+    let Some(arr) = res["memories"].as_array() else {
+        return String::new();
+    };
+    let since_unix = parse_iso_unix(since_clean);
+    let mut fresh: Vec<&Value> = Vec::new();
+    for it in arr {
+        let upd = it["updated_at"].as_str().unwrap_or("").trim();
+        if upd.is_empty() {
+            continue;
+        }
+        let is_newer = match (parse_iso_unix(upd), since_unix) {
+            (Some(u), Some(s)) => u > s,
+            _ => upd > since_clean,
+        };
+        if is_newer {
+            fresh.push(it);
+            if fresh.len() >= max_items {
+                break;
+            }
+        }
+    }
+    if fresh.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![
+        "【持久化记忆库·增量同步】".to_string(),
+        "以下为本会话暂停期间新增或更新的长期记忆（优先结合当前上下文参考）：".to_string(),
+    ];
+    let mut used: usize = lines.iter().map(|s| s.chars().count()).sum();
+    for it in fresh {
+        let scope = it["scope"].as_str().unwrap_or("global");
+        let pid = it["project_id"].as_str().unwrap_or("");
+        let scope_tag = if scope == "project" && !pid.is_empty() {
+            format!("project:{}", pid)
+        } else {
+            scope.to_string()
+        };
+        let kind = it["kind"].as_str().unwrap_or("fact");
+        let title = it["title"].as_str().unwrap_or("");
+        let flat = it["content"].as_str().unwrap_or("").replace('\n', " ");
+        let mut entry = format!("- [{}/{}] **{}**：{}", scope_tag, kind, title, flat);
+        if entry.chars().count() > 320 {
+            entry = format!("{}...", truncate_chars(&entry, 317));
+        }
+        let len = entry.chars().count() + 1;
+        if used + len > max_chars {
+            break;
+        }
+        used += len;
+        lines.push(entry);
+    }
+    lines.join("\n")
+}
+
 pub fn extract_from_session(data_dir: &Path, session_id: &str) -> Result<Value, String> {
     let rt_path = data_dir.join("runs").join("runtime.db");
     let rt_conn = open_readonly_db(&rt_path)?;
@@ -1612,10 +1792,16 @@ pub fn extract_from_session(data_dir: &Path, session_id: &str) -> Result<Value, 
         return Err(format!("Session not found: {}", session_id));
     };
 
+    // Filter directly to conversational messages in SQL and read the latest 240 messages
+    // (ascending) so long tool-heavy sessions (>500 events) never truncate at early turns.
     let mut stmt = rt_conn
         .prepare(
-            "SELECT kind, payload_json FROM supervisor_events
-             WHERE session_id = ?1 ORDER BY seq ASC LIMIT 500",
+            "SELECT kind, payload_json FROM (
+                 SELECT seq, kind, payload_json FROM supervisor_events
+                 WHERE session_id = ?1
+                   AND kind IN ('user_message', 'assistant_message', 'agent_message')
+                 ORDER BY seq DESC LIMIT 240
+             ) ORDER BY seq ASC",
         )
         .map_err(|e| format!("query session events failed: {}", e))?;
     let mut user_msgs: Vec<String> = Vec::new();
@@ -1635,7 +1821,7 @@ pub fn extract_from_session(data_dir: &Path, session_id: &str) -> Result<Value, 
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if text.is_empty() {
+            if text.is_empty() || is_trivial_greeting_or_ack(&text) {
                 continue;
             }
             if kind == "user_message" {
@@ -1643,6 +1829,15 @@ pub fn extract_from_session(data_dir: &Path, session_id: &str) -> Result<Value, 
             } else if kind == "assistant_message" || kind == "agent_message" {
                 assistant_msgs.push(text);
             }
+        }
+    }
+
+    // Preserve earliest substantive user directive/goal if the session exceeded 240 messages
+    if let Some(first_goal) = crate::store::find_first_substantive_user_goal(data_dir, session_id) {
+        if !is_trivial_greeting_or_ack(&first_goal)
+            && !user_msgs.iter().any(|u| u == &first_goal)
+        {
+            user_msgs.insert(0, first_goal);
         }
     }
 
@@ -1663,7 +1858,7 @@ pub fn extract_from_session(data_dir: &Path, session_id: &str) -> Result<Value, 
             if let Some(caps) = pat.captures(msg) {
                 let raw_fact = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
                 let fact = truncate_chars(raw_fact, 400);
-                if fact.chars().count() >= 4 {
+                if fact.chars().count() >= 4 && !is_trivial_greeting_or_ack(&fact) {
                     let lower_msg = msg.to_ascii_lowercase();
                     let is_dir = ["不要", "禁止", "必须", "务必", "never", "always"]
                         .iter()
@@ -1695,13 +1890,13 @@ pub fn extract_from_session(data_dir: &Path, session_id: &str) -> Result<Value, 
     }
 
     // 2. Concrete decisions/conclusions from trailing assistant messages
-    let tail_start = assistant_msgs.len().saturating_sub(6);
+    let tail_start = assistant_msgs.len().saturating_sub(16);
     for msg in &assistant_msgs[tail_start..] {
         for pat in decision_patterns() {
             if let Some(caps) = pat.captures(msg) {
                 let raw_dec = caps.get(1).map(|m| m.as_str()).unwrap_or("").trim();
                 let dec = truncate_chars(raw_dec, 420);
-                if dec.chars().count() >= 8 {
+                if dec.chars().count() >= 8 && !is_trivial_greeting_or_ack(&dec) {
                     let t = truncate_chars(dec.lines().next().unwrap_or(&dec), 52);
                     if let Ok(item) = add_memory(
                         data_dir,
@@ -1727,7 +1922,7 @@ pub fn extract_from_session(data_dir: &Path, session_id: &str) -> Result<Value, 
         }
     }
 
-    // 3. Episodic compaction when session has >= 2 user turns (or substantial Q&A)
+    // 3. Episodic compaction when session has >= 2 substantive user turns (or substantial Q&A)
     let has_substantial_qa = !user_msgs.is_empty()
         && assistant_msgs
             .last()
@@ -1738,46 +1933,48 @@ pub fn extract_from_session(data_dir: &Path, session_id: &str) -> Result<Value, 
             .iter()
             .take(5)
             .map(|u| truncate_chars(u.lines().next().unwrap_or("").trim(), 60))
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !is_trivial_greeting_or_ack(s))
             .collect();
         let tail_answer = assistant_msgs
             .last()
             .map(|s| truncate_chars(&s.trim().replace('\n', " "), 360))
             .unwrap_or_default();
-        let base_title = if !title.trim().is_empty() {
-            title.trim().to_string()
-        } else {
-            topics
-                .first()
-                .cloned()
-                .unwrap_or_else(|| session_id.to_string())
-        };
-        let ep_title = truncate_chars(&format!("会话摘要：{}", base_title), 72);
-        let date_prefix = truncate_chars(&now_iso_utc(), 10);
-        let mut ep_lines = vec![
-            format!("时间：{}，共 {} 轮对话。", date_prefix, user_msgs.len()),
-            format!("主要讨论：{}", topics.join("；")),
-        ];
-        if !tail_answer.is_empty() {
-            ep_lines.push(format!("最新结论：{}", tail_answer));
-        }
-        if let Ok(item) = add_memory(
-            data_dir,
-            MemoryCreateInput {
-                title: ep_title,
-                content: ep_lines.join("\n"),
-                scope: Some("episode".to_string()),
-                project_id,
-                kind: Some("episode".to_string()),
-                tags: Some(vec!["compaction".to_string(), "episode".to_string()]),
-                confidence: Some(0.85),
-                importance: Some(3),
-                source_session_id: Some(session_id.to_string()),
-                auto_dedupe: true,
-                ..Default::default()
-            },
-        ) {
-            created.push(item);
+        if !topics.is_empty() || !tail_answer.is_empty() {
+            let base_title = if !title.trim().is_empty() && !is_trivial_greeting_or_ack(&title) {
+                title.trim().to_string()
+            } else {
+                topics
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| session_id.to_string())
+            };
+            let ep_title = truncate_chars(&format!("会话摘要：{}", base_title), 72);
+            let date_prefix = truncate_chars(&now_iso_utc(), 10);
+            let mut ep_lines = vec![
+                format!("时间：{}，共 {} 轮对话。", date_prefix, user_msgs.len()),
+                format!("主要讨论：{}", topics.join("；")),
+            ];
+            if !tail_answer.is_empty() {
+                ep_lines.push(format!("最新结论：{}", tail_answer));
+            }
+            if let Ok(item) = add_memory(
+                data_dir,
+                MemoryCreateInput {
+                    title: ep_title,
+                    content: ep_lines.join("\n"),
+                    scope: Some("episode".to_string()),
+                    project_id,
+                    kind: Some("episode".to_string()),
+                    tags: Some(vec!["compaction".to_string(), "episode".to_string()]),
+                    confidence: Some(0.85),
+                    importance: Some(3),
+                    source_session_id: Some(session_id.to_string()),
+                    auto_dedupe: true,
+                    ..Default::default()
+                },
+            ) {
+                created.push(item);
+            }
         }
     }
 
@@ -1924,9 +2121,14 @@ pub fn parse_agent_memory_items(reply: &str) -> Vec<Value> {
     Vec::new()
 }
 
-fn resolve_extract_provider_id(data_dir: &Path, explicit: Option<&str>) -> String {
+fn resolve_extract_provider_id(
+    data_dir: &Path,
+    explicit: Option<&str>,
+    session_provider_id: Option<&str>,
+    supervisor: &crate::supervisor::SupervisorManager,
+) -> Option<String> {
     if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return p.to_string();
+        return Some(p.to_string());
     }
     let app_cfg = crate::settings::load_app_settings(data_dir);
     if let Some(p) = app_cfg
@@ -1936,10 +2138,10 @@ fn resolve_extract_provider_id(data_dir: &Path, explicit: Option<&str>) -> Strin
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return p.to_string();
+        return Some(p.to_string());
     }
     if crate::auth::is_test_mode(data_dir) {
-        return "mock-acp".to_string();
+        return Some("mock-acp".to_string());
     }
     if let Some(p) = app_cfg
         .get("general")
@@ -1948,9 +2150,58 @@ fn resolve_extract_provider_id(data_dir: &Path, explicit: Option<&str>) -> Strin
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return p.to_string();
+        return Some(p.to_string());
     }
-    "mock-acp".to_string()
+    if let Some(sp) = session_provider_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "mock-acp")
+    {
+        return Some(sp.to_string());
+    }
+    if let Some(dp) = supervisor
+        .resolve_default_provider_id(None)
+        .ok()
+        .filter(|s| !s.trim().is_empty() && s != "mock-acp")
+    {
+        return Some(dp);
+    }
+    None
+}
+
+fn build_tail_focused_excerpt(lines: &[String], max_chars: usize) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let joined = lines.join("\n");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    // Preserve the initial context line + as many trailing recent turns as fit within budget
+    let first = &lines[0];
+    let first_len = first.chars().count();
+    let mut kept_tail: Vec<&str> = Vec::new();
+    let mut used = if lines.len() > 1 { first_len + 24 } else { 0 };
+    for line in lines.iter().skip(1).rev() {
+        let len = line.chars().count() + 1;
+        if used + len > max_chars && !kept_tail.is_empty() {
+            break;
+        }
+        used += len;
+        kept_tail.push(line.as_str());
+    }
+    kept_tail.reverse();
+    if kept_tail.is_empty() {
+        return truncate_chars(first, max_chars);
+    }
+    let mut out = String::new();
+    out.push_str(first);
+    if kept_tail.len() + 1 < lines.len() {
+        out.push_str("\n... [省略中间较早对话] ...\n");
+    } else {
+        out.push('\n');
+    }
+    out.push_str(&kept_tail.join("\n"));
+    truncate_chars(&out, max_chars)
 }
 
 /// Active Agent-driven memory extraction (`WF_MEMORY_EXTRACT_V1` + `PrivacyGate` + FTS5 + dedupe).
@@ -1965,6 +2216,7 @@ pub async fn extract_with_agent(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
+    let mut sess_provider_id: Option<String> = None;
     let mut max_seq: i64 = 0;
     let mut source_lines: Vec<String> = Vec::new();
     let session_id_clean = req
@@ -1977,30 +2229,47 @@ pub async fn extract_with_agent(
     if let Some(ref sid) = session_id_clean {
         let rt_path = data_dir.join("runs").join("runtime.db");
         let rt_conn = open_readonly_db(&rt_path)?;
-        let session_opt: Option<(Option<String>, String)> = rt_conn
+        let session_opt: Option<(Option<String>, String, Option<String>)> = rt_conn
             .query_row(
-                "SELECT project_id, title FROM supervisor_sessions WHERE session_id = ?1",
+                "SELECT project_id, title, provider_id FROM supervisor_sessions WHERE session_id = ?1",
                 [sid.as_str()],
-                |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| format!("query supervisor_sessions failed: {}", e))?;
-        let Some((sess_proj, _title)) = session_opt else {
+        let Some((sess_proj, _title, sess_pid)) = session_opt else {
             return Err(format!("Session not found: {}", sid));
         };
         if resolved_project_id.is_none() {
             resolved_project_id = sess_proj;
         }
+        sess_provider_id = sess_pid;
         let cursor_seq = if req.silent {
             get_extract_cursor(data_dir, sid)
         } else {
             0
         };
+        let query_sql = if req.silent {
+            "SELECT seq, kind, payload_json FROM supervisor_events
+             WHERE session_id = ?1 AND seq > ?2
+               AND kind IN ('user_message', 'assistant_message', 'agent_message')
+             ORDER BY seq ASC LIMIT 80"
+        } else {
+            "SELECT seq, kind, payload_json FROM (
+                 SELECT seq, kind, payload_json FROM supervisor_events
+                 WHERE session_id = ?1 AND seq > ?2
+                   AND kind IN ('user_message', 'assistant_message', 'agent_message')
+                 ORDER BY seq DESC LIMIT 100
+             ) ORDER BY seq ASC"
+        };
         let mut stmt = rt_conn
-            .prepare(
-                "SELECT seq, kind, payload_json FROM supervisor_events
-                 WHERE session_id = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT 300",
-            )
+            .prepare(query_sql)
             .map_err(|e| format!("query session events failed: {}", e))?;
         if let Ok(rows) = stmt.query_map(rusqlite::params![sid.as_str(), cursor_seq], |r| {
             Ok((
@@ -2013,9 +2282,6 @@ pub async fn extract_with_agent(
                 if seq > max_seq {
                     max_seq = seq;
                 }
-                if kind != "user_message" && kind != "assistant_message" && kind != "agent_message" {
-                    continue;
-                }
                 let payload: Value = payload_raw
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_else(|| json!({}));
@@ -2025,7 +2291,7 @@ pub async fn extract_with_agent(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim();
-                if text.is_empty() {
+                if text.is_empty() || is_trivial_greeting_or_ack(text) {
                     continue;
                 }
                 let role_tag = if kind == "user_message" { "USER" } else { "ASSISTANT" };
@@ -2033,23 +2299,55 @@ pub async fn extract_with_agent(
                 source_lines.push(format!("{}: {}", role_tag, safe_snippet));
             }
         };
+        if !req.silent {
+            if let Some(first_goal) = crate::store::find_first_substantive_user_goal(data_dir, sid)
+            {
+                let safe_goal = format!(
+                    "USER: {}",
+                    sanitize_memory_source(data_dir, &truncate_chars(&first_goal, 500))
+                );
+                if !source_lines.iter().any(|l| l == &safe_goal) {
+                    source_lines.insert(0, safe_goal);
+                }
+            }
+        }
     }
 
     if let Some(raw_text) = req.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         for line in raw_text.lines().take(80) {
             let trimmed = line.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && !is_trivial_greeting_or_ack(trimmed) {
                 source_lines.push(sanitize_memory_source(data_dir, &truncate_chars(trimmed, 500)));
             }
         }
     }
 
     if source_lines.is_empty() {
+        if req.silent {
+            if let Some(ref sid) = session_id_clean {
+                if max_seq > 0 {
+                    upsert_extract_cursor(data_dir, sid, max_seq, "ok", 0);
+                }
+            }
+            return Ok(json!({
+                "ok": true,
+                "extraction_mode": "skipped_trivial",
+                "provider_id": "",
+                "session_id": session_id_clean,
+                "added": 0,
+                "skipped": 0,
+                "extracted_count": 0,
+                "items": [],
+                "memories": [],
+                "fallback_used": false,
+                "_engine": "rust-native",
+            }));
+        }
         return Err("No conversation messages or text available for memory extraction".to_string());
     }
 
-    // Keep source compact for one-shot Agent prompt
-    let excerpt = truncate_chars(&source_lines.join("\n"), 4200);
+    // Keep source compact for one-shot Agent prompt, preserving initial goal + most recent turns
+    let excerpt = build_tail_focused_excerpt(&source_lines, 5200);
     let default_scope = req
         .scope
         .as_deref()
@@ -2068,24 +2366,43 @@ pub async fn extract_with_agent(
 严格要求：\n\
 1. 仅输出一个 ```wf_memory_items JSON 数组代码块，不要编造原文不存在的信息，不要包含密钥或个人隐私。\n\
 2. 每个元素包含字段：title, content, scope (global|project|agent|episode), kind (preference|fact|decision|lesson|directive|episode), tags (字符串数组), importance (1-5 或 0.0-1.0), confidence (0.0-1.0)。\n\
-3. 若无高价值长期记忆可提取，输出 []。\n\n\
+3. 严禁提取寒暄（如“你好”“继续”“收到”等无信息量客套）或一次性临时过程状态；若无高价值长期记忆可提取，输出 []。\n\n\
 SOURCE_TEXT:\n{}",
         excerpt
     );
 
-    let provider_id = resolve_extract_provider_id(data_dir, req.provider_id.as_deref());
-    let agent_reply = supervisor
-        .run_one_shot_acp_prompt(Some(&provider_id), &prompt, data_dir, 45)
-        .await;
+    let resolved_provider = resolve_extract_provider_id(
+        data_dir,
+        req.provider_id.as_deref(),
+        sess_provider_id.as_deref(),
+        supervisor,
+    );
+    let allow_mock_provider =
+        crate::auth::is_test_mode(data_dir) || req.provider_id.as_deref() == Some("mock-acp");
+    let effective_provider = resolved_provider.filter(|p| p != "mock-acp" || allow_mock_provider);
 
     let mut items_out: Vec<Value> = Vec::new();
     let mut added: usize = 0;
     let mut skipped: usize = 0;
     let mut fallback_used = false;
+    let provider_id = effective_provider.clone().unwrap_or_default();
     let mut extraction_mode = if provider_id == "mock-acp" {
         "agent_mock".to_string()
+    } else if provider_id.is_empty() {
+        "heuristic_fallback".to_string()
     } else {
         "agent".to_string()
+    };
+
+    let agent_reply = match effective_provider {
+        Some(ref pid) => {
+            supervisor
+                .run_one_shot_acp_prompt(Some(pid), &prompt, data_dir, 45)
+                .await
+        }
+        None => Err(crate::supervisor::SupervisorError::bad_request(
+            "No real ACP provider configured for memory extraction",
+        )),
     };
 
     match agent_reply {
@@ -2097,10 +2414,13 @@ SOURCE_TEXT:\n{}",
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim();
-                if raw_content.chars().count() < 4 {
+                if raw_content.chars().count() < 4 || is_trivial_greeting_or_ack(raw_content) {
                     continue;
                 }
                 let clean_content = sanitize_memory_source(data_dir, raw_content);
+                if is_trivial_greeting_or_ack(&clean_content) {
+                    continue;
+                }
                 let raw_title = raw_item
                     .get("title")
                     .and_then(|v| v.as_str())
@@ -2254,7 +2574,8 @@ pub fn should_run_daily_extract(
 }
 
 /// Runs one non-intrusive silent background extraction tick over idle thread sessions.
-/// Skips `RUNNING` / `READY` / `WAITING_PERMISSION` sessions and tracks per-session cursors.
+/// Skips actively running/connecting/pending-permission sessions and enforces `idle_after_sec`
+/// cooldown on `READY` / `IDLE` threads while tracking per-session cursors.
 pub async fn run_silent_extraction_tick(
     data_dir: &Path,
     supervisor: &crate::supervisor::SupervisorManager,
@@ -2337,7 +2658,7 @@ pub async fn run_silent_extraction_tick(
     let mut metrics = load_silent_extract_status(data_dir);
     metrics.running = true;
 
-    let candidates: Vec<(String, Option<String>, i64)> = if rt_path.is_file() {
+    let raw_candidates: Vec<(String, Option<String>, String, String, i64)> = if rt_path.is_file() {
         match open_readonly_db(&rt_path) {
             Ok(rt_conn) => {
                 let mut rows_out = Vec::new();
@@ -2363,11 +2684,14 @@ pub async fn run_silent_extraction_tick(
                                 }
                             }
                             let upper = status.to_ascii_uppercase();
-                            // Never contend with active turns or pending approvals
-                            if matches!(upper.as_str(), "RUNNING" | "READY" | "WAITING_PERMISSION") {
+                            // Never contend with active turns, booting sessions, or pending approvals
+                            if matches!(
+                                upper.as_str(),
+                                "RUNNING" | "CONNECTING" | "WAITING_PERMISSION"
+                            ) {
                                 continue;
                             }
-                            if !force && upper == "IDLE" {
+                            if !force && matches!(upper.as_str(), "READY" | "IDLE") {
                                 if let Some(upd_ts) = parse_iso_unix(&updated_at) {
                                     if now - upd_ts < idle_after_sec {
                                         continue;
@@ -2387,7 +2711,7 @@ pub async fn run_silent_extraction_tick(
                                 )
                                 .unwrap_or((0, 0));
                             if new_cnt >= min_new_events && max_seq > cursor {
-                                rows_out.push((sid, proj_id, max_seq));
+                                rows_out.push((sid, proj_id, upper, updated_at, max_seq));
                             }
                         }
                     }
@@ -2399,6 +2723,21 @@ pub async fn run_silent_extraction_tick(
     } else {
         Vec::new()
     };
+
+    let mut candidates: Vec<(String, Option<String>, i64)> = Vec::new();
+    for (sid, proj_id, upper, _updated_at, max_seq) in raw_candidates {
+        if supervisor.is_session_turn_active(&sid).await {
+            continue;
+        }
+        if !force && matches!(upper.as_str(), "READY" | "IDLE") {
+            if let Some(live_idle) = supervisor.session_idle_elapsed_sec(&sid).await {
+                if live_idle < idle_after_sec {
+                    continue;
+                }
+            }
+        }
+        candidates.push((sid, proj_id, max_seq));
+    }
 
     let sessions_scanned = candidates.len();
     let mut sessions_extracted = 0usize;
@@ -2934,6 +3273,135 @@ mod tests {
         assert_eq!(tick2["added_count"], 0);
 
         sup.shutdown_all_blocking();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn silent_tick_extracts_idle_ready_sessions_and_skips_fresh_ready() {
+        let dir = std::env::temp_dir().join(format!("ade_mem_ready_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("runs")).unwrap();
+        fs::create_dir_all(dir.join("registry")).unwrap();
+        fs::write(dir.join(".orlo-test-mode"), "1\n").unwrap();
+
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let sup = crate::supervisor::SupervisorManager::new(dir.clone(), tx);
+
+        // Old READY session (updated 1 hour ago) MUST be scanned when force=false
+        let mut s_old_ready = crate::store::SupervisorSessionRow {
+            session_id: "sess_ready_old".to_string(),
+            run_id: None,
+            step_id: None,
+            scope_kind: "thread".to_string(),
+            title: "Long PCB Design Session".to_string(),
+            project_id: Some("proj_hw".to_string()),
+            cwd: None,
+            worktree_path: None,
+            provider_id: "mock-acp".to_string(),
+            acp_session_id: None,
+            status: "READY".to_string(),
+            permission_policy: "auto_safe_all".to_string(),
+            supervision_mode: "dev".to_string(),
+            agent_info: json!({}),
+            config_options: json!([]),
+            usage: json!({}),
+            error: None,
+            created_at: "2020-01-01T00:00:00Z".to_string(),
+            updated_at: "2020-01-01T00:00:00Z".to_string(),
+            closed_at: None,
+        };
+        crate::store::save_supervisor_session(&dir, &mut s_old_ready).unwrap();
+        // Force updated_at back to an old timestamp in SQLite (save_supervisor_session refreshes updated_at)
+        {
+            let conn = rusqlite::Connection::open(dir.join("runs").join("runtime.db")).unwrap();
+            conn.execute(
+                "UPDATE supervisor_sessions SET updated_at = '2020-01-01T00:00:00Z' WHERE session_id = 'sess_ready_old'",
+                [],
+            )
+            .unwrap();
+        }
+        crate::store::append_supervisor_event(&dir, "sess_ready_old", None, None, "user_message", &json!({ "text": "记住：四层板 L2 必须保留完整无切割地平面" })).unwrap();
+        crate::store::append_supervisor_event(&dir, "sess_ready_old", None, None, "assistant_message", &json!({ "text": "已确认：保留 L2 作为 100% 完整 GND 参考面并完成布线验证。" })).unwrap();
+
+        // Fresh READY session (just updated now) MUST be skipped by idle_after_sec when force=false
+        let mut s_fresh_ready = s_old_ready.clone();
+        s_fresh_ready.session_id = "sess_ready_fresh".to_string();
+        s_fresh_ready.updated_at = now_iso_utc();
+        crate::store::save_supervisor_session(&dir, &mut s_fresh_ready).unwrap();
+        crate::store::append_supervisor_event(&dir, "sess_ready_fresh", None, None, "user_message", &json!({ "text": "记住：新会话正在交互中暂不要提取" })).unwrap();
+        crate::store::append_supervisor_event(&dir, "sess_ready_fresh", None, None, "assistant_message", &json!({ "text": "明白，当前仍在交互中。" })).unwrap();
+
+        let tick = run_silent_extraction_tick(&dir, &sup, "scheduler", false, None).await;
+        assert_eq!(tick["ok"], true);
+        assert_eq!(tick["sessions_scanned"], 1);
+        assert_eq!(tick["sessions_extracted"], 1);
+        assert!(get_extract_cursor(&dir, "sess_ready_old") > 0);
+        assert_eq!(get_extract_cursor(&dir, "sess_ready_fresh"), 0);
+
+        sup.shutdown_all_blocking();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_session_with_700_tool_events_extracts_trailing_directives_and_filters_greetings() {
+        let dir = std::env::temp_dir().join(format!("ade_mem_long_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("runs")).unwrap();
+
+        let mut sess = crate::store::SupervisorSessionRow {
+            session_id: "thr_long_700".to_string(),
+            run_id: None,
+            step_id: None,
+            scope_kind: "thread".to_string(),
+            title: "长会话工具密集测试".to_string(),
+            project_id: Some("proj_long".to_string()),
+            cwd: None,
+            worktree_path: None,
+            provider_id: "mock-acp".to_string(),
+            acp_session_id: None,
+            status: "READY".to_string(),
+            permission_policy: "auto_safe_all".to_string(),
+            supervision_mode: "dev".to_string(),
+            agent_info: json!({}),
+            config_options: json!([]),
+            usage: json!({}),
+            error: None,
+            created_at: now_iso_utc(),
+            updated_at: now_iso_utc(),
+            closed_at: None,
+        };
+        crate::store::save_supervisor_session(&dir, &mut sess).unwrap();
+        crate::store::append_supervisor_event(&dir, "thr_long_700", None, None, "user_message", &json!({ "text": "你好" })).unwrap();
+        crate::store::append_supervisor_event(&dir, "thr_long_700", None, None, "assistant_message", &json!({ "text": "你好！有什么可以帮你的吗？" })).unwrap();
+        for i in 0..650 {
+            crate::store::append_supervisor_event(
+                &dir,
+                "thr_long_700",
+                None,
+                None,
+                "tool_call",
+                &json!({ "tool_call_id": format!("tc_{}", i), "title": "read_file", "status": "completed" }),
+            )
+            .unwrap();
+        }
+        crate::store::append_supervisor_event(&dir, "thr_long_700", None, None, "user_message", &json!({ "text": "记住：所有串口日志解析默认使用 UTF-8 并保留时间戳" })).unwrap();
+        crate::store::append_supervisor_event(&dir, "thr_long_700", None, None, "assistant_message", &json!({ "text": "核心原因：长会话超过 500 条工具事件后旧查询被截断；最终方案：SQL 直接过滤消息类型并取最新窗口。" })).unwrap();
+
+        let ext = extract_from_session(&dir, "thr_long_700").unwrap();
+        let mems = ext["memories"].as_array().unwrap();
+        assert!(mems.iter().any(|m| m["content"].as_str().unwrap_or("").contains("UTF-8")));
+        assert!(mems.iter().any(|m| m["kind"] == "decision"));
+        assert!(!mems.iter().any(|m| m["content"].as_str().unwrap_or("").contains("有什么可以帮你")));
+
+        // Verify incremental sync picks up newly added memories strictly after an earlier timestamp
+        let sync_block = build_incremental_memory_sync(&dir, Some("proj_long"), "2020-01-01T00:00:00Z", 6, 1600);
+        assert!(sync_block.contains("持久化记忆库·增量同步"));
+        assert!(sync_block.contains("UTF-8"));
+        let empty_sync = build_incremental_memory_sync(&dir, Some("proj_long"), "2099-01-01T00:00:00Z", 6, 1600);
+        assert!(empty_sync.is_empty());
+
+        assert!(is_trivial_greeting_or_ack("USER: 你好"));
+        assert!(is_trivial_greeting_or_ack("ASSISTANT: 你好！有什么可以帮你的吗？"));
+        assert!(!is_trivial_greeting_or_ack("记住：始终使用 Rust 纯原生引擎"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 

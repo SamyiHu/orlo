@@ -28,12 +28,22 @@
           document.documentElement.style.backgroundColor = theme === "light" ? "#f7f8fa" : "#0c0e13";
           var rawPrefs = window.localStorage.getItem("wf_ui_prefs_v1");
           var savedLocale = "auto";
+          var savedBubbleStyle = "soft_cloud";
           if (rawPrefs) {
             try {
               var parsedPrefs = JSON.parse(rawPrefs);
               if (parsedPrefs && typeof parsedPrefs.locale === "string") savedLocale = parsedPrefs.locale;
+              if (
+                parsedPrefs &&
+                (parsedPrefs.userBubbleStyle === "soft_cloud" ||
+                  parsedPrefs.userBubbleStyle === "accent_frost" ||
+                  parsedPrefs.userBubbleStyle === "porcelain")
+              ) {
+                savedBubbleStyle = parsedPrefs.userBubbleStyle;
+              }
             } catch (e2) {}
           }
+          document.documentElement.setAttribute("data-user-bubble-style", savedBubbleStyle);
           var navLang = (navigator.language || "zh-CN").toLowerCase();
           var resolvedLang =
             savedLocale === "en-US" || savedLocale === "en"

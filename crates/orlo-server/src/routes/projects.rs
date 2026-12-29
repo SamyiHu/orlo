@@ -383,22 +383,120 @@ pub(crate) async fn api_git_commit(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub(crate) struct GitSuggestCommitBody {
     #[serde(default)]
     worktree_path: Option<String>,
+    #[serde(default)]
+    draft: Option<String>,
+    #[serde(default)]
+    provider_id: Option<String>,
+    #[serde(default)]
+    use_ai: Option<bool>,
 }
 
 pub(crate) async fn api_git_suggest_commit_message(
     State(state): State<AppState>,
     AxumPath(project_id): AxumPath<String>,
-    Json(body): Json<GitSuggestCommitBody>,
+    body: Option<Json<GitSuggestCommitBody>>,
 ) -> Response {
-    match git::suggest_commit_message(&state.data_dir, &project_id, body.worktree_path.as_deref())
+    let b = body.map(|j| j.0).unwrap_or_default();
+    let draft_clean = b
+        .draft
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mode = if draft_clean.is_some() {
+        "polish"
+    } else {
+        "generate"
+    };
+    let use_ai = b.use_ai.unwrap_or(true);
+
+    let ctx = match git::collect_commit_context(
+        &state.data_dir,
+        &project_id,
+        b.worktree_path.as_deref(),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return git_err_resp(e),
+    };
+
+    if ctx.files.is_empty() && draft_clean.is_none() {
+        return Json(json!({
+            "message": "",
+            "from_staged": false,
+            "files": [],
+            "source": "heuristic",
+            "mode": mode,
+            "provider_id": Value::Null,
+            "fallback_reason": "no_changes",
+        }))
+        .into_response();
+    }
+
+    let fallback_msg = if !ctx.heuristic_message.is_empty() {
+        ctx.heuristic_message.clone()
+    } else {
+        draft_clean.unwrap_or("").to_string()
+    };
+
+    if !use_ai {
+        return Json(json!({
+            "message": fallback_msg,
+            "from_staged": ctx.from_staged,
+            "files": ctx.files,
+            "source": "heuristic",
+            "mode": mode,
+            "provider_id": Value::Null,
+            "fallback_reason": "ai_disabled",
+        }))
+        .into_response();
+    }
+
+    let prompt = git::build_commit_message_prompt(&state.data_dir, &ctx, draft_clean);
+    match state
+        .supervisor
+        .generate_oneshot_completion(b.provider_id.as_deref(), &prompt, Some(&ctx.cwd), 18)
         .await
     {
-        Ok(val) => Json(val).into_response(),
-        Err(e) => git_err_resp(e),
+        Ok((raw_reply, used_provider)) => {
+            if let Some(ai_msg) = git::sanitize_generated_commit_message(&raw_reply) {
+                Json(json!({
+                    "message": ai_msg,
+                    "from_staged": ctx.from_staged,
+                    "files": ctx.files,
+                    "source": "ai",
+                    "mode": mode,
+                    "provider_id": used_provider,
+                    "fallback_reason": Value::Null,
+                }))
+                .into_response()
+            } else {
+                Json(json!({
+                    "message": fallback_msg,
+                    "from_staged": ctx.from_staged,
+                    "files": ctx.files,
+                    "source": "heuristic",
+                    "mode": mode,
+                    "provider_id": used_provider,
+                    "fallback_reason": "invalid_ai_output",
+                }))
+                .into_response()
+            }
+        }
+        Err(reason) => Json(json!({
+            "message": fallback_msg,
+            "from_staged": ctx.from_staged,
+            "files": ctx.files,
+            "source": "heuristic",
+            "mode": mode,
+            "provider_id": Value::Null,
+            "fallback_reason": reason,
+        }))
+        .into_response(),
     }
 }
 
@@ -517,6 +615,8 @@ pub(crate) async fn api_list_project_files(
 #[derive(Deserialize)]
 pub(crate) struct FsPreviewQuery {
     path: String,
+    #[serde(default)]
+    cwd: Option<String>,
 }
 
 pub(crate) async fn api_fs_preview(
@@ -525,11 +625,42 @@ pub(crate) async fn api_fs_preview(
 ) -> Response {
     let dir = state.data_dir.clone();
     let raw_path = q.path;
-    match tokio::task::spawn_blocking(move || git::preview_local_file(&dir, &raw_path, 262_144))
-        .await
+    let cwd = q.cwd;
+    match tokio::task::spawn_blocking(move || {
+        let cwd_path = cwd.as_deref().map(std::path::Path::new);
+        git::preview_local_file_with_cwd(&dir, cwd_path, &raw_path, 262_144)
+    })
+    .await
     {
         Ok(Ok(val)) => Json(val).into_response(),
         Ok(Err(e)) => git_err_resp(e),
         Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct FsWriteBody {
+    path: String,
+    content: String,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+pub(crate) async fn api_fs_write(
+    State(state): State<AppState>,
+    Json(body): Json<FsWriteBody>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        let cwd_path = body.cwd.as_deref().map(std::path::Path::new);
+        git::save_local_file_with_cwd(&dir, cwd_path, &body.path, &body.content, 1_048_576)
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => git_err_resp(e),
+        Err(e) => {
+            structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string())
+        }
     }
 }

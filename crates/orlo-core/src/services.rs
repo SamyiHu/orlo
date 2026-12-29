@@ -590,21 +590,8 @@ fn percent_decode_utf8(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
-/// Normalizes a local filesystem path or `file:///` URI (stripping `#L...` line anchors
-/// and percent-encoding) and safely reveals it in the OS file manager without ever
-/// executing arbitrary files or binaries.
-pub fn reveal_local_path(raw_path: &str, dry_run: bool) -> Result<Value, String> {
-    reveal_local_path_in(None, raw_path, dry_run)
-}
-
-/// Same as `reveal_local_path`, additionally resolving relative paths (such as
-/// `runs/<run_id>/artifacts/...`) against `base_dir` when provided.
-pub fn reveal_local_path_in(
-    base_dir: Option<&Path>,
-    raw_path: &str,
-    dry_run: bool,
-) -> Result<Value, String> {
-    let trimmed = raw_path.trim();
+fn normalize_local_input_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("路径不能为空".to_string());
     }
@@ -645,23 +632,194 @@ pub fn reveal_local_path_in(
             return Err("不支持打开远程网络路径".to_string());
         }
     }
+    Ok(decoded)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_clean_explorer_path(target: &Path) -> String {
+    let s = target.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        if !rest.to_ascii_uppercase().starts_with("UNC\\") {
+            return rest.to_string();
+        }
+    }
+    s
+}
+
+#[cfg(target_os = "windows")]
+fn windows_explorer_select_raw_arg(clean_win_path: &str) -> String {
+    format!("/select,\"{}\"", clean_win_path)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_reveal_in_explorer(target: &Path, is_file: bool) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+
+    let clean_win_path = windows_clean_explorer_path(target);
+    if is_file {
+        // Prefer Win32 Shell API (`SHOpenFolderAndSelectItems`) so spaces, commas `,`,
+        // Chinese colons `：`, and Unicode filenames never break Explorer's CLI parser.
+        let wide: Vec<u16> = std::ffi::OsStr::new(&clean_win_path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let shell_res = std::thread::spawn(move || -> Result<(), String> {
+            #[link(name = "shell32")]
+            extern "system" {
+                fn ILCreateFromPathW(psz_path: *const u16) -> *mut std::ffi::c_void;
+                fn SHOpenFolderAndSelectItems(
+                    pidl_folder: *const std::ffi::c_void,
+                    cidl: u32,
+                    apidl: *const *const std::ffi::c_void,
+                    dw_flags: u32,
+                ) -> i32;
+                fn ILFree(pidl: *mut std::ffi::c_void);
+            }
+            unsafe {
+                let hr_init = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                );
+                let pidl = ILCreateFromPathW(wide.as_ptr());
+                if pidl.is_null() {
+                    if hr_init.is_ok() {
+                        windows::Win32::System::Com::CoUninitialize();
+                    }
+                    return Err("ILCreateFromPathW returned null".to_string());
+                }
+                let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                ILFree(pidl);
+                if hr_init.is_ok() {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+                if hr >= 0 {
+                    Ok(())
+                } else {
+                    Err(format!("SHOpenFolderAndSelectItems failed: 0x{:08X}", hr as u32))
+                }
+            }
+        })
+        .join()
+        .unwrap_or_else(|_| Err("shell reveal thread panicked".to_string()));
+        if shell_res.is_ok() {
+            return Ok(());
+        }
+        // Fallback: unquoted `/select,` + quoted path via `raw_arg`
+        std::process::Command::new("explorer.exe")
+            .raw_arg(windows_explorer_select_raw_arg(&clean_win_path))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法打开文件位置：{}", e))
+    } else {
+        std::process::Command::new("explorer.exe")
+            .arg(&clean_win_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("无法打开目录位置：{}", e))
+    }
+}
+
+/// Normalizes a local filesystem path or `file:///` URI (stripping `#L...` line anchors
+/// and percent-encoding) and safely reveals it in the OS file manager without ever
+/// executing arbitrary files or binaries.
+pub fn reveal_local_path(raw_path: &str, dry_run: bool) -> Result<Value, String> {
+    reveal_local_path_with_cwd(None, None, raw_path, dry_run)
+}
+
+/// Same as `reveal_local_path`, additionally resolving relative paths (such as
+/// `runs/<run_id>/artifacts/...`) against `base_dir` and registered projects when provided.
+pub fn reveal_local_path_in(
+    base_dir: Option<&Path>,
+    raw_path: &str,
+    dry_run: bool,
+) -> Result<Value, String> {
+    reveal_local_path_with_cwd(base_dir, None, raw_path, dry_run)
+}
+
+/// Same as `reveal_local_path_in`, preferring `cwd` (active thread/project/worktree root)
+/// when resolving relative paths before falling back to `base_dir`, `base_dir/runs`, and
+/// registered project roots.
+pub fn reveal_local_path_with_cwd(
+    base_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    raw_path: &str,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let decoded = normalize_local_input_path(raw_path)?;
+    let norm_cwd = cwd
+        .and_then(|c| c.to_str())
+        .and_then(|s| normalize_local_input_path(s).ok())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
 
     let raw_candidate = PathBuf::from(&decoded);
     let candidate = if raw_candidate.is_relative() {
-        if let Some(base) = base_dir {
-            let direct = base.join(&raw_candidate);
-            if direct.exists() {
-                direct
-            } else {
-                let under_runs = base.join("runs").join(&raw_candidate);
-                if under_runs.exists() {
-                    under_runs
+        let mut resolved: Option<PathBuf> = None;
+        if let Some(ref c) = norm_cwd {
+            let p = c.join(&raw_candidate);
+            if p.exists() {
+                resolved = Some(p);
+            }
+        }
+        if resolved.is_none() {
+            if let Some(base) = base_dir {
+                let direct = base.join(&raw_candidate);
+                if direct.exists() {
+                    resolved = Some(direct);
                 } else {
-                    direct
+                    let under_runs = base.join("runs").join(&raw_candidate);
+                    if under_runs.exists() {
+                        resolved = Some(under_runs);
+                    } else {
+                        for proj in crate::git::load_projects_registry(base) {
+                            if let Some(ps) = proj.get("path").and_then(|v| v.as_str()) {
+                                let pp = Path::new(ps).join(&raw_candidate);
+                                if pp.exists() {
+                                    resolved = Some(pp);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
+        }
+        if let Some(found) = resolved {
+            found
+        } else if let Some(c) = norm_cwd
+            .as_ref()
+            .filter(|c| c.join(&raw_candidate).parent().map(|p| p.is_dir()).unwrap_or(false))
+        {
+            c.join(&raw_candidate)
+        } else if raw_candidate.components().count() > 1 {
+            let mut parent_hit: Option<PathBuf> = None;
+            if let Some(base) = base_dir {
+                for proj in crate::git::load_projects_registry(base) {
+                    if let Some(ps) = proj.get("path").and_then(|v| v.as_str()) {
+                        let pp = Path::new(ps).join(&raw_candidate);
+                        if pp.parent().map(|p| p.is_dir()).unwrap_or(false) {
+                            parent_hit = Some(pp);
+                            break;
+                        }
+                    }
+                }
+            }
+            parent_hit.unwrap_or_else(|| {
+                base_dir
+                    .map(|b| b.join(&raw_candidate))
+                    .unwrap_or(raw_candidate)
+            })
         } else {
-            raw_candidate
+            base_dir
+                .map(|b| b.join(&raw_candidate))
+                .unwrap_or(raw_candidate)
         }
     } else {
         raw_candidate
@@ -687,43 +845,37 @@ pub fn reveal_local_path_in(
         }));
     }
 
-    let spawn_res = if cfg!(target_os = "windows") {
-        let win_path = display.replace('/', "\\");
-        let mut cmd = std::process::Command::new("explorer");
-        if kind == "file" {
-            cmd.arg(format!("/select,{}", win_path));
-        } else {
-            cmd.arg(&win_path);
-        }
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-    } else if cfg!(target_os = "macos") {
-        let mut cmd = std::process::Command::new("open");
-        if kind == "file" {
-            cmd.arg("-R");
-        }
-        cmd.arg(&target)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-    } else {
-        let dir_to_open = if kind == "dir" {
-            target.as_path()
-        } else {
-            target.parent().unwrap_or(target.as_path())
-        };
-        std::process::Command::new("xdg-open")
-            .arg(dir_to_open)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-    };
+    #[cfg(target_os = "windows")]
+    windows_reveal_in_explorer(&target, kind == "file")?;
 
-    spawn_res.map_err(|e| format!("无法打开文件位置：{}", e))?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        let spawn_res = if cfg!(target_os = "macos") {
+            let mut cmd = std::process::Command::new("open");
+            if kind == "file" {
+                cmd.arg("-R");
+            }
+            cmd.arg(&target)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        } else {
+            let dir_to_open = if kind == "dir" {
+                target.as_path()
+            } else {
+                target.parent().unwrap_or(target.as_path())
+            };
+            std::process::Command::new("xdg-open")
+                .arg(dir_to_open)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        };
+        spawn_res.map_err(|e| format!("无法打开文件位置：{}", e))?;
+    }
+
     Ok(json!({
         "ok": true,
         "path": display,
@@ -840,5 +992,61 @@ mod tests {
         assert!(res_rel["path"].as_str().unwrap().ends_with("run_demo_01/report.md"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reveal_local_path_resolves_relative_project_paths_with_spaces_and_cjk() {
+        let base = std::env::temp_dir().join(format!("ade_reveal_proj_{}", uuid::Uuid::new_v4().simple()));
+        let data_dir = base.join("data");
+        let proj_dir = base.join("FTreport");
+        let backup_dir = proj_dir.join("backup_20261229");
+        let other_dir = base.join("other_proj");
+        fs::create_dir_all(data_dir.join("registry")).unwrap();
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+
+        let rel_name = "backup_20261229/附件2：示例测试功能说明V0.3.docx";
+        let target_file = proj_dir.join("backup_20261229").join("附件2：示例测试功能说明V0.3.docx");
+        fs::write(&target_file, b"PK\x03\x04dummy").unwrap();
+
+        let projects_json = json!({
+            "projects": [
+                { "id": "proj_ft", "name": "FTreport", "path": norm_slash(&proj_dir) }
+            ]
+        });
+        fs::write(
+            data_dir.join("registry").join("projects.json"),
+            serde_json::to_string_pretty(&projects_json).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Resolves via explicit cwd
+        let res_cwd = reveal_local_path_with_cwd(Some(&data_dir), Some(&proj_dir), rel_name, true).unwrap();
+        assert_eq!(res_cwd["ok"], json!(true));
+        assert_eq!(res_cwd["kind"], json!("file"));
+        assert_eq!(res_cwd["fallback_parent"], json!(false));
+        assert!(res_cwd["path"].as_str().unwrap().ends_with(rel_name));
+
+        // 2. Resolves via registered projects.json when cwd is None or unrelated
+        let res_reg = reveal_local_path_with_cwd(Some(&data_dir), Some(&other_dir), rel_name, true).unwrap();
+        assert_eq!(res_reg["ok"], json!(true));
+        assert_eq!(res_reg["kind"], json!("file"));
+        assert_eq!(res_reg["fallback_parent"], json!(false));
+        assert!(res_reg["path"].as_str().unwrap().ends_with(rel_name));
+
+        // 3. Windows Explorer `/select,` formatting keeps `/select,` unquoted and quotes path
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                windows_explorer_select_raw_arg(r"D:\Reports\附件2：示例测试功能说明V0.3.docx"),
+                "/select,\"D:\\Reports\\附件2：示例测试功能说明V0.3.docx\""
+            );
+            assert_eq!(
+                windows_clean_explorer_path(Path::new(r"\\?\D:\Reports\附件2：示例测试功能说明V0.3.docx")),
+                r"D:\Reports\附件2：示例测试功能说明V0.3.docx"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

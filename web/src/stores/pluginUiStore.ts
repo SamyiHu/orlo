@@ -185,7 +185,7 @@ export function resolvePluginShortLabel(p: PluginInfo): string {
   const id = p.tool_id || p.id || "";
   if (id === "serialkit") return "串口";
   if (id === "dsh-visio") return "Visio";
-  if (id === "ego-browser") return "浏览器";
+  if (id === "local-media") return "本地媒体";
   const lbl = (p.label || id).trim();
   return lbl.length > 10 ? `${lbl.slice(0, 10)}…` : lbl;
 }
@@ -296,26 +296,6 @@ export function resolveBubbleEnabled(
   if (!p.enabled) return false;
   if (typeof overrides[id] === "boolean") return overrides[id];
   return p.ui?.bubble_enabled === true;
-}
-
-export function matchPluginForToolName(
-  toolName: string,
-  plugins: PluginInfo[]
-): PluginInfo | null {
-  const low = (toolName || "").toLowerCase();
-  if (!low) return null;
-  for (const p of plugins) {
-    if (!isPluginUiCapable(p)) continue;
-    const prefixes = p.ui?.tool_prefixes || [];
-    for (const pre of prefixes) {
-      if (pre && low.includes(pre.toLowerCase())) return p;
-    }
-    const id = (p.tool_id || p.id || "").toLowerCase();
-    if (id === "serialkit" && (low.includes("uart_") || low.includes("serialkit"))) {
-      return p;
-    }
-  }
-  return null;
 }
 
 interface PluginUiState extends PersistedPluginPrefs {

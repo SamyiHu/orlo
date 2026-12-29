@@ -940,9 +940,15 @@ export const MemoryView: React.FC = () => {
                     ))}
                   </div>
                   <div className="mem-meta-right mono">
-                    <span title="重要度">P{item.importance}</span>
-                    {typeof item.score === "number" && <span title="混合召回得分">score {item.score.toFixed(2)}</span>}
-                    <span title="召回次数">命中 {item.access_count}</span>
+                    <span title={pick("重要度", "Importance")}>P{item.importance}</span>
+                    {typeof item.score === "number" && (
+                      <span title={pick("混合召回得分", "Hybrid recall score")}>
+                        {pick("相关度", "score")} {item.score.toFixed(2)}
+                      </span>
+                    )}
+                    <span title={pick("召回次数", "Recall hits")}>
+                      {pick("命中", "hits")} {item.access_count}
+                    </span>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
                       <Clock size={11} />
                       {fmtDate(item.valid_until || item.updated_at)}

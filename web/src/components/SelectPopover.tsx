@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown } from "lucide-react";
+import { measureRelativeBox } from "../utils/measureOffset";
 
 export type SelectStatusDot = "online" | "offline" | "warn" | "accent" | "none";
 
@@ -11,6 +12,7 @@ export interface SelectOption {
   shortLabel?: string;
   subtitle?: string;
   statusDot?: SelectStatusDot;
+  icon?: React.ReactNode;
   badge?: string;
   disabled?: boolean;
   group?: string;
@@ -100,15 +102,19 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
   const syncHoverPill = useCallback((idx: number, instant = false) => {
     const innerEl = innerRef.current;
     const optEl = idx >= 0 ? optionRefs.current[idx] : null;
-    if (!innerEl || !optEl) {
+    const box = measureRelativeBox(optEl, innerEl);
+    if (!box || box.height <= 0) {
       setHoverPill((prev) => (prev.visible ? { ...prev, visible: false } : prev));
       return;
     }
-    const innerRect = innerEl.getBoundingClientRect();
-    const optRect = optEl.getBoundingClientRect();
-    const y = Math.max(0, Math.round(optRect.top - innerRect.top));
-    const h = Math.round(optRect.height);
-    setHoverPill({ y, h, visible: h > 0, instant });
+    const y = Math.max(0, Math.round(box.y));
+    const h = Math.round(box.height);
+    setHoverPill((prev) => ({
+      y,
+      h,
+      visible: true,
+      instant: instant || !prev.visible,
+    }));
   }, []);
 
   const selectedOption = useMemo(
@@ -391,7 +397,10 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
               onScroll={updateScrollFade}
               onMouseLeave={() => setHoverPill((prev) => (prev.visible ? { ...prev, visible: false } : prev))}
             >
-              <div ref={innerRef} className="sp-list-inner">
+              <div
+                ref={innerRef}
+                className={`sp-list-inner ${hoverPill.visible ? "has-hover-pill" : ""}`}
+              >
                 {options.length > 0 && (
                   <div
                     aria-hidden="true"
@@ -435,6 +444,20 @@ export const SelectPopover: React.FC<SelectPopoverProps> = ({
                               <div className="sp-option-title-row">
                                 {opt.statusDot && opt.statusDot !== "none" && (
                                   <span className={statusDotClass(opt.statusDot) || undefined} />
+                                )}
+                                {opt.icon && (
+                                  <span
+                                    className="sp-option-ico"
+                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      flexShrink: 0,
+                                      opacity: 0.86,
+                                    }}
+                                    aria-hidden="true"
+                                  >
+                                    {opt.icon}
+                                  </span>
                                 )}
                                 <span className={`sp-option-label ${mono ? "mono" : ""}`}>{opt.label}</span>
                                 {opt.badge && <span className="sp-option-badge mono">{opt.badge}</span>}

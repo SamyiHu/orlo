@@ -20,6 +20,7 @@ import { api } from "../api/client";
 import { useRunStore } from "../stores/runStore";
 import { HarnessAvatar } from "./HarnessAvatar";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
+import { useI18n } from "../i18n";
 import {
   SwarmBeeSprite,
   SwarmGraphView,
@@ -124,6 +125,7 @@ export const SwarmBoardPane: React.FC<SwarmBoardPaneProps> = ({
   onSnapshotChange,
   onOpenSubSession,
 }) => {
+  const { pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const [internalTab, setInternalTab] = useState<SwarmBoardViewTab>("graph");
   const effectiveView: SwarmBoardViewTab = activeView ?? internalTab;
@@ -480,7 +482,7 @@ export const SwarmBoardPane: React.FC<SwarmBoardPaneProps> = ({
                   }`}
                   aria-hidden="true"
                 />
-                <span>{snapshot?.closed ? "已关闭" : "Live"}</span>
+                <span>{snapshot?.closed ? pick("已关闭", "Closed") : pick("实时", "Live")}</span>
               </span>
               <button
                 type="button"

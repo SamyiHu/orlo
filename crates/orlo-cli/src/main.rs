@@ -1,7 +1,7 @@
-//! Orlo pure-Rust standalone CLI (`orlo.exe`).
+//! Orlo pure-Rust standalone CLI (`wf.exe`).
 //!
 //! Zero Python required. Calls `init_process_guard()` at startup so any spawned ACP/shell child
-//! processes are automatically terminated by the OS if `orlo.exe` exits or crashes.
+//! processes are automatically terminated by the OS if `wf.exe` exits or crashes.
 
 use orlo_core::bots::BotManager;
 use orlo_core::engine::RunEngine;
@@ -58,7 +58,7 @@ fn copy_dir_recursive_shallow(src: &Path, dst: &Path, skip_names: &[&str]) {
 }
 
 /// Prepares a completely isolated sandbox `data_dir` under the OS temp folder so
-/// `orlo serve --test-mode` NEVER reads or writes the user's real `runs/runtime.db`
+/// `wf serve --test-mode` NEVER reads or writes the user's real `runs/runtime.db`
 /// or `registry/local.overrides.json`.
 fn prepare_test_mode_sandbox(source_root: &Path) -> Result<PathBuf, String> {
     let ts_ms = SystemTime::now()
@@ -78,6 +78,7 @@ fn prepare_test_mode_sandbox(source_root: &Path) -> Result<PathBuf, String> {
 
     // Copy read-only template definitions without touching user local overrides or runtime DB
     copy_dir_recursive_shallow(&source_root.join("workflows"), &sandbox.join("workflows"), &[]);
+    copy_dir_recursive_shallow(&source_root.join("fixtures"), &sandbox.join("fixtures"), &[]);
     copy_dir_recursive_shallow(&source_root.join("knowledge"), &sandbox.join("knowledge"), &[]);
     copy_dir_recursive_shallow(&source_root.join("plugins"), &sandbox.join("plugins"), &[]);
     copy_dir_recursive_shallow(
@@ -103,11 +104,11 @@ fn prepare_test_mode_sandbox(source_root: &Path) -> Result<PathBuf, String> {
             .current_dir(&sample_git)
             .output();
         let _ = std::process::Command::new("git")
-            .args(["config", "user.email", "demo@orlo.local"])
+            .args(["config", "user.email", "demo@orlo-desktop.local"])
             .current_dir(&sample_git)
             .output();
         let _ = std::process::Command::new("git")
-            .args(["config", "user.name", "Orlo Demo"])
+            .args(["config", "user.name", "Workflow Demo"])
             .current_dir(&sample_git)
             .output();
         let _ = std::process::Command::new("git")
@@ -285,7 +286,7 @@ async fn main() {
                     "warning": if data_dir_source == "cli_root" { None } else { resolved_info.warning.clone() },
                     "cwd": std::env::current_dir().ok().map(|p| norm_slash(&p)),
                     "env": {
-                        "WORKFLOW_ADE_DATA_DIR": std::env::var("WORKFLOW_ADE_DATA_DIR").ok(),
+                        "ORLO_DATA_DIR": std::env::var("ORLO_DATA_DIR").ok(),
                         "ORLO_ROOT": std::env::var("ORLO_ROOT").ok(),
                         "ORLO_ALLOWED_READONLY_ROOTS": std::env::var("ORLO_ALLOWED_READONLY_ROOTS").ok(),
                     },
@@ -316,7 +317,7 @@ async fn main() {
                 }
                 "use" => {
                     let Some(target) = sub.get(1) else {
-                        eprintln!("Usage: orlo workspace use <dir>");
+                        eprintln!("Usage: wf workspace use <dir>");
                         std::process::exit(2);
                     };
                     match write_workspace_pointer(Path::new(target)) {
@@ -355,7 +356,7 @@ async fn main() {
                 },
                 "allow-read" => {
                     let Some(target) = sub.get(1) else {
-                        eprintln!("Usage: orlo workspace allow-read <dir>");
+                        eprintln!("Usage: wf workspace allow-read <dir>");
                         std::process::exit(2);
                     };
                     match add_readonly_root(&data_dir, target) {
@@ -368,7 +369,7 @@ async fn main() {
                 }
                 "revoke-read" => {
                     let Some(target) = sub.get(1) else {
-                        eprintln!("Usage: orlo workspace revoke-read <dir>");
+                        eprintln!("Usage: wf workspace revoke-read <dir>");
                         std::process::exit(2);
                     };
                     match remove_readonly_root(&data_dir, target) {
@@ -380,7 +381,7 @@ async fn main() {
                     }
                 }
                 _ => {
-                    eprintln!("Usage: orlo workspace <show | use <dir> | clear | allow-read <dir> | revoke-read <dir>>");
+                    eprintln!("Usage: wf workspace <show | use <dir> | clear | allow-read <dir> | revoke-read <dir>>");
                     std::process::exit(2);
                 }
             }
@@ -455,7 +456,7 @@ async fn main() {
         }
         "new" => {
             let Some(wid) = sub.first().cloned() else {
-                eprintln!("Usage: orlo new <workflow_id> [--name <name>] [--description <desc>] [--tool <id>] [--overwrite]");
+                eprintln!("Usage: wf new <workflow_id> [--name <name>] [--description <desc>] [--tool <id>] [--overwrite]");
                 std::process::exit(2);
             };
             let mut name = wid.clone();
@@ -489,7 +490,7 @@ async fn main() {
             ) {
                 Ok(res) => {
                     println!("Created workflow: {}", res["file_path"].as_str().unwrap_or(""));
-                    println!("Run immediately: orlo run {}", res["workflow_id"].as_str().unwrap_or(""));
+                    println!("Run immediately: wf run {}", res["workflow_id"].as_str().unwrap_or(""));
                 }
                 Err(e) => {
                     eprintln!("Error: {}", e.message);
@@ -499,7 +500,7 @@ async fn main() {
         }
         "run" => {
             let Some(wid) = sub.first().cloned() else {
-                eprintln!("Usage: orlo run <workflow_id> [-p k=v] [--params-json <json>] [--allow-read <dir>] [--json]");
+                eprintln!("Usage: wf run <workflow_id> [-p k=v] [--params-json <json>] [--allow-read <dir>] [--json]");
                 std::process::exit(2);
             };
             let mut kv_pairs = Vec::new();
@@ -546,9 +547,9 @@ async fn main() {
                     } else {
                         print_run(&run);
                         if run.status == "WAITING_HUMAN" {
-                            println!("\n[L2 Gate] Review and run: orlo approve {}", run.run_id);
+                            println!("\n[L2 Gate] Review and run: wf approve {}", run.run_id);
                         } else if run.status == "WAITING_AI" {
-                            println!("\n[WAITING_AI] Inspect or retry: orlo retry {} -p key=value", run.run_id);
+                            println!("\n[WAITING_AI] Inspect or retry: wf retry {} -p key=value", run.run_id);
                         }
                     }
                     if !matches!(run.status.as_str(), "SUCCEEDED" | "WAITING_HUMAN" | "WAITING_AI") {
@@ -591,7 +592,7 @@ async fn main() {
         }
         "inspect" => {
             let Some(rid) = sub.first().cloned() else {
-                eprintln!("Usage: orlo inspect <run_id> [--ai-view] [--json]");
+                eprintln!("Usage: wf inspect <run_id> [--ai-view] [--json]");
                 std::process::exit(2);
             };
             let ai_view = sub.iter().any(|s| s == "--ai-view");
@@ -623,7 +624,7 @@ async fn main() {
         }
         "approve" => {
             let Some(rid) = sub.first().cloned() else {
-                eprintln!("Usage: orlo approve <run_id> [--reject] [--note <text>] [--yes]");
+                eprintln!("Usage: wf approve <run_id> [--reject] [--note <text>] [--yes]");
                 std::process::exit(2);
             };
             let mut reject = false;
@@ -661,7 +662,7 @@ async fn main() {
         }
         "retry" => {
             let Some(rid) = sub.first().cloned() else {
-                eprintln!("Usage: orlo retry <run_id> [-p k=v] [--patch-json <json>] [--diagnosis <text>]");
+                eprintln!("Usage: wf retry <run_id> [-p k=v] [--patch-json <json>] [--diagnosis <text>]");
                 std::process::exit(2);
             };
             let mut kv_pairs = Vec::new();
@@ -739,7 +740,7 @@ async fn main() {
         }
         "proposal-review" => {
             let Some(pid) = sub.first().cloned() else {
-                eprintln!("Usage: orlo proposal-review <proposal_id> (--accept|--reject) [--note <text>]");
+                eprintln!("Usage: wf proposal-review <proposal_id> (--accept|--reject) [--note <text>]");
                 std::process::exit(2);
             };
             let accept = sub.iter().any(|s| s == "--accept");
@@ -983,7 +984,7 @@ async fn main() {
         }
         "evolve" => {
             let Some(run_id) = sub.first() else {
-                eprintln!("Usage: orlo evolve <run_id> [--mode parallel|sequential] [--k 1] [--provider <id>] [--dry-run] [--json]");
+                eprintln!("Usage: wf evolve <run_id> [--mode parallel|sequential] [--k 1] [--provider <id>] [--dry-run] [--json]");
                 std::process::exit(2);
             };
             let mut mode = EvolveMode::Parallel;
@@ -1144,7 +1145,7 @@ async fn main() {
                 }
                 "inspect" => {
                     let Some(pid) = sub.get(1) else {
-                        eprintln!("Usage: orlo program inspect <program_id> [--json]");
+                        eprintln!("Usage: wf program inspect <program_id> [--json]");
                         std::process::exit(2);
                     };
                     match program::get_program_detail(&data_dir, pid) {
@@ -1181,7 +1182,7 @@ async fn main() {
                 }
                 "dispatch" => {
                     let Some(pid) = sub.get(1) else {
-                        eprintln!("Usage: orlo program dispatch <program_id> [--provider <id>] [--json]");
+                        eprintln!("Usage: wf program dispatch <program_id> [--provider <id>] [--json]");
                         std::process::exit(2);
                     };
                     let mut provider_id: Option<String> = None;
@@ -1223,7 +1224,7 @@ async fn main() {
                 }
                 "board" => {
                     let Some(pid) = sub.get(1) else {
-                        eprintln!("Usage: orlo program board <program_id> --topic <text> [--cross-interface] [--provider <id>] [--json]");
+                        eprintln!("Usage: wf program board <program_id> --topic <text> [--cross-interface] [--provider <id>] [--json]");
                         std::process::exit(2);
                     };
                     let mut topic = "跨子项目技术方案联席评审".to_string();
@@ -1272,7 +1273,7 @@ async fn main() {
                 }
                 "decide" => {
                     let (Some(pid), Some(rid)) = (sub.get(1), sub.get(2)) else {
-                        eprintln!("Usage: orlo program decide <program_id> <review_id> [--option option_a] [--approve|--reject] [--note <text>] [--json]");
+                        eprintln!("Usage: wf program decide <program_id> <review_id> [--option option_a] [--approve|--reject] [--note <text>] [--json]");
                         std::process::exit(2);
                     };
                     let mut opt: Option<String> = None;
@@ -1304,7 +1305,7 @@ async fn main() {
                     }
                 }
                 _ => {
-                    eprintln!("Usage: orlo program <list|create|inspect|dispatch|board|decide> ...");
+                    eprintln!("Usage: wf program <list|create|inspect|dispatch|board|decide> ...");
                     std::process::exit(2);
                 }
             }
@@ -1393,7 +1394,7 @@ async fn main() {
                     }
                 }
                 _ => {
-                    eprintln!("Usage: orlo eval <list|run [suite_id]|reports> [--provider <id>] [--json]");
+                    eprintln!("Usage: wf eval <list|run [suite_id]|reports> [--provider <id>] [--json]");
                     std::process::exit(2);
                 }
             }
@@ -1401,7 +1402,6 @@ async fn main() {
         "browser" => {
             let subcmd = sub.first().map(|s| s.as_str()).unwrap_or("status");
             let readonly = std::env::var("ORLO_CLI_READONLY")
-                .or_else(|_| std::env::var("ORLO_MCP_READONLY"))
                 .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
                 .unwrap_or(false);
             let gate = orlo_core::privacy::PrivacyGate::from_data_dir(&data_dir);
@@ -1413,7 +1413,7 @@ async fn main() {
                 ),
                 "open" => {
                     if readonly {
-                        (json!({ "ok": false, "error": "orlo browser open is blocked in read-only triage mode" }), false)
+                        (json!({ "ok": false, "error": "wf browser open is blocked in read-only triage mode" }), false)
                     } else {
                         let mut body = Map::new();
                         let mut i = 0;
@@ -1446,7 +1446,7 @@ async fn main() {
                 }
                 "hide" => {
                     if readonly {
-                        (json!({ "ok": false, "error": "orlo browser hide is blocked in read-only triage mode" }), false)
+                        (json!({ "ok": false, "error": "wf browser hide is blocked in read-only triage mode" }), false)
                     } else {
                         (mcp_stdio::browser_api_call("POST", "/api/browser/panel", Some(json!({ "visible": false })), 15.0).await, false)
                     }
@@ -1454,7 +1454,7 @@ async fn main() {
                 "tabs" => {
                     let action = rest.first().filter(|s| !s.starts_with("--")).map(|s| s.as_str()).unwrap_or("list");
                     if readonly && action != "list" {
-                        (json!({ "ok": false, "error": format!("orlo browser tabs {} is blocked in read-only triage mode", action) }), false)
+                        (json!({ "ok": false, "error": format!("wf browser tabs {} is blocked in read-only triage mode", action) }), false)
                     } else {
                         let mut tab_id: Option<String> = None;
                         let mut space: Option<String> = None;
@@ -1499,10 +1499,10 @@ async fn main() {
                 }
                 "act" => {
                     if readonly {
-                        (json!({ "ok": false, "error": "orlo browser act is blocked in read-only triage mode" }), false)
+                        (json!({ "ok": false, "error": "wf browser act is blocked in read-only triage mode" }), false)
                     } else {
                         let Some(action) = rest.first().filter(|s| !s.starts_with("--")) else {
-                            eprintln!("Usage: orlo browser act <action> [--tab id] [--ref @eN] [--selector css] [--text t] [--key k] [--x n] [--y n] [--delta-y n] [--timeout ms] [--no-reveal] [--snapshot-after]");
+                            eprintln!("Usage: wf browser act <action> [--tab id] [--ref @eN] [--selector css] [--text t] [--key k] [--x n] [--y n] [--delta-y n] [--timeout ms] [--no-reveal] [--snapshot-after]");
                             std::process::exit(2);
                         };
                         let mut body = Map::new();
@@ -1531,10 +1531,10 @@ async fn main() {
                 }
                 "batch" => {
                     if readonly {
-                        (json!({ "ok": false, "error": "orlo browser batch is blocked in read-only triage mode" }), false)
+                        (json!({ "ok": false, "error": "wf browser batch is blocked in read-only triage mode" }), false)
                     } else {
                         let Some(spec_arg) = rest.first().filter(|s| !s.starts_with("--")) else {
-                            eprintln!("Usage: orlo browser batch <json_array_or_@file> [--tab id] [--no-reveal] [--snapshot-after] [--delay-ms ms]");
+                            eprintln!("Usage: wf browser batch <json_array_or_@file> [--tab id] [--no-reveal] [--snapshot-after] [--delay-ms ms]");
                             std::process::exit(2);
                         };
                         let raw_json = if let Some(fp) = spec_arg.strip_prefix('@') {
@@ -1580,10 +1580,10 @@ async fn main() {
                 }
                 "eval" => {
                     if readonly {
-                        (json!({ "ok": false, "error": "orlo browser eval is blocked in read-only triage mode" }), false)
+                        (json!({ "ok": false, "error": "wf browser eval is blocked in read-only triage mode" }), false)
                     } else {
                         let Some(script) = rest.first().filter(|s| !s.starts_with("--")) else {
-                            eprintln!("Usage: orlo browser eval <script> [--tab id]");
+                            eprintln!("Usage: wf browser eval <script> [--tab id]");
                             std::process::exit(2);
                         };
                         let mut body = Map::new();
@@ -1650,7 +1650,7 @@ async fn main() {
                     (mcp_stdio::browser_api_call("POST", "/api/browser/screenshot", Some(Value::Object(body)), 25.0).await, want_som)
                 }
                 _ => {
-                    eprintln!("Usage: orlo browser <status|open|show|hide|tabs|snap|act|batch|eval|console|viewport|shot> [args]");
+                    eprintln!("Usage: wf browser <status|open|show|hide|tabs|snap|act|batch|eval|console|viewport|shot> [args]");
                     std::process::exit(2);
                 }
             };
@@ -1661,10 +1661,295 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        "desktop" => {
+            let subcmd = sub.first().map(|s| s.as_str()).unwrap_or("status");
+            let readonly = std::env::var("ORLO_CLI_READONLY")
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+                .unwrap_or(false);
+            let gate = orlo_core::privacy::PrivacyGate::from_data_dir(&data_dir);
+            let rest = if sub.len() > 1 { &sub[1..] } else { &[] };
+            let (raw_val, untrusted) = match subcmd {
+                "status" => (
+                    mcp_stdio::desktop_api_call(&data_dir, "GET", "/api/desktop/status", None, 15.0).await,
+                    false,
+                ),
+                "windows" | "list" => {
+                    let inc = rest.iter().any(|a| a == "--all" || a == "--include-minimized");
+                    (
+                        mcp_stdio::desktop_api_call(
+                            &data_dir,
+                            "POST",
+                            "/api/desktop/windows",
+                            Some(json!({ "include_minimized": inc })),
+                            15.0,
+                        )
+                        .await,
+                        true,
+                    )
+                }
+                "bind" => {
+                    if readonly {
+                        (json!({ "ok": false, "error": "wf desktop bind is blocked in read-only triage mode" }), false)
+                    } else {
+                        let mut body = Map::new();
+                        let mut i = 0;
+                        while i < rest.len() {
+                            match rest[i].as_str() {
+                                "--proc" | "--process" => {
+                                    body.insert("process_name".to_string(), json!(next_flag_val(rest, &mut i, "--proc")));
+                                }
+                                "--title" => {
+                                    body.insert("title_contains".to_string(), json!(next_flag_val(rest, &mut i, "--title")));
+                                }
+                                "--id" => {
+                                    body.insert("window_id".to_string(), json!(next_flag_val(rest, &mut i, "--id")));
+                                }
+                                "--hwnd" => {
+                                    if let Ok(h) = next_flag_val(rest, &mut i, "--hwnd").parse::<isize>() {
+                                        body.insert("hwnd".to_string(), json!(h));
+                                    }
+                                }
+                                other if !other.starts_with("--") && !body.contains_key("process_name") => {
+                                    body.insert("process_name".to_string(), json!(other));
+                                }
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        (
+                            mcp_stdio::desktop_api_call(
+                                &data_dir,
+                                "POST",
+                                "/api/desktop/bind",
+                                Some(Value::Object(body)),
+                                15.0,
+                            )
+                            .await,
+                            true,
+                        )
+                    }
+                }
+                "unbind" => {
+                    if readonly {
+                        (json!({ "ok": false, "error": "wf desktop unbind is blocked in read-only triage mode" }), false)
+                    } else {
+                        (
+                            mcp_stdio::desktop_api_call(&data_dir, "POST", "/api/desktop/unbind", Some(json!({})), 15.0)
+                                .await,
+                            false,
+                        )
+                    }
+                }
+                "stop" | "resume" => {
+                    if readonly {
+                        (json!({ "ok": false, "error": "wf desktop stop/resume is blocked in read-only triage mode" }), false)
+                    } else {
+                        (
+                            mcp_stdio::desktop_api_call(
+                                &data_dir,
+                                "POST",
+                                "/api/desktop/emergency_stop",
+                                Some(json!({ "stopped": subcmd == "stop" })),
+                                10.0,
+                            )
+                            .await,
+                            false,
+                        )
+                    }
+                }
+                "snap" | "snapshot" => {
+                    let mut body = Map::new();
+                    let mut i = 0;
+                    while i < rest.len() {
+                        match rest[i].as_str() {
+                            "--som" => { body.insert("som".to_string(), json!(true)); }
+                            "--grid" => { body.insert("grid".to_string(), json!(true)); }
+                            "--include-offscreen" => { body.insert("include_offscreen".to_string(), json!(true)); }
+                            "--max-nodes" => {
+                                if let Ok(n) = next_flag_val(rest, &mut i, "--max-nodes").parse::<usize>() {
+                                    body.insert("max_nodes".to_string(), json!(n));
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    (
+                        mcp_stdio::desktop_api_call(
+                            &data_dir,
+                            "POST",
+                            "/api/desktop/snapshot",
+                            Some(Value::Object(body)),
+                            25.0,
+                        )
+                        .await,
+                        true,
+                    )
+                }
+                "text" | "read-text" => {
+                    let mut body = Map::new();
+                    let mut i = 0;
+                    while i < rest.len() {
+                        match rest[i].as_str() {
+                            "--ref" => { body.insert("target_ref".to_string(), json!(next_flag_val(rest, &mut i, "--ref"))); }
+                            "--aid" => { body.insert("automation_id".to_string(), json!(next_flag_val(rest, &mut i, "--aid"))); }
+                            "--class" => { body.insert("class_name".to_string(), json!(next_flag_val(rest, &mut i, "--class"))); }
+                            "--tail" => {
+                                if let Ok(n) = next_flag_val(rest, &mut i, "--tail").parse::<usize>() {
+                                    body.insert("tail_lines".to_string(), json!(n));
+                                }
+                            }
+                            "--max-chars" => {
+                                if let Ok(n) = next_flag_val(rest, &mut i, "--max-chars").parse::<usize>() {
+                                    body.insert("max_chars".to_string(), json!(n));
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    (
+                        mcp_stdio::desktop_api_call(
+                            &data_dir,
+                            "POST",
+                            "/api/desktop/read_text",
+                            Some(Value::Object(body)),
+                            20.0,
+                        )
+                        .await,
+                        true,
+                    )
+                }
+                "shot" | "screenshot" => {
+                    let mut body = Map::new();
+                    let mut i = 0;
+                    while i < rest.len() {
+                        match rest[i].as_str() {
+                            "--som" => { body.insert("som".to_string(), json!(true)); }
+                            "--grid" => { body.insert("grid".to_string(), json!(true)); }
+                            "--no-crosshair" => { body.insert("show_last_action".to_string(), json!(false)); }
+                            "--max-dim" => {
+                                if let Ok(n) = next_flag_val(rest, &mut i, "--max-dim").parse::<u32>() {
+                                    body.insert("max_dim".to_string(), json!(n));
+                                }
+                            }
+                            "--crop" => {
+                                let raw = next_flag_val(rest, &mut i, "--crop");
+                                let parts: Vec<i32> = raw
+                                    .split(',')
+                                    .filter_map(|s| s.trim().parse::<i32>().ok())
+                                    .collect();
+                                if parts.len() == 4 {
+                                    body.insert("crop_norm".to_string(), json!(parts));
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    (
+                        mcp_stdio::desktop_api_call(
+                            &data_dir,
+                            "POST",
+                            "/api/desktop/screenshot",
+                            Some(Value::Object(body)),
+                            25.0,
+                        )
+                        .await,
+                        true,
+                    )
+                }
+                "act" => {
+                    if readonly {
+                        (json!({ "ok": false, "error": "wf desktop act is blocked in read-only triage mode" }), false)
+                    } else {
+                        let Some(action) = rest.first().filter(|s| !s.starts_with("--")) else {
+                            eprintln!("Usage: wf desktop act <action> [--ref @uN] [--x n] [--y n] [--to-x n] [--to-y n] [--text t] [--key k] [--delta-y n] [--fg] [--confirm-high-risk] [--no-snapshot]");
+                            std::process::exit(2);
+                        };
+                        let mut body = Map::new();
+                        body.insert("action".to_string(), json!(action));
+                        let mut i = 1;
+                        while i < rest.len() {
+                            match rest[i].as_str() {
+                                "--ref" => { body.insert("target_ref".to_string(), json!(next_flag_val(rest, &mut i, "--ref"))); }
+                                "--text" => { body.insert("text".to_string(), json!(next_flag_val(rest, &mut i, "--text"))); }
+                                "--key" => { body.insert("key".to_string(), json!(next_flag_val(rest, &mut i, "--key"))); }
+                                "--x" => { if let Ok(n) = next_flag_val(rest, &mut i, "--x").parse::<f64>() { body.insert("x".to_string(), json!(n)); } }
+                                "--y" => { if let Ok(n) = next_flag_val(rest, &mut i, "--y").parse::<f64>() { body.insert("y".to_string(), json!(n)); } }
+                                "--to-x" => { if let Ok(n) = next_flag_val(rest, &mut i, "--to-x").parse::<f64>() { body.insert("to_x".to_string(), json!(n)); } }
+                                "--to-y" => { if let Ok(n) = next_flag_val(rest, &mut i, "--to-y").parse::<f64>() { body.insert("to_y".to_string(), json!(n)); } }
+                                "--delta-y" => { if let Ok(n) = next_flag_val(rest, &mut i, "--delta-y").parse::<i32>() { body.insert("delta_y".to_string(), json!(n)); } }
+                                "--timeout" => { if let Ok(n) = next_flag_val(rest, &mut i, "--timeout").parse::<u64>() { body.insert("timeout_ms".to_string(), json!(n)); } }
+                                "--fg" => { body.insert("prefer_background".to_string(), json!(false)); }
+                                "--confirm-high-risk" => { body.insert("confirm_high_risk".to_string(), json!(true)); }
+                                "--no-snapshot" => { body.insert("snapshot_after".to_string(), json!(false)); }
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        (
+                            mcp_stdio::desktop_api_call(
+                                &data_dir,
+                                "POST",
+                                "/api/desktop/act",
+                                Some(Value::Object(body)),
+                                30.0,
+                            )
+                            .await,
+                            true,
+                        )
+                    }
+                }
+                "batch" => {
+                    if readonly {
+                        (json!({ "ok": false, "error": "wf desktop batch is blocked in read-only triage mode" }), false)
+                    } else {
+                        let Some(spec_arg) = rest.first().filter(|s| !s.starts_with("--")) else {
+                            eprintln!("Usage: wf desktop batch <json_array> [--confirm-high-risk] [--no-snapshot]");
+                            std::process::exit(2);
+                        };
+                        let parsed_actions: Value = serde_json::from_str(spec_arg).unwrap_or_else(|e| {
+                            eprintln!("Invalid JSON array for wf desktop batch: {}", e);
+                            std::process::exit(2);
+                        });
+                        let mut body = Map::new();
+                        body.insert("actions".to_string(), parsed_actions);
+                        if rest.iter().any(|a| a == "--confirm-high-risk") {
+                            body.insert("confirm_high_risk".to_string(), json!(true));
+                        }
+                        if rest.iter().any(|a| a == "--no-snapshot") {
+                            body.insert("snapshot_after".to_string(), json!(false));
+                        }
+                        (
+                            mcp_stdio::desktop_api_call(
+                                &data_dir,
+                                "POST",
+                                "/api/desktop/act",
+                                Some(Value::Object(body)),
+                                60.0,
+                            )
+                            .await,
+                            true,
+                        )
+                    }
+                }
+                _ => {
+                    eprintln!("Usage: wf desktop <status|windows|bind|unbind|snap|text|shot|act|batch|stop|resume> [args]");
+                    std::process::exit(2);
+                }
+            };
+            let out = mcp_stdio::finalize_desktop_ai_result(&gate, &raw_val, untrusted);
+            let is_err = out.get("ok") == Some(&json!(false));
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            if is_err {
+                std::process::exit(1);
+            }
+        }
         _ => {
-            println!("Orlo Pure-Rust CLI (orlo)");
-            println!("Usage: orlo [--root <dir>] <command> [args]");
-            println!("Commands: health | workspace | list | new | run | runs | inspect | evolve | eval | program | browser | approve | retry | locks | proposals | proposal-review | bots | doctor | sync | serve | mcp | mock-acp");
+            println!("Orlo Pure-Rust CLI (wf)");
+            println!("Usage: wf [--root <dir>] <command> [args]");
+            println!("Commands: health | workspace | list | new | run | runs | inspect | evolve | eval | program | browser | desktop | approve | retry | locks | proposals | proposal-review | bots | doctor | sync | serve | mcp | mock-acp");
         }
     }
 }

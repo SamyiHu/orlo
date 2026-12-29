@@ -1754,7 +1754,7 @@ fn parse_board_position(
     prompt_tokens: u64,
 ) -> BoardPosition {
     let tok_est = prompt_tokens + estimate_tokens(reply);
-    if let Some(val) = extract_fenced_json(reply, "orlo_board_opinion") {
+    if let Some(val) = extract_fenced_json(reply, "wf_board_opinion") {
         let stance = val
             .get("stance")
             .and_then(|v| v.as_str())
@@ -1941,7 +1941,7 @@ pub async fn convene_board_review(
                      TOPIC = {}\n\
                      CONTEXT = {}\n\
                      UNITS_SUMMARY:\n{}\n\n\
-                     请从 `{}` 视角独立给出方案建议，输出 ```orlo_board_opinion``` JSON 代码块\
+                     请从 `{}` 视角独立给出方案建议，输出 ```wf_board_opinion``` JSON 代码块\
                      （字段：role, stance, severity, option_title, summary, risk_level, rollback_cost）。",
                     role,
                     detail.program.title,
@@ -2060,7 +2060,7 @@ pub async fn convene_board_review(
                              CONTEXT = {}\n\
                              ROUND_1_DIGEST:\n{}\n\n\
                              请仅针对分歧点表态（AGREE / CONCERN / COUNTER_PROPOSAL，标明 severity=INFO|P2|P1|P0），\
-                             输出 ```orlo_board_opinion``` JSON 代码块。",
+                             输出 ```wf_board_opinion``` JSON 代码块。",
                             role, safe_topic, safe_note, r1_digest
                         ),
                         3200,

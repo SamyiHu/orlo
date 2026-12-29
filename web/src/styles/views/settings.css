@@ -14,13 +14,11 @@ dialog.wf-modal-dialog.ade-settings-modal-dialog {
 }
 
 dialog.wf-modal-dialog.ade-settings-modal-dialog::backdrop {
-  background: rgba(10, 14, 24, 0.30);
-  backdrop-filter: blur(2px);
-  -webkit-backdrop-filter: blur(2px);
+  background: rgba(10, 14, 24, 0.34);
 }
 
 [data-theme="dark"] dialog.wf-modal-dialog.ade-settings-modal-dialog::backdrop {
-  background: rgba(4, 7, 14, 0.56);
+  background: rgba(4, 7, 14, 0.58);
 }
 
 .ade-settings-modal-shell {
@@ -34,6 +32,7 @@ dialog.wf-modal-dialog.ade-settings-modal-dialog::backdrop {
   color: var(--text);
   box-shadow: var(--inset-highlight), var(--shadow-lg);
   overflow: hidden;
+  contain: layout paint style;
 }
 
 .ade-settings-modal-rail {
@@ -114,6 +113,11 @@ dialog.wf-modal-dialog.ade-settings-modal-dialog::backdrop {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  contain: layout style;
+}
+
+.ade-settings-modal-nav:hover::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
 }
 
 .ade-settings-modal-group {
@@ -269,6 +273,8 @@ dialog.wf-modal-dialog.ade-settings-modal-dialog::backdrop {
   padding: 6px 32px 32px;
   container-type: inline-size;
   container-name: settings-modal-body;
+  contain: layout style;
+  will-change: scroll-position;
 }
 
 .ade-settings-modal-body .ade-proj-settings-sub {
@@ -823,6 +829,151 @@ dialog.wf-modal-dialog.ade-settings-modal-dialog::backdrop {
   text-wrap: pretty;
 }
 
+/* Settings: Visual 3-Card User Message Bubble Style Picker */
+.ade-bubble-style-picker-wrap {
+  container-type: inline-size;
+  container-name: bubble-picker;
+  width: 100%;
+  margin-top: 6px;
+}
+
+.ade-bubble-style-picker {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@container bubble-picker (max-width: 520px) {
+  .ade-bubble-style-picker {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ade-bubble-style-stage {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 9px;
+  min-height: 82px;
+  padding: 12px 12px 11px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--text) 2.2%, var(--bg-panel));
+  overflow: hidden;
+}
+
+[data-theme="dark"] .ade-bubble-style-stage {
+  background: color-mix(in srgb, var(--text) 2%, var(--bg-canvas, var(--bg-panel)));
+}
+
+.ade-bubble-style-card.active .ade-bubble-style-stage {
+  border-bottom-color: color-mix(in srgb, var(--text) 20%, var(--border));
+}
+
+.ade-bubble-preview-user-row {
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+}
+
+.ade-bubble-preview-pill {
+  display: inline-block;
+  max-width: 100%;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ade-bubble-preview-pill.is-soft_cloud {
+  border-radius: 13px 13px 4px 13px;
+  background: color-mix(in srgb, var(--text) 5.5%, var(--bg-panel));
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+
+[data-theme="dark"] .ade-bubble-preview-pill.is-soft_cloud {
+  background: color-mix(in srgb, var(--text) 8%, var(--bg-panel));
+}
+
+.ade-bubble-preview-pill.is-accent_frost {
+  border-radius: 13px 13px 4px 13px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-panel));
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+  box-shadow: var(--inset-highlight);
+}
+
+[data-theme="dark"] .ade-bubble-preview-pill.is-accent_frost {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-panel));
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+}
+
+.ade-bubble-preview-pill.is-porcelain {
+  border-radius: 12px 12px 4px 12px;
+  background: var(--shell-card-bg, var(--bg-panel));
+  border: 1px solid var(--composer-border, var(--border));
+  box-shadow:
+    var(--inset-highlight),
+    0 1px 2px color-mix(in srgb, var(--text) 6%, transparent),
+    0 3px 8px color-mix(in srgb, var(--text) 4.5%, transparent);
+}
+
+[data-theme="dark"] .ade-bubble-preview-pill.is-porcelain {
+  background: var(--bg-card);
+  border-color: var(--composer-border, var(--border-elevated));
+}
+
+.ade-bubble-preview-ai {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+}
+
+.ade-bubble-preview-ai-dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 3.5px;
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-elevated));
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.ade-bubble-preview-ai-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.ade-bubble-preview-ai-line {
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+}
+
+.ade-bubble-preview-ai-line.is-wide {
+  width: 72%;
+}
+
+.ade-bubble-preview-ai-line.is-short {
+  width: 46%;
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+}
+
+html[data-perf-mode="lite"] .ade-bubble-style-card {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-bubble-style-card {
+    transition: none;
+  }
+}
+
 /* ============================================================================
  * Settings -> Keyboard Shortcuts Manager (Antigravity Hairline Ledger)
  * ============================================================================ */
@@ -1217,6 +1368,49 @@ html[data-perf-mode="lite"] .ade-layout-mode-card {
   cursor: pointer;
 }
 
+.ade-footer-vis-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ade-footer-vis-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-chip, 999px);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.ade-footer-vis-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.ade-footer-vis-chip.is-active {
+  border-color: color-mix(in srgb, var(--accent) 44%, transparent);
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.ade-footer-vis-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .ade-kv-list {
   display: flex;
   flex-direction: column;
@@ -1281,13 +1475,13 @@ html[data-perf-mode="lite"] .ade-layout-mode-card {
   gap: 10px;
 }
 
-.ade-cli-grid {
+.orlo-cli-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
   gap: 10px;
 }
 
-.ade-cli-card {
+.orlo-cli-card {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1297,18 +1491,18 @@ html[data-perf-mode="lite"] .ade-layout-mode-card {
   border: 1px solid var(--border);
 }
 
-.ade-cli-card.ok {
+.orlo-cli-card.ok {
   border-color: rgba(var(--emerald-rgb), 0.28);
 }
 
-.ade-cli-head {
+.orlo-cli-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
 
-.ade-cli-path {
+.orlo-cli-path {
   font-size: 11px;
   color: var(--text-muted);
   overflow: hidden;
@@ -1358,25 +1552,19 @@ html[data-perf-mode="lite"] .ade-layout-mode-card {
   align-items: center;
   justify-content: space-between;
   gap: 8px 10px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   padding: 10px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface-rail);
-}
-
-@media (max-width: 1120px) {
-  .ade-log-toolbar {
-    flex-wrap: wrap;
-  }
 }
 
 .ade-log-filters {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 1;
+  flex: 1 1 320px;
   min-width: 0;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
 }
 
 .ade-log-actions {
@@ -1384,23 +1572,16 @@ html[data-perf-mode="lite"] .ade-layout-mode-card {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-  flex-wrap: nowrap;
-}
-
-@media (max-width: 1120px) {
-  .ade-log-filters,
-  .ade-log-actions {
-    flex-wrap: wrap;
-  }
+  flex-wrap: wrap;
 }
 
 .ade-log-search {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex: 1;
-  min-width: 120px;
-  max-width: 240px;
+  flex: 1 1 180px;
+  min-width: 150px;
+  max-width: 320px;
   height: 26px;
   padding: 0 8px;
   border-radius: 6px;

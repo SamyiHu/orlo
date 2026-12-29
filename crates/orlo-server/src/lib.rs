@@ -11,7 +11,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use lifecycle::start_on_listener;
+pub use lifecycle::{start_on_listener, start_on_listener_with_desktop};
 pub use state::{
     bind_sync, is_loopback_upstream, AppState, ServerConfig, ServerHandle, StaticUpstream,
     UpstreamResolver, UpstreamTarget,
@@ -25,9 +25,11 @@ use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::routes::bots::*;
 use crate::routes::browser::*;
+use crate::routes::desktop::*;
 use crate::routes::programs::*;
 use crate::routes::projects::*;
 use crate::routes::pty::*;
+use crate::routes::remote::*;
 use crate::routes::supervisor::*;
 use crate::routes::system::*;
 use crate::routes::workflows::*;
@@ -47,8 +49,17 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         // Static SPA & assets
         .route("/", get(serve_index))
+        .route("/mobile-inbox", get(serve_index))
         .route("/assets/{*asset_path}", get(serve_asset))
         .route("/favicon.ico", get(serve_favicon))
+        // E3: Mobile Inbox Remote Access (Desktop Admin Only)
+        .route("/api/remote-access/status", get(api_remote_access_status))
+        .route("/api/remote-access/config", put(api_remote_access_update))
+        .route(
+            "/api/remote-access/rotate-token",
+            post(api_remote_access_rotate_token),
+        )
+        .route("/api/remote-access/revoke", post(api_remote_access_revoke))
         // E5: Lazy On-Demand ConPTY Terminal Drawer
         .route("/api/pty/sessions", get(api_pty_list).post(api_pty_spawn))
         .route("/api/pty/sessions/{session_id}", delete(api_pty_kill))
@@ -71,6 +82,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/browser/screenshot", post(api_browser_screenshot))
         .route("/api/browser/panel", post(api_browser_panel))
         .route("/api/browser/captures/{filename}", get(api_browser_get_capture))
+        // Built-In Desktop Computer-Use Bridge (Win32 UIA / PrintWindow / Scoped Actions)
+        .route("/api/desktop/status", get(api_desktop_status))
+        .route(
+            "/api/desktop/windows",
+            get(api_desktop_windows_get).post(api_desktop_windows_post),
+        )
+        .route("/api/desktop/bind", post(api_desktop_bind))
+        .route("/api/desktop/unbind", post(api_desktop_unbind))
+        .route("/api/desktop/emergency_stop", post(api_desktop_emergency_stop))
+        .route("/api/desktop/snapshot", post(api_desktop_snapshot))
+        .route("/api/desktop/read_text", post(api_desktop_read_text))
+        .route("/api/desktop/act", post(api_desktop_act))
+        .route("/api/desktop/screenshot", post(api_desktop_screenshot))
+        .route("/api/desktop/captures/{filename}", get(api_desktop_get_capture))
         // Health & Overview
         .route("/api/health", get(api_health))
         .route("/api/overview", get(api_overview))
@@ -218,6 +243,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/usage/quotas/push", post(api_push_usage_quotas))
         // Threads & Pure-Rust ACP Supervisor (Batch 5b)
         .route("/api/threads", get(api_list_threads).post(api_create_thread))
+        .route("/api/threads/search-messages", get(api_search_thread_messages))
         .route(
             "/api/attachments",
             post(api_upload_chat_attachment).layer(DefaultBodyLimit::max(20 * 1024 * 1024)),
@@ -228,7 +254,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/attachments/file",
-            post(api_upload_dropped_file).layer(DefaultBodyLimit::max(20 * 1024 * 1024)),
+            post(api_upload_dropped_file).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/attachments/{stored_name}", get(api_get_chat_attachment))
         .route(
@@ -508,6 +534,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/fs/browse", get(api_fs_browse))
         .route("/api/fs/pick", post(api_fs_pick))
         .route("/api/fs/preview", get(api_fs_preview))
+        .route("/api/fs/write", post(api_fs_write))
         .route("/api/fs/reveal", post(api_fs_reveal))
         .route("/api/logs", get(api_get_logs).delete(api_clear_logs))
         // Managed & ACP Background Tasks

@@ -33,6 +33,7 @@ import { groupMessagesForRender } from "../utils/messageGrouping";
 import { AgentMarkdown } from "./AgentMarkdown";
 import { SwarmBoardPane, formatDurationMMSS } from "./SwarmBoardPane";
 import { TurnTraceGroup } from "./TurnTraceGroup";
+import { useI18n } from "../i18n";
 
 export type SplitConsoleTab = "overview" | "graph" | "board" | "roster" | "tasks";
 
@@ -81,16 +82,16 @@ function formatElapsed(startedAtMs: number, finishedAt?: string | null, nowMs = 
   return `${Math.floor(mins / 60)}h ${mins % 60}m`;
 }
 
-function kindLabel(task: BackgroundTaskItem): string {
-  if (task.is_daemon || task.kind === "daemon") return "常驻";
-  if (task.kind === "build") return "编译";
-  if (task.kind === "delegation") return "子任务";
-  return "后台";
+function kindLabel(task: BackgroundTaskItem, pick: (zh: string, en: string) => string): string {
+  if (task.is_daemon || task.kind === "daemon") return pick("常驻", "Daemon");
+  if (task.kind === "build") return pick("编译", "Build");
+  if (task.kind === "delegation") return pick("子任务", "Subtask");
+  return pick("后台", "Bg");
 }
 
-function statusLabel(status: string): string {
+function statusLabel(status: string, pick: (zh: string, en: string) => string): string {
   const s = String(status || "").toLowerCase();
-  if (s === "running") return "运行中";
+  if (s === "running") return pick("运行中", "Running");
   if (
     s === "completed" ||
     s === "ready" ||
@@ -99,10 +100,10 @@ function statusLabel(status: string): string {
     s === "done" ||
     s === "not_found"
   ) {
-    return "已完成";
+    return pick("已完成", "Done");
   }
-  if (s === "failed" || s === "error") return "已失败";
-  if (s === "stopped" || s === "cancelled" || s === "canceled") return "已停止";
+  if (s === "failed" || s === "error") return pick("已失败", "Failed");
+  if (s === "stopped" || s === "cancelled" || s === "canceled") return pick("已停止", "Stopped");
   return status;
 }
 
@@ -146,6 +147,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
   onSelectSwarmScope,
   onOpenSwarmSubSession,
 }) => {
+  const { pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const [internalConsoleTab, setInternalConsoleTab] = useState<SplitConsoleTab>("tasks");
   const consoleTab: SplitConsoleTab = activeConsoleTab ?? internalConsoleTab;
@@ -405,13 +407,18 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
       const res = await api.controlSwarmBoard(sid, { action: nextAction });
       if (res.board) setBoardSnapshot({ ...res.board, exists: true });
       setSwarmRefreshNonce((n) => n + 1);
-      showToast(nextAction === "close_board" ? "已关闭蜂群留言板并收官" : "已重开蜂群留言板", "ok");
+      showToast(
+        nextAction === "close_board"
+          ? pick("已关闭蜂群留言板并收官", "Closed Swarm Board")
+          : pick("已重开蜂群留言板", "Reopened Swarm Board"),
+        "ok"
+      );
     } catch (err: any) {
-      showToast(err?.message || "切换留言板状态失败", "error");
+      showToast(err?.message || pick("切换留言板状态失败", "Failed to toggle board state"), "error");
     } finally {
       setSwarmToggleBusy(false);
     }
-  }, [boardSnapshot?.scope_id, boardSnapshot?.closed, swarmScopeId, swarmToggleBusy, showToast]);
+  }, [boardSnapshot?.scope_id, boardSnapshot?.closed, pick, swarmScopeId, swarmToggleBusy, showToast]);
 
   const activeElapsed = activeTask
     ? formatElapsed(activeTask.started_at_ms, activeTask.finished_at, nowMs)
@@ -449,7 +456,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
       className={`ade-canvas-split ade-bg-split ${layoutMode}`}
       style={layoutMode === "split" ? style : undefined}
       data-testid="bg-task-split-pane"
-      aria-label={displayTabs ? "分栏控制台" : "后台任务输出"}
+      aria-label={displayTabs ? pick("分栏控制台", "Split Console") : pick("后台任务输出", "Background Task Output")}
     >
       <div className="ade-bg-split-bar">
         <div className="ade-bg-split-bar-left">
@@ -457,7 +464,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
             <div
               className="ade-split-console-tabs"
               role="tablist"
-              aria-label="分栏控制台视图"
+              aria-label={pick("分栏控制台视图", "Split console views")}
               data-testid="split-console-tablist"
             >
               <button
@@ -468,7 +475,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                 className={`ade-split-console-tab ${consoleTab === "overview" ? "active" : ""}`}
                 onClick={() => setConsoleTab("overview")}
               >
-                <span>总视图</span>
+                <span>{pick("总视图", "Overview")}</span>
               </button>
               {showSwarmDetailTabs && (
                 <>
@@ -480,7 +487,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                     className={`ade-split-console-tab ${consoleTab === "graph" ? "active" : ""}`}
                     onClick={() => setConsoleTab("graph")}
                   >
-                    <span>蜂巢图谱</span>
+                    <span>{pick("蜂巢图谱", "Graph")}</span>
                   </button>
                   <button
                     type="button"
@@ -490,7 +497,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                     className={`ade-split-console-tab ${consoleTab === "board" ? "active" : ""}`}
                     onClick={() => setConsoleTab("board")}
                   >
-                    <span>留言板</span>
+                    <span>{pick("留言板", "Board")}</span>
                     {boardMsgCount > 0 && (
                       <span className="ade-split-console-count mono">{boardMsgCount}</span>
                     )}
@@ -503,7 +510,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                     className={`ade-split-console-tab ${consoleTab === "roster" ? "active" : ""}`}
                     onClick={() => setConsoleTab("roster")}
                   >
-                    <span>成员</span>
+                    <span>{pick("成员", "Roster")}</span>
                     {boardMemberCount > 0 && (
                       <span className="ade-split-console-count mono">{boardMemberCount}</span>
                     )}
@@ -518,7 +525,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                 className={`ade-split-console-tab ${consoleTab === "tasks" ? "active" : ""}`}
                 onClick={() => setConsoleTab("tasks")}
               >
-                <span>后台任务</span>
+                <span>{pick("后台任务", "Tasks")}</span>
                 {tasks.length > 0 && (
                   <span className="ade-split-console-count mono">{tasks.length}</span>
                 )}
@@ -526,10 +533,10 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
             </div>
           ) : (
             <>
-              <span className="ade-bg-split-heading">后台任务输出</span>
+              <span className="ade-bg-split-heading">{pick("后台任务输出", "Background Task Output")}</span>
               {activeTask && (
                 <span className="ade-bg-split-sub mono">
-                  {kindLabel(activeTask)} · {statusLabel(activeTask.status)}
+                  {kindLabel(activeTask, pick)} · {statusLabel(activeTask.status, pick)}
                   {activeElapsed ? ` · ${activeElapsed}` : ""}
                 </span>
               )}
@@ -542,17 +549,17 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
               type="button"
               className="ade-split-exit-replay-btn"
               data-testid="swarm-exit-replay-btn"
-              title="退出历史蜂群复盘，返回当前编排模式总视图"
+              title={pick("退出历史蜂群复盘，返回当前编排模式总视图", "Exit historical swarm replay")}
               onClick={onExitHistoricalReplay}
             >
-              退出复盘
+              {pick("退出复盘", "Exit Replay")}
             </button>
           )}
           {consoleTab !== "tasks" && hasActiveBoard && showSwarmDetailTabs && (
             <div className="ade-split-swarm-meta" data-testid="swarm-board-telemetry">
               <span
                 className="ade-split-swarm-live"
-                title={`${boardClosed ? "已关闭" : "Live"} · 唤醒 ${boardWakeupsUsed}/${boardWakeupsMax}${
+                title={`${boardClosed ? pick("已关闭", "Closed") : pick("实时", "Live")} · ${pick("唤醒", "Wakeups")} ${boardWakeupsUsed}/${boardWakeupsMax}${
                   boardElapsedStr ? ` · ${boardElapsedStr}` : ""
                 }${boardSnapshot?.title ? ` · ${boardSnapshot.title}` : ""}`}
               >
@@ -562,7 +569,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                   }`}
                   aria-hidden="true"
                 />
-                <span className="ade-split-swarm-live-txt">{boardClosed ? "已关闭" : "Live"}</span>
+                <span className="ade-split-swarm-live-txt">{boardClosed ? pick("已关闭", "Closed") : pick("实时", "Live")}</span>
               </span>
               <span className="ade-split-swarm-nums mono">
                 {boardWakeupsUsed}/{boardWakeupsMax}
@@ -572,8 +579,8 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                 type="button"
                 className="ade-icon-btn"
                 data-testid="swarm-board-refresh-btn"
-                title="刷新蜂群留言板"
-                aria-label="刷新蜂群留言板"
+                title={pick("刷新蜂群留言板", "Refresh Swarm Board")}
+                aria-label={pick("刷新蜂群留言板", "Refresh Swarm Board")}
                 onClick={() => setSwarmRefreshNonce((n) => n + 1)}
               >
                 <RefreshCw size={12.5} />
@@ -583,8 +590,8 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                 className="ade-icon-btn"
                 data-testid="swarm-board-toggle-close-btn"
                 disabled={swarmToggleBusy}
-                title={boardClosed ? "重开蜂群留言板" : "关闭蜂群留言板并收官"}
-                aria-label={boardClosed ? "重开蜂群留言板" : "关闭蜂群留言板"}
+                title={boardClosed ? pick("重开蜂群留言板", "Reopen Swarm Board") : pick("关闭蜂群留言板并收官", "Close Swarm Board")}
+                aria-label={boardClosed ? pick("重开蜂群留言板", "Reopen Swarm Board") : pick("关闭蜂群留言板", "Close Swarm Board")}
                 onClick={() => void handleToggleBoardClosed()}
               >
                 {swarmToggleBusy ? (
@@ -603,7 +610,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
               className={`ade-icon-btn ${railOpen ? "active" : ""}`}
               data-testid="bg-split-rail-toggle"
               aria-pressed={railOpen}
-              title={railOpen ? "收起任务列表" : "展开任务列表"}
+              title={railOpen ? pick("收起任务列表", "Hide task list") : pick("展开任务列表", "Show task list")}
               onClick={() => setRailOpen((v) => !v)}
             >
               <PanelRight size={13.5} />
@@ -613,7 +620,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
             type="button"
             className="ade-icon-btn"
             data-testid="bg-split-layout-btn"
-            title={layoutMode === "split" ? "全屏查看输出" : "恢复分屏"}
+            title={layoutMode === "split" ? pick("全屏查看输出", "Expand full width") : pick("恢复分屏", "Restore split view")}
             onClick={onToggleLayout}
           >
             {layoutMode === "split" ? <Maximize2 size={13} /> : <Minimize2 size={13} />}
@@ -622,7 +629,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
             type="button"
             className="ade-icon-btn"
             data-testid="bg-split-close-btn"
-            title="关闭控制台面板"
+            title={pick("关闭控制台面板", "Close console pane")}
             onClick={onClose}
           >
             <X size={14} />
@@ -653,10 +660,10 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
           onOpenSubSession={onOpenSwarmSubSession}
         />
       ) : (
-      <div className="ade-bg-split-body" role="tabpanel" aria-label="后台任务列表与输出">
+      <div className="ade-bg-split-body" role="tabpanel" aria-label={pick("后台任务列表与输出", "Background task list and output")}>
         <div className="ade-bg-split-main">
           {!activeTask ? (
-            <div className="ade-bg-split-empty">暂无后台任务记录</div>
+            <div className="ade-bg-split-empty">{pick("暂无后台任务记录", "No background tasks")}</div>
           ) : (
             <>
               <div className="ade-bg-split-cmd-card">
@@ -673,8 +680,8 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                     <button
                       type="button"
                       className="ade-bg-cmd-ico-btn"
-                      title="复制命令"
-                      aria-label="复制命令"
+                      title={pick("复制命令", "Copy command")}
+                      aria-label={pick("复制命令", "Copy command")}
                       onClick={handleCopyCmd}
                     >
                       {copiedCmd ? <Check size={12} /> : <Copy size={12} />}
@@ -684,8 +691,8 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                         type="button"
                         className="ade-bg-cmd-ico-btn"
                         aria-expanded={cmdExpanded}
-                        title={cmdExpanded ? "折叠命令" : "展开完整命令"}
-                        aria-label={cmdExpanded ? "折叠命令" : "展开完整命令"}
+                        title={cmdExpanded ? pick("折叠命令", "Collapse command") : pick("展开完整命令", "Expand command")}
+                        aria-label={cmdExpanded ? pick("折叠命令", "Collapse command") : pick("展开完整命令", "Expand command")}
                         onClick={() => setCmdExpanded((v) => !v)}
                       >
                         <ChevronsUpDown size={12} />
@@ -704,7 +711,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                           data-testid="bg-split-view-chat"
                           onClick={() => setViewMode("chat")}
                         >
-                          <span>实时视图</span>
+                          <span>{pick("实时视图", "Live View")}</span>
                         </button>
                         <button
                           type="button"
@@ -715,7 +722,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                             void fetchLogs(activeTask.task_id, false);
                           }}
                         >
-                          <span>原始日志</span>
+                          <span>{pick("原始日志", "Raw Log")}</span>
                         </button>
                       </>
                     )}
@@ -723,9 +730,9 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                       type="button"
                       className={`ade-bg-tool-btn ${autoFollow ? "active" : ""}`}
                       onClick={scrollToBottom}
-                      title={autoFollow ? "自动跟随最新输出" : "点击恢复自动跟随"}
+                      title={autoFollow ? pick("自动跟随最新输出", "Following live output") : pick("点击恢复自动跟随", "Click to follow live output")}
                     >
-                      <span>跟随</span>
+                      <span>{pick("跟随", "Follow")}</span>
                     </button>
                     <button
                       type="button"
@@ -734,13 +741,13 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                       disabled={!displayRawText}
                     >
                       {copiedLog ? <Check size={11} /> : <Copy size={11} />}
-                      <span>{copiedLog ? "已复制" : "复制输出"}</span>
+                      <span>{copiedLog ? pick("已复制", "Copied") : pick("复制输出", "Copy Output")}</span>
                     </button>
                     <button
                       type="button"
                       className="ade-bg-tool-btn"
-                      title="刷新输出"
-                      aria-label="刷新输出"
+                      title={pick("刷新输出", "Refresh output")}
+                      aria-label={pick("刷新输出", "Refresh output")}
                       onClick={() => {
                         if (activeSubSessionId) {
                           setSubLoading(true);
@@ -750,7 +757,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                               setSubDetail(d);
                               setSubErr("");
                             })
-                            .catch((err: any) => setSubErr(err?.message || "读取子 ACP 会话失败"))
+                            .catch((err: any) => setSubErr(err?.message || pick("读取子 ACP 会话失败", "Failed to load sub-ACP session")))
                             .finally(() => setSubLoading(false));
                         }
                         void fetchLogs(activeTask.task_id, false);
@@ -764,7 +771,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                     {activeTask.status !== "running" &&
                       typeof activeTask.exit_code === "number" && (
                         <span className="ade-bg-exit-code mono">
-                          exit {activeTask.exit_code}
+                          {pick(`退出码 ${activeTask.exit_code}`, `exit ${activeTask.exit_code}`)}
                         </span>
                       )}
                     {activeTask.status === "running" && activeTask.can_stop ? (
@@ -780,7 +787,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                         ) : (
                           <Square size={9.5} fill="currentColor" />
                         )}
-                        <span>停止</span>
+                        <span>{pick("停止", "Stop")}</span>
                       </button>
                     ) : (
                       <button
@@ -795,7 +802,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                         ) : (
                           <Trash2 size={11} />
                         )}
-                        <span>移除</span>
+                        <span>{pick("移除", "Remove")}</span>
                       </button>
                     )}
                   </div>
@@ -825,15 +832,15 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                       {activeTask.role && (
                         <span className="badge badge-muted">{activeTask.role}</span>
                       )}
-                      <span className="badge badge-muted">{statusLabel(activeTask.status)}</span>
+                      <span className="badge badge-muted">{statusLabel(activeTask.status, pick)}</span>
                       {typeof subSession?.usage?.used === "number" && subSession.usage.used > 0 && (
                         <span className="ade-bg-subagent-stat mono">
-                          上下文 {Math.round(subSession.usage.used / 1000)}K
+                          {pick("上下文", "Ctx")} {Math.round(subSession.usage.used / 1000)}K
                         </span>
                       )}
                       {typeof (subSession?.usage?.last_step_cache_hit_pct ?? subSession?.usage?.cache_hit_pct) === "number" && (
                         <span className="ade-bg-subagent-stat mono">
-                          缓存{" "}
+                          {pick("缓存", "Cache")}{" "}
                           {Math.round(
                             (subSession?.usage?.last_step_cache_hit_pct ??
                               subSession?.usage?.cache_hit_pct) as number
@@ -845,7 +852,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
 
                     <div className="ade-bg-subagent-stream">
                       {subLoading && subBlocks.length === 0 ? (
-                        <div className="ade-bg-split-hint">正在读取子 ACP 输出…</div>
+                        <div className="ade-bg-split-hint">{pick("正在读取子 ACP 输出…", "Loading sub-ACP output…")}</div>
                       ) : subErr ? (
                         <div className="ade-bg-split-hint is-error">{subErr}</div>
                       ) : subBlocks.length === 0 ? (
@@ -854,7 +861,9 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                             activeTask.status === "running" ? "ade-bg-shimmer-text" : ""
                           }`}
                         >
-                          {activeTask.status === "running" ? "等待子 ACP 执行输出…" : "（子 ACP 暂无记录）"}
+                          {activeTask.status === "running"
+                            ? pick("等待子 ACP 执行输出…", "Waiting for sub-ACP output…")
+                            : pick("（子 ACP 暂无记录）", "(No sub-ACP records)")}
                         </div>
                       ) : (
                         subBlocks.map((blk) => {
@@ -923,7 +932,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                     }}
                   >
                     {logLoading && displayLines.length === 0 ? (
-                      <div className="ade-bg-split-hint">正在读取输出…</div>
+                      <div className="ade-bg-split-hint">{pick("正在读取输出…", "Loading output…")}</div>
                     ) : logErr && displayLines.length === 0 ? (
                       <div className="ade-bg-split-hint is-error">{logErr}</div>
                     ) : displayLines.length === 0 ? (
@@ -932,7 +941,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                           activeTask.status === "running" ? "ade-bg-shimmer-text" : ""
                         }`}
                       >
-                        {activeTask.status === "running" ? "等待任务输出…" : "（无输出内容）"}
+                        {activeTask.status === "running" ? pick("等待任务输出…", "Waiting for task output…") : pick("（无输出内容）", "(No output)")}
                       </div>
                     ) : (
                       <div className="ade-bg-log-table" role="log" aria-live="off">
@@ -956,7 +965,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                     onClick={scrollToBottom}
                   >
                     <ArrowDown size={11} aria-hidden="true" />
-                    <span>回到底部</span>
+                    <span>{pick("回到底部", "Scroll to bottom")}</span>
                   </button>
                 )}
               </div>
@@ -968,11 +977,11 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
           <aside
             className="ade-bg-split-rail"
             data-testid="bg-split-task-rail"
-            aria-label="后台任务列表"
+            aria-label={pick("后台任务列表", "Background tasks list")}
           >
             <div className="ade-bg-split-rail-head">
               <div className="ade-bg-split-rail-title-wrap">
-                <span className="ade-bg-split-rail-heading">后台任务</span>
+                <span className="ade-bg-split-rail-heading">{pick("后台任务", "Tasks")}</span>
                 <span className="ade-bg-count-pill mono">
                   {runningCount > 0 ? runningCount : tasks.length}
                 </span>
@@ -984,14 +993,14 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                   data-testid="bg-split-clear-btn"
                   onClick={() => void onClearFinished()}
                 >
-                  清理
+                  {pick("清理", "Clear")}
                 </button>
               )}
             </div>
 
             <div className="ade-bg-split-rail-list">
               {tasks.length === 0 ? (
-                <div className="ade-bg-popover-empty">暂无任务</div>
+                <div className="ade-bg-popover-empty">{pick("暂无任务", "No tasks")}</div>
               ) : (
                 tasks.map((t) => {
                   const isActive = t.task_id === activeTask?.task_id;
@@ -1024,8 +1033,8 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                           type="button"
                           className="ade-bg-rail-action is-danger is-running-stop"
                           data-testid={`bg-split-rail-stop-${t.task_id}`}
-                          aria-label={`停止 ${t.title}`}
-                          title="停止任务"
+                          aria-label={pick(`停止 ${t.title}`, `Stop ${t.title}`)}
+                          title={pick("停止任务", "Stop task")}
                           disabled={isBusy}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1042,8 +1051,8 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = R
                         <button
                           type="button"
                           className="ade-bg-rail-action"
-                          aria-label={`移除 ${t.title}`}
-                          title="移除记录"
+                          aria-label={pick(`移除 ${t.title}`, `Remove ${t.title}`)}
+                          title={pick("移除记录", "Remove entry")}
                           disabled={isBusy}
                           onClick={(e) => {
                             e.stopPropagation();

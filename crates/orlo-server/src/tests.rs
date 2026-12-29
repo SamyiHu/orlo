@@ -400,7 +400,7 @@ async fn pure_rust_supervisor_http_and_sse_work_with_sidecar_off() {
                 "mock-acp": {
                     "enabled": true,
                     "label": "Rust Mock",
-                    "command": "orlo",
+                    "command": "wf",
                     "args": ["mock-acp"],
                     "multiplex": true,
                     "pass_mcp_servers": false,
@@ -723,7 +723,7 @@ async fn batch6_routes_work_end_to_end_with_sidecar_off() {
                 "mock-acp": {
                     "enabled": true,
                     "label": "Rust Mock",
-                    "command": "orlo",
+                    "command": "wf",
                     "args": ["mock-acp"],
                     "multiplex": true,
                     "pass_mcp_servers": false,
@@ -988,7 +988,7 @@ async fn batch6_routes_work_end_to_end_with_sidecar_off() {
         .get(header::CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
-        .contains("workflow-ade.log"));
+        .contains("orlo-desktop.log"));
 
     let nt: Value = client
         .post(format!("{}/api/notifications/test", base))
@@ -1731,7 +1731,7 @@ async fn batch8_routes_work_end_to_end_with_sidecar_off() {
                 "mock-acp": {
                     "enabled": true,
                     "label": "Rust Mock",
-                    "command": "orlo",
+                    "command": "wf",
                     "args": ["mock-acp"],
                     "multiplex": true,
                     "pass_mcp_servers": false,
@@ -2270,7 +2270,7 @@ async fn chat_image_attachment_upload_fetch_and_prompt_blocks() {
                 "mock-acp": {
                     "enabled": true,
                     "label": "Rust Mock",
-                    "command": "orlo",
+                    "command": "wf",
                     "args": ["mock-acp"],
                     "multiplex": true,
                     "pass_mcp_servers": false,
@@ -2807,6 +2807,181 @@ async fn api_plugin_proxy_loopback_forward_and_ssrf_guard() {
 }
 
 #[tokio::test]
+async fn e3_remote_mobile_inbox_scoped_auth_revoke_and_403_guard() {
+    let dir = make_temp_repo();
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let desktop_tok = "desktop_master_secret_e3".to_string();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some(desktop_tok.clone()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: None,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Default config is disabled; unauthenticated and forged mobile token MUST return 401
+    let unauth = client.get(format!("{}/api/inbox", base)).send().await.unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let forged = client
+        .get(format!("{}/api/inbox", base))
+        .header("Authorization", "Bearer wf_mob_forged_token_123456")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
+
+    let st0: Value = client
+        .get(format!("{}/api/remote-access/status", base))
+        .header("Authorization", format!("Bearer {}", desktop_tok))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st0["enabled"], false);
+    assert_eq!(st0["bind_mode"], "loopback");
+
+    // 2. Desktop explicitly enables remote access -> issues scoped wf_mob_ token
+    let enabled_res: Value = client
+        .put(format!("{}/api/remote-access/config", base))
+        .header("Authorization", format!("Bearer {}", desktop_tok))
+        .json(&json!({ "enabled": true, "bind_mode": "loopback" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(enabled_res["enabled"], true);
+    assert_eq!(enabled_res["mobile_token_active"], true);
+    let pairing_url = enabled_res["pairing_url"].as_str().unwrap().to_string();
+    assert!(pairing_url.contains("/mobile-inbox?token=wf_mob_"));
+    let mob_tok = pairing_url.split("token=").nth(1).unwrap().to_string();
+
+    // 3. SPA route /mobile-inbox serves index HTML
+    let spa = client
+        .get(format!("{}/mobile-inbox", base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spa.status(), StatusCode::OK);
+
+    // 4. Mobile scoped token can read /api/inbox and /api/health
+    let mob_inbox_resp = client
+        .get(format!("{}/api/inbox", base))
+        .header("Authorization", format!("Bearer {}", mob_tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mob_inbox_resp.status(), StatusCode::OK);
+    let mob_inbox: Value = mob_inbox_resp.json().await.unwrap();
+    assert!(mob_inbox.get("items").is_some());
+    assert!(mob_inbox.get("privacy_enabled").is_some());
+
+    let mob_health = client
+        .get(format!("{}/api/health", base))
+        .header("Authorization", format!("Bearer {}", mob_tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mob_health.status(), StatusCode::OK);
+
+    // 5. Mobile scoped token MUST receive 403 Forbidden on admin/settings/plugin/theme endpoints
+    for (method, path) in [
+        ("PUT", "/api/settings"),
+        ("GET", "/api/settings"),
+        ("POST", "/api/plugins"),
+        ("PUT", "/api/themes/active"),
+        ("POST", "/api/remote-access/revoke"),
+        ("GET", "/api/remote-access/status"),
+    ] {
+        let req = match method {
+            "PUT" => client.put(format!("{}{}", base, path)).json(&json!({})),
+            "POST" => client.post(format!("{}{}", base, path)).json(&json!({})),
+            _ => client.get(format!("{}{}", base, path)),
+        };
+        let r = req
+            .header("Authorization", format!("Bearer {}", mob_tok))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::FORBIDDEN,
+            "mobile token MUST be forbidden on {} {}",
+            method,
+            path
+        );
+    }
+
+    // 6. Rotating token immediately invalidates old token (401) and activates new token (200)
+    let rot: Value = client
+        .post(format!("{}/api/remote-access/rotate-token", base))
+        .header("Authorization", format!("Bearer {}", desktop_tok))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new_mob_tok = rot["pairing_url"]
+        .as_str()
+        .unwrap()
+        .split("token=")
+        .nth(1)
+        .unwrap()
+        .to_string();
+    assert_ne!(new_mob_tok, mob_tok);
+
+    let old_after_rot = client
+        .get(format!("{}/api/inbox", base))
+        .header("Authorization", format!("Bearer {}", mob_tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_after_rot.status(), StatusCode::UNAUTHORIZED);
+
+    let new_after_rot = client
+        .get(format!("{}/api/inbox", base))
+        .header("Authorization", format!("Bearer {}", new_mob_tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_after_rot.status(), StatusCode::OK);
+
+    // 7. Revoking all mobile sessions immediately invalidates active token (401)
+    let rev = client
+        .post(format!("{}/api/remote-access/revoke", base))
+        .header("Authorization", format!("Bearer {}", desktop_tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), StatusCode::OK);
+
+    let after_revoke = client
+        .get(format!("{}/api/inbox", base))
+        .header("Authorization", format!("Bearer {}", new_mob_tok))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
+
+    handle.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn native_fs_pick_dry_run_and_project_capabilities_crud() {
     let dir = make_temp_repo();
     fs::write(
@@ -2816,7 +2991,7 @@ async fn native_fs_pick_dry_run_and_project_capabilities_crud() {
                 "mock-acp": {
                     "enabled": true,
                     "label": "Rust Mock",
-                    "command": "orlo",
+                    "command": "wf",
                     "args": ["mock-acp"],
                     "multiplex": true,
                     "pass_mcp_servers": false,
@@ -2967,7 +3142,67 @@ async fn native_fs_pick_dry_run_and_project_capabilities_crud() {
     assert_eq!(drop_file_resp.status(), StatusCode::OK);
     let drop_file_json: Value = drop_file_resp.json().await.unwrap();
     assert_eq!(drop_file_json["name"], json!("notes.txt"));
-    assert!(std::path::Path::new(drop_file_json["path"].as_str().unwrap()).is_file());
+    assert_eq!(drop_file_json["size_bytes"], json!(18));
+    let drop_path = std::path::PathBuf::from(drop_file_json["path"].as_str().unwrap());
+    assert!(drop_path.is_file());
+    assert_eq!(fs::read_to_string(&drop_path).unwrap(), "hello dropped file");
+
+    // Empty upload returns 400 and leaves no orphan files behind
+    let files_dir = dir.join("runs").join("_attachments").join("files");
+    let before_count = fs::read_dir(&files_dir).unwrap().count();
+    let empty_drop_resp = client
+        .post(format!("{}/api/attachments/file?filename=empty.bin", base))
+        .header("Authorization", &auth_hdr)
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_drop_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(fs::read_dir(&files_dir).unwrap().count(), before_count);
+
+    // Streaming helper: multi-chunk write succeeds, and mid-stream overflow returns 413 + deletes partial file
+    let stream_sup = orlo_core::supervisor::SupervisorManager::new(
+        dir.clone(),
+        tokio::sync::broadcast::channel(8).0,
+    );
+    let chunked_ok_stream = futures_util::stream::iter(vec![
+        Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from_static(b"chunk-one-")),
+        Ok(axum::body::Bytes::from_static(b"chunk-two")),
+    ]);
+    let ok_res = crate::routes::supervisor::stream_body_to_dropped_file(
+        Arc::clone(&stream_sup),
+        "streamed.log".to_string(),
+        None,
+        64,
+        axum::body::Body::from_stream(chunked_ok_stream),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_res["size_bytes"], json!(19));
+    let streamed_path = std::path::PathBuf::from(ok_res["path"].as_str().unwrap());
+    assert_eq!(fs::read_to_string(&streamed_path).unwrap(), "chunk-one-chunk-two");
+
+    let count_before_overflow = fs::read_dir(&files_dir).unwrap().count();
+    let overflow_stream = futures_util::stream::iter(vec![
+        Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from(vec![b'a'; 40])),
+        Ok(axum::body::Bytes::from(vec![b'b'; 40])),
+    ]);
+    let overflow_err = crate::routes::supervisor::stream_body_to_dropped_file(
+        Arc::clone(&stream_sup),
+        "too_big.bin".to_string(),
+        None,
+        64,
+        axum::body::Body::from_stream(overflow_stream),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(overflow_err.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(overflow_err.1, "payload_too_large");
+    assert_eq!(
+        fs::read_dir(&files_dir).unwrap().count(),
+        count_before_overflow,
+        "partial overflow temp file must be deleted cleanly"
+    );
 
     // 6. Git branch list/checkout & live thread worktree switch
     let git_repo = dir.join("proj_git_branch_demo");
@@ -3108,7 +3343,7 @@ async fn frontier_upgrades_hooks_compact_consolidate_evolve_eval_and_jobs_e2e() 
                 "mock-acp": {
                     "enabled": true,
                     "label": "Rust Mock",
-                    "command": "orlo",
+                    "command": "wf",
                     "args": ["mock-acp"],
                     "multiplex": true,
                     "pass_mcp_servers": false,
@@ -3185,7 +3420,7 @@ async fn frontier_upgrades_hooks_compact_consolidate_evolve_eval_and_jobs_e2e() 
             "scope": "global",
             "kind": "fact",
             "title": "UART 波特率约定",
-            "content": "标准嵌入式开发板串口调试默认采用 115200 波特率。",
+            "content": "F103 测试板串口调试默认采用 115200 波特率。",
             "importance": 4
         }))
         .send()
@@ -3198,7 +3433,7 @@ async fn frontier_upgrades_hooks_compact_consolidate_evolve_eval_and_jobs_e2e() 
             "scope": "global",
             "kind": "fact",
             "title": "UART 波特率约定",
-            "content": "标准嵌入式开发板串口调试默认采用 115200 波特率。",
+            "content": "F103 测试板串口调试默认采用 115200 波特率。",
             "importance": 4
         }))
         .send()
@@ -3814,9 +4049,148 @@ async fn swarm_board_http_routes_spawn_list_read_post_privacy_and_control() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn git_suggest_commit_message_supports_generate_polish_and_safe_fallback() {
+    let dir = make_temp_repo();
+    let repo = dir.join("sample-commit-repo");
+    fs::create_dir_all(&repo).unwrap();
+    let run_g = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+    };
+    assert!(run_g(&["init"]).success());
+    let _ = run_g(&["config", "user.email", "t@example.com"]);
+    let _ = run_g(&["config", "user.name", "Tester"]);
+    fs::write(repo.join("app.rs"), "fn main() {}\n").unwrap();
+    assert!(run_g(&["add", "."]).success());
+    assert!(run_g(&["commit", "-m", "init"]).success());
+
+    // Register project and leave harnesses.json without any real CLI providers (mock-acp only)
+    fs::write(
+        dir.join("registry").join("projects.json"),
+        json!({
+            "projects": [
+                { "id": "p_git", "name": "Commit Repo", "path": repo.to_string_lossy().to_string() }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("registry").join("harnesses.json"),
+        json!({
+            "acp_providers": {
+                "mock-acp": {
+                    "enabled": true,
+                    "label": "Mock",
+                    "command": "wf",
+                    "args": ["mock-acp"],
+                    "multiplex": true,
+                    "pass_mcp_servers": false,
+                    "startup_timeout_sec": 10
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Create a real working tree edit
+    fs::write(repo.join("app.rs"), "fn main() { println!(\"hello\"); }\n").unwrap();
+
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let token = "tok-git-suggest".to_string();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some(token.clone()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: None,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let auth_hdr = format!("Bearer {}", token);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Legacy empty JSON object `{}` backward-compatible -> generate mode, falls back cleanly because only mock-acp exists
+    let r1: Value = client
+        .post(format!("{}/api/projects/p_git/git/suggest-commit-message", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1["mode"], json!("generate"));
+    assert_eq!(r1["source"], json!("heuristic"));
+    assert_eq!(r1["fallback_reason"], json!("no_real_acp_provider"));
+    assert!(r1["provider_id"].is_null());
+    assert_eq!(r1["from_staged"], json!(false));
+    assert_eq!(r1["files"], json!(["app.rs"]));
+    assert!(r1["message"].as_str().unwrap_or("").contains("app.rs"));
+
+    // 2. Polish mode with `draft` and `provider_id: "mock-acp"` -> skips mock-acp cleanly, falls back to heuristic without polluting runtime.db
+    let r2: Value = client
+        .post(format!("{}/api/projects/p_git/git/suggest-commit-message", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "draft": "修一下打印输出",
+            "provider_id": "mock-acp"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2["mode"], json!("polish"));
+    assert_eq!(r2["source"], json!("heuristic"));
+    assert_eq!(r2["fallback_reason"], json!("no_real_acp_provider"));
+    assert!(r2["message"].as_str().unwrap_or("").contains("app.rs"));
+
+    // 3. Explicit `use_ai: false` -> immediate heuristic with `ai_disabled`
+    let r3: Value = client
+        .post(format!("{}/api/projects/p_git/git/suggest-commit-message", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "use_ai": false,
+            "draft": "手动草稿"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r3["mode"], json!("polish"));
+    assert_eq!(r3["source"], json!("heuristic"));
+    assert_eq!(r3["fallback_reason"], json!("ai_disabled"));
+
+    // Verify ephemeral commit suggestion NEVER polluted supervisor_sessions in runtime.db
+    let sessions = store::list_supervisor_sessions(&dir, None, None, 50).unwrap_or_default();
+    assert!(
+        sessions.is_empty(),
+        "commit suggestion must not persist chat threads to runtime.db, found: {:?}",
+        sessions.len()
+    );
+
+    handle.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
 
 #[tokio::test]
-async fn swarm_board_http_and_mcp_orlo_board_read_preserve_long_brief_and_propagate_policy() {
+async fn swarm_board_http_and_mcp_wf_board_read_preserve_long_brief_and_propagate_policy() {
     let dir = make_temp_repo();
     fs::write(
         dir.join("registry").join("harnesses.json"),
@@ -4325,7 +4699,7 @@ impl orlo_core::embedded_browser::EmbeddedBrowserHost for MockEmbeddedBrowser {
 
 #[tokio::test]
 async fn embedded_browser_http_routes_mcp_tools_privacy_and_capture_guards() {
-    let dir = std::env::temp_dir().join(format!("orlo_browser_test_{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("ade_browser_test_{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(dir.join("registry")).unwrap();
     fs::write(dir.join("registry").join("tools.json"), json!({ "tools": {} }).to_string()).unwrap();
 
@@ -5004,23 +5378,30 @@ async fn browser_scoped_tokens_ssrf_and_self_loop_guards() {
         "browser_scope_forbidden"
     );
 
-    // Non-browser endpoints such as /api/settings are forbidden for browser tokens, allowed for master token
+    // /api/fs/write is forbidden for browser tokens, allowed for master token on docs/*.md
+    let docs_dir = dir.join("docs");
+    fs::create_dir_all(&docs_dir).unwrap();
+    let doc_file = docs_dir.join("editable.md");
+    fs::write(&doc_file, "# v1\n").unwrap();
     for tok in [&rw_tok, &ro_tok] {
         let resp = client
-            .get(format!("{}/api/settings", base))
+            .post(format!("{}/api/fs/write", base))
             .bearer_auth(tok)
+            .json(&json!({ "path": doc_file.to_string_lossy(), "content": "# hack\n" }))
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
-    let master_settings = client
-        .get(format!("{}/api/settings", base))
+    let master_save = client
+        .post(format!("{}/api/fs/write", base))
         .bearer_auth("master-secret-999")
+        .json(&json!({ "path": doc_file.to_string_lossy(), "content": "# v2\n" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(master_settings.status(), StatusCode::OK);
+    assert_eq!(master_save.status(), StatusCode::OK);
+    assert_eq!(fs::read_to_string(&doc_file).unwrap(), "# v2\n");
 
     // RO browser token: allowed reads + show panel, 403 on writes, clear=true, visible=false, and non-browser routes
     assert_eq!(
@@ -5144,7 +5525,7 @@ async fn browser_scoped_tokens_ssrf_and_self_loop_guards() {
     .await
     .unwrap();
     let b2 = h2.base_url();
-    for fake in ["orlob_rw_fake", "orlob_ro_fake"] {
+    for fake in ["wfb_rw_fake", "wfb_ro_fake"] {
         let resp = client
             .get(format!("{}/api/browser/status", b2))
             .bearer_auth(fake)
@@ -5158,3 +5539,339 @@ async fn browser_scoped_tokens_ssrf_and_self_loop_guards() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn thread_message_search_route_returns_ranked_hits() {
+    let dir = std::env::temp_dir().join(format!("ade_msg_search_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("runs")).unwrap();
+    let mut sess = orlo_core::store::SupervisorSessionRow {
+        session_id: "thr_http_fts".to_string(),
+        run_id: None,
+        step_id: None,
+        scope_kind: "thread".to_string(),
+        title: "电源联调记录".to_string(),
+        project_id: Some("proj-hw".to_string()),
+        cwd: None,
+        worktree_path: None,
+        provider_id: "mock-acp".to_string(),
+        acp_session_id: None,
+        status: "IDLE".to_string(),
+        permission_policy: "ask_all".to_string(),
+        supervision_mode: "dev".to_string(),
+        agent_info: json!({}),
+        config_options: json!([]),
+        usage: json!({}),
+        error: None,
+        created_at: "2026-12-28T00:00:00Z".to_string(),
+        updated_at: "2026-12-28T00:00:00Z".to_string(),
+        closed_at: None,
+    };
+    orlo_core::store::save_supervisor_session(&dir, &mut sess).unwrap();
+    orlo_core::store::append_supervisor_event(
+        &dir,
+        "thr_http_fts",
+        None,
+        None,
+        "assistant_message",
+        &json!({ "text": "建议假负载取 100 欧姆，保证 W6729 恒流输出稳定" }),
+    )
+    .unwrap();
+
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: None,
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: None,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let client = reqwest::Client::new();
+    let encoded_q: String = "恒流输出"
+        .bytes()
+        .map(|b| format!("%{:02X}", b))
+        .collect();
+    let resp = client
+        .get(format!(
+            "{}/api/threads/search-messages?q={}&limit=10",
+            base, encoded_q
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["query"], "恒流输出");
+    let hits = body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["session_id"], "thr_http_fts");
+    assert_eq!(hits[0]["role"], "assistant");
+    assert_eq!(hits[0]["thread_title"], "电源联调记录");
+    assert_eq!(hits[0]["seq"], 1);
+    assert!(hits[0]["snippet"].as_str().unwrap().contains("恒流输出"));
+    assert!(hits[0]["created_at"].as_str().unwrap().len() > 0);
+
+    handle.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn desktop_use_http_routes_dsh_bridge_scoped_tokens_and_guards() {
+    let dir = std::env::temp_dir().join(format!("ade_desktop_test_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("registry")).unwrap();
+    fs::write(
+        dir.join("registry").join("tools.json"),
+        json!({ "tools": {} }).to_string(),
+    )
+    .unwrap();
+
+    let token = "tok_desktop_master".to_string();
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let handle = start_on_listener_with_desktop(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some(token.clone()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: None,
+        },
+        Arc::new(orlo_core::desktop_use::MockDesktopHost::new(dir.clone())),
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let master_hdr = format!("Bearer {}", token);
+    let rw_hdr = format!("Bearer {}", handle.desktop_rw_token);
+    let ro_hdr = format!("Bearer {}", handle.desktop_ro_token);
+    assert!(handle.desktop_rw_token.starts_with(orlo_core::desktop_use::DESKTOP_RW_TOKEN_PREFIX));
+    assert!(handle.desktop_ro_token.starts_with(orlo_core::desktop_use::DESKTOP_RO_TOKEN_PREFIX));
+
+    // 1. Unauthenticated rejected (401)
+    assert_eq!(
+        client
+            .get(format!("{}/api/desktop/status", base))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Scoped token boundaries: wfd_rw_* blocked outside /api/desktop/*; wfd_ro_* blocked on mutations
+    assert_eq!(
+        client
+            .get(format!("{}/api/overview", base))
+            .header("Authorization", &rw_hdr)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/desktop/bind", base))
+            .header("Authorization", &ro_hdr)
+            .json(&json!({ "process_name": "DeviceProgrammer.exe" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/desktop/act", base))
+            .header("Authorization", &ro_hdr)
+            .json(&json!({ "action": "invoke", "target_ref": "@u2" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/api/desktop/windows", base))
+            .header("Authorization", &ro_hdr)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 3. Blocked security process rejected with 403 forbidden_target
+    let blocked_resp = client
+        .post(format!("{}/api/desktop/bind", base))
+        .header("Authorization", &rw_hdr)
+        .json(&json!({ "process_name": "consent.exe" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Bind -> Snapshot (password masked) -> ReadText (password blocked, log works)
+    let bind_val: Value = client
+        .post(format!("{}/api/desktop/bind", base))
+        .header("Authorization", &rw_hdr)
+        .json(&json!({ "process_name": "DeviceProgrammer.exe" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bind_val["ok"], json!(true));
+
+    let snap: Value = client
+        .post(format!("{}/api/desktop/snapshot", base))
+        .header("Authorization", &ro_hdr)
+        .json(&json!({ "som": true, "grid": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap["ok"], json!(true));
+    let nodes = snap["nodes"].as_array().unwrap();
+    let pwd_node = nodes.iter().find(|n| n["ref_id"] == "@u4").unwrap();
+    assert_eq!(pwd_node["is_password"], json!(true));
+    assert_eq!(pwd_node["value"], json!("***"));
+
+    // Password control read_text rejected (403)
+    assert_eq!(
+        client
+            .post(format!("{}/api/desktop/read_text", base))
+            .header("Authorization", &ro_hdr)
+            .json(&json!({ "target_ref": "@u4" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // Output log read_text succeeds
+    let log_val: Value = client
+        .post(format!("{}/api/desktop/read_text", base))
+        .header("Authorization", &ro_hdr)
+        .json(&json!({ "target_ref": "@u5", "tail_lines": 20 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(log_val["ok"], json!(true));
+    assert!(log_val["text"].as_str().unwrap().contains("Verify OK"));
+
+    // 5. High-risk control (@u3 Mass Erase) rejected with 409 unless confirm_high_risk=true
+    let hr_resp = client
+        .post(format!("{}/api/desktop/act", base))
+        .header("Authorization", &rw_hdr)
+        .json(&json!({ "action": "invoke", "target_ref": "@u3" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hr_resp.status(), StatusCode::CONFLICT);
+    let hr_body: Value = hr_resp.json().await.unwrap();
+    assert_eq!(hr_body["code"], json!("high_risk_confirmation_required"));
+
+    let hr_ok: Value = client
+        .post(format!("{}/api/desktop/act", base))
+        .header("Authorization", &rw_hdr)
+        .json(&json!({ "action": "invoke", "target_ref": "@u3", "confirm_high_risk": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hr_ok["ok"], json!(true));
+
+    // 6. Emergency stop halts subsequent act calls (409 emergency_stopped)
+    let _ = client
+        .post(format!("{}/api/desktop/emergency_stop", base))
+        .header("Authorization", &rw_hdr)
+        .json(&json!({ "stopped": true }))
+        .send()
+        .await
+        .unwrap();
+    let halted = client
+        .post(format!("{}/api/desktop/act", base))
+        .header("Authorization", &rw_hdr)
+        .json(&json!({ "action": "invoke", "target_ref": "@u2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(halted.status(), StatusCode::CONFLICT);
+    let _ = client
+        .post(format!("{}/api/desktop/emergency_stop", base))
+        .header("Authorization", &rw_hdr)
+        .json(&json!({ "stopped": false }))
+        .send()
+        .await
+        .unwrap();
+
+    // 7. Zero-Python Tier 4 DSH plugin routes (/api/plugins/computer-use/dsh/*) + capture PNG & traversal guard
+    let dsh_cfg: Value = client
+        .get(format!("{}/api/plugins/computer-use/dsh/config", base))
+        .header("Authorization", &master_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dsh_cfg["ok"], json!(true));
+    assert_eq!(dsh_cfg["supported"], json!(true));
+
+    let dsh_shot: Value = client
+        .post(format!("{}/api/plugins/computer-use/dsh/op", base))
+        .header("Authorization", &master_hdr)
+        .json(&json!({ "action": "screenshot", "som": true, "grid": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dsh_shot["ok"], json!(true));
+    let fname = dsh_shot["filename"].as_str().unwrap();
+
+    let png_resp = client
+        .get(format!("{}/api/plugins/computer-use/dsh/captures/{}", base, fname))
+        .header("Authorization", &master_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(png_resp.status(), StatusCode::OK);
+    let png_bytes = png_resp.bytes().await.unwrap();
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
+
+    // Path traversal blocked (400)
+    assert_eq!(
+        client
+            .get(format!("{}/api/desktop/captures/..%2Fsecret.png", base))
+            .header("Authorization", &master_hdr)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    handle.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

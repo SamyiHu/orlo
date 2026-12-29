@@ -10,7 +10,11 @@ import {
 } from "lucide-react";
 import type { AppSettingsPayload } from "../../api/client";
 import type { OverviewData } from "../../types";
-import type { UiPrefs } from "../../utils/uiPrefs";
+import {
+  DEFAULT_FOOTER_BAR_VISIBILITY,
+  type FooterBarVisibilityPrefs,
+  type UiPrefs,
+} from "../../utils/uiPrefs";
 import type { StudioTab } from "../../stores/graphStore";
 import { SelectPopover, type SelectOption } from "../../components/SelectPopover";
 import { SlidingIndicatorTrack } from "../../components/SlidingIndicatorTrack";
@@ -47,7 +51,7 @@ export interface GeneralTabProps {
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
 
-export const GeneralTab: React.FC<GeneralTabProps> = ({
+export const GeneralTab: React.FC<GeneralTabProps> = React.memo(({
   section,
   tabPanelAnimClass,
   viewMode,
@@ -344,6 +348,73 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
           </SlidingIndicatorTrack>
         </div>
 
+        <div className="ade-settings-row" data-testid="settings-footer-bar-visible-row">
+          <div className="ade-settings-label">
+            <strong>{t("general.footerBarVisible")}</strong>
+            <span>{t("general.footerBarVisibleDesc")}</span>
+          </div>
+          <label className="ade-switch">
+            <input
+              type="checkbox"
+              checked={(uiPrefs.footerBar ?? DEFAULT_FOOTER_BAR_VISIBILITY).visible !== false}
+              data-testid="settings-footer-bar-visible-toggle"
+              onChange={(e) => {
+                const cur: FooterBarVisibilityPrefs = {
+                  ...DEFAULT_FOOTER_BAR_VISIBILITY,
+                  ...(uiPrefs.footerBar || {}),
+                };
+                patchUiPrefs({ footerBar: { ...cur, visible: e.target.checked } });
+              }}
+            />
+            <span>
+              {(uiPrefs.footerBar ?? DEFAULT_FOOTER_BAR_VISIBILITY).visible !== false
+                ? t("common.enabled")
+                : t("common.disabled")}
+            </span>
+          </label>
+        </div>
+
+        {(uiPrefs.footerBar ?? DEFAULT_FOOTER_BAR_VISIBILITY).visible !== false && (
+          <div className="ade-settings-row" data-testid="settings-footer-bar-items-row">
+            <div className="ade-settings-label">
+              <strong>{t("general.footerBarItems")}</strong>
+              <span>{t("general.footerBarItemsDesc")}</span>
+            </div>
+            <div className="ade-footer-vis-chips" role="group" aria-label={t("general.footerBarItems")}>
+              {(
+                [
+                  { key: "speed", label: t("general.footerBarSpeed") },
+                  { key: "cache", label: t("general.footerBarCache") },
+                  { key: "pluginDock", label: t("general.footerBarPluginDock") },
+                  { key: "quota", label: t("general.footerBarQuota") },
+                  { key: "context", label: t("general.footerBarContext") },
+                ] as const
+              ).map((item) => {
+                const cur: FooterBarVisibilityPrefs = {
+                  ...DEFAULT_FOOTER_BAR_VISIBILITY,
+                  ...(uiPrefs.footerBar || {}),
+                };
+                const active = cur[item.key] !== false;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    aria-pressed={active}
+                    data-testid={`settings-footer-item-${item.key}`}
+                    className={`ade-footer-vis-chip ${active ? "is-active" : ""}`}
+                    onClick={() =>
+                      patchUiPrefs({ footerBar: { ...cur, [item.key]: !active } })
+                    }
+                  >
+                    {active && <Check size={11} strokeWidth={2.4} />}
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         <div className="ade-settings-row" data-testid="settings-canvas-edge-style-row">
           <div className="ade-settings-label">
             <strong>{t("general.edgeStyle")}</strong>
@@ -462,4 +533,4 @@ export const GeneralTab: React.FC<GeneralTabProps> = ({
     </div>
   </div>
   );
-};
+});

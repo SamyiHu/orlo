@@ -1,8 +1,9 @@
 {
-  "default_profile": "single",
+  "default_profile": "lead_worker_agy_dsh",
   "profiles": [
     {
-      "description": "Use the currently selected ACP engine directly without automatic cross-ACP delegation.",
+      "description": "由当前选中的引擎直接处理，不拆分委派。",
+      "icon": "cpu",
       "id": "single",
       "mode": "single",
       "name": "单引擎直连",
@@ -10,56 +11,63 @@
       "system_instruction": ""
     },
     {
-      "description": "Lead ACP handles planning, architecture, and final review; worker ACP handles parallel search, localized edits, and docs.",
+      "auto_review_on_diff": false,
+      "description": "AGY 负责规划与验收，代码检索、实现与文档交给 DSH。",
+      "groups": [],
+      "icon": "git-fork",
       "id": "lead_worker_agy_dsh",
       "lead": {
         "provider_id": "agy-acp",
         "supervision_mode": "dev"
       },
+      "max_concurrency": 4,
+      "max_tasks_per_turn": 32,
       "mode": "lead_worker",
       "name": "主从委派（AGY 规划 + DSH 执行）",
       "roles": {
         "coder": {
           "effort": "high",
-          "model": "",
+          "model": "[\"zai-coding-cn\",\"glm-5.3-flash\"]",
           "provider_id": "dsh-acp",
           "supervision_mode": "dev"
         },
         "planner": {
           "effort": "high",
-          "model": "",
+          "model": "gemini-4-neon",
           "provider_id": "agy-acp",
           "supervision_mode": "triage"
         },
         "researcher": {
           "effort": "default",
-          "model": "",
-          "provider_id": "dsh-acp",
+          "model": "gemini-4-neon",
+          "provider_id": "agy-acp",
           "supervision_mode": "triage"
         },
         "reviewer": {
           "effort": "high",
-          "model": "",
+          "model": "gemini-4-neon",
           "provider_id": "agy-acp",
           "supervision_mode": "triage"
         }
       },
-      "system_instruction": "You are acting as the lead orchestrator: handle planning, interface boundaries, and final verification; delegate batched code search, focused edits, or documentation via `orlo_acp_delegate(role='coder'|'researcher', ...)` or `orlo_acp_fanout(...)`."
+      "system_instruction": "你当前作为主控编排器运行：由你负责任务拆解、接口把关与最终汇总；当涉及批量代码检索、局部改动、脚本编写或中文文档整理时，优先调用 `wf_acp_delegate(role='coder'|'researcher', ...)` 或 `wf_acp_fanout(...)` 委派给专员 ACP 执行，收到结果后再复核输出。",
+      "warm_pool": true
     },
     {
       "auto_review_on_diff": true,
-      "description": "After code edits, invoke an independent read-only ACP reviewer to check edge cases and regression risks.",
+      "description": "DSH 编写代码后，交由 AGY 以只读模式复查改动。",
+      "icon": "shield-check",
       "id": "builder_reviewer",
       "lead": {
         "provider_id": "dsh-acp",
         "supervision_mode": "dev"
       },
       "mode": "builder_reviewer",
-      "name": "写审分离（编码 + 只读审阅）",
+      "name": "写审分离（DSH 编码 + AGY 只读审阅）",
       "roles": {
         "coder": {
           "effort": "high",
-          "model": "",
+          "model": "DeepSeek-V4.1-Flash",
           "provider_id": "dsh-acp",
           "supervision_mode": "dev"
         },
@@ -70,22 +78,23 @@
           "supervision_mode": "triage"
         }
       },
-      "system_instruction": "Builder/Reviewer mode is active: after significant changes, call `orlo_acp_delegate(role='reviewer', ...)` to run an independent read-only review before finalizing."
+      "system_instruction": "当前启用【写审分离模式】：你在完成关键代码修改或方案设计后，应调用 `wf_acp_delegate(role='reviewer', ...)` 拉起独立只读审阅 ACP 检查边界条件、回归风险与规范一致性，若发现阻断项须修复后再交付。"
     },
     {
-      "description": "Route planning, coding, research, and review across local ACP engines (AGY / DSH / OpenCode).",
+      "description": "按任务类型将规划、编码、检索和审阅分配给不同引擎。",
+      "icon": "network",
       "id": "role_router_multi",
       "lead": {
         "provider_id": "agy-acp",
         "supervision_mode": "dev"
       },
       "mode": "role_router",
-      "name": "多角色路由（AGY / DSH / OpenCode）",
+      "name": "多角色路由（AGY / DSH / OpenCode 协同）",
       "roles": {
         "coder": {
           "effort": "default",
           "model": "",
-          "provider_id": "opencode-acp",
+          "provider_id": "opencode",
           "supervision_mode": "dev"
         },
         "planner": {
@@ -96,7 +105,7 @@
         },
         "researcher": {
           "effort": "default",
-          "model": "",
+          "model": "DeepSeek-V4.1-Flash",
           "provider_id": "dsh-acp",
           "supervision_mode": "triage"
         },
@@ -107,7 +116,7 @@
           "supervision_mode": "triage"
         }
       },
-      "system_instruction": "Multi-role routing is active: call `orlo_acp_catalog()` to inspect role bindings and coordinate via `orlo_acp_delegate` / `orlo_acp_fanout`."
+      "system_instruction": "当前启用【多角色路由模式】：可先用 `wf_acp_catalog()` 查看本机各角色绑定，再通过 `wf_acp_delegate(role=...)` 或 `wf_acp_fanout(...)` 按需调度 planner / coder / researcher / reviewer 协同完成复杂工程任务。"
     },
     {
       "auto_review_on_diff": false,
@@ -120,38 +129,51 @@
         "max_wakeups_total": 24,
         "wall_clock_sec": 600
       },
-      "description": "Heterogeneous multi-ACP Swarm Board: coordinator spawns backend/frontend writers in isolated worktrees plus a read-only verifier; members sleep at zero token cost and wake on @mention.",
+      "description": "AGY 负责统筹规划与独立只读验证，DSH 并行多模块施工；成员通过共享留言板 @mention 休眠唤醒协作，写角色自动隔离 Worktree。",
+      "groups": [],
+      "icon": "hexagon",
       "id": "heterogeneous_swarm_agy_dsh",
       "lead": {
         "provider_id": "agy-acp",
         "supervision_mode": "dev"
       },
+      "max_concurrency": 4,
+      "max_tasks_per_turn": 32,
       "mode": "swarm_board",
-      "name": "异构蜂群（留言板协作 + 独立验证）",
+      "name": "异构蜂群（AGY 统筹验收 + DSH 并行施工）",
       "roles": {
         "backend": {
           "effort": "high",
           "label": "后端施工",
-          "model": "",
-          "provider_id": "dsh-acp",
+          "model": "gemini-4-neon",
+          "provider_id": "agy-acp",
           "supervision_mode": "dev"
+        },
+        "browser": {
+          "effort": "low",
+          "label": "浏览器",
+          "model": "gemini-helium",
+          "provider_id": "agy-acp",
+          "supervision_mode": "dev",
+          "warm_pool": true
         },
         "frontend": {
           "effort": "high",
           "label": "前端施工",
-          "model": "",
-          "provider_id": "dsh-acp",
+          "model": "gemini-4-neon",
+          "provider_id": "agy-acp",
           "supervision_mode": "dev"
         },
         "verifier": {
           "effort": "high",
           "label": "独立验证",
-          "model": "",
+          "model": "gemini-pro-orchestrator",
           "provider_id": "agy-acp",
           "supervision_mode": "triage"
         }
       },
-      "system_instruction": "Heterogeneous Swarm Board mode is active: use `orlo_board_spawn` to launch specialists in isolated worktrees with an initial brief, coordinate via `orlo_board_post` (`@member` mentions), and inspect progress with `orlo_board_read`."
+      "system_instruction": "你当前作为异构蜂群主控 Coordinator：调用 `wf_board_spawn` 按模块拉起并行施工成员与只读 `@verifier`，通过 `wf_board_post` 在共享留言板协调接口与打回修复；所有写角色自动隔离在独立 Git Worktree，最终验证通过后向用户汇总合入。",
+      "warm_pool": false
     }
   ]
 }

@@ -25,6 +25,7 @@ export type SendShortcutMode = "enter" | "ctrl_enter";
 export type BusySendMode = "queue" | "steer";
 export type ChatWidthPreset = "narrow" | "standard" | "wide";
 export type HomeLayoutPreset = "classic" | "antigravity" | "codex" | "docked";
+export type UserBubbleStyle = "soft_cloud" | "accent_frost" | "porcelain";
 export type TraceDisplayMode = "segmented" | "unified";
 export type CanvasEdgeStyle = "ortho" | "bezier";
 export type SidebarMode = "focus" | "full";
@@ -33,13 +34,15 @@ export type HolidayEffectsMode = "auto" | "on" | "off";
 export type UsageMetricMode = "speed" | "total_tokens";
 export type { ResolvedLocale, UiLocaleChoice };
 
-export const DEFAULT_FOCUS_MORE_TABS: readonly string[] = [
+export const DEFAULT_SIDEBAR_FOLDED_TABS: readonly string[] = [
   "studio",
   "programs",
   "history",
   "bots",
   "memory",
 ] as const;
+
+export const DEFAULT_FOCUS_MORE_TABS: readonly string[] = DEFAULT_SIDEBAR_FOLDED_TABS;
 
 const DEFAULT_FOCUS_MORE_TAB_SET = new Set<string>(DEFAULT_FOCUS_MORE_TABS);
 
@@ -128,6 +131,52 @@ export function getHomeLayoutOptions(locale: ResolvedLocale): readonly HomeLayou
   return locale === "en-US" ? HOME_LAYOUT_OPTIONS_EN : HOME_LAYOUT_OPTIONS;
 }
 
+export interface UserBubbleStyleOptionMeta {
+  id: UserBubbleStyle;
+  label: string;
+  subtitle: string;
+}
+
+export const USER_BUBBLE_STYLE_OPTIONS: readonly UserBubbleStyleOptionMeta[] = [
+  {
+    id: "soft_cloud",
+    label: "柔雾泡",
+    subtitle: "无边框轻雾底色，雕塑感收角，安静耐看",
+  },
+  {
+    id: "accent_frost",
+    label: "微沁琉璃",
+    subtitle: "主题色微沁底纹与细高光描边，通透精致",
+  },
+  {
+    id: "porcelain",
+    label: "白瓷浮雕",
+    subtitle: "呼应底部输入框的纯净浮雕卡片，立体利落",
+  },
+] as const;
+
+export const USER_BUBBLE_STYLE_OPTIONS_EN: readonly UserBubbleStyleOptionMeta[] = [
+  {
+    id: "soft_cloud",
+    label: "Soft Cloud",
+    subtitle: "Borderless whisper-soft neutral tint with a sculpted tail corner",
+  },
+  {
+    id: "accent_frost",
+    label: "Accent Frost",
+    subtitle: "Delicate theme-tinted fill with a crisp hairline rim and specular top",
+  },
+  {
+    id: "porcelain",
+    label: "Porcelain",
+    subtitle: "Elevated card surface echoing the floating composer with micro-shadow",
+  },
+] as const;
+
+export function getUserBubbleStyleOptions(locale: ResolvedLocale): readonly UserBubbleStyleOptionMeta[] {
+  return locale === "en-US" ? USER_BUBBLE_STYLE_OPTIONS_EN : USER_BUBBLE_STYLE_OPTIONS;
+}
+
 export const UI_FONT_STACKS: Record<Exclude<UiFontPreset, "theme">, string> = {
   inter: '"Inter", "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif',
   noto: '"Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif',
@@ -140,6 +189,54 @@ export interface NotifyEventPrefs {
   replyDone: boolean;
   gateWait: boolean;
   runError: boolean;
+}
+
+export interface FooterBarVisibilityPrefs {
+  /** Master toggle for the composer bottom status bar (speed/cache/plugin dock/quota/context). */
+  visible: boolean;
+  /** Output speed (t/s) or total context tokens metric button. */
+  speed: boolean;
+  /** Prompt cache hit-rate lattice pill. */
+  cache: boolean;
+  /** Center plugin quick-dock strip (Visio / Browser / Serial / manage). */
+  pluginDock: boolean;
+  /** Model quota / balance orb pill. */
+  quota: boolean;
+  /** Context window usage ring pill. */
+  context: boolean;
+}
+
+export const DEFAULT_FOOTER_BAR_VISIBILITY: FooterBarVisibilityPrefs = {
+  visible: true,
+  speed: true,
+  cache: true,
+  pluginDock: true,
+  quota: true,
+  context: true,
+};
+
+export function hasAnyFooterBarItem(fb: FooterBarVisibilityPrefs): boolean {
+  return Boolean(fb.speed || fb.cache || fb.pluginDock || fb.quota || fb.context);
+}
+
+/**
+ * Keeps master `visible` and the 5 individual module toggles strictly consistent:
+ * - Turning master `visible` ON when all 5 modules were previously off restores all 5 modules
+ *   so enabling the switch always displays the bar immediately.
+ * - Turning off the last remaining module automatically flips `visible` to `false` so the
+ *   master switch never falsely reads "Enabled" while the bar is completely hidden.
+ */
+export function normalizeFooterBarPrefs(
+  next: FooterBarVisibilityPrefs,
+  prev?: FooterBarVisibilityPrefs
+): FooterBarVisibilityPrefs {
+  if (!hasAnyFooterBarItem(next)) {
+    if (prev && !prev.visible && next.visible) {
+      return { ...DEFAULT_FOOTER_BAR_VISIBILITY, visible: true };
+    }
+    return { ...next, visible: false };
+  }
+  return next;
 }
 
 export interface ThemeColorPalette {
@@ -166,16 +263,20 @@ export interface UiPrefs {
   uiScale: number;
   chatWidth: ChatWidthPreset;
   homeLayout: HomeLayoutPreset;
+  userBubbleStyle: UserBubbleStyle;
   traceDisplayMode: TraceDisplayMode;
   reduceMotion: boolean;
   chatEffects: boolean;
   holidayEffects: HolidayEffectsMode;
   holidayTheme: HolidayThemeChoice;
   usageMetricMode: UsageMetricMode;
+  footerBar: FooterBarVisibilityPrefs;
   showSidebarPerfHud: boolean;
   sectionGuidesEnabled: boolean;
   canvasEdgeStyle: CanvasEdgeStyle;
   sidebarMode: SidebarMode;
+  /** Legacy tab IDs folded inside the collapsible "更多工作台" drawer (retained for backward compatibility). */
+  sidebarFoldedTabs: string[];
   /** Sparse per-item sidebar placement overrides (`tabId` or `"plugin:<id>"` -> `"top" | "more" | "hidden"`). */
   sidebarItemPlacement: Record<string, SidebarItemPlacement>;
   /** Whether to show the Pinned workflows/automations section in the left sidebar. */
@@ -208,16 +309,19 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   uiScale: 0,
   chatWidth: "standard",
   homeLayout: "classic",
+  userBubbleStyle: "soft_cloud",
   traceDisplayMode: "segmented",
   reduceMotion: false,
   chatEffects: true,
   holidayEffects: "auto",
   holidayTheme: "auto",
   usageMetricMode: "speed",
+  footerBar: { ...DEFAULT_FOOTER_BAR_VISIBILITY },
   showSidebarPerfHud: false,
   sectionGuidesEnabled: true,
   canvasEdgeStyle: "ortho",
   sidebarMode: "focus",
+  sidebarFoldedTabs: [...DEFAULT_SIDEBAR_FOLDED_TABS],
   sidebarItemPlacement: {},
   showPinnedSection: true,
   sendShortcut: "enter",
@@ -245,6 +349,7 @@ const VALID_FONTS = new Set<UiFontPreset>(["theme", "inter", "noto", "harmony", 
 const VALID_DENSITIES = new Set<UiDensity>(["compact", "default", "comfortable"]);
 const VALID_CHAT_WIDTHS = new Set<ChatWidthPreset>(["narrow", "standard", "wide"]);
 const VALID_HOME_LAYOUTS = new Set<HomeLayoutPreset>(["classic", "antigravity", "codex", "docked"]);
+const VALID_USER_BUBBLE_STYLES = new Set<UserBubbleStyle>(["soft_cloud", "accent_frost", "porcelain"]);
 const VALID_TRACE_DISPLAY_MODES = new Set<TraceDisplayMode>(["segmented", "unified"]);
 const VALID_EDGE_STYLES = new Set<CanvasEdgeStyle>(["ortho", "bezier"]);
 const VALID_SIDEBAR_MODES = new Set<SidebarMode>(["focus", "full"]);
@@ -329,6 +434,9 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
     homeLayout: VALID_HOME_LAYOUTS.has(parsed.homeLayout)
       ? parsed.homeLayout
       : DEFAULT_UI_PREFS.homeLayout,
+    userBubbleStyle: VALID_USER_BUBBLE_STYLES.has(parsed.userBubbleStyle)
+      ? parsed.userBubbleStyle
+      : DEFAULT_UI_PREFS.userBubbleStyle,
     traceDisplayMode: VALID_TRACE_DISPLAY_MODES.has(parsed.traceDisplayMode)
       ? parsed.traceDisplayMode
       : DEFAULT_UI_PREFS.traceDisplayMode,
@@ -338,6 +446,21 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
     sidebarMode: VALID_SIDEBAR_MODES.has(parsed.sidebarMode)
       ? parsed.sidebarMode
       : DEFAULT_UI_PREFS.sidebarMode,
+    sidebarFoldedTabs: (() => {
+      if (!Array.isArray(parsed.sidebarFoldedTabs)) {
+        return [...DEFAULT_SIDEBAR_FOLDED_TABS];
+      }
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const item of parsed.sidebarFoldedTabs) {
+        if (typeof item !== "string") continue;
+        const clean = item.trim();
+        if (!clean || seen.has(clean)) continue;
+        seen.add(clean);
+        out.push(clean);
+      }
+      return out;
+    })(),
     sidebarItemPlacement: (() => {
       const out: Record<string, SidebarItemPlacement> = {};
       if (
@@ -354,13 +477,21 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
         }
         return out;
       }
-      // Transparent backward-compatible migration from legacy `sidebarFoldedTabs: string[]`
+      // Seamless backward-compatible migration from legacy `sidebarFoldedTabs: string[]`:
+      // preserve both folded items ("more") and any default-folded tabs the user unfolded ("top").
       if (Array.isArray(parsed?.sidebarFoldedTabs)) {
+        const foldedSet = new Set<string>();
         for (const item of parsed.sidebarFoldedTabs) {
           if (typeof item !== "string") continue;
           const clean = item.trim();
           if (clean) {
+            foldedSet.add(clean);
             out[clean] = "more";
+          }
+        }
+        for (const defaultFolded of DEFAULT_SIDEBAR_FOLDED_TABS) {
+          if (!foldedSet.has(defaultFolded)) {
+            out[defaultFolded] = "top";
           }
         }
       }
@@ -385,6 +516,32 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
     usageMetricMode: VALID_USAGE_METRIC_MODES.has(parsed.usageMetricMode)
       ? parsed.usageMetricMode
       : DEFAULT_UI_PREFS.usageMetricMode,
+    footerBar: normalizeFooterBarPrefs({
+      visible:
+        typeof parsed?.footerBar?.visible === "boolean"
+          ? parsed.footerBar.visible
+          : DEFAULT_FOOTER_BAR_VISIBILITY.visible,
+      speed:
+        typeof parsed?.footerBar?.speed === "boolean"
+          ? parsed.footerBar.speed
+          : DEFAULT_FOOTER_BAR_VISIBILITY.speed,
+      cache:
+        typeof parsed?.footerBar?.cache === "boolean"
+          ? parsed.footerBar.cache
+          : DEFAULT_FOOTER_BAR_VISIBILITY.cache,
+      pluginDock:
+        typeof parsed?.footerBar?.pluginDock === "boolean"
+          ? parsed.footerBar.pluginDock
+          : DEFAULT_FOOTER_BAR_VISIBILITY.pluginDock,
+      quota:
+        typeof parsed?.footerBar?.quota === "boolean"
+          ? parsed.footerBar.quota
+          : DEFAULT_FOOTER_BAR_VISIBILITY.quota,
+      context:
+        typeof parsed?.footerBar?.context === "boolean"
+          ? parsed.footerBar.context
+          : DEFAULT_FOOTER_BAR_VISIBILITY.context,
+    }),
     notifyEvents: {
       ...DEFAULT_UI_PREFS.notifyEvents,
       ...(parsed?.notifyEvents || {}),
@@ -463,8 +620,12 @@ export function applyCustomThemeColors(prefs: UiPrefs, explicitTheme?: "light" |
   const pal = prefs.customColors?.[activeMode] || DEFAULT_CUSTOM_COLORS[activeMode];
 
   const setOrClear = (prop: string, val: string | null) => {
-    if (val) root.style.setProperty(prop, val);
-    else root.style.removeProperty(prop);
+    const cur = root.style.getPropertyValue(prop);
+    if (val) {
+      if (cur !== val) root.style.setProperty(prop, val);
+    } else if (cur) {
+      root.style.removeProperty(prop);
+    }
   };
 
   const bgRgb = pal.background ? parseHexColor(pal.background) : null;
@@ -698,19 +859,32 @@ export function applyActiveThemeFromBackend(
 export function applyUiPrefsToDom(prefs: UiPrefs): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
-  root.setAttribute("lang", resolveLocale(prefs.locale));
-  root.setAttribute("data-style", prefs.uiStyle || "apple");
-  root.setAttribute("data-density", prefs.uiDensity || "default");
-  root.setAttribute("data-chat-width", prefs.chatWidth || "standard");
-  root.setAttribute("data-home-layout", prefs.homeLayout || "classic");
-  root.setAttribute("data-trace-mode", prefs.traceDisplayMode || "segmented");
-  root.setAttribute("data-sidebar-mode", prefs.sidebarMode || "focus");
+  const setAttrIfChanged = (name: string, val: string) => {
+    if (root.getAttribute(name) !== val) root.setAttribute(name, val);
+  };
+  const setStyleIfChanged = (prop: string, val: string | null) => {
+    const cur = root.style.getPropertyValue(prop);
+    if (val) {
+      if (cur !== val) root.style.setProperty(prop, val);
+    } else if (cur) {
+      root.style.removeProperty(prop);
+    }
+  };
+
+  setAttrIfChanged("lang", resolveLocale(prefs.locale));
+  setAttrIfChanged("data-style", prefs.uiStyle || "apple");
+  setAttrIfChanged("data-density", prefs.uiDensity || "default");
+  setAttrIfChanged("data-chat-width", prefs.chatWidth || "standard");
+  setAttrIfChanged("data-home-layout", prefs.homeLayout || "classic");
+  setAttrIfChanged("data-user-bubble-style", prefs.userBubbleStyle || "soft_cloud");
+  setAttrIfChanged("data-trace-mode", prefs.traceDisplayMode || "segmented");
+  setAttrIfChanged("data-sidebar-mode", prefs.sidebarMode || "focus");
   if (prefs.reduceMotion) {
-    root.setAttribute("data-perf-mode", "lite");
-  } else {
+    setAttrIfChanged("data-perf-mode", "lite");
+  } else if (root.hasAttribute("data-perf-mode")) {
     root.removeAttribute("data-perf-mode");
   }
-  root.setAttribute("data-chat-effects", prefs.chatEffects && !prefs.reduceMotion ? "on" : "off");
+  setAttrIfChanged("data-chat-effects", prefs.chatEffects && !prefs.reduceMotion ? "on" : "off");
   const customFontClean = (prefs.customFont || "").trim().replace(/[";]/g, "");
   if (customFontClean) {
     const fallback =
@@ -718,14 +892,14 @@ export function applyUiPrefsToDom(prefs: UiPrefs): void {
         ? UI_FONT_STACKS[prefs.uiFont]
         : '"PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
     const stack = `"${customFontClean}", ${fallback}`;
-    root.style.setProperty("--font-sans", stack);
-    root.style.setProperty("--font-heading", stack);
+    setStyleIfChanged("--font-sans", stack);
+    setStyleIfChanged("--font-heading", stack);
   } else if (prefs.uiFont && prefs.uiFont !== "theme" && UI_FONT_STACKS[prefs.uiFont]) {
-    root.style.setProperty("--font-sans", UI_FONT_STACKS[prefs.uiFont]);
-    root.style.setProperty("--font-heading", UI_FONT_STACKS[prefs.uiFont]);
+    setStyleIfChanged("--font-sans", UI_FONT_STACKS[prefs.uiFont]);
+    setStyleIfChanged("--font-heading", UI_FONT_STACKS[prefs.uiFont]);
   } else {
-    root.style.removeProperty("--font-sans");
-    root.style.removeProperty("--font-heading");
+    setStyleIfChanged("--font-sans", null);
+    setStyleIfChanged("--font-heading", null);
   }
   applyCustomThemeColors(prefs);
   if (Object.keys(lastCustomTokens).length > 0) {
@@ -754,6 +928,10 @@ export function saveUiPrefs(patch: Partial<UiPrefs>): UiPrefs {
   const next: UiPrefs = {
     ...cur,
     ...patch,
+    sidebarFoldedTabs:
+      patch.sidebarFoldedTabs !== undefined
+        ? [...patch.sidebarFoldedTabs]
+        : [...cur.sidebarFoldedTabs],
     sidebarItemPlacement:
       patch.sidebarItemPlacement !== undefined
         ? { ...patch.sidebarItemPlacement }
@@ -766,6 +944,14 @@ export function saveUiPrefs(patch: Partial<UiPrefs>): UiPrefs {
       ...cur.notifyEvents,
       ...(patch.notifyEvents || {}),
     },
+    footerBar: normalizeFooterBarPrefs(
+      {
+        ...DEFAULT_FOOTER_BAR_VISIBILITY,
+        ...(cur.footerBar || {}),
+        ...(patch.footerBar || {}),
+      },
+      cur.footerBar
+    ),
     customColors: {
       light: {
         ...cur.customColors.light,
@@ -787,8 +973,7 @@ export function saveUiPrefs(patch: Partial<UiPrefs>): UiPrefs {
   if (
     patch.uiStyle !== undefined ||
     patch.customColors !== undefined ||
-    patch.uiDensity !== undefined ||
-    patch.homeLayout !== undefined
+    patch.uiDensity !== undefined
   ) {
     withInstantThemeSwitch(() => applyUiPrefsToDom(next));
   } else {

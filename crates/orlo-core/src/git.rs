@@ -518,7 +518,7 @@ pub fn load_projects_registry(data_dir: &Path) -> Vec<Value> {
 
     if projects_order.is_empty() && deleted_ids.is_empty() {
         let fallback = json!({
-            "id": "orlo-self",
+            "id": "workflow-self",
             "name": "Workflow Runtime",
             "path": "${ORLO_ROOT}",
             "description": "Current workflow runtime repository",
@@ -528,8 +528,8 @@ pub fn load_projects_registry(data_dir: &Path) -> Vec<Value> {
             ]
         });
         if let Some(obj) = fallback.as_object() {
-            projects_order.push("orlo-self".to_string());
-            projects_map.insert("orlo-self".to_string(), obj.clone());
+            projects_order.push("workflow-self".to_string());
+            projects_map.insert("workflow-self".to_string(), obj.clone());
         }
     }
 
@@ -1646,6 +1646,36 @@ pub async fn remove_worktree(
     Ok(json!({ "removed": norm_slash(&c_target) }))
 }
 
+/// Deletes a runtime-managed `wt/*` branch (created by `create_worktree`) after its worktree
+/// was removed, e.g. when rolling back an aborted swarm board spawn. Refuses any other branch.
+pub async fn delete_runtime_worktree_branch(
+    data_dir: &Path,
+    project_id: &str,
+    branch: &str,
+) -> Result<(), GitError> {
+    validate_project_id_segment(project_id)?;
+    let clean = branch.trim();
+    if !clean.starts_with("wt/")
+        || clean.contains("..")
+        || clean.contains("@{")
+        || clean.ends_with('/')
+        || clean.ends_with(".lock")
+        || !safe_branch_re().is_match(clean)
+    {
+        return Err(GitError::forbidden(
+            "Only runtime-managed wt/* branches can be deleted via this helper.",
+        ));
+    }
+    let proj = get_project(data_dir, project_id)?;
+    let repo = PathBuf::from(proj.get("path").and_then(|v| v.as_str()).unwrap_or(""));
+    let (rc, stdout, stderr) = run_git(&repo, &["branch", "-D", clean], 10).await;
+    if rc != 0 {
+        let msg = if !stderr.trim().is_empty() { stderr.trim() } else { stdout.trim() };
+        return Err(GitError::bad_request(format!("git branch -D failed: {}", msg)));
+    }
+    Ok(())
+}
+
 pub async fn get_diff(
     data_dir: &Path,
     project_id: &str,
@@ -2219,39 +2249,21 @@ pub async fn commit_changes(
     }))
 }
 
-pub async fn suggest_commit_message(
-    data_dir: &Path,
-    project_id: &str,
-    worktree_path: Option<&str>,
-) -> Result<Value, GitError> {
-    let cwd = resolve_repo_cwd(data_dir, project_id, worktree_path)?;
-    let (_, staged_out, _) = run_git(&cwd, &["diff", "--cached", "--name-only"], 8).await;
-    let mut files: Vec<String> = staged_out
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.replace('\\', "/"))
-        .collect();
-    let from_staged = !files.is_empty();
-    if files.is_empty() {
-        let (_, st_out, _) = run_git(&cwd, &["status", "--porcelain=v1"], 8).await;
-        for ln in st_out.lines() {
-            if ln.len() >= 4 {
-                let p = ln[3..].trim().trim_matches('"').replace('\\', "/");
-                if !p.is_empty() {
-                    files.push(p);
-                }
-            }
-        }
-    }
-    if files.is_empty() {
-        return Ok(json!({
-            "message": "",
-            "from_staged": false,
-            "files": [],
-        }));
-    }
+#[derive(Debug, Clone)]
+pub struct CommitContext {
+    pub cwd: PathBuf,
+    pub files: Vec<String>,
+    pub from_staged: bool,
+    pub diff_stat: String,
+    pub diff_excerpt: String,
+    pub untracked_files: Vec<String>,
+    pub heuristic_message: String,
+}
 
+fn build_heuristic_commit_message(files: &[String]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
     let first_segments: std::collections::BTreeSet<String> = files
         .iter()
         .filter_map(|f| f.split('/').next().map(String::from))
@@ -2286,12 +2298,357 @@ pub async fn suggest_commit_message(
     } else {
         String::new()
     };
-    let msg = format!("{}({}): update {}{}", kind, scope, sample, suffix);
+    format!("{}({}): update {}{}", kind, scope, sample, suffix)
+}
 
+pub async fn collect_commit_context(
+    data_dir: &Path,
+    project_id: &str,
+    worktree_path: Option<&str>,
+) -> Result<CommitContext, GitError> {
+    let cwd = resolve_repo_cwd(data_dir, project_id, worktree_path)?;
+    let (_, staged_out, _) = run_git(&cwd, &["diff", "--cached", "--name-only"], 8).await;
+    let mut files: Vec<String> = staged_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/"))
+        .collect();
+    let from_staged = !files.is_empty();
+    let mut untracked_raw: Vec<String> = Vec::new();
+    if files.is_empty() {
+        let (_, st_out, _) = run_git(&cwd, &["status", "--porcelain=v1"], 8).await;
+        for ln in st_out.lines() {
+            if ln.len() >= 4 {
+                let is_untracked = ln.starts_with("??");
+                let raw_path = ln[3..].trim().trim_matches('"').replace('\\', "/");
+                if !raw_path.is_empty() {
+                    if is_untracked {
+                        untracked_raw.push(raw_path.clone());
+                    }
+                    files.push(raw_path);
+                }
+            }
+        }
+    }
+
+    let heuristic_message = build_heuristic_commit_message(&files);
+    if files.is_empty() {
+        return Ok(CommitContext {
+            cwd,
+            files,
+            from_staged: false,
+            diff_stat: String::new(),
+            diff_excerpt: String::new(),
+            untracked_files: Vec::new(),
+            heuristic_message,
+        });
+    }
+
+    let (stat_raw, diff_raw) = if from_staged {
+        let (_, s, _) = run_git(&cwd, &["diff", "--cached", "--stat"], 8).await;
+        let (_, d, _) = run_git(&cwd, &["diff", "--cached", "--unified=1"], 10).await;
+        (s, d)
+    } else {
+        let (_, s, _) = run_git(&cwd, &["diff", "--stat"], 8).await;
+        let (_, d, _) = run_git(&cwd, &["diff", "--unified=1"], 10).await;
+        (s, d)
+    };
+
+    let gate = crate::privacy::PrivacyGate::from_data_dir(data_dir).with_source("Git 提交生成");
+    let diff_stat = gate.redact_with_limit(stat_raw.trim(), 1200);
+    let diff_excerpt = gate.redact_with_limit(diff_raw.trim(), 4500);
+    let untracked_files: Vec<String> = untracked_raw
+        .into_iter()
+        .take(30)
+        .map(|p| gate.redact_with_limit(&p, 260))
+        .collect();
+
+    Ok(CommitContext {
+        cwd,
+        files,
+        from_staged,
+        diff_stat,
+        diff_excerpt,
+        untracked_files,
+        heuristic_message,
+    })
+}
+
+pub fn build_commit_message_prompt(
+    data_dir: &Path,
+    ctx: &CommitContext,
+    draft: Option<&str>,
+) -> String {
+    let gate = crate::privacy::PrivacyGate::from_data_dir(data_dir).with_source("Git 提交生成");
+    let safe_draft = draft
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|d| gate.redact_with_limit(d, 400));
+    let safe_files: Vec<String> = ctx
+        .files
+        .iter()
+        .take(40)
+        .map(|f| gate.redact_with_limit(f, 260))
+        .collect();
+    let safe_stat = gate.redact_with_limit(ctx.diff_stat.trim(), 1200);
+    let safe_excerpt = gate.redact_with_limit(ctx.diff_excerpt.trim(), 4500);
+    let safe_untracked: Vec<String> = ctx
+        .untracked_files
+        .iter()
+        .take(30)
+        .map(|f| gate.redact_with_limit(f, 260))
+        .collect();
+
+    let mut prompt = String::from("WF_COMMIT_MSG_V1\n");
+    if let Some(ref d) = safe_draft {
+        prompt.push_str(
+            "请结合以下 Git 实际改动，对用户的 Commit 草稿进行润色与规范化，输出**仅一行**清晰的 Conventional Commit 标题（`type(scope): 简洁摘要`）。\n\
+严格要求：\n\
+1. 仅输出一行纯文本提交标题，不要引号、不要 Markdown 代码块、不要项目符号、不要“Commit:”或“提交说明：”前缀、不要任何解释，也不要调用任何工具。\n\
+2. 保持与用户草稿一致的语言（草稿含中文则输出中文，纯英文则输出英文），保留原意图并让 scope 与改动描述准确对应实际 Diff。\n\
+3. 长度控制在 100 字符以内，type 从 feat/fix/refactor/docs/test/chore/style/perf/build/ci 中选择最贴切的一项。\n\n",
+        );
+        prompt.push_str(&format!("用户草稿：{}\n", d));
+    } else {
+        prompt.push_str(
+            "请根据以下 Git 实际改动，概括生成**仅一行**清晰的 Conventional Commit 标题（`type(scope): 简洁摘要`）。\n\
+严格要求：\n\
+1. 仅输出一行纯文本提交标题，不要引号、不要 Markdown 代码块、不要项目符号、不要“Commit:”或“提交说明：”前缀、不要任何解释，也不要调用任何工具。\n\
+2. 优先使用精炼的中文摘要（或直接保留关键技术标识/英文术语），概括核心改动意图而非机械罗列文件名。\n\
+3. 长度控制在 100 字符以内，type 从 feat/fix/refactor/docs/test/chore/style/perf/build/ci 中选择最贴切的一项。\n\n",
+        );
+    }
+
+    prompt.push_str(&format!(
+        "变更范围：{}\n",
+        if ctx.from_staged {
+            "暂存区 (staged)"
+        } else {
+            "工作区 (working tree)"
+        }
+    ));
+    if !safe_files.is_empty() {
+        let extra_note = if ctx.files.len() > safe_files.len() {
+            format!("（共 {} 个文件，展示前 {} 个）", ctx.files.len(), safe_files.len())
+        } else {
+            String::new()
+        };
+        prompt.push_str(&format!(
+            "变更文件{}：\n{}\n",
+            extra_note,
+            safe_files
+                .iter()
+                .map(|f| format!("- {}", f))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !safe_untracked.is_empty() {
+        prompt.push_str(&format!(
+            "新增未跟踪文件（仅路径）：\n{}\n",
+            safe_untracked
+                .iter()
+                .map(|f| format!("- {}", f))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !safe_stat.is_empty() {
+        prompt.push_str(&format!("\nDiff 统计：\n{}\n", safe_stat));
+    }
+    if !safe_excerpt.is_empty() {
+        prompt.push_str(&format!("\nDiff 摘要：\n{}\n", safe_excerpt));
+    }
+    prompt
+}
+
+fn clean_commit_candidate_line(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        let before = s.clone();
+        let mut next = s.trim().to_string();
+        for pfx in [
+            "Commit Message:",
+            "commit message:",
+            "Commit message:",
+            "Commit:",
+            "commit:",
+            "Message:",
+            "message:",
+            "Subject:",
+            "subject:",
+            "Suggested commit:",
+            "suggested commit:",
+            "提交说明：",
+            "提交说明:",
+            "提交信息：",
+            "提交信息:",
+            "润色结果：",
+            "润色结果:",
+            "建议：",
+            "建议:",
+            "### ",
+            "## ",
+            "# ",
+            "- ",
+            "* ",
+            "• ",
+            "> ",
+        ] {
+            if let Some(rest) = next.strip_prefix(pfx) {
+                next = rest.trim().to_string();
+                break;
+            }
+        }
+        if next.starts_with("**") && next.ends_with("**") && next.len() > 4 {
+            next = next[2..next.len() - 2].trim().to_string();
+        }
+        for (l, r) in [
+            ('"', '"'),
+            ('\'', '\''),
+            ('`', '`'),
+            ('「', '」'),
+            ('『', '』'),
+            ('《', '》'),
+            ('【', '】'),
+            ('“', '”'),
+        ] {
+            if next.starts_with(l) && next.ends_with(r) && next.chars().count() >= 3 {
+                let mut chs: Vec<char> = next.chars().collect();
+                chs.pop();
+                chs.remove(0);
+                next = chs.into_iter().collect::<String>().trim().to_string();
+            }
+        }
+        next = next
+            .trim_end_matches(['。', '.', '！', '!', '；', ';'])
+            .trim()
+            .to_string();
+        s = next;
+        if s == before {
+            break;
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_commit_preamble_or_refusal(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    if s.starts_with('{')
+        || s.starts_with('[')
+        || low.contains("[rust mock acp")
+        || low.contains("wf_commit_msg")
+        || low.starts_with("error:")
+        || low.starts_with("sorry")
+        || low.starts_with("i cannot")
+        || low.starts_with("i can't")
+        || low.starts_with("as an ai")
+        || low.starts_with("unable to")
+        || low.starts_with("cannot generate")
+        || s.starts_with("抱歉")
+        || s.starts_with("对不起")
+        || s.starts_with("无法生成")
+        || s.starts_with("不能生成")
+        || s.starts_with("请提供")
+    {
+        return true;
+    }
+    // Conversational intro line ending with a colon (e.g. "Here is the polished commit message:")
+    if (s.ends_with(':') || s.ends_with('：'))
+        && (low.starts_with("here is")
+            || low.starts_with("here's")
+            || low.starts_with("sure")
+            || low.starts_with("suggested")
+            || low.starts_with("polished")
+            || s.starts_with("以下是")
+            || s.starts_with("建议的")
+            || s.starts_with("润色后")
+            || s.starts_with("为您"))
+    {
+        return true;
+    }
+    false
+}
+
+pub fn sanitize_generated_commit_message(raw: &str) -> Option<String> {
+    let without_closed = if let Ok(re) = regex::Regex::new(r"(?is)<think>.*?</think>") {
+        re.replace_all(raw, " ").into_owned()
+    } else {
+        raw.to_string()
+    };
+    let stripped = if let Ok(re_open) = regex::Regex::new(r"(?is)<think>.*$") {
+        re_open.replace_all(&without_closed, " ").into_owned()
+    } else {
+        without_closed
+    };
+
+    let conv_re = regex::Regex::new(
+        r"^(?i)(?:feat|fix|refactor|docs|test|chore|style|perf|build|ci|revert)(?:\([^)\r\n]{1,40}\))?!?\s*[:：]\s*\S",
+    )
+    .ok();
+
+    let mut candidates: Vec<String> = Vec::new();
+    for line in stripped.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("```") {
+            continue;
+        }
+        let cleaned = clean_commit_candidate_line(t);
+        if cleaned.chars().count() < 4 || is_commit_preamble_or_refusal(&cleaned) {
+            continue;
+        }
+        candidates.push(cleaned);
+    }
+
+    let chosen = if let Some(ref re) = conv_re {
+        candidates
+            .iter()
+            .find(|c| re.is_match(c))
+            .cloned()
+            .or_else(|| candidates.into_iter().next())
+    } else {
+        candidates.into_iter().next()
+    }?;
+
+    // Normalize full-width Chinese colon right after conventional prefix (`feat(git)：xxx` -> `feat(git): xxx`)
+    let mut normalized = chosen;
+    if let Ok(re_colon) = regex::Regex::new(
+        r"^(?i)((?:feat|fix|refactor|docs|test|chore|style|perf|build|ci|revert)(?:\([^)\r\n]{1,40}\))?!?)\s*[:：]\s*",
+    ) {
+        if let Some(caps) = re_colon.captures(&normalized) {
+            let prefix = caps[1].to_ascii_lowercase();
+            let rest = normalized[caps[0].len()..].trim();
+            if !rest.is_empty() {
+                normalized = format!("{}: {}", prefix, rest);
+            }
+        }
+    }
+
+    if normalized.chars().count() > 120 {
+        normalized = normalized
+            .chars()
+            .take(120)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+    }
+    if normalized.chars().count() < 4 {
+        return None;
+    }
+    Some(normalized)
+}
+
+pub async fn suggest_commit_message(
+    data_dir: &Path,
+    project_id: &str,
+    worktree_path: Option<&str>,
+) -> Result<Value, GitError> {
+    let ctx = collect_commit_context(data_dir, project_id, worktree_path).await?;
     Ok(json!({
-        "message": msg,
-        "from_staged": from_staged,
-        "files": files,
+        "message": ctx.heuristic_message,
+        "from_staged": ctx.from_staged,
+        "files": ctx.files,
     }))
 }
 
@@ -3066,11 +3423,11 @@ fn percent_decode_utf8_preview(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
-pub fn preview_local_file(
+fn resolve_allowed_local_file_with_cwd(
     data_dir: &Path,
+    cwd: Option<&Path>,
     raw_path: &str,
-    max_bytes: usize,
-) -> Result<Value, GitError> {
+) -> Result<(PathBuf, fs::Metadata), GitError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err(GitError::bad_request("文件路径不能为空"));
@@ -3110,23 +3467,41 @@ pub fn preview_local_file(
             decoded = decoded[1..].to_string();
         }
         if decoded.starts_with("\\\\") || decoded.starts_with("//") {
-            return Err(GitError::forbidden("不支持预览远程网络路径"));
+            return Err(GitError::forbidden("不支持预览或写入远程网络路径"));
         }
     }
 
     let raw_candidate = PathBuf::from(&decoded);
     let candidate = if raw_candidate.is_relative() {
-        let direct = data_dir.join(&raw_candidate);
-        if direct.exists() {
-            direct
-        } else {
-            let under_runs = data_dir.join("runs").join(&raw_candidate);
-            if under_runs.exists() {
-                under_runs
-            } else {
-                direct
+        let mut resolved: Option<PathBuf> = None;
+        if let Some(c) = cwd.filter(|p| p.is_dir()) {
+            let p = c.join(&raw_candidate);
+            if p.exists() {
+                resolved = Some(p);
             }
         }
+        if resolved.is_none() {
+            let direct = data_dir.join(&raw_candidate);
+            if direct.exists() {
+                resolved = Some(direct);
+            } else {
+                let under_runs = data_dir.join("runs").join(&raw_candidate);
+                if under_runs.exists() {
+                    resolved = Some(under_runs);
+                } else {
+                    for proj in load_projects_registry(data_dir) {
+                        if let Some(ps) = proj.get("path").and_then(|v| v.as_str()) {
+                            let pp = Path::new(ps).join(&raw_candidate);
+                            if pp.exists() {
+                                resolved = Some(pp);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        resolved.unwrap_or_else(|| data_dir.join(&raw_candidate))
     } else {
         raw_candidate
     };
@@ -3134,9 +3509,10 @@ pub fn preview_local_file(
     let meta = fs::metadata(&candidate)
         .map_err(|_| GitError::not_found(format!("文件不存在：{}", decoded)))?;
     if meta.is_dir() {
-        return Err(GitError::bad_request("目标路径是目录，无法按代码文件预览"));
+        return Err(GitError::bad_request("目标路径是目录，无法按文本文件访问"));
     }
-    let canon_target = fs::canonicalize(&candidate).unwrap_or_else(|_| canonical_for_compare(&candidate));
+    let canon_target =
+        fs::canonicalize(&candidate).unwrap_or_else(|_| canonical_for_compare(&candidate));
 
     // Strict workspace whitelist: registered projects, runs (excluding logs), workflows, knowledge, docs
     let mut allowed_roots: Vec<PathBuf> = load_projects_registry(data_dir)
@@ -3155,15 +3531,34 @@ pub fn preview_local_file(
         && !canon_target.starts_with(&logs_root);
     if !in_allowed {
         return Err(GitError::forbidden(
-            "安全限制：仅允许预览已登记工程目录、Worktree 或运行产物文件",
+            "安全限制：仅允许访问已登记工程目录、Worktree 或运行产物文件",
         ));
     }
 
     if is_sensitive_preview_file(&canon_target) {
         return Err(GitError::forbidden(
-            "隐私保护：敏感凭据或本地覆盖配置文件禁止内联读取",
+            "隐私保护：敏感凭据或本地覆盖配置文件禁止内联读写",
         ));
     }
+
+    Ok((canon_target, meta))
+}
+
+pub fn preview_local_file(
+    data_dir: &Path,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Result<Value, GitError> {
+    preview_local_file_with_cwd(data_dir, None, raw_path, max_bytes)
+}
+
+pub fn preview_local_file_with_cwd(
+    data_dir: &Path,
+    cwd: Option<&Path>,
+    raw_path: &str,
+    max_bytes: usize,
+) -> Result<Value, GitError> {
+    let (canon_target, meta) = resolve_allowed_local_file_with_cwd(data_dir, cwd, raw_path)?;
 
     let name = canon_target
         .file_name()
@@ -3215,6 +3610,70 @@ pub fn preview_local_file(
         "is_truncated": is_truncated,
         "total_lines": total_lines,
         "content": redacted,
+    }))
+}
+
+/// Safely saves UTF-8 edits to an existing allowed workspace text/Markdown file.
+pub fn save_local_file(
+    data_dir: &Path,
+    raw_path: &str,
+    content: &str,
+    max_bytes: usize,
+) -> Result<Value, GitError> {
+    save_local_file_with_cwd(data_dir, None, raw_path, content, max_bytes)
+}
+
+/// Same as `save_local_file`, preferring `cwd` when resolving relative workspace paths.
+pub fn save_local_file_with_cwd(
+    data_dir: &Path,
+    cwd: Option<&Path>,
+    raw_path: &str,
+    content: &str,
+    max_bytes: usize,
+) -> Result<Value, GitError> {
+    let (canon_target, _) = resolve_allowed_local_file_with_cwd(data_dir, cwd, raw_path)?;
+    if canon_target
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+    {
+        return Err(GitError::forbidden("安全限制：禁止直接修改 .git 内部文件"));
+    }
+    let registry_root = canonical_for_compare(&data_dir.join("registry"));
+    if canon_target.starts_with(&registry_root) {
+        return Err(GitError::forbidden("安全限制：禁止通过文件编辑器写入 registry/ 目录"));
+    }
+    if is_binary_file(&canon_target) {
+        return Err(GitError::bad_request("二进制文件禁止按文本保存"));
+    }
+    if content.as_bytes().contains(&0) {
+        return Err(GitError::bad_request("内容包含非法 NUL 字节"));
+    }
+    let cap = max_bytes.clamp(4096, 1_048_576);
+    if content.len() > cap {
+        return Err(GitError::bad_request(format!(
+            "文件大小超过保存上限（{} 字节）",
+            cap
+        )));
+    }
+    fs::write(&canon_target, content.as_bytes())
+        .map_err(|e| GitError::bad_request(format!("保存文件失败：{}", e)))?;
+    let name = canon_target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let total_lines = if content.is_empty() {
+        0
+    } else {
+        content.lines().count()
+    };
+    Ok(json!({
+        "ok": true,
+        "path": norm_slash(&canon_target),
+        "name": name,
+        "size_bytes": content.len(),
+        "total_lines": total_lines,
+        "encoding": "UTF-8",
     }))
 }
 
@@ -3710,6 +4169,23 @@ mod tests {
         assert_eq!(t_enc, "UTF-8");
         assert_eq!(t_str, "hello ");
 
+        // 7. Relative path with spaces & CJK resolves via cwd and registered projects.json
+        let sub_dir = repo.join("backup_20261229");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let doc_file = sub_dir.join("附件2：示例测试功能说明V0.3.docx");
+        fs::write(&doc_file, b"PK\x03\x04\x00\x00binary-docx").unwrap();
+        let rel_doc = "backup_20261229/附件2：示例测试功能说明V0.3.docx";
+
+        let rel_prev_cwd = preview_local_file_with_cwd(&data_dir, Some(&repo), rel_doc, 65536).unwrap();
+        assert_eq!(rel_prev_cwd["ok"], true);
+        assert_eq!(rel_prev_cwd["is_binary"], true);
+        assert!(rel_prev_cwd["path"].as_str().unwrap().ends_with(rel_doc));
+
+        let rel_prev_reg = preview_local_file_with_cwd(&data_dir, None, rel_doc, 65536).unwrap();
+        assert_eq!(rel_prev_reg["ok"], true);
+        assert_eq!(rel_prev_reg["is_binary"], true);
+        assert!(rel_prev_reg["path"].as_str().unwrap().ends_with(rel_doc));
+
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -3774,6 +4250,156 @@ mod tests {
             true,
         )
         .await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sanitize_generated_commit_message_cleans_formatting_and_rejects_refusals_and_mock() {
+        // Strips <think>, code fences, intro preamble, quotes, and full-width colon
+        let raw_think = "<think>Looking at git.rs diff... maybe feat(git)</think>\n以下是润色后的提交说明：\n```text\n\"feat(git)：支持 AI 生成与润色 Commit 说明\"\n```";
+        assert_eq!(
+            sanitize_generated_commit_message(raw_think).as_deref(),
+            Some("feat(git): 支持 AI 生成与润色 Commit 说明")
+        );
+
+        // Strips leading Commit: / bullet / quotes / trailing period on English commit
+        assert_eq!(
+            sanitize_generated_commit_message("Commit Message: `fix(ui): align popover hover pill.`").as_deref(),
+            Some("fix(ui): align popover hover pill")
+        );
+        assert_eq!(
+            sanitize_generated_commit_message("- **refactor(core): streamline privacy redaction**").as_deref(),
+            Some("refactor(core): streamline privacy redaction")
+        );
+
+        // Rejects mock boilerplate, error strings, refusals, JSON, and overly short text
+        assert!(sanitize_generated_commit_message("[Rust Mock ACP / mock-fast] 已收到指令：WF_COMMIT_MSG_V1").is_none());
+        assert!(sanitize_generated_commit_message("Sorry, I cannot generate a commit message without more context.").is_none());
+        assert!(sanitize_generated_commit_message("抱歉，无法生成有效的提交说明。").is_none());
+        assert!(sanitize_generated_commit_message("Error: provider disconnected").is_none());
+        assert!(sanitize_generated_commit_message("{\"message\": \"bad\"}").is_none());
+        assert!(sanitize_generated_commit_message("ok").is_none());
+
+        // Caps at <= 120 chars cleanly
+        let long_msg = format!("feat(studio): {}", "改进".repeat(90));
+        let capped = sanitize_generated_commit_message(&long_msg).unwrap();
+        assert!(capped.chars().count() <= 120);
+        assert!(capped.starts_with("feat(studio): "));
+    }
+
+    #[tokio::test]
+    async fn commit_context_and_prompt_redact_secrets_and_distinguish_polish_vs_generate() {
+        let base = std::env::temp_dir().join(format!(
+            "ade_git_commit_ai_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_dir = base.join("data");
+        let repo = base.join("repo");
+        fs::create_dir_all(data_dir.join("registry")).unwrap();
+        fs::create_dir_all(data_dir.join("runs")).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        let (rc, _, err) = run_git(&repo, &["init"], 10).await;
+        assert_eq!(rc, 0, "git init failed: {}", err);
+        let _ = run_git(&repo, &["config", "user.email", "t@example.com"], 10).await;
+        let _ = run_git(&repo, &["config", "user.name", "Tester"], 10).await;
+        fs::write(repo.join("config.rs"), "pub const ENDPOINT: &str = \"localhost\";\n").unwrap();
+        let _ = run_git(&repo, &["add", "."], 10).await;
+        let _ = run_git(&repo, &["commit", "-m", "init"], 10).await;
+
+        add_project(
+            &data_dir,
+            AddProjectOpts {
+                path: repo.to_string_lossy().to_string(),
+                id: Some("commit-ai-demo".to_string()),
+                name: Some("Commit AI Demo".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Modify tracked file with sensitive IP + API key + untracked file
+        fs::write(
+            repo.join("config.rs"),
+            "pub const ENDPOINT: &str = \"10.22.33.44\";\npub const K: &str = \"api_key=super_secret_key_987654\";\n",
+        )
+        .unwrap();
+        fs::write(repo.join("notes.txt"), "secret=should_never_be_read_from_untracked_body\n").unwrap();
+
+        let ctx = collect_commit_context(&data_dir, "commit-ai-demo", None)
+            .await
+            .unwrap();
+        assert!(!ctx.from_staged);
+        assert!(ctx.files.iter().any(|f| f == "config.rs"));
+        assert!(ctx.untracked_files.iter().any(|f| f == "notes.txt"));
+        assert!(!ctx.diff_excerpt.contains("10.22.33.44"));
+        assert!(!ctx.diff_excerpt.contains("super_secret_key_987654"));
+        assert!(!ctx.diff_excerpt.contains("should_never_be_read_from_untracked_body"));
+
+        let gen_prompt = build_commit_message_prompt(&data_dir, &ctx, None);
+        assert!(gen_prompt.contains("WF_COMMIT_MSG_V1"));
+        assert!(gen_prompt.contains("[REDACTED_IP]"));
+        assert!(gen_prompt.contains("[REDACTED_SECRET]"));
+        assert!(!gen_prompt.contains("用户草稿："));
+
+        let polish_prompt = build_commit_message_prompt(
+            &data_dir,
+            &ctx,
+            Some("修配置 token=draft_secret_12345678"),
+        );
+        assert!(polish_prompt.contains("用户草稿："));
+        assert!(polish_prompt.contains("润色"));
+        assert!(!polish_prompt.contains("draft_secret_12345678"));
+        assert!(polish_prompt.contains("[REDACTED_SECRET]"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_local_file_allows_docs_and_blocks_sensitive_and_outside_paths() {
+        let base = std::env::temp_dir().join(format!("ade_save_md_{}", uuid::Uuid::new_v4()));
+        let data_dir = base.join("data");
+        let docs_dir = data_dir.join("docs");
+        let logs_dir = data_dir.join("runs").join("logs");
+        let reg_dir = data_dir.join("registry");
+        let git_dir = data_dir.join("docs").join(".git");
+        fs::create_dir_all(&docs_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir_all(&reg_dir).unwrap();
+        fs::create_dir_all(&git_dir).unwrap();
+
+        let md_path = docs_dir.join("notes.md");
+        fs::write(&md_path, "# Old\n").unwrap();
+        let saved = save_local_file(&data_dir, &md_path.to_string_lossy(), "# New\n$E=mc^2$\n", 1_048_576).unwrap();
+        assert_eq!(saved["ok"], true);
+        assert_eq!(saved["encoding"], "UTF-8");
+        let preview = preview_local_file(&data_dir, &md_path.to_string_lossy(), 262_144).unwrap();
+        assert_eq!(preview["content"], "# New\n$E=mc^2$\n");
+
+        // Blocked writes
+        let outside = base.join("outside.md");
+        fs::write(&outside, "x").unwrap();
+        assert!(save_local_file(&data_dir, &outside.to_string_lossy(), "y", 1_048_576).is_err());
+
+        let log_file = logs_dir.join("a.log");
+        fs::write(&log_file, "x").unwrap();
+        assert!(save_local_file(&data_dir, &log_file.to_string_lossy(), "y", 1_048_576).is_err());
+
+        let git_cfg = git_dir.join("config");
+        fs::write(&git_cfg, "x").unwrap();
+        assert!(save_local_file(&data_dir, &git_cfg.to_string_lossy(), "y", 1_048_576).is_err());
+
+        let ovr = reg_dir.join("local.overrides.json");
+        fs::write(&ovr, "{}").unwrap();
+        assert!(save_local_file(&data_dir, &ovr.to_string_lossy(), "{\"a\":1}", 1_048_576).is_err());
+
+        let env_file = docs_dir.join(".env");
+        fs::write(&env_file, "A=1").unwrap();
+        assert!(save_local_file(&data_dir, &env_file.to_string_lossy(), "A=2", 1_048_576).is_err());
+
+        // NUL byte rejected
+        assert!(save_local_file(&data_dir, &md_path.to_string_lossy(), "bad\0text", 1_048_576).is_err());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

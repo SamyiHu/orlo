@@ -17,6 +17,7 @@ import {
 import { useWindowStore } from "../stores/windowStore";
 import type { PluginInfo } from "../types";
 import { getPluginProxyUrl, PluginGlyph, PluginWidgetCard } from "./PluginMiniWidget";
+import { useI18n } from "../i18n";
 
 export function openPluginFloatingWindow(p: PluginInfo) {
   const id = p.tool_id || p.id || "";
@@ -47,6 +48,7 @@ export const PluginDockBar: React.FC<{
   triggerOnly?: boolean;
   onShowToast?: (text: string, tone?: "info" | "ok" | "error") => void;
 }> = ({ threadKey, triggerOnly = false, onShowToast }) => {
+  const { pick } = useI18n();
   const overview = useRunStore((s) => s.overview);
   const openWindows = useWindowStore((s) => s.windows);
   const focusWindow = useWindowStore((s) => s.focusWindow);
@@ -338,8 +340,11 @@ export const PluginDockBar: React.FC<{
         aria-expanded={manageOpen}
         title={
           triggerOnly
-            ? `插件小窗与悬浮球（已安装 ${capablePlugins.length} 个插件，进入会话后显示底栏胶囊）`
-            : "管理底栏插件小窗与悬浮球"
+            ? pick(
+                `插件小窗与悬浮球（已安装 ${capablePlugins.length} 个插件，进入会话后显示底栏胶囊）`,
+                `Plugin Widgets & Orbs (${capablePlugins.length} installed; footer pills appear inside threads)`
+              )
+            : pick("管理底栏插件小窗与悬浮球", "Manage plugin widgets & floating orbs")
         }
         onClick={() => {
           setOpenPopoverId(null);
@@ -347,7 +352,7 @@ export const PluginDockBar: React.FC<{
         }}
       >
         <SlidersHorizontal size={12} />
-        {!triggerOnly && visiblePlugins.length === 0 && <span>插件小窗</span>}
+        {!triggerOnly && visiblePlugins.length === 0 && <span>{pick("插件小窗", "Widgets")}</span>}
       </button>
 
       {/* Upward Mini-Window Popover (Portaled to body so ancestor overflow never clips it) */}
@@ -375,8 +380,8 @@ export const PluginDockBar: React.FC<{
                     const nowPinned = togglePinInThread(threadKey, pid);
                     onShowToast?.(
                       nowPinned
-                        ? `已将「${activePopoverPlugin.label || pid}」钉入当前对话`
-                        : `已从当前对话移除「${activePopoverPlugin.label || pid}」`,
+                        ? pick(`已将「${activePopoverPlugin.label || pid}」钉入当前对话`, `Pinned "${activePopoverPlugin.label || pid}" into this thread`)
+                        : pick(`已从当前对话移除「${activePopoverPlugin.label || pid}」`, `Unpinned "${activePopoverPlugin.label || pid}" from this thread`),
                       "info"
                     );
                   }}
@@ -385,8 +390,8 @@ export const PluginDockBar: React.FC<{
                     setBubbleEnabled(pid, next);
                     onShowToast?.(
                       next
-                        ? `已开启「${activePopoverPlugin.label || pid}」三态悬浮球`
-                        : `已关闭「${activePopoverPlugin.label || pid}」悬浮球`,
+                        ? pick(`已开启「${activePopoverPlugin.label || pid}」三态悬浮球`, `Enabled floating orb for "${activePopoverPlugin.label || pid}"`)
+                        : pick(`已关闭「${activePopoverPlugin.label || pid}」悬浮球`, `Disabled floating orb for "${activePopoverPlugin.label || pid}"`),
                       "info"
                     );
                   }}
@@ -412,15 +417,17 @@ export const PluginDockBar: React.FC<{
             className="ade-plugin-dock-mgr-popover"
             data-testid="plugin-dock-mgr-popover"
             role="dialog"
-            aria-label="插件小窗配置"
+            aria-label={pick("插件小窗配置", "Plugin widget settings")}
             style={{ left: anchorPos.left, bottom: anchorPos.bottom }}
           >
             <div className="ade-plugin-dock-mgr-head">
               <div className="ade-plugin-dock-mgr-head-row">
-                <span className="ade-plugin-dock-mgr-title">插件小窗与悬浮球</span>
+                <span className="ade-plugin-dock-mgr-title">{pick("插件小窗与悬浮球", "Plugin Widgets & Orbs")}</span>
                 <span className="ade-plugin-dock-mgr-count">{capablePlugins.length}</span>
               </div>
-              <span className="ade-plugin-dock-mgr-hint">实时控制底栏胶囊、对话钉住与桌面浮标</span>
+              <span className="ade-plugin-dock-mgr-hint">
+                {pick("实时控制底栏胶囊、对话钉住与桌面浮标", "Control footer pills, thread pins, and floating orbs")}
+              </span>
             </div>
             <div className="ade-plugin-dock-mgr-list">
               {capablePlugins.map((p) => {
@@ -431,7 +438,7 @@ export const PluginDockBar: React.FC<{
                 const inBubble = resolveBubbleEnabled(p, bubbleEnabled);
                 const isPinned = pinnedList.includes(pid);
                 const hasAnySurface = inDock || inHeader || isPinned || inBubble;
-                const subText = p.web_url || (p.has_bridge ? "原生本地桥接" : pid);
+                const subText = p.web_url || (p.has_bridge ? pick("原生本地桥接", "Native local bridge") : pid);
                 return (
                   <div key={pid} className="ade-plugin-dock-mgr-row">
                     <span className={`ade-plugin-dock-mgr-icon ${hasAnySurface ? "is-active" : ""}`}>
@@ -449,7 +456,7 @@ export const PluginDockBar: React.FC<{
                       <div
                         className="ade-mgr-seg-group"
                         role="group"
-                        aria-label={`${p.label || pid} 显示位置`}
+                        aria-label={pick(`${p.label || pid} 显示位置`, `${p.label || pid} surfaces`)}
                       >
                         {headerCapable && (
                           <button
@@ -460,12 +467,12 @@ export const PluginDockBar: React.FC<{
                             disabled={!p.enabled}
                             title={
                               p.enabled
-                                ? "在对话顶栏右侧显示快捷图标"
-                                : "插件已停用，请先在插件管理中启用"
+                                ? pick("在对话顶栏右侧显示快捷图标", "Show shortcut icon in chat header")
+                                : pick("插件已停用，请先在插件管理中启用", "Plugin disabled — enable it in Engines & Plugins")
                             }
                             onClick={() => setHeaderVisible(pid, !inHeader)}
                           >
-                            顶栏
+                            {pick("顶栏", "Top")}
                           </button>
                         )}
                         <button
@@ -475,22 +482,22 @@ export const PluginDockBar: React.FC<{
                           disabled={!p.enabled}
                           title={
                             p.enabled
-                              ? "在输入框底栏显示快捷胶囊"
-                              : "插件已停用，请先在插件管理中启用"
+                              ? pick("在输入框底栏显示快捷胶囊", "Show pill in composer footer")
+                              : pick("插件已停用，请先在插件管理中启用", "Plugin disabled — enable it in Engines & Plugins")
                           }
                           onClick={() => setDockVisible(pid, !inDock)}
                         >
-                          底栏
+                          {pick("底栏", "Bar")}
                         </button>
                         <button
                           type="button"
                           className={`ade-mgr-toggle ${isPinned ? "on" : ""}`}
                           aria-pressed={isPinned}
-                          title="钉入当前对话上方"
+                          title={pick("钉入当前对话上方", "Pin above current thread")}
                           onClick={() => togglePinInThread(threadKey, pid)}
                         >
                           <Pin size={10} />
-                          <span>对话</span>
+                          <span>{pick("对话", "Pin")}</span>
                         </button>
                         <button
                           type="button"
@@ -499,20 +506,20 @@ export const PluginDockBar: React.FC<{
                           disabled={!p.enabled}
                           title={
                             p.enabled
-                              ? "开启可拖动三态悬浮球"
-                              : "插件已停用，请先在插件管理中启用"
+                              ? pick("开启可拖动三态悬浮球", "Enable draggable floating orb")
+                              : pick("插件已停用，请先在插件管理中启用", "Plugin disabled — enable it in Engines & Plugins")
                           }
                           onClick={() => setBubbleEnabled(pid, !inBubble)}
                         >
                           <CircleDot size={10} />
-                          <span>浮球</span>
+                          <span>{pick("浮球", "Orb")}</span>
                         </button>
                       </div>
                       <button
                         type="button"
                         className="ade-mgr-open-btn"
-                        aria-label="直接弹出独立悬浮窗"
-                        title="直接弹出独立悬浮窗"
+                        aria-label={pick("直接弹出独立悬浮窗", "Pop out floating window")}
+                        title={pick("直接弹出独立悬浮窗", "Pop out floating window")}
                         onClick={() => {
                           setManageOpen(false);
                           openPluginFloatingWindow(p);

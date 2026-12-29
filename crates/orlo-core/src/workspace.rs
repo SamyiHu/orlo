@@ -736,7 +736,7 @@ impl EffectiveWorkspace {
             .any(|rej| path_has_prefix(&canon, rej))
         {
             return Err(format!(
-                "external read path is not under a trusted root: {} (register it as a project, run `orlo workspace allow-read <dir>`, add it to registry/local.overrides.json readonly_roots, or pass --allow-read)",
+                "external read path is not under a trusted root: {} (register it as a project, run `wf workspace allow-read <dir>`, add it to registry/local.overrides.json readonly_roots, or pass --allow-read)",
                 raw_rel_or_abs
             ));
         }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Activity,
@@ -10,14 +10,13 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Clock,
-  Compass,
   Copy,
-  Cpu,
   Eye,
   EyeOff,
   FolderGit2,
-  FolderKanban,
   FolderOpen,
   FolderPlus,
   FolderSearch,
@@ -33,7 +32,6 @@ import {
   Loader2,
   Moon,
   MoreVertical,
-  PanelLeftClose,
   PanelLeftOpen,
   Pencil,
   Pin,
@@ -47,7 +45,6 @@ import {
   SlidersHorizontal,
   Sparkles,
   SquarePen,
-  SquareTerminal,
   Sun,
   Trash2,
   Webhook,
@@ -55,8 +52,20 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
-import { formatRelativeTimeI18n, useI18n, type ResolvedLocale } from "../i18n";
+import { useI18n } from "../i18n";
 import {
+  RECENT_VISIBLE_THREAD_CAP,
+  formatUltraCompactAgo,
+  resolveProjectCollapsed,
+  sliceVisibleProjectThreads,
+  sortRecentThreads,
+  sortSidebarThreads,
+  type SidebarProjectCap,
+  type SidebarSortOrder,
+} from "../utils/sidebarTree";
+import { syncElementScrollFades } from "../utils/autoHideScrollbars";
+import {
+  DEFAULT_SIDEBAR_FOLDED_TABS,
   loadUiPrefs,
   resolveSidebarItemPlacement,
   saveUiPrefs,
@@ -65,7 +74,10 @@ import {
   type SidebarMode,
 } from "../utils/uiPrefs";
 import { SmoothCollapse } from "./SmoothCollapse";
+import { BrandHeaderCluster } from "./BrandHeaderCluster";
+import { ThreadHoverCard, formatHoverTimestamp, type ThreadHoverPreviewData } from "./ThreadHoverCard";
 import { openProjectInSettings } from "./CreateProjectModal";
+import { renderPluginIcon } from "./PluginMiniWidget";
 import {
   makePluginWorkbenchTab,
   useGraphStore,
@@ -81,12 +93,98 @@ interface AppSidebarProps {
   theme: "dark" | "light";
   onToggleTheme: () => void;
   onOpenQuickSearch: () => void;
+  framelessTitlebar?: boolean;
 }
 
 type PinnedKey = string; // "bot:<id>" | "wf:<id>"
 
 const PINNED_ITEMS_KEY = "wf_sidebar_pinned_items_v1";
+const COLLAPSED_PROJECTS_KEY = "wf_sidebar_collapsed_projects_v1";
+const SIDEBAR_TREE_VIEW_KEY = "wf_sidebar_tree_view_v1";
+const SIDEBAR_TREE_PREFS_KEY = "wf_sidebar_tree_prefs_v1";
 const PREFERRED_WF_ORDER = ["quickstart_demo", "pr_code_audit", "research_swarm_report"];
+
+type SidebarTreeViewMode = "projects" | "recent";
+type TreeSubmenuKey = "group" | "sort" | "collapse";
+
+interface SidebarTreePrefs {
+  view: SidebarTreeViewMode;
+  sort: SidebarSortOrder;
+  onlyArchived: boolean;
+  hideEmptyProjects: boolean;
+  projectCap: SidebarProjectCap;
+}
+
+const DEFAULT_SIDEBAR_TREE_PREFS: SidebarTreePrefs = {
+  view: "projects",
+  sort: "updated",
+  onlyArchived: false,
+  hideEmptyProjects: false,
+  projectCap: 4,
+};
+
+function loadCollapsedProjects(): Record<string, boolean> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(COLLAPSED_PROJECTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "boolean") out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveCollapsedProjects(next: Record<string, boolean>) {
+  try {
+    window.localStorage.setItem(COLLAPSED_PROJECTS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadSidebarTreePrefs(): SidebarTreePrefs {
+  if (typeof window === "undefined") return { ...DEFAULT_SIDEBAR_TREE_PREFS };
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_TREE_PREFS_KEY);
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<SidebarTreePrefs>;
+      const view: SidebarTreeViewMode = p.view === "recent" ? "recent" : "projects";
+      const sort: SidebarSortOrder =
+        p.sort === "title" || p.sort === "created" ? p.sort : "updated";
+      const projectCap: SidebarProjectCap =
+        p.projectCap === 8 || p.projectCap === 0 ? p.projectCap : 4;
+      return {
+        view,
+        sort,
+        onlyArchived: Boolean(p.onlyArchived),
+        hideEmptyProjects: Boolean(p.hideEmptyProjects),
+        projectCap,
+      };
+    }
+    const legacyView = window.localStorage.getItem(SIDEBAR_TREE_VIEW_KEY);
+    return {
+      ...DEFAULT_SIDEBAR_TREE_PREFS,
+      view: legacyView === "recent" ? "recent" : "projects",
+    };
+  } catch {
+    return { ...DEFAULT_SIDEBAR_TREE_PREFS };
+  }
+}
+
+function saveSidebarTreePrefs(next: SidebarTreePrefs) {
+  try {
+    window.localStorage.setItem(SIDEBAR_TREE_PREFS_KEY, JSON.stringify(next));
+    window.localStorage.setItem(SIDEBAR_TREE_VIEW_KEY, next.view);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 type ConfigurableBuiltinTab = "inbox" | "plugins" | "studio" | "programs" | "history" | "bots" | "memory";
 
@@ -119,10 +217,6 @@ function savePinnedKeys(keys: PinnedKey[]) {
   } catch {
     // ignore storage errors
   }
-}
-
-function formatRelativeTime(iso?: string, locale?: ResolvedLocale): string {
-  return formatRelativeTimeI18n(iso, locale);
 }
 
 type ThreadActivityKey = "running" | "warn" | "error" | "online" | "idle";
@@ -203,31 +297,13 @@ function getWorkflowIcon(wf: WorkflowMeta): React.ReactNode {
   return <Workflow size={13} />;
 }
 
-function renderWorkbenchIcon(navIcon?: string, size = 14): React.ReactNode {
-  switch ((navIcon || "").trim().toLowerCase()) {
-    case "folder-kanban":
-    case "kanban":
-      return <FolderKanban size={size} />;
-    case "compass":
-      return <Compass size={size} />;
-    case "cpu":
-      return <Cpu size={size} />;
-    case "terminal":
-      return <SquareTerminal size={size} />;
-    case "sparkles":
-      return <Sparkles size={size} />;
-    case "git-branch":
-      return <GitBranch size={size} />;
-    case "activity":
-      return <Activity size={size} />;
-    default:
-      return <Blocks size={size} />;
-  }
-}
-
-export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, onOpenQuickSearch }) => {
+export const AppSidebar: React.FC<AppSidebarProps> = ({
+  theme,
+  onToggleTheme,
+  onOpenQuickSearch,
+  framelessTitlebar = false,
+}) => {
   const { locale, isEn, t, pick } = useI18n();
-  const brandGradId = `ade-brand-bg-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const activeTab = useGraphStore((s) => s.activeTab);
   const settingsModalOpen = useGraphStore((s) => s.settingsModalOpen);
   const setActiveTab = useGraphStore((s) => s.setActiveTab);
@@ -262,7 +338,6 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   );
   const [focusMoreOpen, setFocusMoreOpen] = useState<boolean>(false);
   const [customizeOpen, setCustomizeOpen] = useState<boolean>(false);
-  const [customizePos, setCustomizePos] = useState<{ left: number; top: number }>({ left: 272, top: 48 });
   const [navCtxMenu, setNavCtxMenu] = useState<{
     itemId: string;
     label: string;
@@ -273,6 +348,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   } | null>(null);
   const sidebarAsideRef = useRef<HTMLElement | null>(null);
   const sidebarNavRef = useRef<HTMLElement | null>(null);
+  const treeScrollRef = useRef<HTMLDivElement | null>(null);
   const customizeBtnRef = useRef<HTMLButtonElement | null>(null);
   const customizePopRef = useRef<HTMLDivElement | null>(null);
   const navCtxMenuRef = useRef<HTMLDivElement | null>(null);
@@ -330,7 +406,11 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   const handleResetSidebarCustomization = useCallback(() => {
     setSidebarItemPlacement({});
     setShowPinnedSection(true);
-    saveUiPrefs({ sidebarItemPlacement: {}, showPinnedSection: true });
+    saveUiPrefs({
+      sidebarItemPlacement: {},
+      showPinnedSection: true,
+      sidebarFoldedTabs: [...DEFAULT_SIDEBAR_FOLDED_TABS],
+    });
     showToast(t("nav.customizeResetToast"), "info");
   }, [showToast, t]);
 
@@ -412,6 +492,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   const archivedThreadIds = useWorkbenchStore((s) => s.archivedThreadIds);
   const selectedProjectId = useWorkbenchStore((s) => s.selectedProjectId);
   const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
+  const activeSubSessionId = useWorkbenchStore((s) => s.activeSubSessionId);
   const sidebarCollapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const setSidebarCollapsed = useWorkbenchStore((s) => s.setSidebarCollapsed);
   const selectThread = useWorkbenchStore((s) => s.selectThread);
@@ -428,7 +509,251 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   const deleteProject = useWorkbenchStore((s) => s.deleteProject);
   const setGuideOpen = useWorkbenchStore((s) => s.setGuideOpen);
 
-  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>(() =>
+    loadCollapsedProjects()
+  );
+  const [treePrefs, setTreePrefs] = useState<SidebarTreePrefs>(() => loadSidebarTreePrefs());
+  const treeView = treePrefs.view;
+  const [expandedProjectLists, setExpandedProjectLists] = useState<Record<string, boolean>>({});
+  const [recentExpanded, setRecentExpanded] = useState(false);
+  const [treeOptionsOpen, setTreeOptionsOpen] = useState(false);
+  const [activeSubmenu, setActiveSubmenu] = useState<TreeSubmenuKey | null>(null);
+  const [submenuTop, setSubmenuTop] = useState(0);
+  const [submenuFlipLeft, setSubmenuFlipLeft] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const treeOptionsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const treeOptionsPopRef = useRef<HTMLDivElement | null>(null);
+  const treeOptionsCardRef = useRef<HTMLDivElement | null>(null);
+  const submenuCloseTimerRef = useRef<number | null>(null);
+
+  // Unified right-of-sidebar anchor calculator shared by Customize, Tree Options, and Pin Picker popovers
+  const computeSidebarPopoverPos = useCallback(
+    (
+      triggerEl: HTMLElement | null,
+      popW: number,
+      popH: number,
+      fallbackTop = 96,
+      requireCollapseOpen = false
+    ) => {
+      const btnRect = triggerEl?.getBoundingClientRect();
+      const asideRect = sidebarAsideRef.current?.getBoundingClientRect();
+      const navRect = sidebarNavRef.current?.getBoundingClientRect();
+      const expandedRight = (asideRect?.left ?? 0) + 264;
+      const anchorLeft = Math.max(asideRect?.right ?? 264, expandedRight) + 8;
+      const triggerVisible = Boolean(
+        triggerEl &&
+          btnRect &&
+          btnRect.height > 0 &&
+          btnRect.top > 0 &&
+          (!requireCollapseOpen || triggerEl.closest(".ade-collapse.is-open"))
+      );
+      const anchorTop = triggerVisible
+        ? btnRect!.top - 8
+        : navRect && navRect.top > 0
+          ? navRect.top
+          : fallbackTop;
+      const margin = 12;
+      const left = Math.max(margin, Math.min(window.innerWidth - popW - margin, Math.round(anchorLeft)));
+      const top = Math.max(margin, Math.min(window.innerHeight - popH - margin, Math.round(anchorTop)));
+      return { left, top };
+    },
+    []
+  );
+
+  const updateCollapsedProjects = useCallback(
+    (updater: (prev: Record<string, boolean>) => Record<string, boolean>) => {
+      setCollapsedProjects((prev) => {
+        const next = updater(prev);
+        saveCollapsedProjects(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const updateTreePrefs = useCallback((patch: Partial<SidebarTreePrefs>) => {
+    setTreePrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveSidebarTreePrefs(next);
+      return next;
+    });
+  }, []);
+
+  const setTreeViewMode = useCallback(
+    (next: SidebarTreeViewMode) => {
+      updateTreePrefs({ view: next });
+    },
+    [updateTreePrefs]
+  );
+
+  const cancelSubmenuClose = useCallback(() => {
+    if (submenuCloseTimerRef.current !== null) {
+      window.clearTimeout(submenuCloseTimerRef.current);
+      submenuCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleSubmenuClose = useCallback(() => {
+    cancelSubmenuClose();
+    submenuCloseTimerRef.current = window.setTimeout(() => {
+      setActiveSubmenu(null);
+      submenuCloseTimerRef.current = null;
+    }, 120);
+  }, [cancelSubmenuClose]);
+
+  const openSubmenuForRow = useCallback(
+    (key: TreeSubmenuKey, rowEl: HTMLElement | null) => {
+      cancelSubmenuClose();
+      setActiveSubmenu(key);
+      const cardRect = treeOptionsCardRef.current?.getBoundingClientRect();
+      const rowRect = rowEl?.getBoundingClientRect();
+      if (cardRect && rowRect) {
+        const rawTop = rowRect.top - cardRect.top - 5;
+        const maxTop = Math.max(0, window.innerHeight - cardRect.top - 140);
+        setSubmenuTop(Math.max(0, Math.min(rawTop, maxTop)));
+      }
+    },
+    [cancelSubmenuClose]
+  );
+
+  const handleResetSmartCollapse = useCallback(() => {
+    setCollapsedProjects({});
+    try {
+      window.localStorage.removeItem(COLLAPSED_PROJECTS_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleSetAllProjectsCollapsed = useCallback(
+    (collapsed: boolean) => {
+      updateCollapsedProjects((prev) => {
+        const next = { ...prev };
+        for (const proj of projects) next[proj.id] = collapsed;
+        return next;
+      });
+    },
+    [projects, updateCollapsedProjects]
+  );
+
+  useEffect(() => {
+    if (sidebarCollapsed) setTreeOptionsOpen(false);
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    const el = treeScrollRef.current;
+    if (!el) return;
+    const sync = () => syncElementScrollFades(treeScrollRef.current);
+    sync();
+    const timer = window.setTimeout(sync, 200);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(sync) : null;
+    if (ro) ro.observe(el);
+    return () => {
+      window.clearTimeout(timer);
+      if (ro) ro.disconnect();
+    };
+  }, [projects.length, threads.length, collapsedProjects, treePrefs, sidebarCollapsed]);
+
+  useEffect(() => {
+    if (!treeOptionsOpen) {
+      cancelSubmenuClose();
+      setActiveSubmenu(null);
+    }
+  }, [treeOptionsOpen, cancelSubmenuClose]);
+
+  useEffect(
+    () => () => {
+      cancelSubmenuClose();
+    },
+    [cancelSubmenuClose]
+  );
+
+  const applyTreeOptionsPos = useCallback(
+    (clampOnly = false) => {
+      const pop = treeOptionsPopRef.current;
+      if (!pop) return;
+      const cardEl = treeOptionsCardRef.current;
+      const popW = cardEl?.offsetWidth || 228;
+      const popH = cardEl?.offsetHeight || 200;
+      const margin = 12;
+      if (clampOnly) {
+        const curTop = parseFloat(pop.style.top || "0");
+        const maxTop = Math.max(margin, window.innerHeight - popH - margin);
+        if (curTop > maxTop) {
+          pop.style.top = `${Math.round(maxTop)}px`;
+        }
+        return;
+      }
+      const { left, top } = computeSidebarPopoverPos(treeOptionsBtnRef.current, popW, popH, 140);
+      pop.style.left = `${left}px`;
+      pop.style.top = `${top}px`;
+      setSubmenuFlipLeft(left + popW + 176 > window.innerWidth - margin);
+    },
+    [computeSidebarPopoverPos]
+  );
+
+  // Promote Tree Options popover into Top-Layer and write final coords synchronously before first paint (zero jitter)
+  useLayoutEffect(() => {
+    const pop = treeOptionsPopRef.current as
+      | (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void })
+      | null;
+    if (!treeOptionsOpen || !pop) return;
+    try {
+      if (!pop.matches(":popover-open") && typeof pop.showPopover === "function") {
+        pop.showPopover();
+      }
+    } catch {
+      pop.setAttribute("data-open-fallback", "1");
+    }
+    applyTreeOptionsPos(false);
+    const onResize = () => applyTreeOptionsPos(false);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      try {
+        if (pop.matches(":popover-open") && typeof pop.hidePopover === "function") {
+          pop.hidePopover();
+        }
+      } catch {
+        // ignore
+      }
+      pop.removeAttribute("data-open-fallback");
+    };
+  }, [treeOptionsOpen, applyTreeOptionsPos]);
+
+  // If expanding Advanced causes bottom overflow, smoothly clamp upward after height settles
+  useEffect(() => {
+    if (!treeOptionsOpen || !advancedOpen) return;
+    const timer = window.setTimeout(() => applyTreeOptionsPos(true), 170);
+    return () => window.clearTimeout(timer);
+  }, [treeOptionsOpen, advancedOpen, applyTreeOptionsPos]);
+
+  useEffect(() => {
+    if (!treeOptionsOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (treeOptionsPopRef.current?.contains(target)) return;
+      if (treeOptionsBtnRef.current?.contains(target)) return;
+      setTreeOptionsOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeSubmenu) {
+          setActiveSubmenu(null);
+        } else {
+          setTreeOptionsOpen(false);
+        }
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [treeOptionsOpen, activeSubmenu]);
   const [pinnedSectionCollapsed, setPinnedSectionCollapsed] = useState(false);
   const [pinPickerOpen, setPinPickerOpen] = useState(false);
   const [customPinnedKeys, setCustomPinnedKeys] = useState<PinnedKey[] | null>(() => loadPinnedKeys());
@@ -441,7 +766,8 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   const [projectRenameDraft, setProjectRenameDraft] = useState("");
   const menuRef = useRef<HTMLDivElement | null>(null);
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
-  const pinPickerRef = useRef<HTMLDivElement | null>(null);
+  const pinPickerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pinPickerPopRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!menuState && !projectMenuState) return;
@@ -468,21 +794,61 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
     };
   }, [menuState, projectMenuState]);
 
+  // Promote Pin Picker popover into Top-Layer right next to sidebar (zero jitter, never clipped by scroll container)
+  useLayoutEffect(() => {
+    const pop = pinPickerPopRef.current as
+      | (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void })
+      | null;
+    if (!pinPickerOpen || !pop) return;
+    try {
+      if (!pop.matches(":popover-open") && typeof pop.showPopover === "function") {
+        pop.showPopover();
+      }
+    } catch {
+      pop.setAttribute("data-open-fallback", "1");
+    }
+    const applyPos = () => {
+      const popW = pop.offsetWidth || 252;
+      const popH = pop.offsetHeight || Math.min(320, window.innerHeight - 24);
+      const { left, top } = computeSidebarPopoverPos(pinPickerBtnRef.current, popW, popH, 260);
+      pop.style.left = `${left}px`;
+      pop.style.top = `${top}px`;
+    };
+    applyPos();
+    window.addEventListener("resize", applyPos);
+    return () => {
+      window.removeEventListener("resize", applyPos);
+      try {
+        if (pop.matches(":popover-open") && typeof pop.hidePopover === "function") {
+          pop.hidePopover();
+        }
+      } catch {
+        // ignore
+      }
+      pop.removeAttribute("data-open-fallback");
+    };
+  }, [pinPickerOpen, computeSidebarPopoverPos]);
+
   useEffect(() => {
     if (!pinPickerOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (pinPickerRef.current && !pinPickerRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (pinPickerPopRef.current?.contains(target)) return;
+      if (pinPickerBtnRef.current?.contains(target)) return;
+      setPinPickerOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setPinPickerOpen(false);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPinPickerOpen(false);
-    };
     document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     return () => {
       document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
     };
   }, [pinPickerOpen]);
 
@@ -538,10 +904,10 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
       const msgs = (res.messages || []) as Array<{ role?: string; content?: string }>;
       const md = msgs
         .filter((m) => m.content && (m.role === "user" || m.role === "assistant"))
-        .map((m) => `### ${m.role === "user" ? "User" : shortProvider(t.provider_id)}\n\n${m.content}`)
+        .map((m) => `### ${m.role === "user" ? pick("用户", "User") : shortProvider(t.provider_id)}\n\n${m.content}`)
         .join("\n\n---\n\n");
       await navigator.clipboard.writeText(md || t.title || t.session_id);
-      showToast("已复制会话 Markdown 记录", "ok");
+      showToast(pick("已复制会话 Markdown 记录", "Copied thread Markdown"), "ok");
     } catch {
       showToast("复制会话内容失败", "error");
     }
@@ -588,6 +954,102 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
     sortPinnedFirst(ungrouped);
     return { byProject, ungrouped, archived, pinnedSet, archivedSet };
   }, [projects, threads, pinnedThreadIds, archivedThreadIds]);
+
+  const activeThreadProjectId = useMemo(() => {
+    if (!activeThreadId) return null;
+    return threads.find((t) => t.session_id === activeThreadId)?.project_id || null;
+  }, [threads, activeThreadId]);
+
+  useEffect(() => {
+    if (!activeThreadProjectId) return;
+    if (collapsedProjects[activeThreadProjectId] === true) {
+      updateCollapsedProjects((prev) => ({ ...prev, [activeThreadProjectId]: false }));
+    }
+  }, [activeThreadId, activeThreadProjectId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const isThreadUrgent = useCallback((t: SupervisorSessionSummary) => {
+    const k = getThreadStatus(t).key;
+    return k === "running" || k === "warn";
+  }, []);
+
+  const effectiveCollapsedByProject = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const proj of projects) {
+      const pThreads = groupedThreads.byProject.get(proj.id) || [];
+      const hasRunningOrWarn = pThreads.some(isThreadUrgent);
+      map.set(
+        proj.id,
+        resolveProjectCollapsed({
+          projectId: proj.id,
+          totalProjects: projects.length,
+          explicitState: collapsedProjects,
+          selectedProjectId,
+          activeThreadProjectId,
+          hasRunningOrWarn,
+          hasFilterQuery: false,
+        })
+      );
+    }
+    return map;
+  }, [
+    projects,
+    groupedThreads.byProject,
+    collapsedProjects,
+    selectedProjectId,
+    activeThreadProjectId,
+    isThreadUrgent,
+  ]);
+
+  const allProjectsCollapsed = useMemo(
+    () => projects.length > 0 && projects.every((p) => Boolean(effectiveCollapsedByProject.get(p.id))),
+    [projects, effectiveCollapsedByProject]
+  );
+
+  const recentSortedThreads = useMemo(
+    () =>
+      sortRecentThreads(threads, {
+        pinnedSet: groupedThreads.pinnedSet,
+        archivedSet: groupedThreads.archivedSet,
+        isUrgent: isThreadUrgent,
+        sortOrder: treePrefs.sort,
+      }),
+    [threads, groupedThreads.pinnedSet, groupedThreads.archivedSet, isThreadUrgent, treePrefs.sort]
+  );
+
+  const sortedByProject = useMemo(() => {
+    const map = new Map<string, SupervisorSessionSummary[]>();
+    for (const proj of projects) {
+      const rawList = groupedThreads.byProject.get(proj.id) || [];
+      map.set(
+        proj.id,
+        sortSidebarThreads(rawList, {
+          sortOrder: treePrefs.sort,
+          pinnedSet: groupedThreads.pinnedSet,
+          isUrgent: isThreadUrgent,
+        })
+      );
+    }
+    return map;
+  }, [projects, groupedThreads.byProject, groupedThreads.pinnedSet, isThreadUrgent, treePrefs.sort]);
+
+  const sortedArchivedThreads = useMemo(
+    () =>
+      sortSidebarThreads(groupedThreads.archived, {
+        sortOrder: treePrefs.sort,
+        pinnedSet: groupedThreads.pinnedSet,
+        isUrgent: isThreadUrgent,
+      }),
+    [groupedThreads.archived, groupedThreads.pinnedSet, isThreadUrgent, treePrefs.sort]
+  );
+
+  const collapseModeLabel = useMemo(() => {
+    if (allProjectsCollapsed) return pick("已折叠", "Collapsed");
+    if (Object.keys(collapsedProjects).length === 0) return pick("智能", "Smart");
+    if (projects.every((p) => !effectiveCollapsedByProject.get(p.id))) {
+      return pick("已展开", "Expanded");
+    }
+    return pick("自定义", "Custom");
+  }, [allProjectsCollapsed, collapsedProjects, projects, effectiveCollapsedByProject, pick]);
 
   const threadActivity = useMemo(() => {
     let running = 0;
@@ -735,24 +1197,175 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
     return map;
   }, [delegations]);
 
-  const renderThreadRow = (thread: SupervisorSessionSummary, archived = false) => {
+  const projectNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects) {
+      if (p.id && p.name) map.set(p.id, p.name);
+    }
+    return map;
+  }, [projects]);
+
+  const [hoverPreview, setHoverPreview] = useState<{
+    data: ThreadHoverPreviewData;
+    rect: DOMRect;
+  } | null>(null);
+  const hoverOpenTimerRef = useRef<number | null>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
+  const hoverPreviewOpenRef = useRef(false);
+  hoverPreviewOpenRef.current = Boolean(hoverPreview);
+
+  const clearHoverTimers = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const dismissThreadHover = useCallback(() => {
+    clearHoverTimers();
+    setHoverPreview(null);
+  }, [clearHoverTimers]);
+
+  const scheduleThreadHover = useCallback(
+    (el: HTMLElement, data: ThreadHoverPreviewData) => {
+      clearHoverTimers();
+      const apply = () => {
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        setHoverPreview({ data, rect });
+      };
+      if (hoverPreviewOpenRef.current) {
+        apply();
+      } else {
+        hoverOpenTimerRef.current = window.setTimeout(() => {
+          hoverOpenTimerRef.current = null;
+          apply();
+        }, 180);
+      }
+    },
+    [clearHoverTimers]
+  );
+
+  const scheduleHideThreadHover = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+    }
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = null;
+      setHoverPreview(null);
+    }, 100);
+  }, []);
+
+  useEffect(() => () => clearHoverTimers(), [clearHoverTimers]);
+
+  useEffect(() => {
+    if (menuState || renamingId) {
+      dismissThreadHover();
+    }
+  }, [menuState, renamingId, dismissThreadHover]);
+
+  const renderThreadRow = (
+    thread: SupervisorSessionSummary,
+    archived = false,
+    opts?: { showProjectTag?: boolean }
+  ) => {
     const childDelegations = !archived ? delegationsByParent.get(thread.session_id) || [] : [];
     const runningChildren = childDelegations.filter((d) => d.status === "running").length;
     const isActive = activeTab === "threads" && activeThreadId === thread.session_id;
     const isPinned = groupedThreads.pinnedSet.has(thread.session_id);
     const isMenuOpen = menuState?.thread.session_id === thread.session_id;
+    const isRenamingRow = renamingId === thread.session_id && !archived;
     const st = getThreadStatus(thread, isEn);
+    const rawProjectName = thread.project_id ? projectNameById.get(thread.project_id) || null : null;
+    const buildHoverData = (): ThreadHoverPreviewData => {
+      const projName = rawProjectName || (isEn ? "No folder" : "未绑定目录");
+      const wtLabel = thread.worktree_path ? "Worktree" : null;
+      const subText =
+        childDelegations.length > 0
+          ? runningChildren > 0
+            ? isEn
+              ? `${runningChildren}/${childDelegations.length} subagents`
+              : `${runningChildren}/${childDelegations.length} 子智能体运行中`
+            : isEn
+              ? `${childDelegations.length} subagents`
+              : `${childDelegations.length} 子智能体`
+          : null;
+      const statusKey = archived
+        ? "archived"
+        : st.key === "running"
+          ? "running"
+          : st.key === "warn"
+            ? "warn"
+            : st.key === "error"
+              ? "error"
+              : "idle";
+      const statusText = archived
+        ? isEn
+          ? "Archived"
+          : "已归档"
+        : st.key === "running"
+          ? isEn
+            ? "Working"
+            : "正在工作"
+          : st.key === "warn"
+            ? isEn
+              ? "Waiting approval"
+              : "等待确认"
+            : st.key === "error"
+              ? isEn
+                ? "Error"
+                : "执行异常"
+              : isEn
+                ? "Idle"
+                : "空闲";
+      const ts = formatHoverTimestamp(thread.updated_at || thread.created_at, isEn);
+      return {
+        title: thread.title || pick("未命名会话", "Untitled Chat"),
+        projectName: projName,
+        worktreeLabel: wtLabel,
+        providerLabel: isEn
+          ? `Local · ${shortProvider(thread.provider_id)}`
+          : `这台电脑 · ${shortProvider(thread.provider_id)}`,
+        updatedAt: isEn ? `Updated: ${ts}` : `更新时间：${ts}`,
+        statusKey,
+        statusText,
+        subagentSummary: subText,
+      };
+    };
     return (
       <div
         key={thread.session_id}
         tabIndex={0}
-        className={`ade-thread-item ${archived ? "is-archived" : ""} ${isActive ? "active" : ""} ${isMenuOpen ? "menu-open" : ""} is-state-${st.key}`}
+        className={`ade-thread-item ${archived ? "is-archived" : ""} ${isActive ? "active" : ""} ${isMenuOpen ? "menu-open" : ""} ${isRenamingRow ? "is-renaming" : ""} is-state-${st.key}`}
+        onMouseEnter={(e) => {
+          if (renamingId === thread.session_id || menuState) return;
+          scheduleThreadHover(e.currentTarget, buildHoverData());
+        }}
+        onMouseLeave={scheduleHideThreadHover}
+        onMouseDown={dismissThreadHover}
+        onFocus={(e) => {
+          if (e.target !== e.currentTarget || renamingId === thread.session_id || menuState) return;
+          if (e.currentTarget.matches(":focus-visible")) {
+            scheduleThreadHover(e.currentTarget, buildHoverData());
+          }
+        }}
+        onBlur={dismissThreadHover}
         onClick={() => {
+          dismissThreadHover();
           if (renamingId === thread.session_id) return;
           setActiveTab("threads");
           selectThread(thread.session_id);
         }}
         onContextMenu={(e) => {
+          dismissThreadHover();
           if (renamingId === thread.session_id) return;
           e.preventDefault();
           e.stopPropagation();
@@ -794,7 +1407,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           </span>
         )}
         <div className="ade-thread-main">
-          {renamingId === thread.session_id && !archived ? (
+          {isRenamingRow ? (
             <input
               className="ade-thread-rename-input"
               autoFocus
@@ -808,45 +1421,51 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
               }}
             />
           ) : (
-            <div className="ade-thread-title" title={thread.title || thread.session_id}>
-              {!archived && isPinned && <Pin size={10} className="ade-thread-pin-ico" />}
-              <span>{thread.title || pick("未命名会话", "Untitled Chat")}</span>
-            </div>
-          )}
-          <div className="ade-thread-meta">
-            <span className="mono">{shortProvider(thread.provider_id)}</span>
-            {st.label && (
-              <span className={`ade-thread-state is-${st.key}`} title={st.tooltip}>
-                {st.label}
-              </span>
-            )}
-            {thread.worktree_path && !archived && (
-              <span className="ade-wt-tag" title={thread.worktree_path}>
-                <GitBranch size={10} />
-                <span>WT</span>
-              </span>
-            )}
-            {childDelegations.length > 0 && (
-              <span
-                className={`ade-thread-dlg-pill ${runningChildren > 0 ? "is-running" : ""}`}
-                data-testid={`sidebar-thread-delegations-badge-${thread.session_id}`}
-                title={
-                  runningChildren > 0
-                    ? `${runningChildren}/${childDelegations.length} 个子智能体运行中（在右上角概览面板中查看）`
-                    : `${childDelegations.length} 个委派子智能体（在右上角概览面板中查看）`
-                }
-              >
-                <GitFork size={9.5} aria-hidden="true" />
-                <span>
-                  {runningChildren > 0
-                    ? `${runningChildren}/${childDelegations.length}`
-                    : childDelegations.length}
+            <>
+              <div className="ade-thread-title">
+                {!archived && isPinned && <Pin size={10} className="ade-thread-pin-ico" />}
+                <span>{thread.title || pick("未命名会话", "Untitled Chat")}</span>
+              </div>
+              <div className="ade-thread-trailing">
+                {opts?.showProjectTag && rawProjectName && (
+                  <span className="ade-thread-proj-tag" title={rawProjectName}>
+                    {rawProjectName}
+                  </span>
+                )}
+                {(st.key === "warn" || st.key === "error") && st.label && (
+                  <span className={`ade-thread-state is-${st.key}`} title={st.tooltip}>
+                    {st.label}
+                  </span>
+                )}
+                {thread.worktree_path && !archived && (
+                  <span className="ade-wt-ico" title={thread.worktree_path}>
+                    <GitBranch size={10} aria-hidden="true" />
+                  </span>
+                )}
+                {childDelegations.length > 0 && (
+                  <span
+                    className={`ade-thread-dlg-pill ${runningChildren > 0 ? "is-running" : ""}`}
+                    data-testid={`sidebar-thread-delegations-badge-${thread.session_id}`}
+                    title={
+                      runningChildren > 0
+                        ? `${runningChildren}/${childDelegations.length} 个子智能体运行中（在右上角概览面板中查看）`
+                        : `${childDelegations.length} 个委派子智能体（在右上角概览面板中查看）`
+                    }
+                  >
+                    <GitFork size={9.5} aria-hidden="true" />
+                    <span>
+                      {runningChildren > 0
+                        ? `${runningChildren}/${childDelegations.length}`
+                        : childDelegations.length}
+                    </span>
+                  </span>
+                )}
+                <span className="ade-thread-time">
+                  {formatUltraCompactAgo(thread.updated_at || thread.created_at, locale)}
                 </span>
-              </span>
-            )}
-            <span className="ade-thread-meta-dot" aria-hidden="true">·</span>
-            <span className="ade-thread-time">{formatRelativeTime(thread.updated_at || thread.created_at, locale)}</span>
-          </div>
+              </div>
+            </>
+          )}
         </div>
         <div className="ade-thread-actions">
           <button
@@ -881,7 +1500,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
     );
   };
 
-  // Allow Ctrl+K Quick Search to open the Customize Sidebar popover directly
+  // Allow Ctrl+K Quick Search to open the Customize Workbenches popover directly
   useEffect(() => {
     const onOpenCustomize = () => {
       if (sidebarCollapsed) setSidebarCollapsed(false);
@@ -896,47 +1515,32 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   useEffect(() => {
     if (sidebarCollapsed) {
       setCustomizeOpen(false);
+      setTreeOptionsOpen(false);
+      setPinPickerOpen(false);
       setNavCtxMenu(null);
     }
   }, [sidebarCollapsed]);
 
-  // Promote Customize Sidebar popover into native Top-Layer and clamp to viewport
+  // Promote Customize Workbenches popover into native Top-Layer and write final coords synchronously before first paint
   useLayoutEffect(() => {
     if (!customizeOpen) return;
-    const pop = customizePopRef.current;
-    if (pop && typeof (pop as any).showPopover === "function") {
+    const pop = customizePopRef.current as
+      | (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void })
+      | null;
+    if (!pop) return;
+    if (typeof pop.showPopover === "function") {
       try {
-        (pop as any).showPopover();
+        if (!pop.matches(":popover-open")) pop.showPopover();
       } catch {
-        // already open
+        pop.setAttribute("data-open-fallback", "1");
       }
     }
     const updatePos = () => {
-      const btnEl = customizeBtnRef.current;
-      const btnRect = btnEl?.getBoundingClientRect();
-      const asideRect = sidebarAsideRef.current?.getBoundingClientRect();
-      const navRect = sidebarNavRef.current?.getBoundingClientRect();
-      const popW = pop?.offsetWidth || 264;
-      const popH = pop?.offsetHeight || Math.min(440, window.innerHeight - 24);
-      // Floor to the expanded 264px sidebar edge so opening via Ctrl+K while expanding
-      // from the 52px collapsed rail never overlaps the sidebar during its 220ms width transition.
-      const expandedRight = (asideRect?.left ?? 0) + 264;
-      const anchorLeft = Math.max(asideRect?.right ?? 264, expandedRight) + 8;
-      const triggerVisible = Boolean(
-        btnEl &&
-          btnRect &&
-          btnRect.height > 0 &&
-          btnRect.top > 0 &&
-          btnEl.closest(".ade-collapse.is-open")
-      );
-      const anchorTop = triggerVisible
-        ? btnRect!.top - 8
-        : navRect && navRect.top > 0
-          ? navRect.top
-          : 96;
-      const left = Math.max(12, Math.min(window.innerWidth - popW - 12, Math.round(anchorLeft)));
-      const top = Math.max(12, Math.min(window.innerHeight - popH - 12, Math.round(anchorTop)));
-      setCustomizePos({ left, top });
+      const popW = pop.offsetWidth || 264;
+      const popH = pop.offsetHeight || Math.min(440, window.innerHeight - 24);
+      const { left, top } = computeSidebarPopoverPos(customizeBtnRef.current, popW, popH, 96, true);
+      pop.style.left = `${left}px`;
+      pop.style.top = `${top}px`;
     };
     updatePos();
     const asideEl = sidebarAsideRef.current;
@@ -949,15 +1553,16 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
     return () => {
       ro?.disconnect();
       window.removeEventListener("resize", updatePos);
-      if (pop && typeof (pop as any).hidePopover === "function") {
+      if (typeof pop.hidePopover === "function") {
         try {
-          (pop as any).hidePopover();
+          if (pop.matches(":popover-open")) pop.hidePopover();
         } catch {
           // ignore
         }
       }
+      pop.removeAttribute("data-open-fallback");
     };
-  }, [customizeOpen]);
+  }, [customizeOpen, computeSidebarPopoverPos]);
 
   useEffect(() => {
     if (!customizeOpen) return;
@@ -1236,7 +1841,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           onClick={() => setActiveTab(entry.tabKey)}
           onContextMenu={(e) => openNavContextMenu(e, entry)}
         >
-          {renderWorkbenchIcon(entry.plugin.ui?.nav_icon, 14)}
+          {renderPluginIcon(entry.plugin.ui?.nav_icon || entry.plugin.ui?.header_icon, pid, 14)}
           <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {entry.label}
           </span>
@@ -1296,7 +1901,11 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           tabIndex={sidebarCollapsed ? 0 : -1}
           onClick={() => setActiveTab(entry.tabKey)}
         >
-          {renderWorkbenchIcon(entry.plugin.ui?.nav_icon, 16)}
+          {renderPluginIcon(
+            entry.plugin.ui?.nav_icon || entry.plugin.ui?.header_icon,
+            entry.pluginId,
+            16
+          )}
         </button>
       );
     }
@@ -1320,42 +1929,52 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   return (
     <aside ref={sidebarAsideRef} className={`ade-sidebar ${sidebarCollapsed ? "collapsed" : ""}`}>
       {/* Collapsed Icon Rail Layer */}
-      <div
-        className="ade-sidebar-collapsed-layer"
-        aria-hidden={!sidebarCollapsed}
-        inert={!sidebarCollapsed ? true : undefined}
-      >
+      <div className="ade-sidebar-collapsed-layer" aria-hidden={!sidebarCollapsed} inert={!sidebarCollapsed}>
         <div className="ade-sidebar-top collapsed">
-          <button
-            type="button"
-            className="ade-icon-btn ade-sidebar-toggle-btn"
-            title={t("nav.expandSidebar")}
-            tabIndex={sidebarCollapsed ? 0 : -1}
-            onClick={() => setSidebarCollapsed(false)}
-          >
-            <PanelLeftOpen size={16} />
-          </button>
+          {framelessTitlebar ? (
+            <BrandHeaderCluster variant="collapsed" />
+          ) : (
+            <button
+              type="button"
+              className="ade-icon-btn ade-sidebar-toggle-btn"
+              title={t("nav.expandSidebar")}
+              tabIndex={sidebarCollapsed ? 0 : -1}
+              onClick={() => setSidebarCollapsed(false)}
+            >
+              <PanelLeftOpen size={16} />
+            </button>
+          )}
           <button
             type="button"
             className="ade-icon-btn primary"
-            title={t("nav.newChat")}
+            title={
+              activeTab !== "threads" && (activeThreadId || activeSubSessionId)
+                ? pick("返回当前会话", "Return to active conversation")
+                : t("nav.newChat")
+            }
             tabIndex={sidebarCollapsed ? 0 : -1}
             onClick={() => {
+              if (activeTab !== "threads" && (activeThreadId || activeSubSessionId)) {
+                setActiveTab("threads");
+                return;
+              }
               setActiveTab("threads");
               startNewThreadDraft();
             }}
           >
             <SquarePen size={15} />
           </button>
-          <button
-            type="button"
-            className="ade-icon-btn"
-            title={`${t("nav.quickSearch")} (Ctrl+K)`}
-            tabIndex={sidebarCollapsed ? 0 : -1}
-            onClick={onOpenQuickSearch}
-          >
-            <Search size={15} />
-          </button>
+          {!framelessTitlebar && (
+            <button
+              type="button"
+              className="ade-icon-btn"
+              title={`${t("nav.quickSearch")} (Ctrl+K)`}
+              tabIndex={sidebarCollapsed ? 0 : -1}
+              onClick={onOpenQuickSearch}
+            >
+              <Search size={15} />
+            </button>
+          )}
         </div>
 
         <nav className="ade-rail-icons" data-testid="sidebar-collapsed-rail">
@@ -1407,79 +2026,13 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
       </div>
 
       {/* Expanded Full Sidebar Layer */}
-      <div
-        className="ade-sidebar-expanded-layer"
-        aria-hidden={sidebarCollapsed}
-        inert={sidebarCollapsed ? true : undefined}
-      >
-        {/* 1. Compact Brand Header + Quick Create (+) + Collapse */}
-        <div className="ade-sidebar-top">
-          <div className="ade-brand" onClick={() => setActiveTab("threads")}>
-            <span className="ade-brand-mark" aria-hidden="true">
-              <svg viewBox="0 0 64 64" width="26" height="26" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <defs>
-                  <linearGradient id={brandGradId} x1="3" y1="3" x2="61" y2="61" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stopColor="#faf8f4" />
-                    <stop offset="100%" stopColor="#efece5" />
-                  </linearGradient>
-                </defs>
-                <rect x="3" y="3" width="58" height="58" rx="14.5" fill={`url(#${brandGradId})`} stroke="rgba(15,23,42,0.14)" strokeWidth="1.2" />
-                <path d="M17.3 20.2L29.1 32L17.3 43.8" stroke="#111317" strokeWidth="5.6" strokeLinecap="butt" strokeLinejoin="miter" />
-                <path d="M23.7 26.6A12.16 12.16 0 1 1 27.1 41.6" stroke="#111317" strokeWidth="5.6" strokeLinecap="butt" />
-                <circle cx="46.7" cy="32" r="4.65" fill="#111317" />
-              </svg>
-            </span>
-            <span className="ade-brand-title">Workflow</span>
-            <span className="ade-brand-divider" aria-hidden="true" />
-            <button
-              type="button"
-              className={`ade-brand-engine-chip mono ${overviewError ? "is-error" : ""}`}
-              data-testid="sidebar-brand-engines"
-              title={
-                overviewError
-                  ? `加载概览失败：${overviewError}（点击重试）`
-                  : `${availableProviders} 个本地引擎就绪 · 点击管理引擎与环境`
-              }
-              onClick={(e) => {
-                e.stopPropagation();
-                if (overviewError) {
-                  void refreshOverview();
-                } else {
-                  setActiveTab("settings");
-                }
-              }}
-            >
-              {overviewError ? (
-                <span>重试</span>
-              ) : (
-                <>
-                  <Cpu size={11} aria-hidden="true" />
-                  <span>{availableProviders}</span>
-                </>
-              )}
-            </button>
-          </div>
-          <div className="ade-top-actions">
-            <button
-              type="button"
-              className="ade-icon-btn sm ade-top-search-btn"
-              title={`${t("nav.quickSearch")} (Ctrl+K)`}
-              aria-label={`${t("nav.quickSearch")} (Ctrl+K)`}
-              onClick={onOpenQuickSearch}
-            >
-              <Search size={14} />
-            </button>
-            <button
-              type="button"
-              className="ade-icon-btn sm ade-sidebar-toggle-btn"
-              title={t("nav.collapseSidebar")}
-              tabIndex={sidebarCollapsed ? -1 : 0}
-              onClick={() => setSidebarCollapsed(true)}
-            >
-              <PanelLeftClose size={14} />
-            </button>
-          </div>
-        </div>
+      <div className="ade-sidebar-expanded-layer" aria-hidden={sidebarCollapsed} inert={sidebarCollapsed}>
+        {/* 1. Roomy Codex-style Brand Header (actions live in WindowTitlebar when frameless) */}
+        <BrandHeaderCluster
+          variant="expanded"
+          showActions={!framelessTitlebar}
+          onOpenQuickSearch={onOpenQuickSearch}
+        />
 
         {/* 2. Prominent New Conversation Primary Action */}
         <div className="ade-new-thread-wrap">
@@ -1554,6 +2107,8 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                     onClick={(e) => {
                       e.stopPropagation();
                       setNavCtxMenu(null);
+                      setTreeOptionsOpen(false);
+                      setPinPickerOpen(false);
                       setCustomizeOpen((v) => !v);
                     }}
                   >
@@ -1573,6 +2128,8 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                   onClick={(e) => {
                     e.stopPropagation();
                     setNavCtxMenu(null);
+                    setTreeOptionsOpen(false);
+                    setPinPickerOpen(false);
                     setCustomizeOpen((v) => !v);
                   }}
                 >
@@ -1589,10 +2146,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
             keepMounted
             className="ade-nav-more-collapse"
           >
-            <div
-              className="ade-nav-more-list"
-              data-testid="sidebar-more-list"
-            >
+            <div className="ade-nav-more-list" data-testid="sidebar-more-list">
               {moreNavEntries.map((entry) => renderExpandedNavEntry(entry))}
             </div>
           </SmoothCollapse>
@@ -1600,7 +2154,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
 
         {/* 4. Scrollable Middle Area: Projects/Threads + Pinned Micro-Cards */}
         <div className="ade-tree-section">
-          <div className="ade-tree-scroll">
+          <div ref={treeScrollRef} className="ade-tree-scroll" onScroll={dismissThreadHover}>
             {/* Part A: Projects & Daily Threads */}
             <div className="ade-section-head">
               <div className="ade-section-head-left">
@@ -1622,163 +2176,317 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                   </span>
                 ) : null}
               </div>
-              <button
-                type="button"
-                className="ade-mini-action"
-                title={t("settings.addProjectTip")}
-                onClick={handleAddProject}
-              >
-                <FolderPlus size={13} />
-              </button>
+              <div className="ade-section-head-actions">
+                <button
+                  type="button"
+                  className="ade-mini-action"
+                  data-testid="sidebar-add-project-btn"
+                  title={t("settings.addProjectTip")}
+                  aria-label={t("settings.addProjectTip")}
+                  onClick={() => {
+                    dismissThreadHover();
+                    handleAddProject();
+                  }}
+                >
+                  <FolderPlus size={13} />
+                </button>
+                <button
+                  ref={treeOptionsBtnRef}
+                  type="button"
+                  className={`ade-mini-action ${treeOptionsOpen ? "active" : ""}`}
+                  data-testid="sidebar-tree-options-btn"
+                  aria-haspopup="menu"
+                  aria-expanded={treeOptionsOpen}
+                  title={pick("视图与折叠选项", "View & collapse options")}
+                  aria-label={pick("视图与折叠选项", "View & collapse options")}
+                  onClick={() => {
+                    dismissThreadHover();
+                    setCustomizeOpen(false);
+                    setPinPickerOpen(false);
+                    setNavCtxMenu(null);
+                    setTreeOptionsOpen((v) => !v);
+                  }}
+                >
+                  <SlidersHorizontal size={12.5} />
+                </button>
+              </div>
             </div>
 
             <div className="ade-tree-projects-stage" data-testid="sidebar-projects-tree">
-
-            {projects.map((proj) => {
-              const pThreads = groupedThreads.byProject.get(proj.id) || [];
-              const isCollapsed = !!collapsedProjects[proj.id];
-              const isProjSelected = selectedProjectId === proj.id && activeTab === "threads";
-              const projHasRunning = pThreads.some((t) => getThreadStatus(t).key === "running");
-              const projHasWarn = !projHasRunning && pThreads.some((t) => getThreadStatus(t).key === "warn");
-              const projHasOnline = !projHasRunning && !projHasWarn && pThreads.some((t) => getThreadStatus(t).key === "online");
-              return (
-                <div key={proj.id} className="ade-project-group">
-                  <div
-                    className={`ade-project-row ${isProjSelected ? "selected" : ""} ${
-                      projectMenuState?.project.id === proj.id ? "menu-open" : ""
-                    }`}
-                    onContextMenu={(e) => {
-                      if (renamingProjectId === proj.id) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setMenuState(null);
-                      setProjectMenuState({
-                        project: proj,
-                        x: Math.min(e.clientX, window.innerWidth - 208),
-                        y: Math.min(e.clientY, window.innerHeight - 220),
-                      });
-                    }}
-                  >
-                    {renamingProjectId === proj.id ? (
-                      <div className="ade-project-rename-wrap">
-                        <FolderGit2 size={13} className="ade-project-ico" />
-                        <input
-                          className="ade-thread-rename-input"
-                          autoFocus
-                          value={projectRenameDraft}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) => setProjectRenameDraft(e.target.value)}
-                          onBlur={() => void handleCommitProjectRename(proj.id, proj.name)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") void handleCommitProjectRename(proj.id, proj.name);
-                            if (e.key === "Escape") setRenamingProjectId(null);
-                          }}
-                        />
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        className="ade-project-toggle"
-                        aria-expanded={!isCollapsed}
-                        onClick={() =>
-                          setCollapsedProjects((prev) => ({ ...prev, [proj.id]: !prev[proj.id] }))
-                        }
-                      >
-                        <ChevronDown
-                          size={12}
-                          className={`ade-proj-chevron ${isCollapsed ? "is-collapsed" : ""}`}
-                        />
-                        <FolderGit2 size={13} className="ade-project-ico" />
-                        <span className="ade-project-name" title={proj.path}>
-                          {proj.name}
-                        </span>
-                        {isCollapsed && (projHasRunning || projHasWarn || projHasOnline) && (
-                          <span
-                            className="ade-project-live-ico"
-                            title={
-                              projHasRunning
-                                ? "该项目下有正在运行的会话"
-                                : projHasWarn
-                                  ? "该项目下有等待授权的会话"
-                                  : "该项目下有在线的 ACP 会话"
-                            }
-                          >
-                            {projHasRunning ? (
-                              <Loader2 size={10} className="ade-thread-spinner spin" />
-                            ) : (
-                              <span
-                                className={`dot ${projHasWarn ? "warn" : "online"}`}
-                                style={{ width: 6, height: 6 }}
-                              />
-                            )}
-                          </span>
-                        )}
-                      </button>
-                    )}
-                    <div className="ade-project-row-actions">
-                      <button
-                        type="button"
-                        className="ade-project-add ade-project-cfg"
-                        data-testid={`sidebar-project-settings-${proj.id}`}
-                        title={`管理「${proj.name}」的插件、技能与 MCP 配置`}
-                        aria-label={`项目设置：${proj.name}`}
-                        onClick={() => openProjectInSettings(proj.id)}
-                      >
-                        <Settings size={11.5} />
-                      </button>
-                      <button
-                        type="button"
-                        className="ade-project-add"
-                        title={`在 ${proj.name} 中新建会话`}
-                        onClick={() => {
-                          setActiveTab("threads");
-                          startNewThreadDraft(proj.id);
-                        }}
-                      >
-                        <Plus size={12} />
-                      </button>
-                    </div>
-                  </div>
-
-                  <SmoothCollapse open={!isCollapsed} keepMounted durationMs={150} className="ade-proj-collapse">
-                    <div className="ade-thread-list">
-                      {pThreads.length === 0 ? (
-                        <div className="ade-thread-empty">{t("nav.noChatsYet")}</div>
-                      ) : (
-                        pThreads.map((t) => renderThreadRow(t, false))
-                      )}
-                    </div>
-                  </SmoothCollapse>
-                </div>
-              );
-            })}
-
-            {groupedThreads.ungrouped.length > 0 && (
-              <div className="ade-project-group">
-                <div className={`ade-project-row ${selectedProjectId === NO_PROJECT_ID && activeTab === "threads" ? "selected" : ""}`}>
-                  <div className="ade-project-toggle" style={{ cursor: "default" }}>
-                    <FolderX size={12.5} className="ade-project-ico" />
-                    <span className="ade-project-name">{t("nav.noProjectChats")}</span>
-                  </div>
+            {treePrefs.onlyArchived ? (
+              <div className="ade-recent-thread-list" data-testid="sidebar-archived-only-list">
+                <div className="ade-tree-archived-banner">
+                  <span>{pick(`仅显示已归档（${sortedArchivedThreads.length}）`, `Archived only (${sortedArchivedThreads.length})`)}</span>
                   <button
                     type="button"
-                    className="ade-project-add"
-                    title={t("nav.newChat")}
-                    onClick={() => {
-                      setActiveTab("threads");
-                      startNewThreadDraft(NO_PROJECT_ID);
-                    }}
+                    className="ade-tree-archived-exit"
+                    onClick={() => updateTreePrefs({ onlyArchived: false })}
                   >
-                    <Plus size={12} />
+                    {pick("返回全部", "Show all")}
                   </button>
                 </div>
-                <div className="ade-thread-list">
-                  {groupedThreads.ungrouped.map((t) => renderThreadRow(t, false))}
-                </div>
+                {sortedArchivedThreads.length === 0 ? (
+                  <div className="ade-tree-filter-empty">{pick("暂无已归档会话", "No archived chats")}</div>
+                ) : (
+                  sortedArchivedThreads.map((t) => renderThreadRow(t, true, { showProjectTag: true }))
+                )}
               </div>
+            ) : treeView === "recent" ? (
+              (() => {
+                const cap = recentExpanded ? recentSortedThreads.length : RECENT_VISIBLE_THREAD_CAP;
+                const visibleRecent = recentSortedThreads.slice(0, cap);
+                const hiddenRecentCount = Math.max(0, recentSortedThreads.length - visibleRecent.length);
+                return (
+                  <div className="ade-recent-thread-list" data-testid="sidebar-recent-threads">
+                    {visibleRecent.length === 0 ? (
+                      <div className="ade-tree-filter-empty">{t("nav.noChatsYet")}</div>
+                    ) : (
+                      <>
+                        {visibleRecent.map((t) => renderThreadRow(t, false, { showProjectTag: true }))}
+                        {hiddenRecentCount > 0 && (
+                          <button
+                            type="button"
+                            className="ade-thread-more-btn"
+                            data-testid="sidebar-recent-more-btn"
+                            onClick={() => setRecentExpanded(true)}
+                          >
+                            {pick(`展开其余 ${hiddenRecentCount} 条`, `Show ${hiddenRecentCount} more`)}
+                          </button>
+                        )}
+                        {recentExpanded && recentSortedThreads.length > RECENT_VISIBLE_THREAD_CAP && (
+                          <button
+                            type="button"
+                            className="ade-thread-more-btn"
+                            onClick={() => setRecentExpanded(false)}
+                          >
+                            {pick("收起", "Show less")}
+                          </button>
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })()
+            ) : (
+              (() => {
+                let hiddenEmptyCount = 0;
+                const renderedProjects = projects.map((proj) => {
+                  const pThreads = sortedByProject.get(proj.id) || [];
+                  if (treePrefs.hideEmptyProjects && pThreads.length === 0) {
+                    hiddenEmptyCount += 1;
+                    return null;
+                  }
+                  const isCollapsed = Boolean(effectiveCollapsedByProject.get(proj.id));
+                  const isProjSelected = selectedProjectId === proj.id && activeTab === "threads";
+                  const projHasRunning = pThreads.some((t) => getThreadStatus(t).key === "running");
+                  const projHasWarn = !projHasRunning && pThreads.some((t) => getThreadStatus(t).key === "warn");
+                  const isListExpanded = Boolean(expandedProjectLists[proj.id]);
+                  const sliced = sliceVisibleProjectThreads(pThreads, {
+                    expanded: isListExpanded,
+                    activeThreadId,
+                    isUrgent: isThreadUrgent,
+                    cap: treePrefs.projectCap,
+                  });
+                  return (
+                    <div key={proj.id} className="ade-project-group">
+                      <div
+                        className={`ade-project-row ${isProjSelected ? "selected" : ""} ${
+                          projectMenuState?.project.id === proj.id ? "menu-open" : ""
+                        } ${renamingProjectId === proj.id ? "is-renaming" : ""}`}
+                        onContextMenu={(e) => {
+                          if (renamingProjectId === proj.id) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setMenuState(null);
+                          setProjectMenuState({
+                            project: proj,
+                            x: Math.min(e.clientX, window.innerWidth - 208),
+                            y: Math.min(e.clientY, window.innerHeight - 220),
+                          });
+                        }}
+                      >
+                        {renamingProjectId === proj.id ? (
+                          <div className="ade-project-rename-wrap">
+                            <FolderGit2 size={13} className="ade-project-ico" />
+                            <input
+                              className="ade-thread-rename-input"
+                              autoFocus
+                              value={projectRenameDraft}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => setProjectRenameDraft(e.target.value)}
+                              onBlur={() => void handleCommitProjectRename(proj.id, proj.name)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") void handleCommitProjectRename(proj.id, proj.name);
+                                if (e.key === "Escape") setRenamingProjectId(null);
+                              }}
+                            />
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="ade-project-toggle"
+                            aria-expanded={!isCollapsed}
+                            onClick={() =>
+                              updateCollapsedProjects((prev) => ({
+                                ...prev,
+                                [proj.id]: !isCollapsed,
+                              }))
+                            }
+                          >
+                            <ChevronDown
+                              size={12}
+                              className={`ade-proj-chevron ${isCollapsed ? "is-collapsed" : ""}`}
+                            />
+                            <FolderGit2 size={13} className="ade-project-ico" />
+                            <span className="ade-project-name" title={proj.path}>
+                              {proj.name}
+                            </span>
+                            {isCollapsed && (projHasRunning || projHasWarn) && (
+                              <span
+                                className="ade-project-collapsed-meta"
+                                data-testid={`sidebar-project-live-${proj.id}`}
+                                title={
+                                  projHasRunning
+                                    ? "该项目下有正在运行的会话"
+                                    : "该项目下有等待授权的会话"
+                                }
+                              >
+                                <span className="ade-project-live-ico">
+                                  {projHasRunning ? (
+                                    <Loader2 size={11} className="ade-thread-spinner spin" />
+                                  ) : (
+                                    <span
+                                      className="dot warn"
+                                      style={{ width: 6, height: 6 }}
+                                    />
+                                  )}
+                                </span>
+                              </span>
+                            )}
+                          </button>
+                        )}
+                        <div className="ade-project-row-actions">
+                          <button
+                            type="button"
+                            className="ade-project-add ade-project-cfg"
+                            data-testid={`sidebar-project-settings-${proj.id}`}
+                            title={pick(`管理「${proj.name}」的插件、技能与 MCP 配置`, `Manage plugins, skills & MCP for "${proj.name}"`)}
+                            aria-label={pick(`项目设置：${proj.name}`, `Project Settings: ${proj.name}`)}
+                            onClick={() => openProjectInSettings(proj.id)}
+                          >
+                            <Settings size={11.5} />
+                          </button>
+                          <button
+                            type="button"
+                            className="ade-project-add"
+                            title={pick(`在 ${proj.name} 中新建会话`, `New chat in ${proj.name}`)}
+                            onClick={() => {
+                              setActiveTab("threads");
+                              startNewThreadDraft(proj.id);
+                            }}
+                          >
+                            <Plus size={12} />
+                          </button>
+                        </div>
+                      </div>
+
+                      <SmoothCollapse open={!isCollapsed} keepMounted durationMs={150} className="ade-proj-collapse">
+                        <div className="ade-thread-list">
+                          {pThreads.length === 0 ? (
+                            <div className="ade-thread-empty">{t("nav.noChatsYet")}</div>
+                          ) : (
+                            <>
+                              {sliced.visible.map((t) => renderThreadRow(t, false))}
+                              {sliced.hiddenCount > 0 && (
+                                <button
+                                  type="button"
+                                  className="ade-thread-more-btn"
+                                  data-testid={`sidebar-project-more-${proj.id}`}
+                                  onClick={() =>
+                                    setExpandedProjectLists((prev) => ({ ...prev, [proj.id]: true }))
+                                  }
+                                >
+                                  {pick(`展开其余 ${sliced.hiddenCount} 条`, `Show ${sliced.hiddenCount} more`)}
+                                </button>
+                              )}
+                              {isListExpanded && treePrefs.projectCap > 0 && pThreads.length > treePrefs.projectCap && (
+                                <button
+                                  type="button"
+                                  className="ade-thread-more-btn"
+                                  data-testid={`sidebar-project-more-${proj.id}`}
+                                  onClick={() =>
+                                    setExpandedProjectLists((prev) => ({ ...prev, [proj.id]: false }))
+                                  }
+                                >
+                                  {pick("收起", "Show less")}
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </SmoothCollapse>
+                    </div>
+                  );
+                });
+
+                return (
+                  <>
+                    {renderedProjects}
+                    {projects.length > 0 && hiddenEmptyCount === projects.length && (
+                      <div className="ade-tree-filter-empty">
+                        <span>{pick(`已隐藏 ${hiddenEmptyCount} 个空项目`, `${hiddenEmptyCount} empty projects hidden`)}</span>
+                        {" · "}
+                        <button
+                          type="button"
+                          className="ade-tree-archived-exit"
+                          onClick={() => updateTreePrefs({ hideEmptyProjects: false })}
+                        >
+                          {pick("显示", "Show")}
+                        </button>
+                      </div>
+                    )}
+                    {projects.length === 0 && (
+                      <button
+                        type="button"
+                        className="ade-tree-empty-add-btn"
+                        onClick={handleAddProject}
+                      >
+                        <FolderPlus size={13} />
+                        <span>{t("settings.addProjectTip")}</span>
+                      </button>
+                    )}
+                    {groupedThreads.ungrouped.length > 0 && (
+                      <div className="ade-project-group">
+                        <div className={`ade-project-row ${selectedProjectId === NO_PROJECT_ID && activeTab === "threads" ? "selected" : ""}`}>
+                          <div className="ade-project-toggle" style={{ cursor: "default" }}>
+                            <FolderX size={12.5} className="ade-project-ico" />
+                            <span className="ade-project-name">{t("nav.noProjectChats")}</span>
+                          </div>
+                          <div className="ade-project-row-actions">
+                            <button
+                              type="button"
+                              className="ade-project-add"
+                              title={t("nav.newChat")}
+                              onClick={() => {
+                                setActiveTab("threads");
+                                startNewThreadDraft(NO_PROJECT_ID);
+                              }}
+                            >
+                              <Plus size={12} />
+                            </button>
+                          </div>
+                        </div>
+                        <div className="ade-thread-list">
+                          {groupedThreads.ungrouped.map((t) => renderThreadRow(t, false))}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                );
+              })()
             )}
 
-            {groupedThreads.archived.length > 0 && (
+            {!treePrefs.onlyArchived && groupedThreads.archived.length > 0 && (
               <div className="ade-project-group">
                 <div className="ade-project-row">
                   <button
@@ -1823,81 +2531,32 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                     />
                     <span>{t("nav.pinned")}</span>
                   </button>
-                  <div className="ade-pin-head-actions" ref={pinPickerRef}>
+                  <div className="ade-pin-head-actions">
                     <button
+                      ref={pinPickerBtnRef}
                       type="button"
                       className={`ade-mini-action ${pinPickerOpen ? "active" : ""}`}
-                      title="自定义置顶的工作流 / 自动化"
-                      onClick={() => setPinPickerOpen((v) => !v)}
+                      data-testid="sidebar-pin-picker-btn"
+                      aria-haspopup="dialog"
+                      aria-expanded={pinPickerOpen}
+                      title={pick("自定义置顶的工作流 / 自动化", "Customize pinned workflows & automations")}
+                      onClick={() => {
+                        dismissThreadHover();
+                        setCustomizeOpen(false);
+                        setTreeOptionsOpen(false);
+                        setNavCtxMenu(null);
+                        setPinPickerOpen((v) => !v);
+                      }}
                     >
-                      <SlidersHorizontal size={12} />
+                      <SlidersHorizontal size={12.5} />
                     </button>
-                    {pinPickerOpen && (
-                      <div className="ade-pin-picker" onClick={(e) => e.stopPropagation()}>
-                        <div className="ade-pin-picker-head">
-                          <span>选择置顶项</span>
-                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                            {customPinnedKeys !== null && (
-                              <button type="button" className="ade-pin-picker-reset" onClick={resetPinnedKeys}>
-                                恢复默认
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="ade-mini-action"
-                              aria-label="关闭置顶选择器"
-                              title="关闭"
-                              onClick={() => setPinPickerOpen(false)}
-                            >
-                              <X size={12} />
-                            </button>
-                          </div>
-                        </div>
-                        <div className="ade-pin-picker-list">
-                          {bots.length > 0 && <div className="ade-pin-picker-sub">自动化</div>}
-                          {bots.map((b) => {
-                            const k = `bot:${b.id}`;
-                            const checked = activePinnedKeySet.has(k);
-                            return (
-                              <button
-                                key={k}
-                                type="button"
-                                className={`ade-pin-picker-item ${checked ? "checked" : ""}`}
-                                onClick={() => togglePinnedKey(k)}
-                              >
-                                <Bot size={12} />
-                                <span className="ade-pin-picker-name">{b.name}</span>
-                                {checked && <Check size={12} className="ade-pin-picker-check" />}
-                              </button>
-                            );
-                          })}
-                          {workflows.length > 0 && <div className="ade-pin-picker-sub">工作流</div>}
-                          {workflows.map((w) => {
-                            const k = `wf:${w.id}`;
-                            const checked = activePinnedKeySet.has(k);
-                            return (
-                              <button
-                                key={k}
-                                type="button"
-                                className={`ade-pin-picker-item ${checked ? "checked" : ""}`}
-                                onClick={() => togglePinnedKey(k)}
-                              >
-                                <Workflow size={12} />
-                                <span className="ade-pin-picker-name">{w.name}</span>
-                                {checked && <Check size={12} className="ade-pin-picker-check" />}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
                   </div>
                 </div>
 
                 <SmoothCollapse open={!pinnedSectionCollapsed} keepMounted durationMs={150} className="ade-proj-collapse">
                   <div className="ade-pin-list">
                     {pinnedItems.length === 0 ? (
-                      <div className="ade-thread-empty">点击右上角按钮添加置顶项</div>
+                      <div className="ade-thread-empty">{pick("点击右上角按钮添加置顶项", "Click the top-right icon to pin items")}</div>
                     ) : (
                       pinnedItems.map((entry) => {
                         if (entry.kind === "bot") {
@@ -1913,22 +2572,25 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                                 focusBot(bot.id);
                                 setActiveTab("bots");
                               }}
-                              title={`${bot.name}（点击定位到该哨兵卡片，右侧开关可快速启停）`}
+                              title={pick(
+                                `${bot.name}（点击定位到该哨兵卡片，右侧开关可快速启停）`,
+                                `${bot.name} (click to open automation card; toggle switch to enable/pause)`
+                              )}
                             >
                               <span className={`ade-pin-row-ico ${enabled ? "is-on" : ""}`}>
                                 {getBotIcon(bot)}
                               </span>
                               <span className="ade-pin-row-name">{bot.name}</span>
                               {count > 0 ? (
-                                <span className="ade-pin-row-meta mono">{count}次</span>
+                                <span className="ade-pin-row-meta mono">{pick(`${count}次`, `${count}×`)}</span>
                               ) : !enabled ? (
-                                <span className="ade-pin-row-meta">已暂停</span>
+                                <span className="ade-pin-row-meta">{pick("已暂停", "Paused")}</span>
                               ) : null}
                               <button
                                 type="button"
                                 role="switch"
                                 aria-checked={enabled}
-                                aria-label={`${enabled ? "暂停" : "启用"} ${bot.name}`}
+                                aria-label={`${enabled ? pick("暂停", "Pause") : pick("启用", "Enable")} ${bot.name}`}
                                 className={`ade-mini-switch ${enabled ? "on" : ""}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -1957,12 +2619,14 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                             <span className="ade-pin-row-ico">{getWorkflowIcon(wf)}</span>
                             <span className="ade-pin-row-name">{wf.name}</span>
                             <span className="ade-pin-row-meta mono">
-                              {wfCount > 0 ? `${wfCount}次` : `${wf.steps?.length || 0}步`}
+                              {wfCount > 0
+                                ? pick(`${wfCount}次`, `${wfCount}×`)
+                                : pick(`${wf.steps?.length || 0}步`, `${wf.steps?.length || 0}s`)}
                             </span>
                             <button
                               type="button"
                               className="ade-pin-play-btn"
-                              title={`运行「${wf.name}」`}
+                              title={pick(`运行「${wf.name}」`, `Run "${wf.name}"`)}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 openLaunchModal(wf.id);
@@ -2284,7 +2948,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                       kind: "perf",
                       title: pick("性能调试面板 (Ctrl+Shift+P)", "Performance Monitor (Ctrl+Shift+P)"),
                       runId: "",
-                      w: 620,
+                      w: 680,
                       h: 470,
                     });
                   }}
@@ -2351,7 +3015,6 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
             aria-label={t("nav.customizeSidebar")}
             data-testid="sidebar-customize-popover"
             className="ade-sidebar-cust-popover"
-            style={{ left: customizePos.left, top: customizePos.top }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="ade-cust-head">
@@ -2481,7 +3144,11 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                           >
                             <div className="ade-cust-row-main">
                               <span className="ade-cust-row-ico" aria-hidden="true">
-                                {renderWorkbenchIcon(entry.plugin!.ui?.nav_icon, 13)}
+                                {renderPluginIcon(
+                                  entry.plugin!.ui?.nav_icon || entry.plugin!.ui?.header_icon,
+                                  pid,
+                                  13
+                                )}
                               </span>
                               <div className="ade-cust-row-text">
                                 <div className="ade-cust-row-name-line">
@@ -2643,6 +3310,361 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           </div>,
           document.body
         )}
+      {treeOptionsOpen &&
+        createPortal(
+          <div
+            ref={treeOptionsPopRef}
+            popover="manual"
+            data-testid="sidebar-tree-options-popover"
+            aria-label={pick("视图与排序选项", "View & sort options")}
+            className="ade-tree-options-host"
+            onMouseEnter={cancelSubmenuClose}
+            onMouseLeave={scheduleSubmenuClose}
+          >
+            <div ref={treeOptionsCardRef} className="ade-tree-options-card" role="menu">
+              <button
+                type="button"
+                role="menuitem"
+                aria-haspopup="menu"
+                aria-expanded={activeSubmenu === "group"}
+                className={`ade-tree-opt-row ${activeSubmenu === "group" ? "is-open" : ""}`}
+                data-testid="sidebar-tree-row-group"
+                onMouseEnter={(e) => openSubmenuForRow("group", e.currentTarget)}
+                onClick={(e) => openSubmenuForRow("group", e.currentTarget)}
+              >
+                <span>{pick("分组方式", "Group by")}</span>
+                <span className="ade-tree-opt-val">
+                  <span>{treePrefs.view === "projects" ? pick("项目", "Project") : pick("最近", "Recent")}</span>
+                  <ChevronRight size={13} className="ade-tree-opt-chev" />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                aria-haspopup="menu"
+                aria-expanded={activeSubmenu === "sort"}
+                className={`ade-tree-opt-row ${activeSubmenu === "sort" ? "is-open" : ""}`}
+                data-testid="sidebar-tree-row-sort"
+                onMouseEnter={(e) => openSubmenuForRow("sort", e.currentTarget)}
+                onClick={(e) => openSubmenuForRow("sort", e.currentTarget)}
+              >
+                <span>{pick("排序方式", "Sort by")}</span>
+                <span className="ade-tree-opt-val">
+                  <span>
+                    {treePrefs.sort === "title"
+                      ? pick("标题", "Title")
+                      : treePrefs.sort === "created"
+                        ? pick("创建时间", "Created")
+                        : pick("最近更新", "Updated")}
+                  </span>
+                  <ChevronRight size={13} className="ade-tree-opt-chev" />
+                </span>
+              </button>
+
+              {treePrefs.view === "projects" && projects.length >= 2 && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  aria-haspopup="menu"
+                  aria-expanded={activeSubmenu === "collapse"}
+                  className={`ade-tree-opt-row ${activeSubmenu === "collapse" ? "is-open" : ""}`}
+                  data-testid="sidebar-tree-row-collapse"
+                  onMouseEnter={(e) => openSubmenuForRow("collapse", e.currentTarget)}
+                  onClick={(e) => openSubmenuForRow("collapse", e.currentTarget)}
+                >
+                  <span>{pick("项目折叠", "Collapse")}</span>
+                  <span className="ade-tree-opt-val">
+                    <span>{collapseModeLabel}</span>
+                    <ChevronRight size={13} className="ade-tree-opt-chev" />
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={treePrefs.onlyArchived}
+                className="ade-tree-opt-row"
+                data-testid="sidebar-tree-toggle-archived"
+                onMouseEnter={scheduleSubmenuClose}
+                onClick={() => {
+                  dismissThreadHover();
+                  updateTreePrefs({ onlyArchived: !treePrefs.onlyArchived });
+                }}
+              >
+                <span>{pick("仅限已归档", "Archived only")}</span>
+                <span className={`ade-tree-switch ${treePrefs.onlyArchived ? "is-on" : ""}`} aria-hidden="true">
+                  <span className="ade-tree-switch-thumb" />
+                </span>
+              </button>
+
+              <div className="ade-tree-opt-divider" />
+
+              <button
+                type="button"
+                aria-expanded={advancedOpen}
+                className="ade-tree-opt-row"
+                data-testid="sidebar-tree-advanced-toggle"
+                onMouseEnter={scheduleSubmenuClose}
+                onClick={() => setAdvancedOpen((v) => !v)}
+              >
+                <span>{pick("高级", "Advanced")}</span>
+                <ChevronDown size={13} className={`ade-tree-opt-chev ${advancedOpen ? "is-open" : ""}`} />
+              </button>
+
+              <SmoothCollapse open={advancedOpen} durationMs={160}>
+                <div className="ade-tree-adv-body">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={treePrefs.hideEmptyProjects}
+                    className="ade-tree-opt-row"
+                    data-testid="sidebar-tree-toggle-hide-empty"
+                    onClick={() => updateTreePrefs({ hideEmptyProjects: !treePrefs.hideEmptyProjects })}
+                  >
+                    <span>{pick("隐藏空项目", "Hide empty")}</span>
+                    <span className={`ade-tree-switch ${treePrefs.hideEmptyProjects ? "is-on" : ""}`} aria-hidden="true">
+                      <span className="ade-tree-switch-thumb" />
+                    </span>
+                  </button>
+                  <div className="ade-tree-cap-row">
+                    <span>{pick("单项目条数", "Per project")}</span>
+                    <div className="ade-tree-cap-seg" role="radiogroup" aria-label={pick("单项目显示条数", "Threads per project")}>
+                      {([4, 8, 0] as SidebarProjectCap[]).map((capVal) => (
+                        <button
+                          key={capVal}
+                          type="button"
+                          role="radio"
+                          aria-checked={treePrefs.projectCap === capVal}
+                          data-testid={`sidebar-tree-cap-${capVal}`}
+                          className={`ade-tree-cap-btn ${treePrefs.projectCap === capVal ? "is-active" : ""}`}
+                          onClick={() => updateTreePrefs({ projectCap: capVal })}
+                        >
+                          {capVal === 0 ? pick("全部", "All") : capVal}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </SmoothCollapse>
+
+              {activeSubmenu && (
+                <div
+                  role="menu"
+                  data-testid={`sidebar-tree-submenu-${activeSubmenu}`}
+                  className={`ade-tree-submenu-card ${submenuFlipLeft ? "is-flip-left" : ""}`}
+                  style={{ top: submenuTop }}
+                  onMouseEnter={cancelSubmenuClose}
+                  onMouseLeave={scheduleSubmenuClose}
+                >
+                  {activeSubmenu === "group" && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={treePrefs.view === "projects"}
+                        className={`ade-tree-opt-item ${treePrefs.view === "projects" ? "is-active" : ""}`}
+                        data-testid="sidebar-tree-opt-projects"
+                        onClick={() => {
+                          dismissThreadHover();
+                          setTreeViewMode("projects");
+                          setActiveSubmenu(null);
+                          setTreeOptionsOpen(false);
+                        }}
+                      >
+                        <FolderGit2 size={13} />
+                        <span>{pick("按项目分组", "By project")}</span>
+                        {treePrefs.view === "projects" && <Check size={12.5} className="ade-tree-opt-check" />}
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={treePrefs.view === "recent"}
+                        className={`ade-tree-opt-item ${treePrefs.view === "recent" ? "is-active" : ""}`}
+                        data-testid="sidebar-tree-opt-recent"
+                        onClick={() => {
+                          dismissThreadHover();
+                          setTreeViewMode("recent");
+                          setActiveSubmenu(null);
+                          setTreeOptionsOpen(false);
+                        }}
+                      >
+                        <Clock size={13} />
+                        <span>{pick("最近活跃", "Recent chats")}</span>
+                        {treePrefs.view === "recent" && <Check size={12.5} className="ade-tree-opt-check" />}
+                      </button>
+                    </>
+                  )}
+
+                  {activeSubmenu === "sort" && (
+                    <>
+                      {(
+                        [
+                          { id: "updated", label: pick("最近更新", "Last updated") },
+                          { id: "title", label: pick("按标题 A-Z", "Title A-Z") },
+                          { id: "created", label: pick("按创建时间", "Created time") },
+                        ] as Array<{ id: SidebarSortOrder; label: string }>
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={treePrefs.sort === opt.id}
+                          className={`ade-tree-opt-item ${treePrefs.sort === opt.id ? "is-active" : ""}`}
+                          data-testid={`sidebar-tree-opt-sort-${opt.id}`}
+                          onClick={() => {
+                            dismissThreadHover();
+                            updateTreePrefs({ sort: opt.id });
+                            setActiveSubmenu(null);
+                            setTreeOptionsOpen(false);
+                          }}
+                        >
+                          <span>{opt.label}</span>
+                          {treePrefs.sort === opt.id && <Check size={12.5} className="ade-tree-opt-check" />}
+                        </button>
+                      ))}
+                    </>
+                  )}
+
+                  {activeSubmenu === "collapse" && (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="ade-tree-opt-item"
+                        data-testid="sidebar-tree-opt-smart-reset"
+                        onClick={() => {
+                          dismissThreadHover();
+                          handleResetSmartCollapse();
+                          setActiveSubmenu(null);
+                          setTreeOptionsOpen(false);
+                        }}
+                      >
+                        <Focus size={13} />
+                        <span>{pick("智能折叠", "Smart collapse")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="ade-tree-opt-item"
+                        data-testid="sidebar-tree-opt-expand-all"
+                        onClick={() => {
+                          dismissThreadHover();
+                          handleSetAllProjectsCollapsed(false);
+                          setActiveSubmenu(null);
+                          setTreeOptionsOpen(false);
+                        }}
+                      >
+                        <ChevronsUpDown size={13} />
+                        <span>{pick("展开全部项目", "Expand all")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="ade-tree-opt-item"
+                        data-testid="sidebar-tree-opt-collapse-all"
+                        onClick={() => {
+                          dismissThreadHover();
+                          handleSetAllProjectsCollapsed(true);
+                          setActiveSubmenu(null);
+                          setTreeOptionsOpen(false);
+                        }}
+                      >
+                        <ChevronsDownUp size={13} />
+                        <span>{pick("折叠全部项目", "Collapse all")}</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
+      {pinPickerOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={pinPickerPopRef}
+            {...({ popover: "manual" } as Record<string, string>)}
+            role="dialog"
+            aria-label={pick("选择置顶项", "Customize pinned items")}
+            data-testid="sidebar-pin-picker-popover"
+            className="ade-pin-picker ade-pin-picker-popover"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="ade-pin-picker-head">
+              <span>选择置顶项</span>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                {customPinnedKeys !== null && (
+                  <button type="button" className="ade-pin-picker-reset" onClick={resetPinnedKeys}>
+                    恢复默认
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ade-mini-action"
+                  aria-label="关闭置顶选择器"
+                  title="关闭"
+                  onClick={() => setPinPickerOpen(false)}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+            <div className="ade-pin-picker-list">
+              {bots.length > 0 && <div className="ade-pin-picker-sub">自动化</div>}
+              {bots.map((b) => {
+                const k = `bot:${b.id}`;
+                const checked = activePinnedKeySet.has(k);
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`ade-pin-picker-item ${checked ? "checked" : ""}`}
+                    onClick={() => togglePinnedKey(k)}
+                  >
+                    <Bot size={12} />
+                    <span className="ade-pin-picker-name">{b.name}</span>
+                    {checked && <Check size={12} className="ade-pin-picker-check" />}
+                  </button>
+                );
+              })}
+              {workflows.length > 0 && <div className="ade-pin-picker-sub">工作流</div>}
+              {workflows.map((w) => {
+                const k = `wf:${w.id}`;
+                const checked = activePinnedKeySet.has(k);
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    className={`ade-pin-picker-item ${checked ? "checked" : ""}`}
+                    onClick={() => togglePinnedKey(k)}
+                  >
+                    <Workflow size={12} />
+                    <span className="ade-pin-picker-name">{w.name}</span>
+                    {checked && <Check size={12} className="ade-pin-picker-check" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>,
+          document.body
+        )}
+      <ThreadHoverCard
+        open={Boolean(
+          hoverPreview &&
+            !menuState &&
+            !renamingId &&
+            !customizeOpen &&
+            !treeOptionsOpen &&
+            !pinPickerOpen
+        )}
+        placement="right"
+        anchorRect={hoverPreview?.rect ?? null}
+        data={hoverPreview?.data ?? null}
+      />
     </aside>
   );
 };

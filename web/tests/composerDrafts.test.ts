@@ -1,9 +1,12 @@
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import {
+  COMPOSER_DRAFTS_STORAGE_KEY,
   EMPTY_THREAD_DRAFT,
   NEW_THREAD_DRAFT_KEY,
+  NO_PROJECT_ID,
   resolveDraftKey,
+  sanitizeComposerDraftsForStorage,
   useWorkbenchStore,
 } from "../src/stores/workbenchStore.ts";
 import type { ChatAttachment } from "../src/types.ts";
@@ -85,5 +88,65 @@ describe("useWorkbenchStore per-thread composer draft isolation (orlo#14)", () =
     assert.equal(drafts["thr_keep"]?.text, "keep me");
     assert.equal(resolveDraftKey("  "), NEW_THREAD_DRAFT_KEY);
     assert.equal(resolveDraftKey("thr_1"), "thr_1");
+  });
+
+  it("isolates new-thread drafts per project and isolates sub-session / run / copilot drafts", () => {
+    const keyProjA = resolveDraftKey(null, "proj_a");
+    const keyProjB = resolveDraftKey(null, "proj_b");
+    const keyNoProj = resolveDraftKey(null, NO_PROJECT_ID);
+    const keyThreadA = resolveDraftKey("thr_1", "proj_a");
+
+    assert.equal(keyProjA, `${NEW_THREAD_DRAFT_KEY}:proj:proj_a`);
+    assert.equal(keyProjB, `${NEW_THREAD_DRAFT_KEY}:proj:proj_b`);
+    assert.equal(keyNoProj, NEW_THREAD_DRAFT_KEY);
+    assert.equal(keyThreadA, "thr_1");
+
+    const store = useWorkbenchStore.getState();
+    store.setThreadDraftText(keyProjA, "new chat for project A");
+    store.setThreadDraftText(keyProjB, "new chat for project B");
+    store.setThreadDraftText("sub:sub_1", "steer subagent 1");
+    store.setThreadDraftText("sub:sub_2", "steer subagent 2");
+    store.setThreadDraftText("run:run_1", "inspect run 1");
+    store.setThreadDraftText("copilot:wf_1", "edit workflow 1");
+
+    // Pruning a deleted sub-session or thread never touches project-scoped new-thread drafts
+    store.pruneThreadDraft(keyProjA);
+    store.pruneThreadDraft("sub_1");
+
+    const drafts = useWorkbenchStore.getState().composerDrafts;
+    assert.equal(drafts[keyProjA]?.text, "new chat for project A");
+    assert.equal(drafts[keyProjB]?.text, "new chat for project B");
+    assert.equal("sub:sub_1" in drafts, false);
+    assert.equal(drafts["sub:sub_2"]?.text, "steer subagent 2");
+    assert.equal(drafts["run:run_1"]?.text, "inspect run 1");
+    assert.equal(drafts["copilot:wf_1"]?.text, "edit workflow 1");
+  });
+
+  it("sanitizes drafts for durable localStorage persistence by dropping uploading/blob entries and capping count", () => {
+    assert.equal(COMPOSER_DRAFTS_STORAGE_KEY, "wf_composer_drafts_v1");
+    const sanitized = sanitizeComposerDraftsForStorage(
+      {
+        thr_keep: {
+          text: "persist me across tab switch",
+          chips: [{ id: "file:a.rs", kind: "file", label: "a.rs", value: "a.rs" }],
+          attachments: [
+            { ...makeAtt("done_1"), previewUrl: "blob:http://127.0.0.1/abc", uploading: false },
+            { ...makeAtt("pending_1"), url: "", path: "", uploading: true },
+          ],
+        },
+        thr_empty: {
+          text: "",
+          chips: [],
+          attachments: [{ ...makeAtt("only_uploading"), url: "", path: "", uploading: true }],
+        },
+      },
+      16
+    );
+    assert.equal(sanitized["thr_keep"]?.text, "persist me across tab switch");
+    assert.equal(sanitized["thr_keep"]?.chips.length, 1);
+    assert.equal(sanitized["thr_keep"]?.attachments.length, 1);
+    assert.equal(sanitized["thr_keep"]?.attachments[0]?.id, "done_1");
+    assert.equal(sanitized["thr_keep"]?.attachments[0]?.previewUrl, undefined);
+    assert.equal("thr_empty" in sanitized, false);
   });
 });

@@ -51,9 +51,11 @@ pub(super) fn format_static_session_preamble(
     };
     if scope_kind == "thread" {
         if is_en {
-            base.push_str("\n\n[Built-In Browser Automation]\nThe desktop built-in browser expands automatically with a visible AI cursor whenever navigated or acted upon (pass reveal=false for silent background loading/offscreen screenshots). For multi-step or high-frequency clicking/browsing, prefer delegating to a fast Flash low-thinking browser sub-agent via `orlo_acp_delegate(role=\"browser\", async_mode=true, ...)` so browsing runs full-duplex in parallel; intervene anytime with `orlo_acp_steer(sub_session_id, mode=\"steer\"|\"queue\"|\"cancel\")` or take over directly. You may use either MCP `orlo_browser_*` tools (supporting batch `actions: [...]` + `snapshot_after: true`) or the direct CLI tool `orlo browser <open|snap|act|batch|shot|show|hide>`.");
+            base.push_str("\n\n[Built-In Browser Automation]\nThe desktop built-in browser expands automatically with a visible AI cursor whenever navigated or acted upon (pass reveal=false for silent background loading/offscreen screenshots). For multi-step or high-frequency clicking/browsing, prefer delegating to a fast Flash low-thinking browser sub-agent via `orlo_acp_delegate(role=\"browser\", async_mode=true, ...)` so browsing runs full-duplex in parallel; intervene anytime with `orlo_acp_steer(sub_session_id, mode=\"steer\"|\"queue\"|\"cancel\")` or take over directly. You may use either MCP `orlo_browser_*` tools (supporting batch `actions: [...]` + `snapshot_after: true`) or the direct CLI tool `wf browser <open|snap|act|batch|shot|show|hide>`.");
+            base.push_str("\n\n[Built-In Desktop Computer-Use]\nTo inspect, screenshot, read output logs, or operate local Windows engineering desktop apps (EDA/PCB/IDE/MCU programmers/oscilloscopes), use MCP `orlo_desktop_windows`, `orlo_desktop_snapshot`, `orlo_desktop_read_text`, `orlo_desktop_screenshot`, `orlo_desktop_act` OR CLI `wf desktop <windows|bind|snap|text|shot|act|batch>`. Coordinates use window-relative `[0..1000]` normalized space; screenshots save under `runs/desktop_captures/` and support `--som`, `--grid`, and `--crop x,y,w,h` ROI zoom.");
         } else {
-            base.push_str("\n\n【内置浏览器协同指南】\n桌面端内置浏览器会在打开/导航/操作时自动展开右侧分栏并显示 AI 可视化光标（后台静默预加载或离屏截图可传 reveal=false）。对于多步或高频点击浏览任务，建议优先派发独立极速浏览器子代理：`orlo_acp_delegate(role=\"browser\", async_mode=true, ...)`（默认自动选用各家 Flash/Fast 模型 + 最低思考档 + Warm 复用），实现全双工并行；主 Agent 可随时通过 `orlo_acp_steer(sub_session_id, mode=\"steer\"|\"queue\"|\"cancel\")` 实时干预或中止并亲自接管。浏览器操作既可走 MCP 口 `orlo_browser_*`（支持 `actions: [...]` 批量动作与 `snapshot_after: true`），也可直接走命令行工具口 `orlo browser <open|snap|act|batch|shot|show|hide>`。");
+            base.push_str("\n\n【内置浏览器协同指南】\n桌面端内置浏览器会在打开/导航/操作时自动展开右侧分栏并显示 AI 可视化光标（后台静默预加载或离屏截图可传 reveal=false）。对于多步或高频点击浏览任务，建议优先派发独立极速浏览器子代理：`orlo_acp_delegate(role=\"browser\", async_mode=true, ...)`（默认自动选用各家 Flash/Fast 模型 + 最低思考档 + Warm 复用），实现全双工并行；主 Agent 可随时通过 `orlo_acp_steer(sub_session_id, mode=\"steer\"|\"queue\"|\"cancel\")` 实时干预或中止并亲自接管。浏览器操作既可走 MCP 口 `orlo_browser_*`（支持 `actions: [...]` 批量动作与 `snapshot_after: true`），也可直接走命令行工具口 `wf browser <open|snap|act|batch|shot|show|hide>`。");
+            base.push_str("\n\n【内置桌面软件协同指南】\n如需查看、截屏核对、读取编译/烧录日志或操控本机 Windows 工程桌面软件（如嘉立创 EDA、Keil、MCU 烧录/测试上位机、示波器等），既可调用 MCP 工具 `orlo_desktop_windows` / `orlo_desktop_snapshot` / `orlo_desktop_read_text` / `orlo_desktop_screenshot` / `orlo_desktop_act`，也可直接调用命令行 `wf desktop <windows|bind|snap|text|shot|act|batch>`。支持窗口相对归一化 `[0..1000]` 坐标、`--som` 控件编号框、`--grid` 标尺网格与 `--crop x,y,w,h` 局部放大截图（图片保存于 `runs/desktop_captures/`）。");
         }
     }
     base
@@ -92,10 +94,11 @@ use pool::PooledConnection;
 pub use stream::extract_param_patches;
 #[allow(unused_imports)]
 use stream::{
-    compute_tokens_per_sec, enrich_dsh_projcache_usage_from_path, estimate_chunk_tokens,
-    extract_chunk_text, extract_tool_result_text, flush_handoff_tools, is_dsh_provider,
-    is_safe_session_filename, short_path_tail, summarize_handoff_tool_event,
-    ActiveStreamSpeedMeter, ReadFileFingerprint,
+    compute_tokens_per_sec, detect_silent_compaction_drop, effective_context_used,
+    enrich_dsh_projcache_usage_from_path, estimate_chunk_tokens, extract_chunk_text,
+    extract_tool_result_text, flush_handoff_tools, infer_model_context_window_and_compact,
+    is_dsh_provider, is_safe_session_filename, reconcile_post_usage_compaction, short_path_tail,
+    summarize_handoff_tool_event, ActiveStreamSpeedMeter, ReadFileFingerprint,
 };
 #[allow(unused_imports)]
 pub(crate) use stream::{
@@ -129,7 +132,7 @@ const PERMISSION_STORM_REJECTION_LIMIT: u32 = 3;
 
 const PERMISSION_MAX_PENDING_QUEUE: usize = 12;
 
-const HANDOFF_MAX_CHARS: usize = 12_000;
+const HANDOFF_MAX_CHARS: usize = 36_000;
 
 const WORKSPACE_SNAPSHOT_MAX_CHARS: usize = 1_200;
 
@@ -300,6 +303,12 @@ struct LiveSessionState {
     pub(super) turn_started_at: Option<Instant>,
     pub(super) speed_meter: ActiveStreamSpeedMeter,
     pub(super) prev_turn_usage_snapshot: Option<(u64, u64, u64)>,
+    pub(super) native_slash_commands: Vec<String>,
+    pub(super) native_compacting: bool,
+    pub(super) compaction_summary_buf: String,
+    pub(super) compaction_before_tokens: Option<u64>,
+    pub(super) pending_explicit_native_compact: Option<Option<u64>>,
+    pub(super) last_context_peak_tokens: u64,
     pub(super) cancel_requested_at: Option<Instant>,
     pub(super) suppress_autonomous_until: Option<Instant>,
     pub(super) last_activity: Instant,
@@ -326,6 +335,7 @@ pub struct SupervisorManager {
     global_events_tx: broadcast::Sender<Value>,
     api_endpoint: Mutex<(String, String)>,
     browser_tokens: Mutex<(String, String)>,
+    desktop_tokens: Mutex<(String, String)>,
     pool: Mutex<HashMap<(String, String), Arc<PooledConnection>>>,
     pool_lock: Mutex<()>,
     live: Mutex<HashMap<String, Arc<LiveSession>>>,
@@ -490,17 +500,18 @@ pub fn select_fast_flash_model_from_config(config_options: &Value) -> Option<Str
     best.map(|(_, v)| v)
 }
 
-/// Selects the lowest-latency / minimal-thinking effort option `(config_id, value)`
-/// from ACP `config_options` when available.
-pub fn select_minimal_effort_from_config(config_options: &Value) -> Option<(String, String)> {
+const EFFORT_CONFIG_IDS: &[&str] = &[
+    "reasoning_effort",
+    "effort",
+    "thinking_level",
+    "thinking_budget",
+    "thinking",
+    "thought_level",
+];
+
+/// Extracts the thinking/reasoning effort select option object if it contains a non-empty `options` array.
+pub fn extract_effort_option_from_config(config_options: &Value) -> Option<Value> {
     let opts = config_options.as_array()?;
-    const EFFORT_IDS: &[&str] = &[
-        "reasoning_effort",
-        "effort",
-        "thinking_level",
-        "thinking_budget",
-        "thinking",
-    ];
     let eff_opt = opts.iter().find(|item| {
         let id = item
             .get("id")
@@ -514,10 +525,82 @@ pub fn select_minimal_effort_from_config(config_options: &Value) -> Option<(Stri
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        EFFORT_IDS.contains(&id.as_str()) || cat == "thought_level" || EFFORT_IDS.contains(&cat.as_str())
+        let is_effort = EFFORT_CONFIG_IDS.contains(&id.as_str())
+            || cat == "thought_level"
+            || EFFORT_CONFIG_IDS.contains(&cat.as_str());
+        let has_choices = item
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        is_effort && has_choices
     })?;
+    Some(eff_opt.clone())
+}
+
+/// Resolves a requested thinking/reasoning effort value against a provider's live ACP `config_options`,
+/// returning `(config_id, matched_value)` with graceful tier mapping across vendors.
+pub fn resolve_effort_option_from_config(
+    config_options: &Value,
+    requested: &str,
+) -> Option<(String, String)> {
+    let req = requested.trim();
+    if req.is_empty() || req.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let eff_opt = extract_effort_option_from_config(config_options)?;
     let cid = eff_opt.get("id").and_then(|v| v.as_str())?.trim().to_string();
-    let choices = collect_config_choices(eff_opt);
+    let choices = collect_config_choices(&eff_opt);
+    if choices.is_empty() {
+        return None;
+    }
+    let req_lower = req.to_ascii_lowercase();
+    // 1. Exact case-insensitive match on value or label
+    if let Some((val, _)) = choices.iter().find(|(v, l)| {
+        v.trim().eq_ignore_ascii_case(&req_lower) || l.trim().eq_ignore_ascii_case(&req_lower)
+    }) {
+        return Some((cid, val.clone()));
+    }
+    // 2. Semantic tier fallback across vendors (e.g., xhigh -> max/high, minimal -> low/none)
+    let fallback_order: &[&str] = match req_lower.as_str() {
+        "none" | "off" | "disabled" | "0" => &["none", "off", "disabled", "0", "minimal", "low"],
+        "minimal" | "min" | "auto:minimal" => {
+            &["minimal", "min", "low", "none", "off", "disabled", "fast"]
+        }
+        "low" | "fast" => &["low", "minimal", "fast", "medium"],
+        "medium" | "med" | "normal" | "balanced" | "standard" => {
+            &["medium", "med", "normal", "balanced", "standard", "low", "high"]
+        }
+        "high" | "deep" => &["high", "deep", "xhigh", "max", "medium"],
+        "xhigh" | "max" | "extra_high" | "very_high" | "highest" | "ultra" => &[
+            "xhigh",
+            "extra_high",
+            "very_high",
+            "max",
+            "highest",
+            "ultra",
+            "high",
+        ],
+        _ => return None,
+    };
+    for candidate in fallback_order {
+        if let Some((val, _)) = choices.iter().find(|(v, l)| {
+            let vl = v.trim().to_ascii_lowercase();
+            let ll = l.trim().to_ascii_lowercase();
+            vl == *candidate || ll == *candidate
+        }) {
+            return Some((cid, val.clone()));
+        }
+    }
+    None
+}
+
+/// Selects the lowest-latency / minimal-thinking effort option `(config_id, value)`
+/// from ACP `config_options` when available.
+pub fn select_minimal_effort_from_config(config_options: &Value) -> Option<(String, String)> {
+    let eff_opt = extract_effort_option_from_config(config_options)?;
+    let cid = eff_opt.get("id").and_then(|v| v.as_str())?.trim().to_string();
+    let choices = collect_config_choices(&eff_opt);
     let mut best: Option<(i32, String)> = None;
     for (val, label) in choices {
         let vl = val.trim().to_ascii_lowercase();
@@ -572,6 +655,7 @@ impl SupervisorManager {
             global_events_tx,
             api_endpoint: Mutex::new((String::new(), String::new())),
             browser_tokens: Mutex::new((String::new(), String::new())),
+            desktop_tokens: Mutex::new((String::new(), String::new())),
             pool: Mutex::new(HashMap::new()),
             pool_lock: Mutex::new(()),
             live: Mutex::new(HashMap::new()),
@@ -593,6 +677,112 @@ impl SupervisorManager {
 
     pub fn bg_tasks(&self) -> Option<Arc<crate::background_tasks::BackgroundTaskManager>> {
         self.bg_tasks.get().cloned()
+    }
+
+    pub async fn is_session_turn_active(&self, session_id: &str) -> bool {
+        let live_opt = self.live.lock().await.get(session_id).cloned();
+        let Some(live) = live_opt else {
+            return false;
+        };
+        let st = live.state.lock().await;
+        let has_turn = st
+            .active_turn
+            .as_ref()
+            .map(|h| !h.is_finished())
+            .unwrap_or(false);
+        has_turn
+            || !st.pending_permissions.is_empty()
+            || matches!(
+                st.record.status.as_str(),
+                "RUNNING" | "CONNECTING" | "WAITING_PERMISSION"
+            )
+    }
+
+    pub async fn session_idle_elapsed_sec(&self, session_id: &str) -> Option<f64> {
+        let live = self.live.lock().await.get(session_id).cloned()?;
+        let st = live.state.lock().await;
+        Some(st.last_activity.elapsed().as_secs_f64())
+    }
+
+    fn build_static_and_project_preamble(
+        &self,
+        rec: &SupervisorSessionRow,
+        effective_cwd: &Path,
+        has_workspace_binding: bool,
+        extra_preamble: Option<&str>,
+    ) -> (String, Option<Value>) {
+        let cwd_norm = norm_slash(effective_cwd);
+        let is_en = crate::settings::is_english_locale(&self.data_dir);
+        let mut preamble = format_static_session_preamble(
+            is_en,
+            &rec.scope_kind,
+            has_workspace_binding,
+            &cwd_norm,
+            rec.worktree_path.as_deref(),
+        );
+        if rec.supervision_mode == "triage" {
+            preamble.push_str(if is_en {
+                "\n\n[Read-Only Triage Guardrail]\nThis session is locked to read-only `triage` mode. Do NOT edit, write, or delete files or run mutating/shell commands—the host permission gate will reject non-read-only tool calls automatically. Stick to read/search/inspection tools."
+            } else {
+                "\n\n【只读 Triage 模式硬约束】\n当前会话已锁定为只读 `triage` 模式：严禁写入、修改、删除文件或执行命令，服务端权限闸门会自动拒绝所有非只读工具调用。请仅使用只读检索、阅读与分析工具。"
+            });
+        }
+        let project_cfg = self.append_project_rules_and_disabled_skills(&mut preamble, rec);
+        if let Some(extra) = extra_preamble
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            preamble.push_str("\n\n");
+            preamble.push_str(extra);
+        }
+        (preamble, project_cfg)
+    }
+
+    fn append_project_rules_and_disabled_skills(
+        &self,
+        preamble: &mut String,
+        rec: &SupervisorSessionRow,
+    ) -> Option<Value> {
+        let project_cfg = rec
+            .project_id
+            .as_deref()
+            .and_then(|pid| crate::git::get_project(&self.data_dir, pid).ok());
+
+        if let Some(ref pcfg) = project_cfg {
+            let rules_note = pcfg
+                .get("rules_note")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !rules_note.is_empty() {
+                let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("项目规则");
+                preamble.push_str("\n\n[Project Rules]\n");
+                preamble.push_str(&gate.sanitize_text(rules_note));
+            }
+            let mut disabled_skills: Vec<String> = pcfg
+                .get("disabled_skills")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| {
+                            x.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !disabled_skills.is_empty() {
+                disabled_skills.sort();
+                disabled_skills.dedup();
+                preamble.push_str(
+                    "\n\n[Project Disabled Skills]\nDo not activate these skills for this project: ",
+                );
+                preamble.push_str(&disabled_skills.join(", "));
+            }
+        }
+        project_cfg
     }
 
     /// Links a delegated / SwarmBoard child sub-session to its parent session so
@@ -621,6 +811,26 @@ impl SupervisorManager {
                 "type": "bg_task_update",
                 "task": task,
             }));
+        }
+    }
+
+    fn settle_session_acp_bg_tasks(
+        &self,
+        session_id: &str,
+        live_opt: Option<&Arc<LiveSession>>,
+        final_status: &str,
+    ) {
+        let Some(bg) = self.bg_tasks.get() else {
+            return;
+        };
+        let settled = bg.settle_non_daemon_acp_tasks(session_id, final_status);
+        if let Some(live) = live_opt {
+            for rec in settled {
+                let _ = live.stream_tx.send(json!({
+                    "type": "bg_task_update",
+                    "task": rec,
+                }));
+            }
         }
     }
 
@@ -657,8 +867,21 @@ impl SupervisorManager {
         *self.browser_tokens.lock().await = (rw_token, ro_token);
     }
 
+    pub async fn set_desktop_tokens(&self, rw_token: String, ro_token: String) {
+        *self.desktop_tokens.lock().await = (rw_token, ro_token);
+    }
+
     pub(super) async fn browser_token_for_mode(&self, supervision_mode: &str) -> String {
         let (rw, ro) = self.browser_tokens.lock().await.clone();
+        if supervision_mode == "triage" {
+            ro
+        } else {
+            rw
+        }
+    }
+
+    pub(super) async fn desktop_token_for_mode(&self, supervision_mode: &str) -> String {
+        let (rw, ro) = self.desktop_tokens.lock().await.clone();
         if supervision_mode == "triage" {
             ro
         } else {
@@ -734,6 +957,24 @@ impl SupervisorManager {
             if let Ok(st) = live.state.try_lock() {
                 if !out.contains_key(&st.record.provider_id) {
                     if let Some(opt) = extract_model_option_from_config(&st.record.config_options) {
+                        out.insert(st.record.provider_id.clone(), opt);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Non-blocking snapshot of live thinking/reasoning effort config options per provider_id.
+    pub fn list_live_provider_effort_options(&self) -> HashMap<String, Value> {
+        let mut out = HashMap::new();
+        let Ok(live_map) = self.live.try_lock() else {
+            return out;
+        };
+        for live in live_map.values() {
+            if let Ok(st) = live.state.try_lock() {
+                if !out.contains_key(&st.record.provider_id) {
+                    if let Some(opt) = extract_effort_option_from_config(&st.record.config_options) {
                         out.insert(st.record.provider_id.clone(), opt);
                     }
                 }
@@ -1095,72 +1336,37 @@ impl SupervisorManager {
         let has_workspace_binding = record.project_id.is_some()
             || cwd.is_some()
             || worktree_path.is_some();
+        let mem_query = format!(
+            "{} {}",
+            title.trim(),
+            opts.initial_prompt.as_deref().unwrap_or("").trim()
+        )
+        .chars()
+        .take(360)
+        .collect::<String>();
         let mem_block = if opts.inject_memory.unwrap_or(true) {
-            store::build_memory_preamble(&self.data_dir, record.project_id.as_deref(), 8, 2200)
+            crate::memory::build_memory_preamble(
+                &self.data_dir,
+                record.project_id.as_deref(),
+                mem_query.trim(),
+                8,
+                2400,
+            )
         } else {
             String::new()
         };
         let is_en = crate::settings::is_english_locale(&self.data_dir);
-        let mut preamble = format_static_session_preamble(
-            is_en,
-            &scope_kind,
-            has_workspace_binding,
-            &cwd_norm,
-            worktree_path.as_deref(),
-        );
-        if mode == "triage" {
-            preamble.push_str(if is_en {
-                "\n\n[Read-Only Triage Guardrail]\nThis session is locked to read-only `triage` mode. Do NOT edit, write, or delete files or run mutating/shell commands—the host permission gate will reject non-read-only tool calls automatically. Stick to read/search/inspection tools."
-            } else {
-                "\n\n【只读 Triage 模式硬约束】\n当前会话已锁定为只读 `triage` 模式：严禁写入、修改、删除文件或执行命令，服务端权限闸门会自动拒绝所有非只读工具调用。请仅使用只读检索、阅读与分析工具。"
-            });
-        }
         // Cache-First Preamble Layering:
         // 1) Stable static prefix (role, workspace, project rules, sorted disabled skills) stays first
         //    so prompt-cache prefixes remain invariant across turns and sibling sessions.
         // 2) Dynamic context (per-session title, memory bank, live workspace snapshot) is appended
         //    strictly AFTER the boundary.
-        let project_cfg = record
-            .project_id
-            .as_deref()
-            .and_then(|pid| crate::git::get_project(&self.data_dir, pid).ok());
-
-        if let Some(ref pcfg) = project_cfg {
-            let rules_note = pcfg
-                .get("rules_note")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            if !rules_note.is_empty() {
-                let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("项目规则");
-                preamble.push_str("\n\n[Project Rules]\n");
-                preamble.push_str(&gate.sanitize_text(rules_note));
-            }
-            let mut disabled_skills: Vec<String> = pcfg
-                .get("disabled_skills")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !disabled_skills.is_empty() {
-                disabled_skills.sort();
-                disabled_skills.dedup();
-                preamble.push_str("\n\n[Project Disabled Skills]\nDo not activate these skills for this project: ");
-                preamble.push_str(&disabled_skills.join(", "));
-            }
-        }
-        if let Some(extra) = opts
-            .extra_preamble
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            preamble.push_str("\n\n");
-            preamble.push_str(extra);
-        }
+        let (mut preamble, project_cfg) = self.build_static_and_project_preamble(
+            &record,
+            &effective_cwd,
+            has_workspace_binding,
+            opts.extra_preamble.as_deref(),
+        );
 
         let mut dynamic_sections: Vec<String> = Vec::new();
         if !title.trim().is_empty() {
@@ -1299,6 +1505,12 @@ impl SupervisorManager {
                 turn_started_at: None,
                 speed_meter: ActiveStreamSpeedMeter::default(),
                 prev_turn_usage_snapshot: None,
+                native_slash_commands: Vec::new(),
+                native_compacting: false,
+                compaction_summary_buf: String::new(),
+                compaction_before_tokens: None,
+                pending_explicit_native_compact: None,
+                last_context_peak_tokens: 0,
                 cancel_requested_at: None,
                 suppress_autonomous_until: None,
                 last_activity: Instant::now(),
@@ -1500,7 +1712,15 @@ impl SupervisorManager {
             ),
         };
 
-        let (events, _, _) =
+        let mut static_prefix = base_header;
+        if rec.supervision_mode == "triage" {
+            static_prefix.push_str(
+                "\n\n【只读 Triage 模式硬约束】\n当前会话已锁定为只读 `triage` 模式：严禁写入、修改、删除文件或执行命令。",
+            );
+        }
+        let _ = self.append_project_rules_and_disabled_skills(&mut static_prefix, rec);
+
+        let (events, _, has_more_earlier) =
             store::list_latest_supervisor_events(&self.data_dir, &rec.session_id, 600)
                 .unwrap_or_default();
 
@@ -1512,15 +1732,55 @@ impl SupervisorManager {
         let mut items: Vec<(String, String)> = Vec::new();
         let mut pending_tools: Vec<(String, String)> = Vec::new();
 
-        for ev in &events {
+        // Respect the latest compaction boundary ONLY when that boundary actually carries
+        // preserved context (`session_compacted` archived to Memory Bank, or `native_compacted`
+        // with a non-empty engine summary). Silent native `/compact` or `detected_drop` events
+        // without a summary must NOT discard pre-compaction facts when rebuilding a fresh session.
+        let mut boundary_idx: Option<usize> = None;
+        let mut boundary_summary: Option<String> = None;
+        for (idx, ev) in events.iter().enumerate() {
+            if ev.kind == "session_compacted" {
+                boundary_idx = Some(idx);
+                if let Some(s) = ev
+                    .payload
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    boundary_summary = Some(s.to_string());
+                }
+            } else if ev.kind == "native_compacted" {
+                if let Some(s) = ev
+                    .payload
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| s.chars().count() >= 20)
+                {
+                    boundary_idx = Some(idx);
+                    boundary_summary = Some(s.to_string());
+                }
+            }
+        }
+        let active_events = match boundary_idx {
+            Some(idx) => &events[idx + 1..],
+            None => &events[..],
+        };
+
+        for ev in active_events {
             match ev.kind.as_str() {
                 "user_message" => {
                     flush_handoff_tools(&mut pending_tools, &mut items);
                     let txt = ev.payload.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    if !txt.is_empty() {
+                    let lower_cmd = txt.to_ascii_lowercase();
+                    if !txt.is_empty()
+                        && lower_cmd != "/compact"
+                        && !lower_cmd.starts_with("/compact ")
+                    {
                         let safe = gate.sanitize_text(txt);
                         user_turns.push(safe.clone());
-                        let clipped: String = safe.chars().take(900).collect();
+                        let clipped: String = safe.chars().take(1800).collect();
                         items.push(("操作员".to_string(), clipped));
                     }
                 }
@@ -1530,7 +1790,7 @@ impl SupervisorManager {
                     if !txt.is_empty() {
                         let safe = gate.sanitize_text(txt);
                         assistant_turns.push(safe.clone());
-                        let clipped: String = safe.chars().take(1200).collect();
+                        let clipped: String = safe.chars().take(2600).collect();
                         items.push(("助手".to_string(), clipped));
                     }
                 }
@@ -1568,12 +1828,71 @@ impl SupervisorManager {
         }
         flush_handoff_tools(&mut pending_tools, &mut items);
 
+        // Tool-heavy long threads can easily pack 600 raw events into 1-3 turns; supplement
+        // from message-only SQL query so decisions and recent dialogue remain intact.
+        let min_msg_target = (keep_recent_turns.clamp(1, 12) * 2).max(8);
+        if has_more_earlier && (user_turns.len() + assistant_turns.len()) < min_msg_target {
+            if let Ok(msg_evs) =
+                store::list_recent_supervisor_message_events(&self.data_dir, &rec.session_id, 120)
+            {
+                if msg_evs.len() > user_turns.len() + assistant_turns.len() {
+                    user_turns.clear();
+                    assistant_turns.clear();
+                    items.clear();
+                    for ev in &msg_evs {
+                        let txt = ev
+                            .payload
+                            .get("text")
+                            .or_else(|| ev.payload.get("content"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if txt.is_empty() {
+                            continue;
+                        }
+                        let safe = gate.sanitize_text(txt);
+                        if ev.kind == "user_message" {
+                            user_turns.push(safe.clone());
+                            items.push(("操作员".to_string(), safe.chars().take(900).collect()));
+                        } else {
+                            assistant_turns.push(safe.clone());
+                            items.push(("助手".to_string(), safe.chars().take(1200).collect()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let earliest_goal_opt = store::find_first_substantive_user_goal(&self.data_dir, &rec.session_id)
+            .map(|g| gate.sanitize_text(&g));
+        let query_hint = format!(
+            "{} {} {}",
+            rec.title.trim(),
+            earliest_goal_opt.as_deref().unwrap_or(""),
+            user_turns.last().map(String::as_str).unwrap_or("")
+        )
+        .chars()
+        .take(360)
+        .collect::<String>();
+        let mem_block = crate::memory::build_memory_preamble(
+            &self.data_dir,
+            rec.project_id.as_deref(),
+            query_hint.trim(),
+            8,
+            2200,
+        );
+
         if items.is_empty() {
-            return (base_header, 0, 0, 0, Vec::new(), String::new());
+            let mut empty_pkt = static_prefix;
+            if !mem_block.is_empty() {
+                empty_pkt.push_str("\n<!-- DYNAMIC_CONTEXT_BOUNDARY -->\n");
+                empty_pkt.push_str(&mem_block);
+            }
+            return (empty_pkt, 0, 0, 0, Vec::new(), String::new());
         }
 
         let mut decisions: Vec<String> = Vec::new();
-        for reply in &assistant_turns {
+        for reply in assistant_turns.iter().rev() {
             for line in reply.lines() {
                 let t = line.trim().trim_start_matches(['-', '*', '>', '•', ' ']);
                 let low = t.to_ascii_lowercase();
@@ -1601,8 +1920,8 @@ impl SupervisorManager {
             }
         }
 
-        let goal_text: String = user_turns
-            .first()
+        let goal_text: String = earliest_goal_opt
+            .or_else(|| user_turns.first().cloned())
             .map(|s| s.chars().take(420).collect())
             .unwrap_or_default();
         let keep_items = (keep_recent_turns.clamp(1, 12) * 3).max(4);
@@ -1610,14 +1929,21 @@ impl SupervisorManager {
         let omitted = tail_start;
 
         let mut packet = String::new();
-        packet.push_str(&base_header);
+        packet.push_str(&static_prefix);
         packet.push_str("\n<!-- DYNAMIC_CONTEXT_BOUNDARY -->\n");
+        if !mem_block.is_empty() {
+            packet.push_str(&mem_block);
+            packet.push_str("\n\n");
+        }
         packet.push_str("[历史上下文·语义压实快照]\n");
-        if !goal_text.is_empty() && omitted > 0 {
+        if !goal_text.is_empty() && (omitted > 0 || has_more_earlier) {
             packet.push_str(&format!("核心目标：{}\n", goal_text.replace('\n', " ")));
         }
         if let Some(note) = operator_note.map(str::trim).filter(|s| !s.is_empty()) {
             packet.push_str(&format!("压实备注：{}\n", gate.sanitize_text(note)));
+        }
+        if let Some(bsum) = boundary_summary.as_deref() {
+            packet.push_str(&format!("上一次压实摘要：{}\n", gate.sanitize_text(bsum)));
         }
         if !decisions.is_empty() {
             packet.push_str(&format!("关键决策：{}\n", decisions.join("；")));
@@ -1629,21 +1955,27 @@ impl SupervisorManager {
             packet.push_str(&format!("已验证检查：{}\n", verified_outcomes.join("；")));
         }
 
-        let mut kept_lines: Vec<String> = Vec::new();
+        // Select recent records newest-first within budget so the latest dialogue turns are
+        // never dropped when earlier kept turns are verbose.
+        let mut kept_lines_rev: Vec<String> = Vec::new();
         let mut used_chars = packet.chars().count();
-        for (role, body) in items.iter().skip(tail_start) {
+        let max_packet_chars = HANDOFF_MAX_CHARS.max(used_chars + 4000);
+        for (role, body) in items.iter().skip(tail_start).rev() {
             let line = format!("【{}】{}", role, body);
             let len = line.chars().count() + 1;
-            if used_chars + len > HANDOFF_MAX_CHARS && !kept_lines.is_empty() {
+            if used_chars + len > max_packet_chars && !kept_lines_rev.is_empty() {
                 break;
             }
             used_chars += len;
-            kept_lines.push(line);
+            kept_lines_rev.push(line);
         }
-        if omitted > 0 {
+        kept_lines_rev.reverse();
+        let kept_lines = kept_lines_rev;
+        let effective_omitted = items.len().saturating_sub(kept_lines.len());
+        if effective_omitted > 0 {
             packet.push_str(&format!(
                 "... [已压实此前 {} 条较早记录，保留最近 {} 条] ...\n",
-                omitted,
+                effective_omitted,
                 kept_lines.len()
             ));
         }
@@ -1658,7 +1990,7 @@ impl SupervisorManager {
             touched_files.len(),
             kept_lines.len()
         );
-        (packet, handoff_turns, omitted, chars, touched_files, summary_preview)
+        (packet, handoff_turns, effective_omitted, chars, touched_files, summary_preview)
     }
 
     pub(super) fn build_handoff_context_preamble(
@@ -1676,17 +2008,91 @@ impl SupervisorManager {
         (full, turns, omitted, chars)
     }
 
-    /// Semantically compacts a long-running conversation in place:
-    /// synthesizes a PrivacyGate-sanitized state packet (`Goal / Decisions / Files / Checks / Recent Turns`),
-    /// saves an episodic snapshot into Memory Bank, resets the underlying ACP session with fresh context,
-    /// and emits a `session_compacted` event so long threads stay sharp with high cache efficiency.
+    /// Semantically compacts a long-running conversation in place (`mode = "rebuild"`).
     pub async fn compact_session(
         &self,
         session_id: &str,
         keep_recent_turns: Option<usize>,
         operator_note: Option<&str>,
     ) -> Result<Value, SupervisorError> {
+        self.compact_session_with_mode(session_id, keep_recent_turns, operator_note, Some("rebuild"))
+            .await
+    }
+
+    /// Compacts a session using `"auto"` (native ACP `/compact` when advertised by the live harness,
+    /// falling back to semantic memory archival + clean session rebuild), `"native"`, or `"rebuild"`.
+    pub async fn compact_session_with_mode(
+        &self,
+        session_id: &str,
+        keep_recent_turns: Option<usize>,
+        operator_note: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<Value, SupervisorError> {
+        let req_mode = mode.unwrap_or("auto").trim().to_ascii_lowercase();
         let existing_live_opt = self.live.lock().await.get(session_id).cloned();
+
+        let supports_native = if let Some(ref live) = existing_live_opt {
+            let st = live.state.lock().await;
+            live.conn.client.is_running()
+                && st
+                    .native_slash_commands
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case("compact"))
+        } else {
+            false
+        };
+
+        if req_mode == "native" && !supports_native {
+            return Err(SupervisorError::bad_request(
+                "当前 ACP 引擎未声明原生 /compact 指令，请使用「记忆压实重开」模式",
+            ));
+        }
+
+        if (req_mode == "native" || (req_mode == "auto" && supports_native)) && supports_native {
+            let cmd_text = match operator_note.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(note) => format!("/compact {}", note),
+                None => "/compact".to_string(),
+            };
+            if let Some(ref live) = existing_live_opt {
+                let mut st = live.state.lock().await;
+                let before_tok = effective_context_used(&st.record.usage).map(|(u, _)| u);
+                st.native_compacting = true;
+                st.compaction_summary_buf.clear();
+                st.compaction_before_tokens = before_tok;
+                st.pending_explicit_native_compact = Some(before_tok);
+                let _ = live.stream_tx.send(json!({
+                    "type": "compaction_state",
+                    "status": "in_progress",
+                    "before_tokens": before_tok,
+                }));
+            }
+            if let Err(err) = self.send_prompt(session_id, &cmd_text, None, false).await {
+                if let Some(ref live) = existing_live_opt {
+                    let mut st = live.state.lock().await;
+                    st.native_compacting = false;
+                    st.compaction_before_tokens = None;
+                    st.pending_explicit_native_compact = None;
+                    let _ = live.stream_tx.send(json!({
+                        "type": "compaction_state",
+                        "status": "failed",
+                    }));
+                }
+                return Err(err);
+            }
+            let mut detail = self.get_session_detail(session_id).await?;
+            if let Some(obj) = detail.as_object_mut() {
+                obj.insert(
+                    "compaction".to_string(),
+                    json!({
+                        "ok": true,
+                        "mode": "native_acp",
+                        "summary": "已向底层 ACP 引擎发送原生 /compact 指令（保留原生会话状态与工具缓存）",
+                    }),
+                );
+            }
+            return Ok(detail);
+        }
+
         let mut rec = if let Some(existing_live) = existing_live_opt.as_ref() {
             existing_live.state.lock().await.record.clone()
         } else {
@@ -1728,6 +2134,8 @@ impl SupervisorManager {
             );
 
         if before_turns >= 1 {
+            // Distill structured directives/preferences/decisions before old turns are compacted
+            let _ = crate::memory::extract_from_session(&self.data_dir, &rec.session_id);
             let _ = crate::memory::add_memory(
                 &self.data_dir,
                 crate::memory::MemoryCreateInput {
@@ -1768,29 +2176,31 @@ impl SupervisorManager {
             .map_err(|e| SupervisorError::from_acp("语义压实重建会话失败", e))?;
 
         let old_live_opt = self.live.lock().await.remove(session_id);
-        let (stream_tx, preserved_queue, preserved_queue_rev) = if let Some(old_live) = old_live_opt {
-            let mut st = old_live.state.lock().await;
-            self.flush_buffers(&old_live, &mut st);
-            if let Some(handle) = st.active_turn.take() {
-                handle.abort();
-            }
-            for (_, mut perm) in st.pending_permissions.drain() {
-                if let Some(tx) = perm.tx.take() {
-                    let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
+        let (stream_tx, preserved_queue, preserved_queue_rev, preserved_native_cmds) =
+            if let Some(old_live) = old_live_opt {
+                let mut st = old_live.state.lock().await;
+                self.flush_buffers(&old_live, &mut st);
+                if let Some(handle) = st.active_turn.take() {
+                    handle.abort();
                 }
-            }
-            if let Some(old_acp_sid) = st.record.acp_session_id.as_deref() {
-                old_live.conn.acp_to_sup.lock().await.remove(old_acp_sid);
-            }
-            rec = st.record.clone();
-            (
-                old_live.stream_tx.clone(),
-                std::mem::take(&mut st.prompt_queue),
-                st.queue_rev,
-            )
-        } else {
-            (broadcast::channel(512).0, VecDeque::new(), 0)
-        };
+                for (_, mut perm) in st.pending_permissions.drain() {
+                    if let Some(tx) = perm.tx.take() {
+                        let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
+                    }
+                }
+                if let Some(old_acp_sid) = st.record.acp_session_id.as_deref() {
+                    old_live.conn.acp_to_sup.lock().await.remove(old_acp_sid);
+                }
+                rec = st.record.clone();
+                (
+                    old_live.stream_tx.clone(),
+                    std::mem::take(&mut st.prompt_queue),
+                    st.queue_rev,
+                    st.native_slash_commands.clone(),
+                )
+            } else {
+                (broadcast::channel(512).0, VecDeque::new(), 0, Vec::new())
+            };
 
         let acp_sid = acp_res
             .get("sessionId")
@@ -1802,7 +2212,45 @@ impl SupervisorManager {
         } else {
             Some(acp_sid.clone())
         };
-        rec.usage = json!({ "compacted": true });
+        let prev_before_tok = effective_context_used(&rec.usage).map(|(u, _)| u);
+        let mut rebuilt_usage = rec.usage.as_object().cloned().unwrap_or_default();
+        // Snapshot cumulative totals as base offsets so DSH `session_projcache` (whose
+        // new ACP session JSON starts from 0) stays strictly monotonic across rebuilds.
+        if let Some(v) = rebuilt_usage.get("cum_input_tokens").and_then(|v| v.as_u64()) {
+            rebuilt_usage.insert("_cum_base_input_tokens".to_string(), json!(v));
+        }
+        if let Some(v) = rebuilt_usage.get("cum_output_tokens").and_then(|v| v.as_u64()) {
+            rebuilt_usage.insert("_cum_base_output_tokens".to_string(), json!(v));
+        }
+        if let Some(v) = rebuilt_usage.get("cum_cache_read_tokens").and_then(|v| v.as_u64()) {
+            rebuilt_usage.insert("_cum_base_cache_read_tokens".to_string(), json!(v));
+        }
+        if let Some(v) = rebuilt_usage.get("cum_cache_write_tokens").and_then(|v| v.as_u64()) {
+            rebuilt_usage.insert("_cum_base_cache_write_tokens".to_string(), json!(v));
+        }
+        if let Some(v) = rebuilt_usage
+            .get("cum_uncached_input_tokens")
+            .or_else(|| rebuilt_usage.get("uncached_input_tokens"))
+            .and_then(|v| v.as_u64())
+        {
+            rebuilt_usage.insert("_cum_base_uncached_input_tokens".to_string(), json!(v));
+        }
+        rebuilt_usage.remove("_dsh_projcache_seq");
+        rebuilt_usage.remove("used");
+        rebuilt_usage.remove("last_step_input_tokens");
+        rebuilt_usage.remove("last_turn_input_tokens");
+        rebuilt_usage.remove("last_compacted_after_tokens");
+        rebuilt_usage.insert("compacted".to_string(), json!(true));
+        let prev_cmp_count = rebuilt_usage
+            .get("compaction_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        rebuilt_usage.insert("compaction_count".to_string(), json!(prev_cmp_count + 1));
+        if let Some(before_tok) = prev_before_tok {
+            rebuilt_usage.insert("last_compacted_before_tokens".to_string(), json!(before_tok));
+        }
+        rebuilt_usage.insert("last_compacted_source".to_string(), json!("rebuild"));
+        rec.usage = Value::Object(rebuilt_usage);
         rec.status = "READY".to_string();
         rec.error = None;
         rec.closed_at = None;
@@ -1830,6 +2278,12 @@ impl SupervisorManager {
                 turn_started_at: None,
                 speed_meter: ActiveStreamSpeedMeter::default(),
                 prev_turn_usage_snapshot: None,
+                native_slash_commands: preserved_native_cmds,
+                native_compacting: false,
+                compaction_summary_buf: String::new(),
+                compaction_before_tokens: None,
+                pending_explicit_native_compact: None,
+                last_context_peak_tokens: 0,
                 cancel_requested_at: None,
                 suppress_autonomous_until: None,
                 last_activity: Instant::now(),
@@ -2025,35 +2479,49 @@ impl SupervisorManager {
         } else if resumed_mode == "fresh_continuation" {
             rec.config_options = json!([]);
         }
+        let prev_updated_at = rec.updated_at.clone();
         rec.status = "READY".to_string();
         rec.error = None;
         rec.closed_at = None;
         store::save_supervisor_session(&self.data_dir, &mut rec)
             .map_err(SupervisorError::internal)?;
 
-        let (preamble, _, _, _) = if resumed_mode == "fresh_continuation" {
-            self.build_handoff_context_preamble(&rec, &effective_cwd, None)
+        let (preamble, context_already_sent) = if resumed_mode == "fresh_continuation" {
+            let (p, _, _, _) = self.build_handoff_context_preamble(&rec, &effective_cwd, None);
+            (p, false)
         } else {
-            (
-                format!(
-                    "你正在 Personal AI Workbench 的日常会话模式（scope={}，title={}）中协助操作员。\n工作目录：`{}`。",
-                    rec.scope_kind,
-                    rec.title,
-                    norm_slash(&effective_cwd)
-                ),
-                0,
-                0,
-                0,
-            )
+            let inc_mem = crate::memory::build_incremental_memory_sync(
+                &self.data_dir,
+                rec.project_id.as_deref(),
+                &prev_updated_at,
+                6,
+                1600,
+            );
+            if !inc_mem.is_empty() {
+                (inc_mem, false)
+            } else {
+                (
+                    format!(
+                        "你正在 Personal AI Workbench 的日常会话模式（scope={}，title={}）中协助操作员。\n工作目录：`{}`。",
+                        rec.scope_kind,
+                        rec.title,
+                        norm_slash(&effective_cwd)
+                    ),
+                    true,
+                )
+            }
         };
         let (stream_tx, _) = broadcast::channel(512);
+        let initial_peak_tokens = effective_context_used(&rec.usage)
+            .map(|(u, _)| u)
+            .unwrap_or(0);
         let live = Arc::new(LiveSession {
             conn: Arc::clone(&conn),
             stream_tx,
             state: Mutex::new(LiveSessionState {
                 record: rec.clone(),
                 context_preamble: preamble,
-                context_sent: resumed_mode == "acp_resume" || resumed_mode == "acp_load",
+                context_sent: context_already_sent,
                 thought_buf: String::new(),
                 thought_started_at: None,
                 msg_buf: String::new(),
@@ -2068,6 +2536,12 @@ impl SupervisorManager {
                 turn_started_at: None,
                 speed_meter: ActiveStreamSpeedMeter::default(),
                 prev_turn_usage_snapshot: None,
+                native_slash_commands: Vec::new(),
+                native_compacting: false,
+                compaction_summary_buf: String::new(),
+                compaction_before_tokens: None,
+                pending_explicit_native_compact: None,
+                last_context_peak_tokens: initial_peak_tokens,
                 cancel_requested_at: None,
                 suppress_autonomous_until: None,
                 last_activity: Instant::now(),
@@ -2243,6 +2717,12 @@ impl SupervisorManager {
                 turn_started_at: None,
                 speed_meter: ActiveStreamSpeedMeter::default(),
                 prev_turn_usage_snapshot: None,
+                native_slash_commands: Vec::new(),
+                native_compacting: false,
+                compaction_summary_buf: String::new(),
+                compaction_before_tokens: None,
+                pending_explicit_native_compact: None,
+                last_context_peak_tokens: 0,
                 cancel_requested_at: None,
                 suppress_autonomous_until: None,
                 last_activity: Instant::now(),
@@ -2484,6 +2964,12 @@ impl SupervisorManager {
                 turn_started_at: None,
                 speed_meter: ActiveStreamSpeedMeter::default(),
                 prev_turn_usage_snapshot: None,
+                native_slash_commands: Vec::new(),
+                native_compacting: false,
+                compaction_summary_buf: String::new(),
+                compaction_before_tokens: None,
+                pending_explicit_native_compact: None,
+                last_context_peak_tokens: 0,
                 cancel_requested_at: None,
                 suppress_autonomous_until: None,
                 last_activity: Instant::now(),
@@ -3082,6 +3568,25 @@ impl SupervisorManager {
             st.last_assistant_reply.clear();
             st.last_activity = Instant::now();
             st.turn_index = st.turn_index.saturating_add(1);
+            let lower_clean = clean.to_ascii_lowercase();
+            if (lower_clean == "/compact" || lower_clean.starts_with("/compact "))
+                && st.pending_explicit_native_compact.is_none()
+                && st
+                    .native_slash_commands
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case("compact"))
+            {
+                let before_tok = effective_context_used(&st.record.usage).map(|(u, _)| u);
+                st.native_compacting = true;
+                st.compaction_summary_buf.clear();
+                st.compaction_before_tokens = before_tok;
+                st.pending_explicit_native_compact = Some(before_tok);
+                let _ = live.stream_tx.send(json!({
+                    "type": "compaction_state",
+                    "status": "in_progress",
+                    "before_tokens": before_tok,
+                }));
+            }
             if st.first_user_prompt.is_empty()
                 || (!is_substantive_title_prompt(&st.first_user_prompt)
                     && is_substantive_title_prompt(clean))
@@ -3267,8 +3772,9 @@ impl SupervisorManager {
                             reported_in,
                             reported_total,
                         );
-                        if let Some(tps) = speed_meter.finalize_tps_at(
+                        if let Some(tps) = speed_meter.finalize_tps_with_breakdown_at(
                             if has_reported { Some(effective_out) } else { None },
+                            reported_thought,
                             Instant::now(),
                         ) {
                             next.insert("tokens_per_sec".to_string(), json!(tps));
@@ -3276,12 +3782,25 @@ impl SupervisorManager {
                         }
                     }
                     if usage_changed {
+                        let silent_drop = reconcile_post_usage_compaction(&mut next, &mut st);
                         st.record.usage = Value::Object(next);
                         let _ = store::save_supervisor_session(&mgr.data_dir, &mut st.record);
                         let _ = live_turn.stream_tx.send(json!({
                             "type": "usage",
                             "usage": st.record.usage,
                         }));
+                        if let Some((before_val, after_val)) = silent_drop {
+                            mgr.persist_and_emit(
+                                &live_turn,
+                                &st.record,
+                                "native_compacted",
+                                json!({
+                                    "source": "detected_drop",
+                                    "before_tokens": before_val,
+                                    "after_tokens": after_val,
+                                }),
+                            );
+                        }
                     }
                     // DSH flushes `session_projcache` asynchronously with a short debounce;
                     // schedule one lightweight post-turn check so final-step cache stats
@@ -3307,6 +3826,8 @@ impl SupervisorManager {
                                 &st_post.record.provider_id,
                                 Some(acp_sid_post.as_str()),
                             ) {
+                                let post_drop =
+                                    reconcile_post_usage_compaction(&mut next_post, &mut st_post);
                                 st_post.record.usage = Value::Object(next_post);
                                 let _ = store::save_supervisor_session(
                                     &mgr_post.data_dir,
@@ -3316,6 +3837,18 @@ impl SupervisorManager {
                                     "type": "usage",
                                     "usage": st_post.record.usage,
                                 }));
+                                if let Some((before_val, after_val)) = post_drop {
+                                    mgr_post.persist_and_emit(
+                                        &live_post,
+                                        &st_post.record,
+                                        "native_compacted",
+                                        json!({
+                                            "source": "detected_drop",
+                                            "before_tokens": before_val,
+                                            "after_tokens": after_val,
+                                        }),
+                                    );
+                                }
                             }
                         });
                     }
@@ -3347,6 +3880,88 @@ impl SupervisorManager {
                         .get("stopReason")
                         .and_then(|v| v.as_str())
                         .unwrap_or("end_turn");
+                    let sr_low = stop_reason.to_ascii_lowercase();
+                    let bg_final = if sr_low.contains("cancel")
+                        || sr_low.contains("stop")
+                        || sr_low.contains("interrupt")
+                    {
+                        "stopped"
+                    } else {
+                        "completed"
+                    };
+                    mgr.settle_session_acp_bg_tasks(&st.record.session_id, Some(&live_turn), bg_final);
+                    if let Some(before_tok) = st.pending_explicit_native_compact.take() {
+                        st.native_compacting = false;
+                        st.compaction_before_tokens = None;
+                        if bg_final == "completed" {
+                            let cur_after = effective_context_used(&st.record.usage).map(|(u, _)| u);
+                            // Engines that run `/compact` silently (e.g. `agy-acp`) often report the
+                            // summarization turn's own usage (old_history + summary_output >= before)
+                            // on `turn_end`, while the actual compacted window is only observable on
+                            // the *next* user turn. Only lock `after_tokens` immediately when the
+                            // context genuinely shrank (>=10% and >=2K); otherwise clear stale `used`
+                            // and set `compacted: true` so the next turn backfills the true length
+                            // without triggering a duplicate `detected_drop` event.
+                            let genuinely_shrunk = match (before_tok, cur_after) {
+                                (Some(b), Some(a)) => {
+                                    b >= 5_000
+                                        && a < b
+                                        && b.saturating_sub(a) >= 2_000
+                                        && a.saturating_mul(100) <= b.saturating_mul(90)
+                                }
+                                _ => false,
+                            };
+                            let recorded_after = if genuinely_shrunk { cur_after } else { None };
+                            let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
+                            let prev_cnt = next
+                                .get("compaction_count")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            next.insert("compaction_count".to_string(), json!(prev_cnt + 1));
+                            next.insert("last_compacted_source".to_string(), json!("native_acp"));
+                            if let Some(b) = before_tok {
+                                next.insert("last_compacted_before_tokens".to_string(), json!(b));
+                            }
+                            if let Some(a) = recorded_after {
+                                next.insert("last_compacted_after_tokens".to_string(), json!(a));
+                                st.last_context_peak_tokens = a;
+                            } else {
+                                next.remove("used");
+                                next.remove("last_step_input_tokens");
+                                next.remove("last_turn_input_tokens");
+                                next.remove("last_compacted_after_tokens");
+                                next.insert("compacted".to_string(), json!(true));
+                                st.last_context_peak_tokens = 0;
+                            }
+                            st.record.usage = Value::Object(next);
+                            let _ = store::save_supervisor_session(&mgr.data_dir, &mut st.record);
+                            let _ = live_turn.stream_tx.send(json!({
+                                "type": "usage",
+                                "usage": st.record.usage,
+                            }));
+                            let _ = live_turn.stream_tx.send(json!({
+                                "type": "compaction_state",
+                                "status": "completed",
+                                "before_tokens": before_tok,
+                                "after_tokens": recorded_after,
+                            }));
+                            mgr.persist_and_emit(
+                                &live_turn,
+                                &st.record,
+                                "native_compacted",
+                                json!({
+                                    "source": "native_acp",
+                                    "before_tokens": before_tok,
+                                    "after_tokens": recorded_after,
+                                }),
+                            );
+                        } else {
+                            let _ = live_turn.stream_tx.send(json!({
+                                "type": "compaction_state",
+                                "status": "failed",
+                            }));
+                        }
+                    }
                     mgr.persist_and_emit(
                         &live_turn,
                         &st.record,
@@ -3407,19 +4022,47 @@ impl SupervisorManager {
                             .get("threshold_pct")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(75) as f64;
-                        let used = st.record.usage.get("used").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let size = st.record.usage.get("size").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        if size > 0.0 && used > 0.0 {
+                        let active_model = extract_model_label_from_config(&st.record.config_options);
+                        let (inferred_size, inferred_auto_compact) =
+                            infer_model_context_window_and_compact(
+                                active_model.as_deref(),
+                                &st.record.provider_id,
+                            );
+                        let eff_used = effective_context_used(&st.record.usage);
+                        let eff_size = st
+                            .record
+                            .usage
+                            .get("size")
+                            .and_then(|v| v.as_u64())
+                            .filter(|&n| n > 0)
+                            .or(inferred_size);
+                        let eff_auto_compact = st
+                            .record
+                            .usage
+                            .get("auto_compact_threshold")
+                            .and_then(|v| v.as_u64())
+                            .filter(|&n| n > 0)
+                            .or(inferred_auto_compact);
+                        if let (Some((used_u64, used_src)), Some(size_u64)) = (eff_used, eff_size) {
+                            let used = used_u64 as f64;
+                            let size = size_u64 as f64;
                             let pct = (used * 100.0) / size;
-                            if pct >= threshold_pct {
+                            let near_auto_compact = eff_auto_compact
+                                .map(|thr| used_u64 * 100 >= thr.saturating_mul(85))
+                                .unwrap_or(false);
+                            if pct >= threshold_pct || near_auto_compact {
+                                let rounded_pct = (pct * 10.0).round() / 10.0;
                                 mgr.persist_and_emit(
                                     &live_turn,
                                     &st.record,
                                     "context_pressure",
                                     json!({
-                                        "used": used as u64,
-                                        "size": size as u64,
-                                        "pct": (pct * 10.0).round() / 10.0,
+                                        "used": used_u64,
+                                        "size": size_u64,
+                                        "pct": rounded_pct,
+                                        "used_pct": rounded_pct,
+                                        "used_source": used_src,
+                                        "auto_compact_threshold": eff_auto_compact,
                                         "threshold_pct": threshold_pct,
                                         "recommended_action": "compact",
                                     }),
@@ -3501,6 +4144,14 @@ impl SupervisorManager {
                 Err(err) => {
                     st.turn_started_at = None;
                     st.speed_meter.reset();
+                    if st.pending_explicit_native_compact.take().is_some() {
+                        st.native_compacting = false;
+                        st.compaction_before_tokens = None;
+                        let _ = live_turn.stream_tx.send(json!({
+                            "type": "compaction_state",
+                            "status": "failed",
+                        }));
+                    }
                     if !st.pending_permissions.is_empty() {
                         let orphaned: Vec<(String, PendingPermissionEntry)> =
                             st.pending_permissions.drain().collect();
@@ -3645,6 +4296,7 @@ impl SupervisorManager {
             st.cancel_requested_at = None;
             st.suppress_autonomous_until = Some(Instant::now() + Duration::from_secs(4));
             self.flush_buffers(&live, &mut st);
+            self.settle_session_acp_bg_tasks(&st.record.session_id, Some(&live), "stopped");
             self.persist_and_emit(
                 &live,
                 &st.record,
@@ -3683,6 +4335,7 @@ impl SupervisorManager {
                 st.cancel_requested_at = None;
                 st.suppress_autonomous_until = Some(Instant::now() + Duration::from_secs(4));
                 self.flush_buffers(&live, &mut st);
+                self.settle_session_acp_bg_tasks(&st.record.session_id, Some(&live), "stopped");
                 self.persist_and_emit(
                     &live,
                     &st.record,
@@ -3820,12 +4473,42 @@ impl SupervisorManager {
             .await
             .map_err(|e| SupervisorError::from_acp("Failed to set config option", e))?;
         let mut st = live.state.lock().await;
+        let is_model_change = config_id.eq_ignore_ascii_case("model")
+            || st
+                .record
+                .config_options
+                .as_array()
+                .map(|arr| {
+                    arr.iter().any(|opt| {
+                        opt.get("id").and_then(|v| v.as_str()) == Some(config_id)
+                            && opt.get("category").and_then(|v| v.as_str()) == Some("model")
+                    })
+                })
+                .unwrap_or(false);
+        let mut usage_reset_for_model = false;
+        if is_model_change {
+            // Native context occupancy survives model switches within the same session,
+            // but the previous model's window size & auto-compact threshold do not.
+            if let Some(obj) = st.record.usage.as_object_mut() {
+                let removed_size = obj.remove("size").is_some();
+                let removed_thr = obj.remove("auto_compact_threshold").is_some();
+                usage_reset_for_model = removed_size || removed_thr;
+            }
+        }
         if let Some(opts) = res.get("configOptions").filter(|v| v.is_array()) {
             st.record.config_options = opts.clone();
             let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
             let _ = live.stream_tx.send(json!({
                 "type": "config_options",
                 "config_options": opts,
+            }));
+        } else if usage_reset_for_model {
+            let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+        }
+        if usage_reset_for_model {
+            let _ = live.stream_tx.send(json!({
+                "type": "usage",
+                "usage": st.record.usage,
             }));
         }
         Ok(Self::serialize_session(&st.record, Some(&live), Some(&st)))
@@ -3940,6 +4623,7 @@ impl SupervisorManager {
                 live.conn.client.close().await;
             }
         }
+        self.settle_session_acp_bg_tasks(session_id, live_opt.as_ref(), "stopped");
         rec.status = "CLOSED".to_string();
         rec.closed_at = Some(now_iso_utc());
         store::save_supervisor_session(&self.data_dir, &mut rec)

@@ -50,6 +50,10 @@ pub const SAFE_WF_READ_TOOLS: &[&str] = &[
     "orlo_browser_console",
     "orlo_browser_screenshot",
     "orlo_browser_viewport",
+    "orlo_desktop_windows",
+    "orlo_desktop_snapshot",
+    "orlo_desktop_read_text",
+    "orlo_desktop_screenshot",
 ];
 
 pub const ALL_WF_TOOLS: &[&str] = &[
@@ -89,6 +93,11 @@ pub const ALL_WF_TOOLS: &[&str] = &[
     "orlo_browser_console",
     "orlo_browser_screenshot",
     "orlo_browser_viewport",
+    "orlo_desktop_windows",
+    "orlo_desktop_snapshot",
+    "orlo_desktop_read_text",
+    "orlo_desktop_act",
+    "orlo_desktop_screenshot",
 ];
 
 pub const SAFE_ACP_READ_KINDS: &[&str] = &["read", "search", "fetch"];
@@ -120,6 +129,10 @@ pub const TRIAGE_ALLOWED_WF_TOOLS: &[&str] = &[
     "orlo_browser_console",
     "orlo_browser_screenshot",
     "orlo_browser_viewport",
+    "orlo_desktop_windows",
+    "orlo_desktop_snapshot",
+    "orlo_desktop_read_text",
+    "orlo_desktop_screenshot",
     "orlo_propose_evolution",
     "orlo_acp_delegate",
     "orlo_acp_fanout",
@@ -268,7 +281,7 @@ pub(crate) fn has_disallowed_runs_reference(text: &str) -> bool {
 pub(crate) fn is_sensitive_text(text: &str) -> bool {
     static SENSITIVE_FILE_RE: OnceLock<Regex> = OnceLock::new();
     let file_re = SENSITIVE_FILE_RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:^|[\\/'"\s=:,(\[{`;&|$%])(?:runtime\.db\b|local\.overrides\.json\b|ORLO_API_TOKEN\b|ORLO_BROWSER_TOKEN\b)"#)
+        Regex::new(r#"(?i)(?:^|[\\/'"\s=:,(\[{`;&|$%])(?:runtime\.db\b|local\.overrides\.json\b|ORLO_API_TOKEN\b|ORLO_BROWSER_TOKEN\b|ORLO_DESKTOP_TOKEN\b)"#)
             .expect("valid sensitive file regex")
     });
     if file_re.is_match(text) {
@@ -280,7 +293,13 @@ pub(crate) fn is_sensitive_text(text: &str) -> bool {
 fn is_trusted_builtin_mcp_server_prefix(prefix: &str) -> bool {
     matches!(
         prefix.trim().to_ascii_lowercase().as_str(),
-        "orlo-runtime" | "mcp__orlo-runtime" | "mcp_orlo-runtime" | "mcp"
+        "orlo-runtime"
+            | "mcp__orlo-runtime"
+            | "mcp_orlo-runtime"
+            | "workflow-runtime"
+            | "mcp__workflow-runtime"
+            | "mcp_workflow-runtime"
+            | "mcp"
     )
 }
 
@@ -316,7 +335,8 @@ pub fn normalize_wf_tool_name(title: &str) -> Option<&'static str> {
     }
     let token_low = token.to_ascii_lowercase();
     for &name in ALL_WF_TOOLS {
-        if token_low == name {
+        let legacy_wf = name.strip_prefix("orlo_").map(|rest| format!("wf_{}", rest));
+        if token_low == name || legacy_wf.as_deref() == Some(token_low.as_str()) {
             return Some(name);
         }
         for sep in ["__", "/", ":", ".", "_"] {
@@ -328,6 +348,16 @@ pub fn normalize_wf_tool_name(title: &str) -> Option<&'static str> {
                     return Some(name);
                 }
             }
+            if let Some(ref legacy) = legacy_wf {
+                if let Some(prefix) = token_low
+                    .strip_suffix(legacy.as_str())
+                    .and_then(|rest| rest.strip_suffix(sep))
+                {
+                    if is_trusted_builtin_mcp_server_prefix(prefix) {
+                        return Some(name);
+                    }
+                }
+            }
         }
     }
     None
@@ -335,7 +365,7 @@ pub fn normalize_wf_tool_name(title: &str) -> Option<&'static str> {
 
 /// Infers effective tool kind when an ACP harness omits `kind`, passes generic `"other"`,
 /// or tags MCP tool calls with generic `"execute"` (as real `agy-acp` / ACP harnesses do).
-/// Built-in `orlo-runtime` (`orlo_*`) tools are mapped deterministically first, and explicit
+/// Built-in `orlo-runtime` (`wf_*`) tools are mapped deterministically first, and explicit
 /// MCP read/edit tools (`"MCP Tool ..."` / `"mcp_..."`) are classified accurately without ever
 /// downgrading real shell execution commands (`run_command`, `bash`, `pwsh`, `orlo_run_checks`, etc.).
 pub fn infer_effective_tool_kind(raw_kind: &str, tool_title: &str) -> String {
@@ -354,7 +384,10 @@ pub fn infer_effective_tool_kind(raw_kind: &str, tool_title: &str) -> String {
         if SAFE_WF_READ_TOOLS.contains(&wf_tool) {
             return "read".to_string();
         }
-        if matches!(wf_tool, "orlo_batch_edit" | "orlo_browser_open" | "orlo_browser_act") {
+        if matches!(
+            wf_tool,
+            "orlo_batch_edit" | "orlo_browser_open" | "orlo_browser_act" | "orlo_desktop_act"
+        ) {
             return "edit".to_string();
         }
         if matches!(
@@ -722,6 +755,26 @@ pub fn assess_permission_privacy_for_policy(
                     .to_ascii_lowercase();
                 return (action.is_empty() || action == "list" || action == "show", None);
             }
+            if wf_tool == "orlo_desktop_windows" {
+                let action = raw_input
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("list")
+                    .trim()
+                    .to_ascii_lowercase();
+                return (action.is_empty() || action == "list" || action == "status", None);
+            }
+            if wf_tool == "orlo_desktop_act" {
+                if let Some(kw) = crate::desktop_use::input_contains_high_risk_hint(raw_input) {
+                    return (
+                        false,
+                        Some(format!(
+                            "桌面高危操作提醒：该指令尝试执行敏感桌面动作（{}），请核实目标软件窗口与控件后再批准。",
+                            kw
+                        )),
+                    );
+                }
+            }
             return (SAFE_WF_READ_TOOLS.contains(&wf_tool), None);
         }
     }
@@ -911,8 +964,188 @@ pub(super) fn extract_raw_input_str<'a>(obj: &'a serde_json::Map<String, Value>,
         .filter(|s| !s.is_empty())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubagentToolKind {
+    Invoke,
+    Define,
+    Manage,
+    SendMessage,
+}
+
+fn classify_subagent_tool(
+    tool_title: &str,
+    obj: Option<&serde_json::Map<String, Value>>,
+) -> Option<SubagentToolKind> {
+    let raw_low = tool_title.trim().to_ascii_lowercase();
+    let bare_low = strip_tool_invocation_prefix(tool_title).to_ascii_lowercase();
+
+    if bare_low == "invoke_subagent"
+        || raw_low == "invoke subagent"
+        || raw_low.ends_with(" invoke subagent")
+        || bare_low == "dispatch_agent"
+        || bare_low == "spawn_agent"
+        || (matches!(bare_low.as_str(), "task" | "agent")
+            && obj.is_some_and(|m| {
+                m.contains_key("subagent_type")
+                    || m.contains_key("TypeName")
+                    || m.contains_key("type_name")
+            }))
+    {
+        return Some(SubagentToolKind::Invoke);
+    }
+    if bare_low == "define_subagent" || raw_low == "define subagent" {
+        return Some(SubagentToolKind::Define);
+    }
+    if bare_low == "manage_subagents" || raw_low == "manage subagents" {
+        return Some(SubagentToolKind::Manage);
+    }
+    if bare_low == "send_message"
+        && !raw_low.starts_with("mcp__")
+        && obj.is_some_and(|m| m.contains_key("Recipient") || m.contains_key("recipient"))
+    {
+        return Some(SubagentToolKind::SendMessage);
+    }
+    None
+}
+
+fn format_subagent_who(obj: Option<&serde_json::Map<String, Value>>) -> Option<String> {
+    let m = obj?;
+    let role = extract_raw_input_str(m, &["Role", "role", "description"]);
+    let type_name = extract_raw_input_str(m, &["TypeName", "type_name", "typeName", "subagent_type"]);
+    let model = extract_raw_input_str(m, &["Model", "model"])
+        .filter(|s| !s.eq_ignore_ascii_case("inherit"));
+
+    let mut who = match (role, type_name) {
+        (Some(r), Some(t)) if !r.eq_ignore_ascii_case(t) => format!("{} ({})", r, t),
+        (Some(r), _) => r.to_string(),
+        (None, Some(t)) => t.to_string(),
+        (None, None) => String::new(),
+    };
+
+    if let Some(mod_name) = model {
+        if who.is_empty() {
+            who = mod_name.to_string();
+        } else {
+            who = format!("{} · {}", who, mod_name);
+        }
+    }
+
+    if who.is_empty() {
+        None
+    } else {
+        Some(who)
+    }
+}
+
+fn format_manage_subagents_action(
+    obj: Option<&serde_json::Map<String, Value>>,
+    is_en: bool,
+) -> String {
+    let act = obj
+        .and_then(|m| extract_raw_input_str(m, &["Action", "action"]))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let ids_len = obj
+        .and_then(|m| {
+            m.get("ConversationIds")
+                .or_else(|| m.get("conversation_ids"))
+                .and_then(|v| v.as_array())
+        })
+        .map(|a| a.len())
+        .unwrap_or(0);
+    match act.as_str() {
+        "list" => {
+            if is_en {
+                "List active subagents".to_string()
+            } else {
+                "查看运行中子智能体".to_string()
+            }
+        }
+        "kill_all" => {
+            if is_en {
+                "Terminate all subagents".to_string()
+            } else {
+                "终止全部子智能体".to_string()
+            }
+        }
+        "kill" => {
+            if ids_len > 0 {
+                if is_en {
+                    format!("Terminate {} subagent(s)", ids_len)
+                } else {
+                    format!("终止 {} 个子智能体", ids_len)
+                }
+            } else if is_en {
+                "Terminate subagent".to_string()
+            } else {
+                "终止指定子智能体".to_string()
+            }
+        }
+        _ => {
+            if is_en {
+                "Manage subagents".to_string()
+            } else {
+                "管理子智能体".to_string()
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub(super) fn extract_permission_target_preview(tool_title: &str, raw_input: &Value) -> Option<String> {
-    if let Some(obj) = raw_input.as_object() {
+    extract_permission_target_preview_for_locale(tool_title, raw_input, false)
+}
+
+pub(super) fn extract_permission_target_preview_for_locale(
+    tool_title: &str,
+    raw_input: &Value,
+    is_en: bool,
+) -> Option<String> {
+    let obj_opt = raw_input.as_object();
+    if let Some(sub_kind) = classify_subagent_tool(tool_title, obj_opt) {
+        return match sub_kind {
+            SubagentToolKind::Invoke => Some(format_subagent_who(obj_opt).unwrap_or_else(|| {
+                if is_en {
+                    "Launch Subagent".to_string()
+                } else {
+                    "派发子智能体".to_string()
+                }
+            })),
+            SubagentToolKind::Define => Some(
+                obj_opt
+                    .and_then(|m| extract_raw_input_str(m, &["Name", "name"]))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if is_en {
+                            "Define Subagent".to_string()
+                        } else {
+                            "定义子智能体".to_string()
+                        }
+                    }),
+            ),
+            SubagentToolKind::Manage => Some(format_manage_subagents_action(obj_opt, is_en)),
+            SubagentToolKind::SendMessage => Some(
+                obj_opt
+                    .and_then(|m| extract_raw_input_str(m, &["Recipient", "recipient"]))
+                    .map(|r| {
+                        let short_r = truncate_clean(r, 12);
+                        if is_en {
+                            format!("Subagent {}", short_r)
+                        } else {
+                            format!("子智能体 {}", short_r)
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        if is_en {
+                            "Subagent message".to_string()
+                        } else {
+                            "子智能体通信".to_string()
+                        }
+                    }),
+            ),
+        };
+    }
+    if let Some(obj) = obj_opt {
         if let Some(cmd) = extract_raw_input_str(
             obj,
             &["CommandLine", "command", "cmd", "Command", "script", "Script"],
@@ -1063,6 +1296,95 @@ fn infer_mcp_or_tool_purpose_zh(
     let short_target = target_preview
         .map(short_path_tail)
         .unwrap_or_default();
+
+    // 0. Native ACP subagent & multi-agent orchestration tools
+    if let Some(sub_kind) = classify_subagent_tool(tool_title, obj) {
+        let cat = Some("子智能体协作".to_string());
+        let desc = match sub_kind {
+            SubagentToolKind::Invoke => {
+                let who = format_subagent_who(obj);
+                let prompt = obj.and_then(|m| {
+                    extract_raw_input_str(m, &["Prompt", "prompt", "prompt_preview"])
+                });
+                match (who, prompt) {
+                    (Some(w), Some(p)) => {
+                        format!("在后台派发子智能体「{}」执行任务：{}", w, truncate_clean(p, 56))
+                    }
+                    (Some(w), None) => {
+                        format!("在后台启动并派发子智能体「{}」协助执行任务", w)
+                    }
+                    (None, Some(p)) => {
+                        format!("在后台派发子智能体执行任务：{}", truncate_clean(p, 56))
+                    }
+                    (None, None) => "在后台启动并派发子智能体协助执行当前任务".to_string(),
+                }
+            }
+            SubagentToolKind::Define => {
+                let name = obj.and_then(|m| extract_raw_input_str(m, &["Name", "name"]));
+                let d = obj.and_then(|m| extract_raw_input_str(m, &["Description", "description"]));
+                match (name, d) {
+                    (Some(n), Some(dt)) => {
+                        format!("定义子智能体类型「{}」：{}", n, truncate_clean(dt, 52))
+                    }
+                    (Some(n), None) => {
+                        format!("定义子智能体类型「{}」以供当前会话调用", n)
+                    }
+                    (None, Some(dt)) => format!("定义新的子智能体：{}", truncate_clean(dt, 52)),
+                    (None, None) => "定义新的子智能体角色与能力配置".to_string(),
+                }
+            }
+            SubagentToolKind::Manage => {
+                let act = obj
+                    .and_then(|m| extract_raw_input_str(m, &["Action", "action"]))
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                match act.as_str() {
+                    "list" => "查看当前会话运行中的子智能体列表与状态（只读）".to_string(),
+                    "kill_all" => "终止当前会话下所有运行中的子智能体".to_string(),
+                    "kill" => "终止指定的运行中子智能体".to_string(),
+                    _ => "查询或管理当前会话的子智能体生命周期".to_string(),
+                }
+            }
+            SubagentToolKind::SendMessage => {
+                let msg = obj.and_then(|m| extract_raw_input_str(m, &["Message", "message"]));
+                match msg {
+                    Some(m) => format!("向子智能体发送协作指令：{}", truncate_clean(m, 56)),
+                    None => "向运行中的子智能体发送后续协作消息".to_string(),
+                }
+            }
+        };
+        return Some((cat, desc));
+    }
+
+    // 0b. Built-in Desktop Computer-Use tools (`orlo_desktop_*`)
+    if low.contains("orlo_desktop_") {
+        if low.contains("orlo_desktop_act") {
+            let act = obj
+                .and_then(|m| extract_raw_input_str(m, &["action"]))
+                .unwrap_or("batch");
+            let tref = obj.and_then(|m| extract_raw_input_str(m, &["target_ref", "targetRef"]));
+            let desc = match tref {
+                Some(r) => format!("在已绑定的桌面软件窗口中执行操控动作（{} · 控件 {}）", act, r),
+                None => format!("在已绑定的桌面软件窗口中执行批量操控动作（{}）", act),
+            };
+            return Some((Some("桌面操控".to_string()), desc));
+        }
+        if low.contains("orlo_desktop_windows") {
+            let act = obj
+                .and_then(|m| extract_raw_input_str(m, &["action"]))
+                .unwrap_or("list");
+            let desc = match act {
+                "bind" => "绑定目标桌面软件窗口以允许后续操控".to_string(),
+                "unbind" => "解除当前桌面软件窗口绑定".to_string(),
+                _ => "列出本机可见桌面窗口列表（只读）".to_string(),
+            };
+            return Some((Some("桌面操控".to_string()), desc));
+        }
+        return Some((
+            Some("桌面操控 · 只读".to_string()),
+            "读取已绑定桌面软件的 UIA 控件树、日志文本或窗口截图（只读）".to_string(),
+        ));
+    }
 
     // 1. Batch search / code search / glob / directory listing
     if low.contains("batch_search")
@@ -1596,6 +1918,93 @@ fn infer_mcp_or_tool_purpose_en(
     let obj = raw_input.as_object();
     let short_target = target_preview.map(short_path_tail).unwrap_or_default();
 
+    if let Some(sub_kind) = classify_subagent_tool(tool_title, obj) {
+        let cat = Some("Subagent".to_string());
+        let desc = match sub_kind {
+            SubagentToolKind::Invoke => {
+                let who = format_subagent_who(obj);
+                let prompt = obj.and_then(|m| {
+                    extract_raw_input_str(m, &["Prompt", "prompt", "prompt_preview"])
+                });
+                match (who, prompt) {
+                    (Some(w), Some(p)) => {
+                        format!("Launch background subagent \"{}\": {}", w, truncate_clean(p, 56))
+                    }
+                    (Some(w), None) => {
+                        format!("Launch background subagent \"{}\" to assist with task", w)
+                    }
+                    (None, Some(p)) => {
+                        format!("Launch background subagent: {}", truncate_clean(p, 56))
+                    }
+                    (None, None) => {
+                        "Launch background subagent to assist with current task".to_string()
+                    }
+                }
+            }
+            SubagentToolKind::Define => {
+                let name = obj.and_then(|m| extract_raw_input_str(m, &["Name", "name"]));
+                let d = obj.and_then(|m| extract_raw_input_str(m, &["Description", "description"]));
+                match (name, d) {
+                    (Some(n), Some(dt)) => {
+                        format!("Define subagent type \"{}\": {}", n, truncate_clean(dt, 52))
+                    }
+                    (Some(n), None) => {
+                        format!("Define subagent type \"{}\" for this conversation", n)
+                    }
+                    (None, Some(dt)) => format!("Define a new subagent: {}", truncate_clean(dt, 52)),
+                    (None, None) => "Define a new subagent type and configuration".to_string(),
+                }
+            }
+            SubagentToolKind::Manage => {
+                let act = obj
+                    .and_then(|m| extract_raw_input_str(m, &["Action", "action"]))
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                match act.as_str() {
+                    "list" => "List active subagents in this conversation (read-only)".to_string(),
+                    "kill_all" => "Terminate all active subagents in this conversation".to_string(),
+                    "kill" => "Terminate the specified active subagent(s)".to_string(),
+                    _ => "Inspect or manage active subagent lifecycle".to_string(),
+                }
+            }
+            SubagentToolKind::SendMessage => {
+                let msg = obj.and_then(|m| extract_raw_input_str(m, &["Message", "message"]));
+                match msg {
+                    Some(m) => format!("Send message to active subagent: {}", truncate_clean(m, 56)),
+                    None => "Send a follow-up message to an active subagent".to_string(),
+                }
+            }
+        };
+        return Some((cat, desc));
+    }
+
+    if low.contains("orlo_desktop_") {
+        if low.contains("orlo_desktop_act") {
+            let act = obj
+                .and_then(|m| extract_raw_input_str(m, &["action"]))
+                .unwrap_or("batch");
+            return Some((
+                Some("Desktop Control".to_string()),
+                format!("Perform desktop UI action ({}) inside the bound target window", act),
+            ));
+        }
+        if low.contains("orlo_desktop_windows") {
+            let act = obj
+                .and_then(|m| extract_raw_input_str(m, &["action"]))
+                .unwrap_or("list");
+            let desc = match act {
+                "bind" => "Bind a target desktop application window for automation".to_string(),
+                "unbind" => "Unbind the active desktop application window".to_string(),
+                _ => "List visible desktop windows (read-only)".to_string(),
+            };
+            return Some((Some("Desktop Control".to_string()), desc));
+        }
+        return Some((
+            Some("Desktop · Read-only".to_string()),
+            "Inspect UIA controls, read log text, or capture a screenshot of the bound window (read-only)".to_string(),
+        ));
+    }
+
     if low.contains("batch_search")
         || low.contains("grep_search")
         || low.contains("find_by_name")
@@ -1706,13 +2115,22 @@ pub(crate) fn build_permission_purpose_for_locale(
     agent_rationale: Option<&str>,
     is_en: bool,
 ) -> PermissionPurposeInfo {
-    let target_preview = extract_permission_target_preview(tool_title, raw_input);
+    let target_preview = extract_permission_target_preview_for_locale(tool_title, raw_input, is_en);
     let obj = raw_input.as_object();
+    let is_subagent_tool = classify_subagent_tool(tool_title, obj).is_some();
 
     let explicit_summary = obj
         .and_then(|m| {
-            extract_raw_input_str(
-                m,
+            let keys: &[&str] = if is_subagent_tool {
+                &[
+                    "purpose",
+                    "Purpose",
+                    "reason",
+                    "Reason",
+                    "toolSummary",
+                    "tool_summary",
+                ]
+            } else {
                 &[
                     "purpose",
                     "Purpose",
@@ -1730,11 +2148,20 @@ pub(crate) fn build_permission_purpose_for_locale(
                     "instruction",
                     "intent",
                     "Intent",
-                ],
-            )
-            .map(String::from)
+                ]
+            };
+            extract_raw_input_str(m, keys).map(String::from)
         })
-        .or_else(|| tc_content.map(str::trim).filter(|s| !s.is_empty()).map(String::from));
+        .or_else(|| {
+            if is_subagent_tool {
+                None
+            } else {
+                tc_content
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            }
+        });
 
     let cmd_str = obj
         .and_then(|m| {
@@ -2233,40 +2660,46 @@ impl SupervisorManager {
         };
 
         let (outcome, decision_label, selected_kind) =
-            if cancelled || option_id.map(str::is_empty).unwrap_or(true) {
-                (
+            match (!cancelled)
+                .then_some(option_id)
+                .flatten()
+                .filter(|s| !s.is_empty())
+            {
+                None => (
                     json!({ "outcome": "cancelled" }),
                     "cancelled".to_string(),
                     "cancelled".to_string(),
-                )
-            } else {
-                let oid = option_id.unwrap();
-                let valid_ids: Vec<String> = perm
-                    .public
-                    .options
-                    .iter()
-                    .filter_map(|o| o.get("optionId").and_then(|v| v.as_str()).map(String::from))
-                    .collect();
-                if !valid_ids.is_empty() && !valid_ids.iter().any(|s| s == oid) {
-                    st.pending_permissions.insert(request_id.to_string(), perm);
-                    return Err(SupervisorError::bad_request(format!(
-                        "Invalid option_id '{}'; expected one of {:?}",
-                        oid, valid_ids
-                    )));
+                ),
+                Some(oid) => {
+                    let valid_ids: Vec<String> = perm
+                        .public
+                        .options
+                        .iter()
+                        .filter_map(|o| {
+                            o.get("optionId").and_then(|v| v.as_str()).map(String::from)
+                        })
+                        .collect();
+                    if !valid_ids.is_empty() && !valid_ids.iter().any(|s| s == oid) {
+                        st.pending_permissions.insert(request_id.to_string(), perm);
+                        return Err(SupervisorError::bad_request(format!(
+                            "Invalid option_id '{}'; expected one of {:?}",
+                            oid, valid_ids
+                        )));
+                    }
+                    let kind_str = perm
+                        .public
+                        .options
+                        .iter()
+                        .find(|o| o.get("optionId").and_then(|v| v.as_str()) == Some(oid))
+                        .and_then(|o| o.get("kind").and_then(|v| v.as_str()))
+                        .unwrap_or(oid)
+                        .to_string();
+                    (
+                        json!({ "outcome": "selected", "optionId": oid }),
+                        oid.to_string(),
+                        kind_str,
+                    )
                 }
-                let kind_str = perm
-                    .public
-                    .options
-                    .iter()
-                    .find(|o| o.get("optionId").and_then(|v| v.as_str()) == Some(oid))
-                    .and_then(|o| o.get("kind").and_then(|v| v.as_str()))
-                    .unwrap_or(oid)
-                    .to_string();
-                (
-                    json!({ "outcome": "selected", "optionId": oid }),
-                    oid.to_string(),
-                    kind_str,
-                )
             };
 
         let perm_key = permission_approval_key(&perm.public.tool_kind, &perm.public.tool_title);

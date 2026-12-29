@@ -397,9 +397,17 @@ const HolidayComposerStripCanvas: React.FC<{ theme: HolidayThemeId }> = ({ theme
       seedInitialDrift(drift, driftCap);
     }
 
-    const rebuildSpritesAndGradients = () => {
+    let cachedRadiusL = 18;
+    let cachedRadiusR = 18;
+    let radiusMeasured = false;
+    let geometryDirty = false;
+
+    const rebuildSprites = () => {
       flakeSprite = createBokehSprite(isDark ? "226, 239, 255" : "126, 178, 246");
       emberSprite = createBokehSprite(isDark ? "253, 212, 138" : "234, 138, 44");
+    };
+
+    const rebuildGradients = () => {
       if (shelfRect && shelfRect.right > shelfRect.left + 40) {
         const fillGrad = ctx.createLinearGradient(shelfRect.left, 0, shelfRect.right, 0);
         if (isDark) {
@@ -453,9 +461,14 @@ const HolidayComposerStripCanvas: React.FC<{ theme: HolidayThemeId }> = ({ theme
       const pixelW = Math.max(1, Math.round(nextW * nextDpr));
       const pixelH = Math.max(1, Math.round(nextH * nextDpr));
 
-      const cs = window.getComputedStyle(host);
-      const radiusL = Math.min(Math.max(0, Math.min(32, parseFloat(cs.borderTopLeftRadius) || 18)), hostW * 0.25);
-      const radiusR = Math.min(Math.max(0, Math.min(32, parseFloat(cs.borderTopRightRadius) || 18)), hostW * 0.25);
+      if (!radiusMeasured) {
+        const cs = window.getComputedStyle(host);
+        cachedRadiusL = Math.max(0, Math.min(32, parseFloat(cs.borderTopLeftRadius) || 18));
+        cachedRadiusR = Math.max(0, Math.min(32, parseFloat(cs.borderTopRightRadius) || 18));
+        radiusMeasured = true;
+      }
+      const radiusL = Math.min(cachedRadiusL, hostW * 0.25);
+      const radiusR = Math.min(cachedRadiusR, hostW * 0.25);
       const boxLeft = STRIP_OVERHANG_X;
       const boxRight = boxLeft + hostW;
       const insetL = Math.max(8, Math.round(radiusL * 0.45));
@@ -463,9 +476,15 @@ const HolidayComposerStripCanvas: React.FC<{ theme: HolidayThemeId }> = ({ theme
       const left = boxLeft + insetL;
       const right = boxRight - insetR;
       const top = Math.max(24, nextH - STRIP_RIM_OVERLAP_Y);
+      const prevShelf = shelfRect;
       shelfRect = right > left + 40 ? { boxLeft, boxRight, left, right, top, radiusL, radiusR } : null;
+      const shelfChanged =
+        (prevShelf?.left ?? -1) !== (shelfRect?.left ?? -1) ||
+        (prevShelf?.right ?? -1) !== (shelfRect?.right ?? -1) ||
+        (prevShelf?.top ?? -1) !== (shelfRect?.top ?? -1);
+      const dimsChanged = nextW !== width || nextH !== height || nextDpr !== dpr;
 
-      if (nextW !== width || nextH !== height || nextDpr !== dpr) {
+      if (dimsChanged) {
         const prevW = width;
         const prevH = height;
         width = nextW;
@@ -523,7 +542,9 @@ const HolidayComposerStripCanvas: React.FC<{ theme: HolidayThemeId }> = ({ theme
           }
         }
       }
-      rebuildSpritesAndGradients();
+      if (shelfChanged || dimsChanged || !cachedDriftFill) {
+        rebuildGradients();
+      }
     };
 
     const spawnFireworkBurst = (x: number, y: number, colorIdx: number) => {
@@ -1071,6 +1092,7 @@ const HolidayComposerStripCanvas: React.FC<{ theme: HolidayThemeId }> = ({ theme
       else if (theme === "lantern_festival") paintLanternFestival(dt, advancePhysics);
     };
 
+    rebuildSprites();
     syncGeometry();
     paintFrame(0, false);
 
@@ -1082,7 +1104,8 @@ const HolidayComposerStripCanvas: React.FC<{ theme: HolidayThemeId }> = ({ theme
       perfLite = nextLite;
       if (nextDark !== isDark) {
         isDark = nextDark;
-        rebuildSpritesAndGradients();
+        rebuildSprites();
+        rebuildGradients();
         if (!document.hidden && !perfLite) paintFrame(0, false);
       }
     });
@@ -1092,10 +1115,7 @@ const HolidayComposerStripCanvas: React.FC<{ theme: HolidayThemeId }> = ({ theme
     });
 
     const ro = new ResizeObserver(() => {
-      syncGeometry();
-      if (!document.hidden && !perfLite) {
-        paintFrame(0, false);
-      }
+      geometryDirty = true;
     });
     ro.observe(host);
 
@@ -1104,6 +1124,10 @@ const HolidayComposerStripCanvas: React.FC<{ theme: HolidayThemeId }> = ({ theme
       if (document.hidden || perfLite) {
         lastTime = now;
         return;
+      }
+      if (geometryDirty) {
+        geometryDirty = false;
+        syncGeometry();
       }
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;

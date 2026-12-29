@@ -53,4 +53,59 @@ describe("userMessageContext (quoted code chips round-trip)", () => {
     assert.equal(parsedNormal.items.length, 0);
     assert.equal(parsedNormal.body, normalBody);
   });
+
+  it("parses quoted browser element bullets with fenced snippets cleanly", () => {
+    const raw = [
+      "【附加聚焦上下文】",
+      "- 引用网页元素: `https://example.com/login` (<button> #submit)",
+      "  ```text",
+      "  URL: https://example.com/login",
+      "  Selector: #submit",
+      "  Text: Sign in",
+      "  ```",
+      "",
+      "为什么这个按钮点击没反应？",
+    ].join("\n");
+
+    const parsed = parseUserMessageContent(raw);
+    assert.equal(parsed.items.length, 1);
+    assert.equal(parsed.items[0].kind, "browser");
+    assert.equal(parsed.items[0].value, "https://example.com/login");
+    assert.equal(parsed.items[0].label, "<button> #submit");
+    assert.equal(
+      parsed.items[0].snippet,
+      "URL: https://example.com/login\nSelector: #submit\nText: Sign in"
+    );
+    assert.equal(parsed.body, "为什么这个按钮点击没反应？");
+
+    const chips = contextItemsToChips(parsed.items);
+    assert.equal(chips[0].kind, "browser");
+    assert.equal(chips[0].label, "<button> #submit");
+  });
+
+  it("round-trips browser labels containing parentheses and console log quotes", () => {
+    const raw = [
+      "【附加聚焦上下文】",
+      "- 引用网页元素: `https://example.com/list` (<a> div:nth-child(2) > a)",
+      "- 引用浏览器日志: `https://example.com/list` (浏览器日志 (15 条))",
+      "  ```text",
+      "  [ERROR] boom",
+      "  ```",
+      "",
+      CODE_ONLY_PROMPT_SENTINEL,
+    ].join("\n");
+
+    const parsed = parseUserMessageContent(raw);
+    assert.equal(parsed.items.length, 2);
+    assert.equal(parsed.items[0].label, "<a> div:nth-child(2) > a");
+    assert.equal(parsed.items[0].browserKind, "element");
+    assert.equal(parsed.items[1].label, "浏览器日志 (15 条)");
+    assert.equal(parsed.items[1].browserKind, "console");
+    assert.equal(parsed.items[1].snippet, "[ERROR] boom");
+    assert.equal(parsed.body, "");
+
+    const chips = contextItemsToChips(parsed.items);
+    assert.ok(chips[1].id.startsWith("browser:console:"));
+    assert.ok(!chips[0].id.startsWith("browser:console:"));
+  });
 });

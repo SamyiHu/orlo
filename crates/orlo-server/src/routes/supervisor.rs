@@ -121,6 +121,41 @@ pub(crate) struct ThreadsQuery {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize, Default)]
+pub(crate) struct SearchMessagesQuery {
+    q: String,
+    project_id: Option<String>,
+    scope_kind: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(crate) async fn api_search_thread_messages(
+    State(state): State<AppState>,
+    Query(q): Query<SearchMessagesQuery>,
+) -> Response {
+    let query_echo = q.q.trim().to_string();
+    let dir = state.data_dir.clone();
+    let project_id = q.project_id.clone();
+    let scope_kind = q.scope_kind.clone();
+    let limit = q.limit.unwrap_or(20);
+    let q_clone = query_echo.clone();
+    match tokio::task::spawn_blocking(move || {
+        orlo_core::store::search_supervisor_messages(
+            &dir,
+            &q_clone,
+            project_id.as_deref(),
+            scope_kind.as_deref(),
+            limit,
+        )
+    })
+    .await
+    {
+        Ok(Ok(hits)) => Json(json!({ "query": query_echo, "hits": hits })).into_response(),
+        Ok(Err(e)) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
 pub(crate) async fn api_list_threads(
     State(state): State<AppState>,
     Query(q): Query<ThreadsQuery>,
@@ -535,6 +570,13 @@ pub(crate) async fn api_attach_chat_image_from_path(
     State(state): State<AppState>,
     Json(body): Json<AttachFromPathBody>,
 ) -> Response {
+    if state.remote_listener_only {
+        return structured_error(
+            StatusCode::FORBIDDEN,
+            "forbidden_remote",
+            "远程移动端不允许按本机路径导入附件",
+        );
+    }
     let sup = Arc::clone(&state.supervisor);
     let raw_path = body.path;
     match tokio::task::spawn_blocking(move || sup.save_chat_attachment_from_path(&raw_path)).await {
@@ -544,26 +586,155 @@ pub(crate) async fn api_attach_chat_image_from_path(
     }
 }
 
+pub(crate) async fn stream_body_to_dropped_file(
+    sup: Arc<SupervisorManager>,
+    raw_filename: String,
+    content_length: Option<u64>,
+    max_bytes: u64,
+    body: Body,
+) -> Result<Value, (StatusCode, &'static str, String)> {
+    use tokio::io::AsyncWriteExt;
+
+    let format_limit = |limit: u64| -> String {
+        if limit >= 1024 * 1024 * 1024 && limit % (1024 * 1024 * 1024) == 0 {
+            format!("{} GB", limit / (1024 * 1024 * 1024))
+        } else {
+            format!("{} MB", (limit / (1024 * 1024)).max(1))
+        }
+    };
+
+    if let Some(len) = content_length {
+        if len == 0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "empty_upload",
+                "上传文件不能为空".to_string(),
+            ));
+        }
+        if len > max_bytes {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!("单个上传文件不能超过 {} 上限", format_limit(max_bytes)),
+            ));
+        }
+    }
+
+    let sup_prep = Arc::clone(&sup);
+    let fname_prep = raw_filename.clone();
+    let (short_id, sanitized_name, dest) = tokio::task::spawn_blocking(move || {
+        sup_prep.prepare_dropped_file_target(&fname_prep)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()))?
+    .map_err(|e| {
+        let st = StatusCode::from_u16(e.status_code).unwrap_or(StatusCode::BAD_REQUEST);
+        (st, "upload_prepare_failed", e.message)
+    })?;
+
+    let mut file = tokio::fs::File::create(&dest).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            format!("创建上传文件失败：{}", e),
+        )
+    })?;
+
+    let mut total: u64 = 0;
+    let mut stream = body.into_data_stream();
+    let stream_res: Result<(), (StatusCode, &'static str, String)> = async {
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "upload_stream_error",
+                    format!("读取上传数据流失败：{}", e),
+                )
+            })?;
+            if chunk.is_empty() {
+                continue;
+            }
+            total = total.saturating_add(chunk.len() as u64);
+            if total > max_bytes {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                    format!("单个上传文件不能超过 {} 上限", format_limit(max_bytes)),
+                ));
+            }
+            file.write_all(&chunk).await.map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "io_error",
+                    format!("写入上传文件失败：{}", e),
+                )
+            })?;
+        }
+        if total == 0 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "empty_upload",
+                "上传文件不能为空".to_string(),
+            ));
+        }
+        file.flush().await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                format!("落盘上传文件失败：{}", e),
+            )
+        })?;
+        Ok(())
+    }
+    .await;
+
+    drop(file);
+    if let Err(err) = stream_res {
+        let _ = tokio::fs::remove_file(&dest).await;
+        return Err(err);
+    }
+
+    let canon = std::fs::canonicalize(&dest).unwrap_or(dest);
+    Ok(json!({
+        "id": short_id,
+        "name": sanitized_name,
+        "path": orlo_core::paths::norm_slash(&canon),
+        "size_bytes": total,
+    }))
+}
+
 pub(crate) async fn api_upload_dropped_file(
     State(state): State<AppState>,
     Query(q): Query<UploadAttachmentQuery>,
-    bytes: Bytes,
+    headers: HeaderMap,
+    body: Body,
 ) -> Response {
-    if bytes.is_empty() {
-        return structured_error(StatusCode::BAD_REQUEST, "empty_upload", "上传文件不能为空");
-    }
-    let sup = Arc::clone(&state.supervisor);
     let fname = q
         .filename
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("dropped_file.bin")
         .to_string();
-    let data = bytes.to_vec();
-    match tokio::task::spawn_blocking(move || sup.save_dropped_file(&fname, &data)).await {
-        Ok(Ok(res)) => Json(res).into_response(),
-        Ok(Err(e)) => supervisor_err_resp(e),
-        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    let content_length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let max_bytes = if state.remote_listener_only {
+        SupervisorManager::REMOTE_MAX_DROPPED_FILE_BYTES
+    } else {
+        SupervisorManager::max_dropped_file_bytes()
+    };
+    match stream_body_to_dropped_file(
+        Arc::clone(&state.supervisor),
+        fname,
+        content_length,
+        max_bytes,
+        body,
+    )
+    .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err((status, code, msg)) => structured_error(status, code, msg),
     }
 }
 
@@ -606,6 +777,8 @@ pub(crate) struct CompactSessionBody {
     keep_recent_turns: Option<usize>,
     #[serde(default)]
     note: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 pub(crate) async fn api_compact_supervisor_session(
@@ -621,7 +794,12 @@ pub(crate) async fn api_compact_supervisor_session(
     };
     match state
         .supervisor
-        .compact_session(&session_id, body.keep_recent_turns, body.note.as_deref())
+        .compact_session_with_mode(
+            &session_id,
+            body.keep_recent_turns,
+            body.note.as_deref(),
+            body.mode.as_deref(),
+        )
         .await
     {
         Ok(val) => Json(val).into_response(),

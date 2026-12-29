@@ -19,7 +19,7 @@ fn find_repo_root_upwards(start: &Path) -> Option<PathBuf> {
 }
 
 /// Resolution result for `data_dir`, exposing both the chosen path and *why* it was chosen
-/// so `orlo health`, `orlo workspace show`, and Settings diagnostics can surface drift clearly.
+/// so `wf health`, `wf workspace show`, and Settings diagnostics can surface drift clearly.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DataDirResolution {
     pub path: PathBuf,
@@ -34,7 +34,9 @@ pub struct DataDirResolution {
 ///
 /// Honors `ORLO_POINTER_FILE` (used by tests and custom portable setups).
 pub fn pointer_file_path() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("ORLO_POINTER_FILE") {
+    if let Ok(custom) = std::env::var("ORLO_POINTER_FILE")
+        .or_else(|_| std::env::var("WORKFLOW_ADE_POINTER_FILE"))
+    {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             return Some(PathBuf::from(trimmed));
@@ -83,7 +85,10 @@ pub fn pointer_file_path() -> Option<PathBuf> {
 /// Under `#[cfg(test)]`, skips the real user pointer unless `ORLO_POINTER_FILE` is set
 /// so unit tests remain hermetic.
 pub fn read_workspace_pointer() -> Option<(PathBuf, PathBuf)> {
-    if cfg!(test) && std::env::var_os("ORLO_POINTER_FILE").is_none() {
+    if cfg!(test)
+        && std::env::var_os("ORLO_POINTER_FILE").is_none()
+        && std::env::var_os("WORKFLOW_ADE_POINTER_FILE").is_none()
+    {
         return None;
     }
     let ptr_file = pointer_file_path()?;
@@ -145,9 +150,9 @@ pub fn clear_workspace_pointer() -> Result<bool, String> {
 ///
 /// Priority (first hit wins):
 /// 1. `ORLO_DATA_DIR` env var (explicit override / test sandbox)
-/// 2. `ORLO_ROOT` env var (existing dir; written by `orlo sync` into MCP configs)
+/// 2. `ORLO_ROOT` env var (existing dir; written by `wf sync` into MCP configs)
 /// 3. Current working directory walking upwards for a repo root (`registry/` + `workflows/`)
-/// 4. Persisted global pointer file (`workspace_pointer.json`, set via `orlo workspace use <dir>`)
+/// 4. Persisted global pointer file (`workspace_pointer.json`, set via `wf workspace use <dir>`)
 /// 5. Dev/test builds ONLY (`debug_assertions` or `test`): `CARGO_MANIFEST_DIR` upwards
 ///    (intentionally excluded from `--release` binaries so packaged builds never bind to a dev checkout)
 /// 6. `%LOCALAPPDATA%\Orlo` standalone app data dir (auto-seeded)
@@ -162,7 +167,9 @@ fn resolve_data_dir_with_cwd(cwd: Option<&Path>) -> DataDirResolution {
     let ptr_target = read_workspace_pointer();
     let pointer_configured = ptr_target.is_some();
 
-    if let Ok(env_dir) = std::env::var("ORLO_DATA_DIR") {
+    if let Ok(env_dir) = std::env::var("ORLO_DATA_DIR")
+        .or_else(|_| std::env::var("WORKFLOW_ADE_DATA_DIR"))
+    {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
             return DataDirResolution {
@@ -174,7 +181,9 @@ fn resolve_data_dir_with_cwd(cwd: Option<&Path>) -> DataDirResolution {
             };
         }
     }
-    if let Ok(env_root) = std::env::var("ORLO_ROOT") {
+    if let Ok(env_root) = std::env::var("ORLO_ROOT")
+        .or_else(|_| std::env::var("WORKFLOW_ROOT"))
+    {
         let trimmed = env_root.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
@@ -190,7 +199,7 @@ fn resolve_data_dir_with_cwd(cwd: Option<&Path>) -> DataDirResolution {
         }
     }
 
-    // Walk up from current_dir (covers `orlo.exe serve/run` invoked inside a repo checkout)
+    // Walk up from current_dir (covers `wf.exe serve/run` invoked inside a repo checkout)
     if let Some(dir) = cwd {
         if let Some(root) = find_repo_root_upwards(dir) {
             return DataDirResolution {
@@ -248,7 +257,7 @@ fn resolve_data_dir_with_cwd(cwd: Option<&Path>) -> DataDirResolution {
                     pointer_file: ptr_file,
                     pointer_configured: false,
                     warning: Some(
-                        "Using fallback %LOCALAPPDATA%\\Orlo (no repo in cwd and no workspace pointer set). Run `orlo workspace use <repo_dir>` if you want Desktop and CLI to share a repo workspace."
+                        "Using fallback %LOCALAPPDATA%\\Orlo (no repo in cwd and no workspace pointer set). Run `wf workspace use <repo_dir>` if you want Desktop and CLI to share a repo workspace."
                             .to_string(),
                     ),
                 };

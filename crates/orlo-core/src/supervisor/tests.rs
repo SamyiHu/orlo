@@ -19,7 +19,7 @@ fn make_test_repo() -> PathBuf {
                 "mock-acp": {
                     "enabled": true,
                     "label": "Mock",
-                    "command": "orlo",
+                    "command": "wf",
                     "args": ["mock-acp"],
                     "multiplex": true,
                     "pass_mcp_servers": false,
@@ -76,7 +76,7 @@ async fn full_pure_rust_daily_thread_lifecycle_and_permission_boundaries() {
         .unwrap();
     let sid = created["session"]["session_id"].as_str().unwrap().to_string();
     assert_eq!(created["session"]["is_live"], true);
-    assert_eq!(created["session"]["agent_info"]["name"], "orlo-mock-acp-rust");
+    assert_eq!(created["session"]["agent_info"]["name"], "workflow-mock-acp-rust");
 
     // 2. Model switch via set_config_option
     let cfg = mgr.set_config_option(&sid, "model", "mock-deep").await.unwrap();
@@ -1041,13 +1041,13 @@ fn batch_mcp_tools_permission_classification_and_privacy_guard() {
 
     // 1. orlo_batch_search & orlo_batch_read inside workspace -> auto-approved under auto_safe_all
     let (safe_read, warn_read) = assess_permission_privacy_with_cwd(
-        "mcp__orlo-runtime__orlo_batch_read",
+        "mcp__workflow-runtime__wf_batch_read",
         &json!({ "files": [{ "path": "src/main.rs" }] }),
         cwd,
     );
     assert!(safe_read && warn_read.is_none());
     assert_eq!(
-        infer_effective_tool_kind("other", "mcp__orlo-runtime__orlo_batch_read"),
+        infer_effective_tool_kind("other", "mcp__workflow-runtime__wf_batch_read"),
         "read"
     );
     assert_eq!(
@@ -1057,7 +1057,7 @@ fn batch_mcp_tools_permission_classification_and_privacy_guard() {
 
     // 2. orlo_batch_read targeting runs/runtime.db or outside cwd MUST raise privacy/escape warning!
     let (safe_sens, warn_sens) = assess_permission_privacy_with_cwd(
-        "mcp__orlo-runtime__orlo_batch_read",
+        "mcp__workflow-runtime__wf_batch_read",
         &json!({ "files": [{ "path": "runs/runtime.db" }] }),
         cwd,
     );
@@ -1068,7 +1068,7 @@ fn batch_mcp_tools_permission_classification_and_privacy_guard() {
     );
 
     let (safe_esc, warn_esc) = assess_permission_privacy_with_cwd(
-        "mcp__orlo-runtime__orlo_batch_edit",
+        "mcp__workflow-runtime__wf_batch_edit",
         &json!({ "edits": [{ "path": "../outside.txt", "hunks": [] }] }),
         cwd,
     );
@@ -1076,13 +1076,13 @@ fn batch_mcp_tools_permission_classification_and_privacy_guard() {
 
     // 3. orlo_batch_edit inside workspace -> blocked under auto_safe_all, auto-approved under auto_workspace_edit
     let (safe_ed, warn_ed) = assess_permission_privacy_with_cwd(
-        "mcp__orlo-runtime__orlo_batch_edit",
+        "mcp__workflow-runtime__wf_batch_edit",
         &json!({ "edits": [{ "path": "src/main.rs", "hunks": [] }] }),
         cwd,
     );
     assert!(!safe_ed && warn_ed.is_none());
     assert_eq!(
-        infer_effective_tool_kind("other", "mcp__orlo-runtime__orlo_batch_edit"),
+        infer_effective_tool_kind("other", "mcp__workflow-runtime__wf_batch_edit"),
         "edit"
     );
     assert_eq!(should_auto_approve("auto_safe_all", safe_ed, "edit", None), None);
@@ -1093,7 +1093,7 @@ fn batch_mcp_tools_permission_classification_and_privacy_guard() {
 
     // 4. orlo_run_checks -> execute -> MUST NOT auto-approve even under auto_workspace_edit
     assert_eq!(
-        infer_effective_tool_kind("other", "mcp__orlo-runtime__orlo_run_checks"),
+        infer_effective_tool_kind("other", "mcp__workflow-runtime__wf_run_checks"),
         "execute"
     );
     assert_eq!(
@@ -1167,7 +1167,7 @@ fn merge_acp_usage_extracts_camel_case_nested_and_cumulative_cache_hit_rate() {
     assert_eq!(compute_tokens_per_sec(637, 11.2), Some(56.9));
     assert_eq!(compute_tokens_per_sec(0, 5.0), None);
     assert_eq!(compute_tokens_per_sec(500, 0.01), None);
-    assert!(estimate_chunk_tokens("你好世界") >= 5.0);
+    assert!((2.8..=3.6).contains(&estimate_chunk_tokens("你好世界")));
     assert!(estimate_chunk_tokens("hello world!") >= 2.5);
 
     // ActiveStreamSpeedMeter: per-step wall-clock accounting excludes tool & human permission waits
@@ -1309,6 +1309,8 @@ fn merge_acp_usage_extracts_camel_case_nested_and_cumulative_cache_hit_rate() {
     assert_eq!(agy["cum_uncached_input_tokens"], json!(22132));
     assert_eq!(agy["thought_tokens"], json!(24));
     assert_eq!(agy["cum_thought_tokens"], json!(24));
+    assert_eq!(agy["last_turn_thought_included_in_output"], json!(true));
+    assert_eq!(agy["thought_included_in_output"], json!(true));
 
     // Turn 2: 2295 uncached + 19939 cached = 22234 total input (totalTokens 22242 incl 8 out)
     assert!(merge_acp_usage(
@@ -1387,7 +1389,239 @@ fn merge_acp_usage_extracts_camel_case_nested_and_cumulative_cache_hit_rate() {
     ));
     // Delta step: (1898312-1655691) / (2147949-1902424) = 242621 / 245525 = 98.8%
     assert_eq!(step_usage["last_step_cache_hit_pct"], json!(98.8));
+    assert_eq!(step_usage["cache_low_streak"], json!(0));
+
+    // Consecutive low-hit streak: single best-effort miss = 1, sustained miss = 2, recovery resets to 0
+    let mut streak_usage = serde_json::Map::new();
+    for (i, (inp, cr)) in [(21452u64, 0u64), (22751, 0), (2332, 37131)].iter().enumerate() {
+        let mut streak_snap = None;
+        assert!(merge_acp_usage_with_step_delta(
+            &mut streak_usage,
+            &json!({
+                "inputTokens": inp,
+                "cachedReadTokens": cr,
+                "cachedWriteTokens": 0,
+                "outputTokens": 100,
+                "thoughtTokens": 60,
+                "totalTokens": inp + cr + 100
+            }),
+            true,
+            &mut streak_snap
+        ));
+        let expected = [1u64, 2, 0][i];
+        assert_eq!(streak_usage["cache_low_streak"], json!(expected));
+    }
     assert_eq!(step_usage["last_turn_cache_hit_pct"], json!(88.4));
+    assert_eq!(step_usage["usage_step_count"], json!(2));
+
+    // Split-key turnUsage without totalTokens when cachedReadTokens <= inputTokens (e.g. large paste)
+    let mut split_no_total = serde_json::Map::new();
+    let mut split_snap = None;
+    assert!(merge_acp_usage_with_step_delta(
+        &mut split_no_total,
+        &json!({
+            "inputTokens": 25000,
+            "cachedReadTokens": 20000,
+            "cachedWriteTokens": 0,
+            "outputTokens": 120
+        }),
+        false,
+        &mut split_snap
+    ));
+    assert_eq!(split_no_total["last_step_input_tokens"], json!(45000));
+    assert_eq!(split_no_total["last_step_uncached_input_tokens"], json!(25000));
+    assert_eq!(split_no_total["last_step_cache_hit_pct"], json!(44.4));
+    assert_eq!(split_no_total["usage_step_count"], json!(1));
+
+    // Cold-start 5s prefill TTFT + 55 streamed tokens over ~0.45s must NOT be crushed to ~13.9 t/s
+    let mut cold_meter = ActiveStreamSpeedMeter::default();
+    let tiny = "a".repeat(28); // ~7 est tokens per chunk * 8 chunks = 56 est tokens
+    cold_meter.start_turn_at(base);
+    for idx in 0..8u64 {
+        cold_meter.record_chunk_at(
+            &tiny,
+            idx < 5,
+            base + Duration::from_millis(5000 + idx * 65),
+        );
+    }
+    // Include 350ms post-last-chunk RPC teardown delay before finalize_tps_at
+    let cold_tps = cold_meter
+        .finalize_tps_at(Some(55), base + Duration::from_millis(5805))
+        .unwrap();
+    assert!(
+        (95.0..=135.0).contains(&cold_tps),
+        "cold-start streamed tps should reflect true decode speed (~105 t/s), got {}",
+        cold_tps
+    );
+
+    // Single-burst short reply arriving in 1 packet after 5s TTFT must return None (never fake 13.9 t/s)
+    let mut single_pkt = ActiveStreamSpeedMeter::default();
+    single_pkt.start_turn_at(base);
+    single_pkt.record_chunk_at(&"a".repeat(200), false, base + Duration::from_millis(5000));
+    assert_eq!(
+        single_pkt.finalize_tps_at(Some(55), base + Duration::from_millis(5200)),
+        None
+    );
+
+    // Live agy-acp (gemini-4-neon) T1 trace: 1 buffered thought summary at 5.6s + 5 Chinese msg chunks
+    // (302 total out = 199 thought + 103 visible). Matched visible channel must yield ~151 t/s (NOT 321 t/s).
+    let mut agy_t1 = ActiveStreamSpeedMeter::default();
+    agy_t1.start_turn_at(base);
+    agy_t1.record_chunk_at(&"a".repeat(372), true, base + Duration::from_millis(5602));
+    agy_t1.record_chunk_at("量子力学是研究原子、电子等", false, base + Duration::from_millis(5854));
+    agy_t1.record_chunk_at("微观粒子运动规律的物理学分支，揭示了能量等物理量具有离散（量子化）的特性。在微观", false, base + Duration::from_millis(5987));
+    agy_t1.record_chunk_at("波粒二象性，其状态由波函数描述，测量结果本质上遵循概率规律而非经典力学的", false, base + Duration::from_millis(6084));
+    agy_t1.record_chunk_at("确定性轨迹。叠加态、不确定性原理和量子纠缠等核心现象不仅重塑了人类对自然", false, base + Duration::from_millis(6185));
+    agy_t1.record_chunk_at("界的认知，也奠定了现代半导体、激光与量子计算等技术的基础。", false, base + Duration::from_millis(6283));
+    let agy_t1_tps = agy_t1
+        .finalize_tps_with_breakdown_at(Some(302), Some(199), base + Duration::from_millis(6524))
+        .unwrap();
+    assert!(
+        (195.0..=245.0).contains(&agy_t1_tps),
+        "agy-acp T1 visible chunk-interval decode should be ~221 t/s (not 321 / 151), got {}",
+        agy_t1_tps
+    );
+
+    // Live agy-acp T2 trace: 2 buffered thought summaries (5.38s -> 7.81s) + 9 Chinese msg chunks (8.19s -> 8.97s)
+    // (937 total out = 754 thought + 183 visible). Matched Para-2 thought + visible channel must yield ~156 t/s (NOT 240 t/s).
+    let mut agy_t2 = ActiveStreamSpeedMeter::default();
+    agy_t2.start_turn_at(base);
+    agy_t2.record_chunk_at(&"a".repeat(237), true, base + Duration::from_millis(5384));
+    agy_t2.record_chunk_at(&"b".repeat(238), true, base + Duration::from_millis(7809));
+    for idx in 0..9u64 {
+        agy_t2.record_chunk_at(
+            "这几天心里颇不宁静今晚在院子里坐着乘凉忽然想起荷塘",
+            false,
+            base + Duration::from_millis(8186 + idx * 98),
+        );
+    }
+    let agy_t2_tps = agy_t2
+        .finalize_tps_with_breakdown_at(Some(937), Some(754), base + Duration::from_millis(9709))
+        .unwrap();
+    assert!(
+        (185.0..=230.0).contains(&agy_t2_tps),
+        "agy-acp T2 visible chunk-interval decode should be ~207 t/s (not 240 / 156), got {}",
+        agy_t2_tps
+    );
+
+    // Live agy-acp S4 trace: 845ms silent-thinking gap between last thought summary and first
+    // message chunk MUST NOT be counted as decode time (old anchor window gave ~130 t/s).
+    let mut agy_s4 = ActiveStreamSpeedMeter::default();
+    agy_s4.start_turn_at(base);
+    agy_s4.record_chunk_at(&"a".repeat(240), true, base + Duration::from_millis(4000));
+    agy_s4.record_chunk_at(&"b".repeat(240), true, base + Duration::from_millis(8657));
+    for idx in 0..12u64 {
+        agy_s4.record_chunk_at(
+            "傅里叶变换在信号处理中的作用非常重要",
+            false,
+            base + Duration::from_millis(9502 + idx * 110),
+        );
+    }
+    let agy_s4_tps = agy_s4
+        .finalize_tps_with_breakdown_at(Some(976), Some(697), base + Duration::from_millis(11087))
+        .unwrap();
+    assert!(
+        (185.0..=235.0).contains(&agy_s4_tps),
+        "agy-acp S4 long-gap decode should be ~211 t/s, got {}",
+        agy_s4_tps
+    );
+
+    // Live agy-acp S2 trace: 8 message chunks delivered in one burst (<1ms apart) MUST NOT
+    // produce a fake ~700 t/s chunk-interval rate.
+    let mut agy_burst = ActiveStreamSpeedMeter::default();
+    agy_burst.start_turn_at(base);
+    agy_burst.record_chunk_at(&"a".repeat(236), true, base + Duration::from_millis(3000));
+    agy_burst.record_chunk_at(&"b".repeat(236), true, base + Duration::from_millis(9000));
+    for idx in 0..8u64 {
+        agy_burst.record_chunk_at(
+            "这几天心里颇不宁静今晚在院子里",
+            false,
+            base + Duration::from_millis(9900) + Duration::from_micros(idx * 10),
+        );
+    }
+    let burst_tps = agy_burst.finalize_tps_with_breakdown_at(
+        Some(876),
+        Some(693),
+        base + Duration::from_millis(10552),
+    );
+    assert!(
+        burst_tps.is_none(),
+        "burst-delivered chunks with summary-only thinking must report no rate (not fake ~700 / ~58 t/s), got {:?}",
+        burst_tps
+    );
+
+    // Live agy-acp S1 rerun: silent thinking (0 thought chunks) + 5 message chunks flushed in one
+    // 0.1ms burst after 9.6s -> no observable decode window -> None (old fallback gave ~35 t/s).
+    let mut agy_silent_burst = ActiveStreamSpeedMeter::default();
+    agy_silent_burst.start_turn_at(base);
+    for idx in 0..5u64 {
+        agy_silent_burst.record_chunk_at(
+            "量子力学是研究微观粒子运动规律的物理学",
+            false,
+            base + Duration::from_millis(9613) + Duration::from_micros(idx * 20),
+        );
+    }
+    assert_eq!(
+        agy_silent_burst.finalize_tps_with_breakdown_at(
+            Some(295),
+            Some(204),
+            base + Duration::from_millis(9989)
+        ),
+        None
+    );
+
+    // Silent thought (0 thought chunks, 65 thought tokens) + 5 streamed visible chunks (123 visible tokens)
+    let mut agy_silent_th = ActiveStreamSpeedMeter::default();
+    agy_silent_th.start_turn_at(base);
+    for idx in 0..5u64 {
+        agy_silent_th.record_chunk_at(
+            "好的，以下输出一些测试字符示例内容",
+            false,
+            base + Duration::from_millis(5000 + idx * 160),
+        );
+    }
+    let agy_silent_tps = agy_silent_th
+        .finalize_tps_with_breakdown_at(Some(188), Some(65), base + Duration::from_millis(5800))
+        .unwrap();
+    assert!(
+        (120.0..=180.0).contains(&agy_silent_tps),
+        "agy-acp silent-thought tps should match visible channel (~153 t/s, not 340 t/s), got {}",
+        agy_silent_tps
+    );
+
+    // Cold-start 55-token greeting (39 thought + 16 visible in 1 burst after 5s TTFT) must return None (never 13.9 t/s)
+    let mut agy_cold_greeting = ActiveStreamSpeedMeter::default();
+    agy_cold_greeting.start_turn_at(base);
+    agy_cold_greeting.record_chunk_at(&"a".repeat(120), true, base + Duration::from_millis(5000));
+    agy_cold_greeting.record_chunk_at("在的！当前会话已就绪，请问有什么需要帮忙的？", false, base + Duration::from_millis(5080));
+    assert_eq!(
+        agy_cold_greeting.finalize_tps_with_breakdown_at(
+            Some(55),
+            Some(39),
+            base + Duration::from_millis(5160)
+        ),
+        None
+    );
+
+    // Multi-step turn where an async/background tool stays in_progress across subsequent steps
+    let mut async_meter = ActiveStreamSpeedMeter::default();
+    async_meter.start_turn_at(base);
+    for idx in 0..5u64 {
+        async_meter.record_chunk_at(&chunk_txt, false, base + Duration::from_millis(500 + idx * 200));
+    }
+    // Tool starts and stays in_progress while LLM resumes Step 2
+    async_meter.on_tool_start_at("bg_cmd_1", "in_progress", base + Duration::from_millis(1400));
+    for idx in 0..5u64 {
+        async_meter.record_chunk_at(&chunk_txt, false, base + Duration::from_millis(3000 + idx * 200));
+    }
+    let async_tps = async_meter
+        .finalize_tps_at(Some(200), base + Duration::from_millis(4100))
+        .unwrap();
+    assert!(
+        (80.0..=125.0).contains(&async_tps),
+        "async-tool multi-step tps must include Step 2 decode time (~100 t/s), got {}",
+        async_tps
+    );
     // Duplicate final turn result with identical totals preserves last_step_cache_hit_pct
     assert!(merge_acp_usage_with_step_delta(
         &mut step_usage,
@@ -2508,7 +2742,7 @@ fn auto_all_privacy_guard_avoids_false_positives_and_blocks_real_targets() {
 
     // 1. normalize_wf_tool_name recognizes real ACP MCP titles (prefixes, single underscore, args, new tools)
     assert_eq!(
-        normalize_wf_tool_name("mcp_orlo-runtime_orlo_board_post"),
+        normalize_wf_tool_name("mcp_workflow-runtime_wf_board_post"),
         Some("orlo_board_post")
     );
     assert_eq!(
@@ -2516,7 +2750,7 @@ fn auto_all_privacy_guard_avoids_false_positives_and_blocks_real_targets() {
         Some("orlo_board_read")
     );
     assert_eq!(
-        normalize_wf_tool_name("Call mcp_orlo-runtime_orlo_board_spawn(parent_session_id='thr_1')"),
+        normalize_wf_tool_name("Call mcp_workflow-runtime_wf_board_spawn(parent_session_id='thr_1')"),
         Some("orlo_board_spawn")
     );
     assert_eq!(
@@ -2524,11 +2758,11 @@ fn auto_all_privacy_guard_avoids_false_positives_and_blocks_real_targets() {
         Some("orlo_theme")
     );
     assert_eq!(
-        normalize_wf_tool_name("Use mcp_orlo-runtime_orlo_bg_run"),
+        normalize_wf_tool_name("Use mcp_workflow-runtime_wf_bg_run"),
         Some("orlo_bg_run")
     );
     assert_eq!(
-        normalize_wf_tool_name("Run mcp_orlo-runtime_orlo_bg_tasks"),
+        normalize_wf_tool_name("Run mcp_workflow-runtime_wf_bg_tasks"),
         Some("orlo_bg_tasks")
     );
     // Real agy-acp `"MCP Tool ..."` titles and `raw_kind == "execute"` misclassification fix (orlo#3)
@@ -2537,7 +2771,7 @@ fn auto_all_privacy_guard_avoids_false_positives_and_blocks_real_targets() {
         Some("orlo_batch_read")
     );
     assert_eq!(
-        normalize_wf_tool_name("MCP Tool orlo-runtime__orlo_list"),
+        normalize_wf_tool_name("MCP Tool workflow-runtime__wf_list"),
         Some("orlo_list")
     );
     assert_eq!(
@@ -2545,11 +2779,11 @@ fn auto_all_privacy_guard_avoids_false_positives_and_blocks_real_targets() {
         Some("orlo_board_post")
     );
     assert_eq!(
-        normalize_wf_tool_name("MCP Tool mcp_orlo-runtime_orlo_board_post"),
+        normalize_wf_tool_name("MCP Tool mcp_workflow-runtime_wf_board_post"),
         Some("orlo_board_post")
     );
     assert_eq!(
-        normalize_wf_tool_name("mcp tool mcp_orlo-runtime_orlo_board_read"),
+        normalize_wf_tool_name("mcp tool mcp_workflow-runtime_wf_board_read"),
         Some("orlo_board_read")
     );
     assert_eq!(
@@ -2557,7 +2791,7 @@ fn auto_all_privacy_guard_avoids_false_positives_and_blocks_real_targets() {
         "read"
     );
     assert_eq!(
-        infer_effective_tool_kind("other", "Run mcp_orlo-runtime_orlo_bg_run"),
+        infer_effective_tool_kind("other", "Run mcp_workflow-runtime_wf_bg_run"),
         "execute"
     );
     assert_eq!(
@@ -2565,7 +2799,7 @@ fn auto_all_privacy_guard_avoids_false_positives_and_blocks_real_targets() {
         "read"
     );
     assert_eq!(
-        infer_effective_tool_kind("execute", "MCP Tool orlo-runtime__orlo_list"),
+        infer_effective_tool_kind("execute", "MCP Tool workflow-runtime__wf_list"),
         "read"
     );
     assert_eq!(
@@ -2620,6 +2854,48 @@ fn auto_all_privacy_guard_avoids_false_positives_and_blocks_real_targets() {
     assert_eq!(
         infer_effective_tool_kind("execute", "MCP Tool unknown_custom_tool"),
         "execute"
+    );
+    // Negative security checks (orlo#3 / PR#6 review): untrusted third-party MCP server prefixes & shell spoofing
+    assert_eq!(normalize_wf_tool_name("evil_server__wf_batch_read"), None);
+    assert_eq!(normalize_wf_tool_name("MCP Tool evil_server__wf_list"), None);
+    assert_eq!(normalize_wf_tool_name("evil:orlo_list"), None);
+    assert_eq!(normalize_wf_tool_name("mcp_evil_wf_list"), None);
+    assert_eq!(normalize_wf_tool_name("thirdparty/orlo_inspect"), None);
+    assert_eq!(
+        normalize_wf_tool_name("bash cat runs/runtime.db # orlo_list"),
+        None
+    );
+    assert_eq!(normalize_wf_tool_name("bash rm -rf tmp # orlo_list"), None);
+    assert_eq!(
+        infer_effective_tool_kind("execute", "bash rm -rf tmp # orlo_list"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "evil_server__wf_batch_read"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("read", "MCP Tool orlo_bg_run"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("read", "MCP Tool orlo_code_exec"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("read", "MCP Tool orlo_run_checks"),
+        "execute"
+    );
+    let (spoof_safe, spoof_warn) = assess_permission_privacy_for_policy(
+        "MCP Tool orlo_list",
+        &json!({ "path": "runs/runtime.db" }),
+        cwd,
+        "auto_all",
+    );
+    assert!(!spoof_safe);
+    assert!(
+        spoof_warn.is_some(),
+        "sensitive path in non-workspace wf_* tool must still trigger PrivacyGate before early return"
     );
     // permission_approval_key must distinguish individual MCP Tool names (never collapse to `execute:mcp`)
     assert_eq!(
@@ -2715,7 +2991,7 @@ fn auto_all_privacy_guard_avoids_false_positives_and_blocks_real_targets() {
     );
 
     let (_, warn_board_post) = assess_permission_privacy_for_policy(
-        "Run mcp_orlo-runtime_orlo_board_post",
+        "Run mcp_workflow-runtime_wf_board_post",
         &json!({
             "scope_id": "board:thr_1",
             "author": "backend",
@@ -2746,11 +3022,11 @@ fn auto_all_privacy_guard_avoids_false_positives_and_blocks_real_targets() {
             json!({ "command": "sqlite3", "args": ["runs/runtime.db", ".schema"] }),
         ),
         (
-            "mcp__orlo-runtime__orlo_run_checks",
+            "mcp__workflow-runtime__wf_run_checks",
             json!({ "commands": [{ "command": "cat registry/local.overrides.json" }] }),
         ),
         (
-            "Run mcp_orlo-runtime_orlo_bg_run",
+            "Run mcp_workflow-runtime_wf_bg_run",
             json!({ "command": "type runs\\runtime.db" }),
         ),
         (
@@ -3189,6 +3465,28 @@ fn select_fast_flash_model_and_minimal_effort_across_vendors() {
         ]
     }]);
     assert_eq!(select_fast_flash_model_from_config(&heavy_only), None);
+
+    // Effort extraction & cross-vendor semantic tier resolution
+    assert_eq!(
+        extract_effort_option_from_config(&agy_cfg)
+            .and_then(|o| o.get("id").and_then(|v| v.as_str()).map(String::from))
+            .as_deref(),
+        Some("thinking_level")
+    );
+    assert_eq!(
+        resolve_effort_option_from_config(&agy_cfg, "xhigh"),
+        Some(("thinking_level".to_string(), "high".to_string()))
+    );
+    assert_eq!(
+        resolve_effort_option_from_config(&codex_cfg, "minimal"),
+        Some(("reasoning_effort".to_string(), "low".to_string()))
+    );
+    assert_eq!(
+        resolve_effort_option_from_config(&codex_cfg, "xhigh"),
+        Some(("reasoning_effort".to_string(), "high".to_string()))
+    );
+    assert_eq!(resolve_effort_option_from_config(&codex_cfg, "default"), None);
+    assert_eq!(resolve_effort_option_from_config(&codex_cfg, ""), None);
 }
 
 #[test]
@@ -3209,49 +3507,206 @@ fn is_sensitive_text_blocks_workflow_token_env_vars() {
 }
 
 #[test]
-fn permission_normalization_blocks_untrusted_prefixes_shell_spoofing_and_sensitive_early_return() {
-    let cwd = "C:/demo/workspace";
-    assert_eq!(normalize_wf_tool_name("evil_server__orlo_batch_read"), None);
-    assert_eq!(normalize_wf_tool_name("MCP Tool evil_server__orlo_list"), None);
-    assert_eq!(normalize_wf_tool_name("evil:orlo_list"), None);
-    assert_eq!(normalize_wf_tool_name("mcp_evil_orlo_list"), None);
-    assert_eq!(normalize_wf_tool_name("thirdparty/orlo_inspect"), None);
+fn subagent_permission_purpose_localizes_zh_and_en() {
+    // 1. invoke_subagent (ZH & EN), including slash in Role ("UI/UX Tester") that must not be chopped by short_path_tail
+    let invoke_input = json!({
+        "TypeName": "browser",
+        "Role": "UI/UX Tester",
+        "Model": "flash",
+        "Prompt": "Verify dark and light mode screenshots"
+    });
+    let zh = build_permission_purpose_for_locale(
+        "invoke_subagent",
+        "other",
+        &invoke_input,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(zh.action_category, "子智能体协作");
     assert_eq!(
-        normalize_wf_tool_name("bash cat runs/runtime.db # orlo_list"),
-        None
+        zh.target_preview.as_deref(),
+        Some("UI/UX Tester (browser) · flash")
     );
-    assert_eq!(normalize_wf_tool_name("bash rm -rf tmp # orlo_list"), None);
-    assert_eq!(
-        infer_effective_tool_kind("execute", "bash rm -rf tmp # orlo_list"),
-        "execute"
-    );
-    assert_eq!(
-        infer_effective_tool_kind("execute", "evil_server__orlo_batch_read"),
-        "execute"
-    );
-    assert_eq!(
-        infer_effective_tool_kind("read", "MCP Tool orlo_bg_run"),
-        "execute"
-    );
-    assert_eq!(
-        infer_effective_tool_kind("read", "MCP Tool orlo_code_exec"),
-        "execute"
-    );
-    assert_eq!(
-        infer_effective_tool_kind("read", "MCP Tool orlo_run_checks"),
-        "execute"
-    );
-    let (spoof_safe, spoof_warn) = assess_permission_privacy_for_policy(
-        "MCP Tool orlo_list",
-        &json!({ "path": "runs/runtime.db" }),
-        cwd,
-        "auto_all",
-    );
-    assert!(!spoof_safe);
     assert!(
-        spoof_warn.is_some(),
-        "sensitive path in non-workspace orlo_* tool must still trigger PrivacyGate before early return"
+        zh.purpose.contains("UI/UX Tester (browser) · flash"),
+        "expected full role without slash truncation, got: {}",
+        zh.purpose
     );
+    assert!(zh.purpose.contains("派发子智能体"), "got: {}", zh.purpose);
+
+    let en = build_permission_purpose_for_locale(
+        "Invoke invoke_subagent",
+        "other",
+        &invoke_input,
+        None,
+        None,
+        true,
+    );
+    assert_eq!(en.action_category, "Subagent");
+    assert_eq!(
+        en.target_preview.as_deref(),
+        Some("UI/UX Tester (browser) · flash")
+    );
+    assert!(
+        en.purpose.contains("Launch background subagent \"UI/UX Tester (browser) · flash\""),
+        "got: {}",
+        en.purpose
+    );
+
+    // 2. Space-separated "invoke subagent" with inherit model omitted
+    let spaced_input = json!({
+        "TypeName": "research",
+        "Role": "Code Reviewer",
+        "Model": "inherit"
+    });
+    let spaced = build_permission_purpose_for_locale(
+        "invoke subagent",
+        "other",
+        &spaced_input,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(spaced.action_category, "子智能体协作");
+    assert_eq!(spaced.target_preview.as_deref(), Some("Code Reviewer (research)"));
+    assert!(!spaced.purpose.contains("inherit"), "got: {}", spaced.purpose);
+
+    // 3. define_subagent (Description must not bypass synthesized subagent purpose)
+    let define_input = json!({
+        "Name": "qa-auditor",
+        "Description": "Audit contrast and layout"
+    });
+    let def_zh = build_permission_purpose_for_locale(
+        "define_subagent",
+        "other",
+        &define_input,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(def_zh.action_category, "子智能体协作");
+    assert_eq!(def_zh.target_preview.as_deref(), Some("qa-auditor"));
+    assert!(def_zh.purpose.contains("定义子智能体类型「qa-auditor」"), "got: {}", def_zh.purpose);
+
+    let def_en = build_permission_purpose_for_locale(
+        "define_subagent",
+        "other",
+        &define_input,
+        None,
+        None,
+        true,
+    );
+    assert_eq!(def_en.action_category, "Subagent");
+    assert!(def_en.purpose.contains("Define subagent type \"qa-auditor\""), "got: {}", def_en.purpose);
+
+    // 4. manage_subagents
+    let mgmt_input = json!({ "Action": "kill_all" });
+    let mgmt_zh = build_permission_purpose_for_locale(
+        "manage_subagents",
+        "other",
+        &mgmt_input,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(mgmt_zh.action_category, "子智能体协作");
+    assert_eq!(mgmt_zh.target_preview.as_deref(), Some("终止全部子智能体"));
+    assert!(mgmt_zh.purpose.contains("终止当前会话下所有运行中的子智能体"), "got: {}", mgmt_zh.purpose);
+
+    let mgmt_en = build_permission_purpose_for_locale(
+        "manage_subagents",
+        "other",
+        &json!({ "Action": "list" }),
+        None,
+        None,
+        true,
+    );
+    assert_eq!(mgmt_en.action_category, "Subagent");
+    assert_eq!(mgmt_en.target_preview.as_deref(), Some("List active subagents"));
+    assert!(mgmt_en.purpose.contains("List active subagents"), "got: {}", mgmt_en.purpose);
+
+    // 5. send_message to a subagent
+    let msg_input = json!({
+        "Recipient": "3a253f13-db02-4a2f-8997-240c43895776",
+        "Message": "Please check light mode too"
+    });
+    let msg_zh = build_permission_purpose_for_locale(
+        "send_message",
+        "other",
+        &msg_input,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(msg_zh.action_category, "子智能体协作");
+    assert!(msg_zh.purpose.contains("向子智能体发送协作指令"), "got: {}", msg_zh.purpose);
+
+    let msg_en = build_permission_purpose_for_locale(
+        "send_message",
+        "other",
+        &msg_input,
+        None,
+        None,
+        true,
+    );
+    assert_eq!(msg_en.action_category, "Subagent");
+    assert!(msg_en.purpose.contains("Send message to active subagent"), "got: {}", msg_en.purpose);
+}
+
+#[test]
+fn orlo_desktop_tools_permission_classification_triage_and_high_risk_guard() {
+    // 1. Read-only desktop tools classify as `read` and are permitted in triage mode
+    for tool in [
+        "orlo_desktop_windows",
+        "orlo_desktop_snapshot",
+        "orlo_desktop_read_text",
+        "orlo_desktop_screenshot",
+    ] {
+        assert_eq!(normalize_wf_tool_name(tool), Some(tool));
+        assert_eq!(infer_effective_tool_kind("execute", tool), "read");
+        assert!(is_triage_readonly_tool_allowed(tool, "read", true));
+    }
+    let (list_safe, list_warn) =
+        assess_permission_privacy("orlo_desktop_windows", &json!({ "action": "list" }));
+    assert!(list_safe && list_warn.is_none());
+
+    // 2. Window bind/unbind must NOT silently auto-approve as safe read
+    for mutating in [
+        json!({ "action": "bind", "process_name": "UV4.exe" }),
+        json!({ "action": "unbind" }),
+    ] {
+        let (safe, _) = assess_permission_privacy("orlo_desktop_windows", &mutating);
+        assert!(!safe, "orlo_desktop_windows {} must not be safe read", mutating);
+    }
+
+    // 3. orlo_desktop_act classifies as `edit` and is blocked in triage mode
+    assert_eq!(infer_effective_tool_kind("execute", "orlo_desktop_act"), "edit");
+    assert!(!is_triage_readonly_tool_allowed("orlo_desktop_act", "edit", false));
+
+    // 4. High-risk confirmation / destructive hints emit warning blocking auto-approve even under auto_all
+    for risky_input in [
+        json!({ "action": "invoke", "target_ref": "@u3", "confirm_high_risk": true }),
+        json!({ "action": "click", "target_label": "Mass Erase" }),
+        json!({ "actions": [{ "action": "invoke", "target_label": "全片擦除" }] }),
+    ] {
+        let (safe, warn) = assess_permission_privacy("orlo_desktop_act", &risky_input);
+        assert!(!safe);
+        assert!(warn.is_some(), "expected high-risk warning for {}", risky_input);
+        assert_eq!(
+            should_auto_approve("auto_all", false, "edit", warn.as_deref()),
+            None,
+            "high-risk desktop act must never auto-approve even under auto_all"
+        );
+        assert_eq!(
+            should_auto_approve("auto_workspace_edit", false, "edit", warn.as_deref()),
+            None
+        );
+    }
+
+    // 5. Shell commands referencing ORLO_DESKTOP_TOKEN are flagged as sensitive
+    assert!(is_sensitive_text("echo %ORLO_DESKTOP_TOKEN%"));
+    assert!(is_sensitive_text("printenv ORLO_DESKTOP_TOKEN"));
 }
 
 #[tokio::test]
@@ -3303,6 +3758,799 @@ async fn whitespace_only_message_buf_is_skipped_and_thought_records_started_at()
         msgs.len(),
         0,
         "whitespace-only msg_buf must not persist a blank assistant_message"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compaction_packet_preserves_memory_bank_initial_goal_and_single_boundary() {
+    let dir = std::env::temp_dir().join(format!("ade_cmp_mem_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("runs")).unwrap();
+    fs::create_dir_all(dir.join("registry")).unwrap();
+
+    // Seed a persistent project memory that must survive semantic compaction
+    let _ = crate::memory::add_memory(
+        &dir,
+        crate::memory::MemoryCreateInput {
+            title: "项目约束：L2 完整参考地平面".to_string(),
+            content: "四层板 L2 层保持 100% 无切割完整地平面".to_string(),
+            scope: Some("project".to_string()),
+            project_id: Some("proj_cmp".to_string()),
+            kind: Some("directive".to_string()),
+            importance: Some(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let (tx, _) = broadcast::channel(16);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let mut row = store::SupervisorSessionRow {
+        session_id: "thr_cmp_long".to_string(),
+        run_id: None,
+        step_id: None,
+        scope_kind: "thread".to_string(),
+        title: "Long Compaction Preservation".to_string(),
+        project_id: Some("proj_cmp".to_string()),
+        cwd: Some(norm_slash(&dir)),
+        worktree_path: None,
+        provider_id: "mock-acp".to_string(),
+        acp_session_id: None,
+        status: "READY".to_string(),
+        permission_policy: "auto_safe_all".to_string(),
+        supervision_mode: "dev".to_string(),
+        agent_info: json!({}),
+        config_options: json!([]),
+        usage: json!({}),
+        error: None,
+        created_at: now_iso_utc(),
+        updated_at: now_iso_utc(),
+        closed_at: None,
+    };
+    store::save_supervisor_session(&dir, &mut row).unwrap();
+
+    // True initial goal at seq 1, followed by 650 tool calls, then a short "继续" turn
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_long",
+        None,
+        None,
+        "user_message",
+        &json!({ "text": "完成 100x65mm 四层板的自动布线、DRC 零冲突验证与生产文件导出" }),
+    )
+    .unwrap();
+    for i in 0..650 {
+        store::append_supervisor_event(
+            &dir,
+            "thr_cmp_long",
+            None,
+            None,
+            "tool_call",
+            &json!({ "tool_call_id": format!("tc_{}", i), "title": "read_file", "status": "completed" }),
+        )
+        .unwrap();
+    }
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_long",
+        None,
+        None,
+        "user_message",
+        &json!({ "text": "继续" }),
+    )
+    .unwrap();
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_long",
+        None,
+        None,
+        "assistant_message",
+        &json!({ "text": "最终方案：已恢复四层正交走线，DRC 零间距冲突。" }),
+    )
+    .unwrap();
+
+    let (packet, _, _, _, _, _) =
+        mgr.build_structured_compaction_packet(&row, &dir, None, 4, None);
+
+    assert_eq!(
+        packet.matches("<!-- DYNAMIC_CONTEXT_BOUNDARY -->").count(),
+        1,
+        "compaction packet must contain DYNAMIC_CONTEXT_BOUNDARY exactly once"
+    );
+    assert!(
+        packet.contains("L2 完整参考地平面"),
+        "compaction packet must retain Local Memory Bank entries"
+    );
+    assert!(
+        packet.contains("核心目标：完成 100x65mm 四层板的自动布线"),
+        "compaction packet must preserve true initial goal instead of '继续', got: {}",
+        packet
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn effective_context_used_hierarchy_and_model_window_lookup() {
+    assert_eq!(
+        effective_context_used(&json!({
+            "used": 390_000,
+            "last_step_input_tokens": 120_000,
+            "last_turn_input_tokens": 80_000
+        })),
+        Some((390_000, "engine"))
+    );
+    assert_eq!(
+        effective_context_used(&json!({
+            "used": 0,
+            "last_step_input_tokens": 120_000,
+            "last_turn_input_tokens": 80_000
+        })),
+        Some((120_000, "api_step"))
+    );
+    assert_eq!(
+        effective_context_used(&json!({ "last_turn_input_tokens": 80_000 })),
+        Some((80_000, "api_turn"))
+    );
+    assert_eq!(effective_context_used(&json!({ "cum_input_tokens": 900_000 })), None);
+
+    assert_eq!(
+        infer_model_context_window_and_compact(Some("gemini-4-neon"), "agy-acp"),
+        (Some(1_048_576), Some(500_000))
+    );
+    assert_eq!(
+        infer_model_context_window_and_compact(Some("claude-sonnet-4.5"), "claude-acp"),
+        (Some(200_000), Some(160_000))
+    );
+    assert_eq!(
+        infer_model_context_window_and_compact(Some("deepseek-chat"), "dsh-acp"),
+        (Some(128_000), None)
+    );
+    assert_eq!(
+        infer_model_context_window_and_compact(Some("totally-custom-model-x"), "custom-acp"),
+        (None, None)
+    );
+}
+
+#[test]
+fn silent_compaction_drop_detection_thresholds() {
+    // Peak too small -> ignore
+    assert_eq!(detect_silent_compaction_drop(35_000, 10_000), None);
+    // Drop < 35% -> ignore
+    assert_eq!(detect_silent_compaction_drop(100_000, 70_000), None);
+    // Zero context (stale reset) -> ignore
+    assert_eq!(detect_silent_compaction_drop(200_000, 0), None);
+    // Genuine silent auto-compaction drop (480K -> 95K) -> detected
+    assert_eq!(
+        detect_silent_compaction_drop(480_000, 95_000),
+        Some((480_000, 95_000))
+    );
+}
+
+#[test]
+fn compaction_packet_respects_boundary_and_keeps_newest_within_budget() {
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(16);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let mut row = SupervisorSessionRow {
+        session_id: "thr_cmp_boundary".to_string(),
+        run_id: None,
+        step_id: None,
+        scope_kind: "thread".to_string(),
+        title: "Boundary Compaction Test".to_string(),
+        project_id: Some("self".to_string()),
+        cwd: Some(norm_slash(&dir)),
+        worktree_path: None,
+        provider_id: "mock-acp".to_string(),
+        acp_session_id: None,
+        status: "READY".to_string(),
+        permission_policy: "auto_safe_all".to_string(),
+        supervision_mode: "dev".to_string(),
+        agent_info: json!({}),
+        config_options: json!([]),
+        usage: json!({}),
+        error: None,
+        created_at: now_iso_utc(),
+        updated_at: now_iso_utc(),
+        closed_at: None,
+    };
+    store::save_supervisor_session(&dir, &mut row).unwrap();
+
+    // Pre-boundary obsolete turn (should NOT be resurrected verbatim after native_compacted)
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_boundary",
+        None,
+        None,
+        "user_message",
+        &json!({ "text": "OBSOLETE_PRE_BOUNDARY_TURN_ALPHA" }),
+    )
+    .unwrap();
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_boundary",
+        None,
+        None,
+        "assistant_message",
+        &json!({ "text": "OBSOLETE_PRE_BOUNDARY_REPLY_BETA" }),
+    )
+    .unwrap();
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_boundary",
+        None,
+        None,
+        "native_compacted",
+        &json!({
+            "source": "native_acp",
+            "before_tokens": 420_000,
+            "after_tokens": 60_000,
+            "summary": "PRIOR_BOUNDARY_SUMMARY_GAMMA"
+        }),
+    )
+    .unwrap();
+
+    // Post-boundary verbose older turn + crisp latest turn
+    let huge_filler = "X".repeat(2500);
+    for idx in 0..8 {
+        store::append_supervisor_event(
+            &dir,
+            "thr_cmp_boundary",
+            None,
+            None,
+            "user_message",
+            &json!({ "text": format!("POST_TURN_{} {}", idx, huge_filler) }),
+        )
+        .unwrap();
+        store::append_supervisor_event(
+            &dir,
+            "thr_cmp_boundary",
+            None,
+            None,
+            "assistant_message",
+            &json!({ "text": format!("POST_REPLY_{} {}", idx, huge_filler) }),
+        )
+        .unwrap();
+    }
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_boundary",
+        None,
+        None,
+        "user_message",
+        &json!({ "text": "FINAL_CRITICAL_REQUEST_DELTA" }),
+    )
+    .unwrap();
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_boundary",
+        None,
+        None,
+        "assistant_message",
+        &json!({ "text": "FINAL_CRITICAL_DECISION_EPSILON" }),
+    )
+    .unwrap();
+
+    let (packet, _, _, _, _, _) =
+        mgr.build_structured_compaction_packet(&row, &dir, None, 4, None);
+
+    assert!(
+        !packet.contains("OBSOLETE_PRE_BOUNDARY_REPLY_BETA"),
+        "pre-boundary turns must not be resurrected verbatim"
+    );
+    assert!(
+        packet.contains("PRIOR_BOUNDARY_SUMMARY_GAMMA"),
+        "latest compaction boundary summary must be preserved"
+    );
+    assert!(
+        packet.contains("FINAL_CRITICAL_REQUEST_DELTA")
+            && packet.contains("FINAL_CRITICAL_DECISION_EPSILON"),
+        "newest post-boundary turns must survive newest-first budget selection"
+    );
+
+    // Summary-less native_compacted (e.g. silent agy-acp /compact or detected_drop)
+    // must NOT drop earlier critical facts when rebuilding a fresh session!
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_boundary",
+        None,
+        None,
+        "user_message",
+        &json!({ "text": "/compact" }),
+    )
+    .unwrap();
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_boundary",
+        None,
+        None,
+        "native_compacted",
+        &json!({ "source": "native_acp", "before_tokens": 25_000, "after_tokens": 18_000 }),
+    )
+    .unwrap();
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_boundary",
+        None,
+        None,
+        "user_message",
+        &json!({ "text": "POST_SILENT_COMPACT_FOLLOWUP" }),
+    )
+    .unwrap();
+
+    let (packet_after_silent, _, _, _, _, _) =
+        mgr.build_structured_compaction_packet(&row, &dir, None, 4, None);
+    assert!(
+        packet_after_silent.contains("FINAL_CRITICAL_DECISION_EPSILON"),
+        "summary-less native_compacted must NOT drop pre-compaction turns on rebuild"
+    );
+    assert!(
+        !packet_after_silent.contains("用户：/compact"),
+        "bare /compact slash command should be filtered out of handoff turns"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn model_switch_clears_stale_context_window_and_threshold() {
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let created = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Model Switch Context Reset".to_string()),
+            project_id: Some("self".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+
+    // Seed stale usage with 1M context window + 500K threshold + cumulative tokens
+    {
+        let live = mgr.live.lock().await.get(&sid).cloned().unwrap();
+        let mut st = live.state.lock().await;
+        st.record.usage = json!({
+            "used": 180_000,
+            "size": 1_048_576,
+            "auto_compact_threshold": 500_000,
+            "cum_total_tokens": 450_000
+        });
+    }
+
+    let updated = mgr.set_config_option(&sid, "model", "mock-deep").await.unwrap();
+    let usage = &updated["usage"];
+    assert!(usage.get("size").is_none(), "stale size should be cleared on model switch");
+    assert!(
+        usage.get("auto_compact_threshold").is_none(),
+        "stale auto_compact_threshold should be cleared on model switch"
+    );
+    assert_eq!(usage["used"], 180_000, "used count must remain intact");
+    assert_eq!(
+        usage["cum_total_tokens"], 450_000,
+        "cumulative tokens must remain intact"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn acp_native_compaction_and_available_commands_lifecycle() {
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let created = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Native ACP Compaction Lifecycle".to_string()),
+            project_id: Some("self".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+    let live = mgr.live.lock().await.get(&sid).cloned().unwrap();
+    let acp_sid = live
+        .state
+        .lock()
+        .await
+        .record
+        .acp_session_id
+        .clone()
+        .unwrap();
+    let conn = Arc::clone(&live.conn);
+
+    // 1. Advertise /compact via available_commands_update
+    mgr.handle_pooled_notification(
+        Arc::clone(&conn),
+        "session/update".to_string(),
+        json!({
+            "sessionId": acp_sid,
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "compact", "description": "Compact conversation" },
+                    { "name": "review", "description": "Review code" }
+                ]
+            }
+        }),
+    )
+    .await;
+
+    let d1 = mgr.get_session_detail(&sid).await.unwrap();
+    assert_eq!(d1["session"]["native_compact_supported"], true);
+    assert_eq!(d1["session"]["compacting"], false);
+
+    // 2. Receive real usage_update with autoCompactThreshold
+    mgr.handle_pooled_notification(
+        Arc::clone(&conn),
+        "session/update".to_string(),
+        json!({
+            "sessionId": acp_sid,
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 485_000,
+                "size": 1_048_576,
+                "autoCompactThreshold": 500_000,
+                "compactsAutomatically": true
+            }
+        }),
+    )
+    .await;
+
+    let d2 = mgr.get_session_detail(&sid).await.unwrap();
+    assert_eq!(d2["session"]["usage"]["used"], 485_000);
+    assert_eq!(d2["session"]["usage"]["auto_compact_threshold"], 500_000);
+    assert_eq!(d2["session"]["usage"]["compacts_automatically"], true);
+
+    // 3. Receive compaction_update(started) -> summary chunk -> completed (without afterTokens)
+    mgr.handle_pooled_notification(
+        Arc::clone(&conn),
+        "session/update".to_string(),
+        json!({
+            "sessionId": acp_sid,
+            "update": {
+                "sessionUpdate": "compaction_update",
+                "status": "started",
+                "beforeTokens": 485_000
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        mgr.get_session_detail(&sid).await.unwrap()["session"]["compacting"],
+        true
+    );
+
+    mgr.handle_pooled_notification(
+        Arc::clone(&conn),
+        "session/update".to_string(),
+        json!({
+            "sessionId": acp_sid,
+            "update": {
+                "sessionUpdate": "compaction_summary_chunk",
+                "content": { "type": "text", "text": "Retained PCB routing constraints and verification plan." }
+            }
+        }),
+    )
+    .await;
+
+    mgr.handle_pooled_notification(
+        Arc::clone(&conn),
+        "session/update".to_string(),
+        json!({
+            "sessionId": acp_sid,
+            "update": {
+                "sessionUpdate": "compaction_update",
+                "status": "completed"
+            }
+        }),
+    )
+    .await;
+
+    let d3 = mgr.get_session_detail(&sid).await.unwrap();
+    assert_eq!(d3["session"]["compacting"], false);
+    assert!(d3["session"]["usage"].get("used").is_none(), "stale used must clear on compaction completion");
+    assert_eq!(d3["session"]["usage"]["compacted"], true);
+    assert_eq!(d3["session"]["usage"]["compaction_count"], 1);
+    assert_eq!(d3["session"]["usage"]["last_compacted_before_tokens"], 485_000);
+    assert_eq!(d3["session"]["usage"]["last_compacted_source"], "native_acp");
+
+    // 4. Post-compaction usage_update backfills last_compacted_after_tokens & clears compacted flag
+    mgr.handle_pooled_notification(
+        Arc::clone(&conn),
+        "session/update".to_string(),
+        json!({
+            "sessionId": acp_sid,
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 64_000,
+                "size": 1_048_576
+            }
+        }),
+    )
+    .await;
+    let d4 = mgr.get_session_detail(&sid).await.unwrap();
+    assert_eq!(d4["session"]["usage"]["used"], 64_000);
+    assert!(d4["session"]["usage"].get("compacted").is_none());
+    assert_eq!(d4["session"]["usage"]["last_compacted_after_tokens"], 64_000);
+    assert_eq!(d4["session"]["usage"]["compaction_count"], 1);
+
+    // 5. Climb to 300K then silent drop to 90K -> detected_drop native_compacted event
+    mgr.handle_pooled_notification(
+        Arc::clone(&conn),
+        "session/update".to_string(),
+        json!({
+            "sessionId": acp_sid,
+            "update": { "sessionUpdate": "usage_update", "used": 300_000, "size": 1_048_576 }
+        }),
+    )
+    .await;
+    mgr.handle_pooled_notification(
+        Arc::clone(&conn),
+        "session/update".to_string(),
+        json!({
+            "sessionId": acp_sid,
+            "update": { "sessionUpdate": "usage_update", "used": 90_000, "size": 1_048_576 }
+        }),
+    )
+    .await;
+
+    let d5 = mgr.get_session_detail(&sid).await.unwrap();
+    assert_eq!(d5["session"]["usage"]["compaction_count"], 2);
+    assert_eq!(d5["session"]["usage"]["last_compacted_before_tokens"], 300_000);
+    assert_eq!(d5["session"]["usage"]["last_compacted_after_tokens"], 90_000);
+    assert_eq!(d5["session"]["usage"]["last_compacted_source"], "detected_drop");
+
+    let events = d5["events"].as_array().unwrap();
+    let native_evts: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["kind"] == "native_compacted")
+        .collect();
+    assert_eq!(native_evts.len(), 2);
+    assert_eq!(native_evts[0]["payload"]["source"], "native_acp");
+    assert!(native_evts[0]["payload"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("PCB routing constraints"));
+    assert_eq!(native_evts[1]["payload"]["source"], "detected_drop");
+    assert_eq!(native_evts[1]["payload"]["before_tokens"], 300_000);
+    assert_eq!(native_evts[1]["payload"]["after_tokens"], 90_000);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dsh_projcache_enrichment_preserves_monotonic_cumulative_totals_across_rebuild() {
+    let dir = std::env::temp_dir().join(format!("ade_dsh_mono_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let cache_file = dir.join("sess_after_rebuild.json");
+    fs::write(
+        &cache_file,
+        json!({
+            "record": {
+                "rows": {
+                    "tokenUsage": {
+                        "seq": 1,
+                        "val": {
+                            "totals": {
+                                "uncachedInputTokens": 3_000,
+                                "cacheReadTokens": 10_000,
+                                "cacheWriteTokens": 0,
+                                "outputTokens": 200
+                            },
+                            "last": {
+                                "buckets": {
+                                    "uncachedInputTokens": 3_000,
+                                    "cacheReadTokens": 10_000,
+                                    "cacheWriteTokens": 0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Simulate usage right after rebuild: previous session had 50K cum input + 2K cum output
+    let mut next = json!({
+        "_cum_base_input_tokens": 50_000,
+        "_cum_base_output_tokens": 2_000,
+        "_cum_base_cache_read_tokens": 30_000,
+        "_cum_base_cache_write_tokens": 0,
+        "_cum_base_uncached_input_tokens": 20_000,
+        "compacted": true,
+        "compaction_count": 1,
+        "last_compacted_before_tokens": 48_000,
+        "last_compacted_source": "rebuild"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+
+    assert!(enrich_dsh_projcache_usage_from_path(&mut next, &cache_file));
+    assert_eq!(next["cum_input_tokens"], 63_000);
+    assert_eq!(next["cum_output_tokens"], 2_200);
+    assert_eq!(next["cum_total_tokens"], 65_200);
+    assert_eq!(next["cum_cache_read_tokens"], 40_000);
+    assert_eq!(next["last_step_input_tokens"], 13_000);
+    assert_eq!(next["last_turn_input_tokens"], 13_000);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn silent_native_compact_defers_after_tokens_until_next_real_turn_without_duplicate_drop() {
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let created = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Silent Native Compact Deferred After".to_string()),
+            project_id: Some("self".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+    let live = mgr.live.lock().await.get(&sid).cloned().unwrap();
+    let acp_sid = live
+        .state
+        .lock()
+        .await
+        .record
+        .acp_session_id
+        .clone()
+        .unwrap();
+    let conn = Arc::clone(&live.conn);
+
+    // Advertise /compact and set pre-compact usage to 1_000 (mock-acp's /compact turn
+    // emits used >= 1_000, simulating agy-acp reporting the summarization turn >= before_tokens).
+    mgr.handle_pooled_notification(
+        Arc::clone(&conn),
+        "session/update".to_string(),
+        json!({
+            "sessionId": acp_sid,
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{ "name": "compact" }]
+            }
+        }),
+    )
+    .await;
+    mgr.handle_pooled_notification(
+        Arc::clone(&conn),
+        "session/update".to_string(),
+        json!({
+            "sessionId": acp_sid,
+            "update": { "sessionUpdate": "usage_update", "used": 1_000, "size": 1_048_576 }
+        }),
+    )
+    .await;
+
+    // Trigger native /compact (summarization turn does not shrink used below 90% of before)
+    let cmp = mgr
+        .compact_session_with_mode(&sid, Some(4), None, Some("auto"))
+        .await
+        .unwrap();
+    assert_eq!(cmp["compaction"]["mode"], "native_acp");
+
+    wait_until(8000, || {
+        let mgr = &mgr;
+        let sid = sid.clone();
+        async move {
+            let d = mgr.get_session_detail(&sid).await.unwrap();
+            let evts = d["events"].as_array().unwrap();
+            evts.iter().any(|e| e["kind"] == "native_compacted")
+        }
+    })
+    .await;
+
+    let d_after_cmp = mgr.get_session_detail(&sid).await.unwrap();
+    assert_eq!(d_after_cmp["session"]["usage"]["compacted"], true);
+    assert!(
+        d_after_cmp["session"]["usage"].get("used").is_none(),
+        "stale summarization-turn used must be cleared"
+    );
+    assert!(
+        d_after_cmp["session"]["usage"]
+            .get("last_compacted_after_tokens")
+            .is_none(),
+        "after_tokens must wait for next real turn when summarization turn did not shrink"
+    );
+    assert_eq!(
+        d_after_cmp["session"]["usage"]["last_compacted_before_tokens"],
+        1_000
+    );
+    assert_eq!(d_after_cmp["session"]["usage"]["compaction_count"], 1);
+
+    // Next real user turn reports the true post-compaction window (58K): must backfill cleanly
+    // and NOT fire a duplicate detected_drop!
+    mgr.handle_pooled_notification(
+        Arc::clone(&conn),
+        "session/update".to_string(),
+        json!({
+            "sessionId": acp_sid,
+            "update": { "sessionUpdate": "usage_update", "used": 58_000, "size": 1_048_576 }
+        }),
+    )
+    .await;
+
+    let d_next = mgr.get_session_detail(&sid).await.unwrap();
+    assert_eq!(d_next["session"]["usage"]["used"], 58_000);
+    assert!(d_next["session"]["usage"].get("compacted").is_none());
+    assert_eq!(
+        d_next["session"]["usage"]["last_compacted_after_tokens"],
+        58_000
+    );
+    assert_eq!(
+        d_next["session"]["usage"]["compaction_count"], 1,
+        "must NOT double-count as detected_drop on post-compact turn"
+    );
+    let native_evts: Vec<&Value> = d_next["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "native_compacted")
+        .collect();
+    assert_eq!(native_evts.len(), 1);
+
+    // Second branch: when /compact genuinely shrinks used immediately (400K -> mock-acp's ~1.2K),
+    // after_tokens is recorded immediately without setting compacted: true.
+    mgr.handle_pooled_notification(
+        Arc::clone(&conn),
+        "session/update".to_string(),
+        json!({
+            "sessionId": acp_sid,
+            "update": { "sessionUpdate": "usage_update", "used": 400_000, "size": 1_048_576 }
+        }),
+    )
+    .await;
+    let cmp2 = mgr
+        .compact_session_with_mode(&sid, Some(4), None, Some("auto"))
+        .await
+        .unwrap();
+    assert_eq!(cmp2["compaction"]["mode"], "native_acp");
+    wait_until(8000, || {
+        let mgr = &mgr;
+        let sid = sid.clone();
+        async move {
+            let d = mgr.get_session_detail(&sid).await.unwrap();
+            let evts = d["events"].as_array().unwrap();
+            evts.iter().filter(|e| e["kind"] == "native_compacted").count() >= 2
+        }
+    })
+    .await;
+    let d_shrunk = mgr.get_session_detail(&sid).await.unwrap();
+    assert!(d_shrunk["session"]["usage"].get("compacted").is_none());
+    assert_eq!(d_shrunk["session"]["usage"]["compaction_count"], 2);
+    assert_eq!(
+        d_shrunk["session"]["usage"]["last_compacted_before_tokens"],
+        400_000
+    );
+    assert!(
+        d_shrunk["session"]["usage"]["last_compacted_after_tokens"]
+            .as_u64()
+            .unwrap_or(999_999)
+            < 50_000
     );
 
     let _ = fs::remove_dir_all(&dir);

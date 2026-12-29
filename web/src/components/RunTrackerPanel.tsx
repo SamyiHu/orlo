@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -21,9 +21,9 @@ import {
 import { api, appendAuthToken } from "../api/client";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
-import { useWorkbenchStore } from "../stores/workbenchStore";
+import { EMPTY_THREAD_DRAFT, useWorkbenchStore } from "../stores/workbenchStore";
 import { useWindowStore } from "../stores/windowStore";
-import type { EvoLedger, SupervisorMessage, SupervisorPermission, SupervisorSessionSummary } from "../types";
+import type { ChatAttachment, EvoLedger, SupervisorMessage, SupervisorPermission, SupervisorSessionSummary } from "../types";
 import { HarnessProbeCard } from "./HarnessProbeCard";
 import {
   eventsToMessages,
@@ -33,7 +33,7 @@ import {
   stripSpecialFences,
   type TrackerAction,
 } from "../utils/supervisorEvents";
-import { AgentComposer, type ConfigOptionItem, type SlashCommandDef } from "./AgentComposer";
+import { AgentComposer, type ConfigOptionItem, type ContextChip, type SlashCommandDef } from "./AgentComposer";
 import { AgentMarkdown } from "./AgentMarkdown";
 import { LiveElapsedBadge } from "./LiveElapsedBadge";
 import { PermissionApprovalCard } from "./PermissionApprovalCard";
@@ -59,6 +59,26 @@ export const RunTrackerPanel: React.FC = () => {
   const setActiveTab = useGraphStore((s) => s.setActiveTab);
   const setGraphFromSnapshot = useGraphStore((s) => s.setGraphFromSnapshot);
   const selectThread = useWorkbenchStore((s) => s.selectThread);
+  const runDraftKey = `run:${activeRun?.run_id || "__none__"}`;
+  const runDraft =
+    useWorkbenchStore((s) => s.composerDrafts[runDraftKey]) || EMPTY_THREAD_DRAFT;
+  const setThreadDraftText = useWorkbenchStore((s) => s.setThreadDraftText);
+  const setThreadDraftChips = useWorkbenchStore((s) => s.setThreadDraftChips);
+  const setThreadDraftAttachments = useWorkbenchStore((s) => s.setThreadDraftAttachments);
+  const setRunDraftText = useCallback(
+    (next: string | ((prev: string) => string)) => setThreadDraftText(runDraftKey, next),
+    [runDraftKey, setThreadDraftText]
+  );
+  const setRunDraftChips = useCallback(
+    (next: ContextChip[] | ((prev: ContextChip[]) => ContextChip[])) =>
+      setThreadDraftChips(runDraftKey, next),
+    [runDraftKey, setThreadDraftChips]
+  );
+  const setRunDraftAttachments = useCallback(
+    (next: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[])) =>
+      setThreadDraftAttachments(runDraftKey, next),
+    [runDraftKey, setThreadDraftAttachments]
+  );
   const openWindow = useWindowStore((s) => s.openWindow);
 
   const providers = overview?.acp_providers || [];
@@ -792,6 +812,13 @@ export const RunTrackerPanel: React.FC = () => {
         disabled={connecting}
         slashCommands={TRACKER_SLASH_COMMANDS}
         autoAttachSelectedNode
+        draftKey={runDraftKey}
+        draftText={runDraft.text}
+        onDraftTextChange={setRunDraftText}
+        draftChips={runDraft.chips}
+        onDraftChipsChange={setRunDraftChips}
+        draftAttachments={runDraft.attachments}
+        onDraftAttachmentsChange={setRunDraftAttachments}
         onSend={(composed, raw) => void handleSend(composed, raw)}
         onStop={() => sessionId && void api.cancelSession(sessionId)}
       />

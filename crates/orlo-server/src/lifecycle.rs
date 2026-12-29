@@ -26,6 +26,16 @@ pub async fn start_on_listener(
     std_listener: std::net::TcpListener,
     config: ServerConfig,
 ) -> io::Result<ServerHandle> {
+    let desktop_use = orlo_core::desktop_use::default_desktop_host(config.data_dir.clone());
+    start_on_listener_with_desktop(std_listener, config, desktop_use).await
+}
+
+/// Starts the Axum server with an explicit `DesktopUseHost` (used by tests to mount `MockDesktopHost`).
+pub async fn start_on_listener_with_desktop(
+    std_listener: std::net::TcpListener,
+    config: ServerConfig,
+    desktop_use: Arc<dyn orlo_core::desktop_use::DesktopUseHost>,
+) -> io::Result<ServerHandle> {
     let local_addr = std_listener.local_addr()?;
     let listener = tokio::net::TcpListener::from_std(std_listener)?;
     let token = config.access_token.unwrap_or_default().trim().to_string();
@@ -50,11 +60,24 @@ pub async fn start_on_listener(
         orlo_core::embedded_browser::BROWSER_RO_TOKEN_PREFIX,
         uuid::Uuid::new_v4().simple()
     );
+    let desktop_rw_token = format!(
+        "{}{}",
+        orlo_core::desktop_use::DESKTOP_RW_TOKEN_PREFIX,
+        uuid::Uuid::new_v4().simple()
+    );
+    let desktop_ro_token = format!(
+        "{}{}",
+        orlo_core::desktop_use::DESKTOP_RO_TOKEN_PREFIX,
+        uuid::Uuid::new_v4().simple()
+    );
     supervisor
         .set_api_endpoint(format!("http://{}", local_addr), token.clone())
         .await;
     supervisor
         .set_browser_tokens(browser_rw_token.clone(), browser_ro_token.clone())
+        .await;
+    supervisor
+        .set_desktop_tokens(desktop_rw_token.clone(), desktop_ro_token.clone())
         .await;
     let started_at_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -111,7 +134,11 @@ pub async fn start_on_listener(
         access_token: token.clone(),
         browser_rw_token: browser_rw_token.clone(),
         browser_ro_token: browser_ro_token.clone(),
+        desktop_rw_token: desktop_rw_token.clone(),
+        desktop_ro_token: desktop_ro_token.clone(),
         local_port: local_addr.port(),
+        remote_listener_only: false,
+        remote_listener: Arc::new(tokio::sync::Mutex::new(None)),
         upstream: config.upstream,
         http_client: reqwest::Client::builder()
             .no_proxy()
@@ -142,6 +169,7 @@ pub async fn start_on_listener(
         )),
         cli_probe_cache: Arc::new(StdMutex::new(None)),
         embedded_browser: config.embedded_browser,
+        desktop_use,
     };
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -322,9 +350,22 @@ pub async fn start_on_listener(
         }
     });
 
+    // E3: If user explicitly opted in to LAN/Tailscale remote mobile-inbox, bring up secondary listener
+    {
+        let dir = state.data_dir.clone();
+        let initial_remote_cfg =
+            tokio::task::spawn_blocking(move || orlo_core::remote_access::load_remote_access_config(&dir))
+                .await
+                .unwrap_or_default();
+        if initial_remote_cfg.enabled && initial_remote_cfg.bind_mode != "loopback" {
+            let _ = crate::routes::remote::reconcile_remote_listener(&state, &initial_remote_cfg).await;
+        }
+    }
+
     let bridges_shutdown = Arc::clone(&state.plugin_bridges);
     let pty_shutdown = Arc::clone(&state.pty);
     let orch_shutdown = Arc::clone(&state.orchestrator);
+    let remote_shutdown_state = state.clone();
     let app = build_router(state);
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app)
@@ -336,6 +377,7 @@ pub async fn start_on_listener(
                 }
             })
             .await;
+        crate::routes::remote::stop_remote_listener(&remote_shutdown_state).await;
         pty_shutdown.shutdown_all().await;
         let _ = orch_shutdown.reap_idle_warm_workers(Duration::ZERO).await;
         copilot_shutdown.shutdown_all().await;
@@ -347,6 +389,8 @@ pub async fn start_on_listener(
         token,
         browser_rw_token,
         browser_ro_token,
+        desktop_rw_token,
+        desktop_ro_token,
         shutdown_tx,
         task,
     })

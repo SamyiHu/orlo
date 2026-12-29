@@ -790,7 +790,7 @@ export const BotsMonitorView: React.FC = () => {
                       <span className={`badge ${stMeta.badgeClass}`}>{stMeta.label}</span>
                       {item.is_dry_run && <span className="badge badge-violet">演练</span>}
                       <span className={`badge ${pfPassed ? "badge-emerald" : ""}`}>
-                        {pfPassed ? "预过滤 PASS" : "预过滤 BLOCKED"}
+                        {pfPassed ? pick("预过滤通过", "Prefilter PASS") : pick("预过滤拦截", "Prefilter BLOCKED")}
                       </span>
                       <strong style={{ fontSize: 12.5 }}>{item.bot_name || item.bot_id}</strong>
                       <span className="mono" style={{ fontSize: 11, color: "var(--text-subtle)" }}>
@@ -1045,7 +1045,7 @@ export const BotsMonitorView: React.FC = () => {
                         <label>Git 仓库目录</label>
                         <input
                           className="input mono"
-                          value={draft.trigger?.git_repo_dir || "${WORKFLOW_ROOT}"}
+                          value={draft.trigger?.git_repo_dir || "${ORLO_ROOT}"}
                           onChange={(e) =>
                             updateDraft((p) => ({ ...p, trigger: { ...p.trigger, git_repo_dir: e.target.value } }))
                           }
@@ -1069,7 +1069,7 @@ export const BotsMonitorView: React.FC = () => {
               {/* Stage 2: Prefilter */}
               <div className="bot-stage-box">
                 <div className="bot-stage-title" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <span>2. 零成本预过滤 (Prefilter)</span>
+                  <span>{pick("2. 零成本预过滤", "2. Zero-Cost Prefilter")}</span>
                   <label style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 400, cursor: "pointer" }}>
                     <input
                       type="checkbox"
@@ -1153,7 +1153,7 @@ export const BotsMonitorView: React.FC = () => {
                         onChange={(e) =>
                           updateDraft((p) => ({ ...p, target: { ...p.target, workflow_id: e.target.value } }))
                         }
-                        placeholder="工作流 ID，如 ft_defect_triage"
+                        placeholder="工作流 ID，如 pr_code_audit"
                       />
                     ) : (
                       <input

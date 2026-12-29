@@ -22,8 +22,8 @@
 
 聊天框太散，脚本太碎，全自动又不敢放手 —— **Orlo**（**Or**chestrate + **Lo**cal）把 AI 的灵活推理、多引擎编排调度与关键节点的确定性把关，收进一个纯本地原生应用。
 
-- **编排调度，掌控不脱手**：单会话并行派发、跨仓库矩阵统筹与后台事件哨兵共用同一套本地调度底座，随时可观测、可插队、可打回。
-- **大胆自动，底线硬把关**：高风险节点强制停在 **L2 人工确认门**，叠加确定性 Hooks、`orlo eval` 回归评测、OS 轻沙箱与本地 Privacy Gate。
+- **编排调度，掌控不脱手**：单会话并行派发、跨仓库矩阵统筹与后台事件哨兵共用同一套本地调度底座，随时可观测、可插队、可打回；异构蜂群建组支持事务化失败回滚（自动清理子会话、Worktree 与临时分支）。
+- **大胆自动，底线硬把关**：高风险节点强制停在 **L2 人工确认门**，叠加确定性 Hooks、`orlo eval` 回归评测、OS 轻沙箱、本地 Privacy Gate 与可执行脚本安全拦截定位。
 - **纯本地单文件工艺**：Rust + Axum + SQLite FTS5 + Tauri v2 独立运行，自带零门槛模拟引擎 `mock-acp` 与 4 套内置示例，无需 API Key 即可跑通全流程。
 
 ---
@@ -36,7 +36,7 @@
   <img src="docs/images/orlo-orchestration-demo.gif" alt="Orlo 多引擎编排与并行调度演示" width="100%" />
 </p>
 
-- **会话内多引擎并发调度**：通过标准 ACP 协议直连本机多个 AI 引擎，用 `@角色` / `/swarm` 确定性派发并行任务；支持 128 队列与 Warm 进程池复用、生成中切换「队列等待 / 直接发送」或中途插队引导（`steer`），在顶栏概览下钻子会话、在分屏控制台追踪或中止后台长任务。
+- **会话内多引擎并发调度**：通过标准 ACP 协议直连本机多个 AI 引擎，用 `@角色` / `/swarm` 确定性派发并行任务；支持 128 队列与 Warm 进程池复用、生成中切换「队列等待 / 直接发送」或中途插队引导（`steer`），在顶栏概览下钻子会话、在分屏控制台追踪或中止 ACP 后台长任务。
 - **混合并行 DAG 与 `Foreach` Swarm**：将确定性算子、脚本与 AI 节点放进同一张可视化有向无环图并发执行，支持动态任务扇出与多角色汇总；高风险节点强制落入 **L2 人工门**，内联预览交付物后可改字段打回上游重跑或签字放行。
 - **多工程 Program 与 Worktree 隔离**：把多个独立 Git 仓库纳入专项统筹矩阵，配合三角色两轮联席评审与 P0/跨接口硬 L2 签字门禁；每个任务自动隔离至独立分支或 Git Worktree，并通过虚拟化 Diff 审查合并，避免多人多 Agent 改写冲突。
 - **事件驱动哨兵调度**：支持 Cron 定时、文件监听、Git 变更与 Webhook 触发，先走零 Token 关键词预过滤，命中后再按需拉起隔离 Worktree 下的只读巡检或自动化流水线，并推送审批通知。
@@ -48,21 +48,27 @@
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/images/workbench-multiagent-dark.png" alt="暗色模式多 Agent 并发委派与子智能体概览" />
-      <p align="center"><sub><b>多 Agent 并发协作</b> · <code>/swarm</code> 派发与顶栏子智能体概览</sub></p>
+      <img src="docs/images/workbench-v14-features.png" alt="KaTeX 公式、Mermaid 图表、协同插件分屏与精准解码遥测" />
+      <p align="center"><sub><b>全新工程阅读与协同分屏</b> · KaTeX / Mermaid 渲染、桌面协同与精准解码遥测</sub></p>
     </td>
     <td width="50%">
-      <img src="docs/images/studio-dag-v131.png" alt="可视化并行 DAG 工作流画布" />
-      <p align="center"><sub><b>可视化并行工作流</b> · 确定性审计、AI 审阅与 L2 打回环</sub></p>
+      <img src="docs/images/workbench-multiagent-dark.png" alt="暗色模式多 Agent 并发委派与子智能体概览" />
+      <p align="center"><sub><b>多 Agent 并发协作</b> · <code>/swarm</code> 派发与顶栏子智能体概览</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%">
+      <img src="docs/images/studio-dag-v131.png" alt="可视化并行 DAG 工作流画布" />
+      <p align="center"><sub><b>可视化并行工作流</b> · 确定性审计、AI 审阅与 L2 打回环</sub></p>
+    </td>
+    <td width="50%">
       <img src="docs/images/governance-hooks-eval.png" alt="确定性 Hooks 护栏与黄金轨迹回归评测" />
       <p align="center"><sub><b>Hooks 护栏与回归评测</b> · 确定性规则与 Golden Eval 指标</sub></p>
     </td>
-    <td width="50%">
-      <img src="docs/images/appearance-home-layouts.png" alt="4 套视觉设计语言与 4 种新会话首页布局" />
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/images/appearance-home-layouts.png" alt="4 套视觉设计语言与 4 种新会话首页布局" width="76%" />
       <p align="center"><sub><b>4 套设计语言 × 4 种首页</b> · Apple HIG / Google M3 / 暖灰柔光 / 极简工程师</sub></p>
     </td>
   </tr>
@@ -81,10 +87,11 @@
 
 | 维度 | 核心能力 | 关键亮点 |
 | :--- | :--- | :--- |
-| **长对话与工程体验** | `@` 文件/目录芯片 · `/compact` 上下文压缩 · 流式速度 `t/s` | 支持 4 种新会话首页与「分段流式 / 聚合折叠」过程风格、Prompt Cache 明细、144Hz 渲染优化、GBK/UTF-16 解码与 ConPTY 终端抽屉 |
-| **治理、评测与安全** | 确定性 Hooks · `orlo eval` · OS 轻沙箱 · Privacy Gate | PreToolUse / PostTurn / PreMerge 拦截、Harness² 演进提案（`/evolve`）、敏感环境变量脱敏与工具包单调缩权 |
-| **共享记忆与视觉系统** | SQLite FTS5 双时态记忆 · 4 套设计语言 × 明暗 + 壁纸 | 跨会话跨引擎共享大脑（一键提炼、主动整合与定时静默提取）、`/theme` 自然语言换肤与 `zh-CN / en-US` 实时双语 |
-| **MCP 与插件生态** | 25 个 `orlo_*` Stdio MCP 工具 · 原生多形态插件宿主 | 含受控代码模式 `orlo_code_exec` 与后台任务 `orlo_bg_run`/`orlo_bg_tasks`；支持一级工作台独立页面（如 [serialkit](https://github.com/SamyiHu/serialkit) / [dsh-visio](https://github.com/SamyiHu/dsh-visio)） |
+| **长对话与工程阅读** | KaTeX 数学公式 · Mermaid 架构图 · `@` 文件拖拽 · `file:///` 安全预览/定位 | 跨会话草稿持久化隔离、`/compact` 原生上下文压缩、实测校准的模型解码速度 `t/s` 与尽力而为 Prompt Cache 遥测、ACP 后台任务分屏与 ConPTY 终端抽屉 |
+| **协同浏览器与桌面操控** | 双引擎协同浏览器（`orlo_browser_*`）· Windows 桌面协同操控（`orlo_desktop_*`） | 内置 WebView2 多标签浏览器（独立登录空间、元素点选、控制台抓包）；原生 UIA 桌面操控支持 `@uN` 免截图定位、日志免 OCR 直读、单窗口后台截图与高危动作护栏 |
+| **治理、评测与安全** | 确定性 Hooks · `orlo eval` · OS 轻沙箱 · Privacy Gate | PreToolUse / PostTurn / PreMerge 拦截、Harness² 演进提案（`/evolve`）、敏感环境变量脱敏、工具包单调缩权与可执行文件点击安全定位拦截 |
+| **共享记忆与视觉系统** | SQLite FTS5 双时态记忆 · 4 套设计语言 × 明暗 + 壁纸 | 跨会话跨引擎共享大脑（一键提炼、主动整合与定时静默提取）、`/theme` 自然语言换肤、Top-Layer 弹窗浮窗分层与全量 `zh-CN / en-US` 实时双语 |
+| **MCP 与插件生态** | **41 个 `orlo_*` Stdio MCP 工具** · 原生多形态插件宿主 | 覆盖工作流、记忆、蜂群留言板、后台任务、受控代码执行 `orlo_code_exec`、协同浏览器与桌面操控；支持一级工作台独立页面（如 [serialkit](https://github.com/SamyiHu/serialkit) / [dsh-visio](https://github.com/SamyiHu/dsh-visio)） |
 
 ---
 

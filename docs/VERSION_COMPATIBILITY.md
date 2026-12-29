@@ -1,4 +1,4 @@
-# Orlo 版本兼容性规范（用户设计与工作流）
+# Workflow ADE 版本兼容性规范（用户设计与工作流）
 
 > 生效基线：`v2.0.11+`  
 > 适用范围：工作流画布文件（`workflows/*.graph.json`）、自动化哨兵（`workflows/*.bot.json`）、用户主题与壁纸设计（`runs/themes.json`）、前端 UI 偏好（`wf_ui_prefs_v1`）、本地覆写配置（`registry/local.overrides.json`）以及 SQLite 运行态与记忆库（`runs/runtime.db` / `runs/memory.db`）。
@@ -36,5 +36,5 @@
 
 1. 新增结构体字段是否全部具备 `#[serde(default)]` / 前端默认值？
 2. 若涉及旧字段重命名或语义调整，是否已在 `ir::migrate_graph_value()` / `uiPrefs::migrateUiPrefs()` 中编写确定性迁移规则？
-3. 是否在 `crates/orlo-core/tests/contracts.rs` 的 **`contract_18_user_design_and_workflow_version_compatibility`** 中补充了旧版样本与新版未知字段样本的往返测试？
+3. 是否在 `crates/ade-core/tests/contracts.rs` 的 **`contract_18_user_design_and_workflow_version_compatibility`** 中补充了旧版样本与新版未知字段样本的往返测试？
 4. 全量执行 `scripts/check.ps1`（含 Contract 1–18 与前端构建），确保 100% 通过。

@@ -1,7 +1,8 @@
 import { useMemo } from "react";
 import { api } from "../../api/client";
 import { applyActiveThemeFromBackend } from "../../utils/uiPrefs";
-import { THREAD_SLASH_COMMANDS } from "./constants";
+import { getThreadSlashCommands } from "./constants";
+import { useI18n } from "../../i18n";
 import type { ContextChip } from "../../components/AgentComposer";
 import type { OrchestratorProfile, OverviewData, PluginInfo, WorkflowMeta } from "../../types";
 import type { StudioTab } from "../../stores/graphStore";
@@ -24,7 +25,10 @@ export interface UseSlashCommandsOpts {
   setOpenDockPopoverId: (id: string | null) => void;
   setComposerDraft: React.Dispatch<React.SetStateAction<string>>;
   handleExtractMemory: () => Promise<unknown>;
-  handleCompactSession?: () => Promise<unknown>;
+  handleCompactSession?: (
+    mode?: "auto" | "native" | "rebuild",
+    note?: string
+  ) => Promise<unknown>;
   handleEvolveThread?: () => Promise<unknown>;
   handleSendInThread: (prompt: string, displayContent: string, chips: ContextChip[]) => Promise<unknown>;
   runExplicitMultiAgentDispatch: (
@@ -65,18 +69,19 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
     showToast,
   } = opts;
 
+  const { locale, pick } = useI18n();
   const enrichedSlashCommands = useMemo(() => {
     const activeProf = orchProfiles.find((p) => p.id === orchProfileId);
     const groupOpts = (activeProf?.groups || []).map((g) => ({
       value: `${g.name} `,
-      label: `${g.name} <任务>`,
-      desc: `按分组「${g.name}」派发并行任务`,
+      label: pick(`${g.name} <任务>`, `${g.name} <task>`),
+      desc: pick(`按分组「${g.name}」派发并行任务`, `Dispatch parallel tasks to group "${g.name}"`),
       execute: false,
     }));
     const wfOpts = workflows.slice(0, 12).map((wf) => ({
       value: wf.id,
       label: wf.name || wf.id,
-      desc: `工作流 · ${wf.id}`,
+      desc: `${pick("工作流", "Workflow")} · ${wf.id}`,
       execute: true,
     }));
     const pluginOpts = uiPlugins.map((p) => {
@@ -84,11 +89,11 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
       return {
         value: pid,
         label: p.label || pid,
-        desc: `钉入对话小窗 · ${pid}`,
+        desc: `${pick("钉入对话小窗", "Pin widget")} · ${pid}`,
         execute: true,
       };
     });
-    return THREAD_SLASH_COMMANDS.map((def) => {
+    return getThreadSlashCommands(locale).map((def) => {
       if (def.cmd === "run" && wfOpts.length > 0) {
         return { ...def, subOptions: wfOpts };
       }
@@ -100,13 +105,13 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
       }
       return def;
     });
-  }, [orchProfiles, orchProfileId, workflows, uiPlugins]);
+  }, [locale, orchProfiles, orchProfileId, pick, workflows, uiPlugins]);
 
   const handleSlashCommand = (cmd: string, args: string, chips: ContextChip[]): boolean => {
     switch (cmd) {
       case "new":
         startNewThreadDraft();
-        showToast("已新建空白会话", "ok");
+        showToast(pick("已新建空白会话", "Started a new blank thread"), "ok");
         return true;
       case "diff":
         setDrawerTab("diff");
@@ -118,7 +123,7 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
       case "plugin": {
         const q = (args || "").trim().toLowerCase();
         if (uiPlugins.length === 0) {
-          showToast("当前暂无可用 UI 插件，可先在「引擎与插件」启用", "info");
+          showToast(pick("当前暂无可用 UI 插件，可先在「引擎与插件」启用", "No UI plugins available — enable one in Engines & Plugins"), "info");
           return true;
         }
         const matched = q
@@ -131,13 +136,13 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
             uiPlugins.find((p) => p.enabled) ||
             uiPlugins[0];
         if (!matched) {
-          showToast(`未匹配到插件「${args}」`, "info");
+          showToast(pick(`未匹配到插件「${args}」`, `No matching plugin "${args}"`), "info");
           return true;
         }
         const pid = matched.tool_id || matched.id || "";
         if (q) {
           pinWidgetInThread(threadKey, pid);
-          showToast(`已在当前对话载入「${matched.label || pid}」小窗`, "ok");
+          showToast(pick(`已在当前对话载入「${matched.label || pid}」小窗`, `Pinned "${matched.label || pid}" widget in this thread`), "ok");
         } else {
           setOpenDockPopoverId(pid);
         }
@@ -148,21 +153,30 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
         return true;
       case "memory":
         if (!activeThreadId || messagesCount < 2) {
-          showToast("当前会话消息不足，暂无法提炼记忆", "info");
+          showToast(pick("当前会话消息不足，暂无法提炼记忆", "Not enough messages in this thread to extract memory"), "info");
           return true;
         }
         void handleExtractMemory();
         return true;
-      case "compact":
+      case "compact": {
         if (!activeThreadId || messagesCount < 2) {
-          showToast("当前会话消息不足，暂无需压缩上下文", "info");
+          showToast(pick("当前会话消息不足，暂无需压缩上下文", "Not enough messages to compact context"), "info");
           return true;
         }
-        void handleCompactSession?.();
+        const trimmed = (args || "").trim();
+        const lower = trimmed.toLowerCase();
+        if (lower === "rebuild" || lower.startsWith("rebuild ")) {
+          void handleCompactSession?.("rebuild", trimmed.slice(7).trim() || undefined);
+        } else if (lower === "native" || lower.startsWith("native ")) {
+          void handleCompactSession?.("native", trimmed.slice(6).trim() || undefined);
+        } else {
+          void handleCompactSession?.("auto", trimmed || undefined);
+        }
         return true;
+      }
       case "evolve":
         if (!activeThreadId || messagesCount < 2) {
-          showToast("当前会话消息不足，暂无法生成演进提案", "info");
+          showToast(pick("当前会话消息不足，暂无法生成演进提案", "Not enough messages to generate an evolution proposal"), "info");
           return true;
         }
         void handleEvolveThread?.();
@@ -175,13 +189,16 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
             .listThemes()
             .then((res) => {
               const cur = res.active;
-              const customNames = (res.custom_themes || []).map((t) => `${t.id}(${t.name})`).join("、");
+              const customNames = (res.custom_themes || []).map((t) => `${t.id}(${t.name})`).join(", ");
               showToast(
-                `当前主题：${cur.mode} / ${cur.style}${cur.custom_theme_id ? ` · 自定义 ${cur.custom_theme_id}` : ""}${customNames ? ` | 已保存：${customNames}` : ""}（支持 /theme dark|light|apple|google|soft|graphite|reset|apply <id>|<定制描述>）`,
+                pick(
+                  `当前主题：${cur.mode} / ${cur.style}${cur.custom_theme_id ? ` · 自定义 ${cur.custom_theme_id}` : ""}${customNames ? ` | 已保存：${customNames}` : ""}`,
+                  `Current theme: ${cur.mode} / ${cur.style}${cur.custom_theme_id ? ` · custom ${cur.custom_theme_id}` : ""}${customNames ? ` | Saved: ${customNames}` : ""}`
+                ),
                 "info"
               );
             })
-            .catch((err: any) => showToast(err?.message || "读取主题列表失败", "error"));
+            .catch((err: any) => showToast(err?.message || pick("读取主题列表失败", "Failed to load themes"), "error"));
           return true;
         }
         if (lower === "dark" || lower === "light") {
@@ -189,9 +206,12 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
             .applyTheme({ mode: lower })
             .then((res) => {
               if (res?.active) applyActiveThemeFromBackend(res.active);
-              showToast(`已切换为${lower === "dark" ? "深色" : "浅色"}主题`, "ok");
+              showToast(
+                pick(`已切换为${lower === "dark" ? "深色" : "浅色"}主题`, `Switched to ${lower === "dark" ? "Dark" : "Light"} mode`),
+                "ok"
+              );
             })
-            .catch((err: any) => showToast(err?.message || "切换主题失败", "error"));
+            .catch((err: any) => showToast(err?.message || pick("切换主题失败", "Failed to switch theme"), "error"));
           return true;
         }
         if (lower === "apple" || lower === "google" || lower === "soft" || lower === "graphite") {
@@ -199,9 +219,9 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
             .applyTheme({ style: lower })
             .then((res) => {
               if (res?.active) applyActiveThemeFromBackend(res.active);
-              showToast(`已切换视觉风格：${lower}`, "ok");
+              showToast(pick(`已切换视觉风格：${lower}`, `Switched visual preset: ${lower}`), "ok");
             })
-            .catch((err: any) => showToast(err?.message || "切换视觉风格失败", "error"));
+            .catch((err: any) => showToast(err?.message || pick("切换视觉风格失败", "Failed to switch preset"), "error"));
           return true;
         }
         if (lower === "reset") {
@@ -209,28 +229,28 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
             .resetTheme()
             .then((res) => {
               if (res?.active) applyActiveThemeFromBackend(res.active);
-              showToast("已重置为默认主题（Dark · Apple HIG）", "ok");
+              showToast(pick("已重置为默认主题（Dark · Apple HIG）", "Reset to default theme (Dark · Apple HIG)"), "ok");
             })
-            .catch((err: any) => showToast(err?.message || "重置主题失败", "error"));
+            .catch((err: any) => showToast(err?.message || pick("重置主题失败", "Failed to reset theme"), "error"));
           return true;
         }
         if (lower.startsWith("apply ")) {
           const tid = rawArg.slice(6).trim();
           if (!tid) {
-            showToast("请指定要应用的主题 ID，例如 /theme apply forest-focus", "info");
+            showToast(pick("请指定要应用的主题 ID，例如 /theme apply forest-focus", "Specify a theme ID, e.g., /theme apply forest-focus"), "info");
             return true;
           }
           void api
             .applyTheme({ custom_theme_id: tid })
             .then((res) => {
               if (res?.active) applyActiveThemeFromBackend(res.active);
-              showToast(`已应用自定义主题：${tid}`, "ok");
+              showToast(pick(`已应用自定义主题：${tid}`, `Applied custom theme: ${tid}`), "ok");
             })
-            .catch((err: any) => showToast(err?.message || `应用主题 ${tid} 失败`, "error"));
+            .catch((err: any) => showToast(err?.message || pick(`应用主题 ${tid} 失败`, `Failed to apply theme ${tid}`), "error"));
           return true;
         }
         pendingThemeApplyRef.current = true;
-        const themePrompt = `请为当前工作台定制并应用「${rawArg}」主题（优先调用 orlo_theme 工具直接保存应用，并在回复中附带 \`\`\`orlo_theme_spec\`\`\` JSON 配色规范；THEME_REQUEST: ${rawArg}）。`;
+        const themePrompt = `请为当前工作台定制并应用「${rawArg}」主题（优先调用 orlo_theme 工具直接保存应用，并在回复中附带 \`\`\`wf_theme_spec\`\`\` JSON 配色规范；THEME_REQUEST: ${rawArg}）。`;
         void handleSendInThread(themePrompt, `/theme ${rawArg}`, chips);
         return true;
       }

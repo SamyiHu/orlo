@@ -446,16 +446,15 @@ h1, h2, h3, h4,
 .palette-item,
 .bot-card,
 .mem-card,
-.orch-card,
+.orch-preset-item,
+.orch-detail-panel,
 .orch-editor-row,
-.orch-route-list,
 .orch-direct-bar,
 .h2-probe-card,
 .hist-kpi-card,
 .hist-panel-card,
 .hist-list-card,
-.ade-dir-item,
-.wf-toast {
+.ade-dir-item {
   border-radius: var(--radius-card);
 }
 
@@ -468,6 +467,7 @@ h1, h2, h3, h4,
 .composer-plus-menu,
 .ade-usage-popover,
 .ade-thread-menu,
+.ade-thread-hover-card,
 .sp-popover,
 .ade-cmd-popover,
 .ade-width-popover,
@@ -477,8 +477,6 @@ h1, h2, h3, h4,
 .ade-ov-popover,
 .ade-plugin-dock-mgr-popover,
 .ade-plugin-dock-popover .ade-plugin-widget-card,
-.ade-sidebar-cust-popover,
-.ade-nav-ctx-menu,
 .ade-pin-picker,
 .ade-qsearch-dialog,
 .wf-switcher-popover,
@@ -519,10 +517,8 @@ h1, h2, h3, h4,
 :root[data-has-wallpaper="all"] .ade-plugin-dock-popover .ade-plugin-widget-card,
 :root[data-has-wallpaper="chat"] .ade-queue-dock,
 :root[data-has-wallpaper="all"] .ade-queue-dock,
-:root[data-has-wallpaper="chat"] .ade-sidebar-cust-popover,
-:root[data-has-wallpaper="all"] .ade-sidebar-cust-popover,
-:root[data-has-wallpaper="chat"] .ade-nav-ctx-menu,
-:root[data-has-wallpaper="all"] .ade-nav-ctx-menu {
+:root[data-has-wallpaper="chat"] .ade-thread-hover-card,
+:root[data-has-wallpaper="all"] .ade-thread-hover-card {
   background: color-mix(in srgb, var(--surface-popover, var(--bg-panel)) 92%, transparent);
   backdrop-filter: var(--glass-blur);
 }
@@ -605,8 +601,6 @@ h1, h2, h3, h4,
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.07);
 }
 
-.ade-msg-user-bubble,
-.ade-msg-user-wrap .ade-msg-user-bubble,
 .msg-bubble {
   border-radius: var(--radius-bubble);
 }
@@ -632,9 +626,11 @@ h1, h2, h3, h4,
 .mem-chip,
 .ade-wt-tag,
 .orch-route-role,
+.orch-effort-chip,
 .orch-perm-chip,
 .orch-direct-badge,
 .orch-auto-tag,
+.orch-tele-prov-pill,
 .h2-probe-chip,
 .ade-plugin-dock-chip,
 .ade-plugin-dock-mgr-btn {
@@ -818,12 +814,6 @@ h1, h2, h3, h4,
   border-color: transparent;
 }
 
-:root[data-style="google"] .ade-msg-user-bubble,
-:root[data-style="google"] .ade-msg-user-wrap .ade-msg-user-bubble {
-  background: var(--bg-card);
-  border-color: transparent;
-}
-
 :root[data-style="google"] .ade-header-right .sp-trigger:not(.ade-header-orch),
 :root[data-style="google"] .ade-status-pill {
   background: var(--bg-card);
@@ -865,13 +855,111 @@ h1, h2, h3, h4,
   line-height: 1.3;
 }
 
-/* J. Subtle Tactile Elevation on Chat User Bubble & Clickable Bot KPI Cards */
-.ade-msg-user-bubble {
-  box-shadow: var(--shadow-xs, 0 1px 2px rgba(15, 23, 42, 0.05));
+/* J. User Message Bubble Material Styles (soft_cloud | accent_frost | porcelain) & Clickable Bot KPI Cards */
+
+/* 1. Soft Cloud (Default — Borderless Whisper-Soft Tonal Cloud with Sculpted Corner) */
+:root:not([data-user-bubble-style]) .ade-msg-user-bubble,
+:root[data-user-bubble-style="soft_cloud"] .ade-msg-user-bubble {
+  padding: 9px 15px;
+  line-height: 1.56;
+  border-radius: 18px 18px 5px 18px;
+  background: color-mix(in srgb, var(--text) 5.5%, var(--bg-panel));
+  border: 1px solid transparent;
+  box-shadow: none;
 }
 
-:root[data-style="google"] .ade-msg-user-bubble {
+:root[data-theme="dark"]:not([data-user-bubble-style]) .ade-msg-user-bubble,
+:root[data-theme="dark"][data-user-bubble-style="soft_cloud"] .ade-msg-user-bubble {
+  background: color-mix(in srgb, var(--text) 8%, var(--bg-panel));
+  border: 1px solid transparent;
   box-shadow: none;
+}
+
+/* 2. Accent Frost (Subtle Accent-Tinted Translucent Fill + Delicate Hairline & Specular Top) */
+:root[data-user-bubble-style="accent_frost"] .ade-msg-user-bubble {
+  padding: 9px 15px;
+  line-height: 1.56;
+  border-radius: 18px 18px 5px 18px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-panel));
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border));
+  box-shadow: var(--inset-highlight);
+}
+
+:root[data-theme="dark"][data-user-bubble-style="accent_frost"] .ade-msg-user-bubble {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-panel));
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  box-shadow: var(--inset-highlight);
+}
+
+/* 3. Porcelain (Elevated Card Material Matching the Floating Bottom Composer) */
+:root[data-user-bubble-style="porcelain"] .ade-msg-user-bubble {
+  padding: 9px 15px;
+  line-height: 1.56;
+  border-radius: 16px 16px 5px 16px;
+  background: var(--shell-card-bg, var(--bg-panel));
+  border: 1px solid var(--composer-border, var(--border));
+  box-shadow:
+    var(--inset-highlight),
+    0 1px 2px color-mix(in srgb, var(--text) 6%, transparent),
+    0 3px 10px color-mix(in srgb, var(--text) 4.5%, transparent);
+}
+
+:root[data-theme="dark"][data-user-bubble-style="porcelain"] .ade-msg-user-bubble {
+  background: var(--bg-card);
+  border: 1px solid var(--composer-border, var(--border-elevated));
+  box-shadow:
+    var(--inset-highlight),
+    var(--composer-shadow, var(--shadow-sm));
+}
+
+/* Graphite Sharp Pro: tighter engineered asymmetric corners across all 3 bubble styles & miniature previews */
+:root[data-style="graphite"] .ade-msg-user-bubble {
+  border-radius: 10px 10px 3px 10px;
+}
+
+:root[data-style="graphite"] .ade-bubble-preview-pill {
+  border-radius: 8px 8px 3px 8px;
+}
+
+/* Wallpaper-Safe Frosted Glass Adaptation Across All 3 Bubble Styles */
+:root[data-has-wallpaper="chat"]:not([data-user-bubble-style]) .ade-msg-user-bubble,
+:root[data-has-wallpaper="all"]:not([data-user-bubble-style]) .ade-msg-user-bubble,
+:root[data-has-wallpaper="chat"][data-user-bubble-style="soft_cloud"] .ade-msg-user-bubble,
+:root[data-has-wallpaper="all"][data-user-bubble-style="soft_cloud"] .ade-msg-user-bubble {
+  background: color-mix(in srgb, color-mix(in srgb, var(--text) 6%, var(--bg-panel)) 86%, transparent);
+  backdrop-filter: var(--glass-blur);
+}
+
+:root[data-theme="dark"][data-has-wallpaper="chat"]:not([data-user-bubble-style]) .ade-msg-user-bubble,
+:root[data-theme="dark"][data-has-wallpaper="all"]:not([data-user-bubble-style]) .ade-msg-user-bubble,
+:root[data-theme="dark"][data-has-wallpaper="chat"][data-user-bubble-style="soft_cloud"] .ade-msg-user-bubble,
+:root[data-theme="dark"][data-has-wallpaper="all"][data-user-bubble-style="soft_cloud"] .ade-msg-user-bubble {
+  background: color-mix(in srgb, color-mix(in srgb, var(--text) 9%, var(--bg-panel)) 86%, transparent);
+  backdrop-filter: var(--glass-blur);
+}
+
+:root[data-has-wallpaper="chat"][data-user-bubble-style="accent_frost"] .ade-msg-user-bubble,
+:root[data-has-wallpaper="all"][data-user-bubble-style="accent_frost"] .ade-msg-user-bubble {
+  background: color-mix(in srgb, color-mix(in srgb, var(--accent) 11%, var(--bg-panel)) 86%, transparent);
+  backdrop-filter: var(--glass-blur);
+}
+
+:root[data-theme="dark"][data-has-wallpaper="chat"][data-user-bubble-style="accent_frost"] .ade-msg-user-bubble,
+:root[data-theme="dark"][data-has-wallpaper="all"][data-user-bubble-style="accent_frost"] .ade-msg-user-bubble {
+  background: color-mix(in srgb, color-mix(in srgb, var(--accent) 17%, var(--bg-panel)) 86%, transparent);
+  backdrop-filter: var(--glass-blur);
+}
+
+:root[data-has-wallpaper="chat"][data-user-bubble-style="porcelain"] .ade-msg-user-bubble,
+:root[data-has-wallpaper="all"][data-user-bubble-style="porcelain"] .ade-msg-user-bubble {
+  background: color-mix(in srgb, var(--shell-card-bg, var(--bg-panel)) 86%, transparent);
+  backdrop-filter: var(--glass-blur);
+}
+
+:root[data-theme="dark"][data-has-wallpaper="chat"][data-user-bubble-style="porcelain"] .ade-msg-user-bubble,
+:root[data-theme="dark"][data-has-wallpaper="all"][data-user-bubble-style="porcelain"] .ade-msg-user-bubble {
+  background: color-mix(in srgb, var(--bg-card) 86%, transparent);
+  backdrop-filter: var(--glass-blur);
 }
 
 .bot-kpi-card.is-clickable {
@@ -967,8 +1055,7 @@ h1, h2, h3, h4,
 .ade-bg-tasks-popover,
 .ade-mcp-popover,
 .ade-ov-popover,
-.ade-sidebar-cust-popover,
-.ade-nav-ctx-menu,
+.ade-thread-hover-card,
 .wf-switcher-popover,
 .model-picker-popover.is-below {
   border-color: color-mix(in srgb, var(--border) 82%, transparent);
@@ -997,8 +1084,7 @@ h1, h2, h3, h4,
 :root[data-theme="dark"] .ade-bg-tasks-popover,
 :root[data-theme="dark"] .ade-mcp-popover,
 :root[data-theme="dark"] .ade-ov-popover,
-:root[data-theme="dark"] .ade-sidebar-cust-popover,
-:root[data-theme="dark"] .ade-nav-ctx-menu,
+:root[data-theme="dark"] .ade-thread-hover-card,
 :root[data-theme="dark"] .wf-switcher-popover,
 :root[data-theme="dark"] .model-picker-popover.is-below {
   box-shadow:

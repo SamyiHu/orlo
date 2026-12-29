@@ -2,9 +2,14 @@ import assert from "node:assert/strict";
 import {
   ActiveStreamSpeedMeter,
   classifyCacheHitTone,
+  computeSubagentUsageRollup,
   estimateStreamTokens,
+  extractCacheBreakdown,
   formatTokPerSec,
+  isColdStartWarmup,
   pickUsageBarTier,
+  resolveCacheHitPct,
+  resolveCacheWarmupKind,
 } from "../src/utils/usageBarLayout.ts";
 
 // 1. Cache hit tone classification (healthy calm vs amber caution vs red low alert)
@@ -22,8 +27,9 @@ assert.equal(formatTokPerSec(0), "-- t/s");
 assert.equal(formatTokPerSec(58.24), "58.2 t/s");
 assert.equal(formatTokPerSec(124.7), "125 t/s");
 
-// 3. Stream token estimator sanity
-assert.ok(estimateStreamTokens("你好世界") > 5.5);
+// 3. Stream token estimator sanity (calibrated ~0.78 tok/CJK char, ~0.25 tok/ASCII char)
+const cjkEst = estimateStreamTokens("你好世界");
+assert.ok(cjkEst >= 2.8 && cjkEst <= 3.6, `expected calibrated CJK estimate ~3.12, got ${cjkEst}`);
 assert.ok(estimateStreamTokens("hello world!") >= 3);
 assert.equal(estimateStreamTokens(""), 0);
 
@@ -65,5 +71,187 @@ meter.onChunk(chunk40, 9500);
 assert.equal(meter.getTps(), 100);
 meter.reset();
 assert.equal(meter.getTps(), null);
+
+// Burst-flushed chunks (<15ms apart) add no fake throughput
+const burstMeter = new ActiveStreamSpeedMeter();
+burstMeter.onChunk(chunk10, 1000);
+for (let i = 1; i <= 6; i++) burstMeter.onChunk(chunk10, 1000 + i * 100);
+const steadyTps = burstMeter.getTps();
+for (let i = 0; i < 8; i++) burstMeter.onChunk(chunk40, 1601 + i * 0.01);
+assert.equal(burstMeter.getTps(), steadyTps);
+
+// 6. Shared cache hit resolution (step -> turn -> session -> raw token ratio)
+assert.equal(resolveCacheHitPct(null), null);
+assert.equal(resolveCacheHitPct({}), null);
+assert.deepEqual(
+  resolveCacheHitPct({
+    last_step_cache_hit_pct: 84.36,
+    last_turn_cache_hit_pct: 61.2,
+    cache_hit_pct: 50,
+  }),
+  { pct: 84.4, scope: "step" }
+);
+assert.deepEqual(
+  resolveCacheHitPct({
+    last_turn_cache_hit_pct: 55.5,
+    cache_hit_pct: 40,
+  }),
+  { pct: 55.5, scope: "turn" }
+);
+assert.deepEqual(resolveCacheHitPct({ cache_hit_pct: 120 }), { pct: 100, scope: "session" });
+assert.deepEqual(
+  resolveCacheHitPct({ cum_input_tokens: 10000, cum_cache_read_tokens: 7500 }),
+  { pct: 75, scope: "session" }
+);
+assert.deepEqual(
+  resolveCacheHitPct({ input_tokens: 2000, cache_read_tokens: 8000, cache_write_tokens: 0 }),
+  { pct: 80, scope: "session" }
+);
+
+// 7. 4-bucket cache breakdown & cold-start warmup vs real invalidation classification
+const bdColdAnthropic = extractCacheBreakdown({
+  last_step_cache_hit_pct: 0,
+  last_step_cache_read_tokens: 0,
+  last_step_cache_write_tokens: 12000,
+  last_step_uncached_input_tokens: 500,
+  cum_output_tokens: 800,
+});
+assert.ok(bdColdAnthropic);
+assert.equal(bdColdAnthropic.tone, "warmup");
+assert.equal(bdColdAnthropic.isWarmup, true);
+assert.equal(bdColdAnthropic.cacheWrite, 12000);
+assert.equal(bdColdAnthropic.output, 800);
+assert.ok(bdColdAnthropic.diagnostic.includes("首轮冷启动"));
+
+// Implicit-cache provider (Gemini / agy-acp) Turn 1 Step 1 (cache_write=0, cache_read=0) -> warmup (not red alarm)
+const bdColdAgy = extractCacheBreakdown({
+  cum_input_tokens: 23339,
+  last_turn_input_tokens: 23339,
+  last_step_input_tokens: 23339,
+  cum_cache_read_tokens: 0,
+  last_step_cache_read_tokens: 0,
+  cache_write_tokens: 0,
+  last_step_cache_hit_pct: 0,
+  usage_step_count: 1,
+});
+assert.ok(bdColdAgy);
+assert.equal(bdColdAgy.tone, "warmup");
+assert.equal(bdColdAgy.isWarmup, true);
+assert.equal(isColdStartWarmup({ cum_input_tokens: 23339, last_step_input_tokens: 23339, cum_cache_read_tokens: 0 }), true);
+
+// Live agy-acp: Turn 2 at 22.6K missed (best-effort cache not yet readable) -> early warmup, NOT red
+const bdAgyTurn2EarlyMiss = extractCacheBreakdown({
+  used: 26073,
+  cum_input_tokens: 44059,
+  last_turn_input_tokens: 22619,
+  last_step_input_tokens: 22619,
+  cum_cache_read_tokens: 0,
+  last_step_cache_read_tokens: 0,
+  cache_write_tokens: 0,
+  last_step_cache_hit_pct: 0,
+  usage_step_count: 2,
+  cache_low_streak: 2,
+});
+assert.ok(bdAgyTurn2EarlyMiss);
+assert.equal(bdAgyTurn2EarlyMiss.tone, "warmup");
+assert.equal(bdAgyTurn2EarlyMiss.warmupKind, "early_miss");
+assert.ok(!bdAgyTurn2EarlyMiss.diagnostic.includes("32.8K"));
+
+// Same early miss at 35.5K (above the disproven 32K "threshold") is still just warmup
+assert.equal(
+  resolveCacheWarmupKind({
+    cum_input_tokens: 70000,
+    last_step_input_tokens: 35473,
+    cum_cache_read_tokens: 0,
+    last_step_cache_hit_pct: 0,
+    usage_step_count: 3,
+  }),
+  "early_miss"
+);
+
+// Never-hit session past the early warmup window -> real "low" red alert
+const bdNeverHitLate = extractCacheBreakdown({
+  cum_input_tokens: 120000,
+  last_step_input_tokens: 39178,
+  cum_cache_read_tokens: 0,
+  last_step_cache_read_tokens: 0,
+  cache_write_tokens: 0,
+  last_step_cache_hit_pct: 0,
+  usage_step_count: 4,
+  cache_low_streak: 4,
+});
+assert.ok(bdNeverHitLate);
+assert.equal(bdNeverHitLate.tone, "low");
+assert.equal(bdNeverHitLate.warmupKind, null);
+
+// Prior hits then a single best-effort 0% step (live thr590 T2) -> amber "mid", not red
+const bdSingleMiss = extractCacheBreakdown({
+  cum_input_tokens: 70000,
+  last_step_input_tokens: 35473,
+  cum_cache_read_tokens: 19255,
+  last_step_cache_read_tokens: 0,
+  last_step_cache_hit_pct: 0,
+  usage_step_count: 2,
+  cache_low_streak: 1,
+});
+assert.ok(bdSingleMiss);
+assert.equal(bdSingleMiss.warmupKind, null);
+assert.equal(bdSingleMiss.tone, "mid");
+assert.equal(bdSingleMiss.singleStepMiss, true);
+
+// Prior hits then sustained low streak (>= 2 steps) -> real red invalidation
+const bdSustainedMiss = extractCacheBreakdown({
+  cum_input_tokens: 140000,
+  last_step_input_tokens: 36000,
+  cum_cache_read_tokens: 19255,
+  last_step_cache_read_tokens: 0,
+  last_step_cache_hit_pct: 0,
+  usage_step_count: 4,
+  cache_low_streak: 2,
+});
+assert.ok(bdSustainedMiss);
+assert.equal(bdSustainedMiss.tone, "low");
+assert.equal(bdSustainedMiss.singleStepMiss, false);
+
+// Legacy rows without cache_low_streak keep plain percentage classification
+const bdRealMiss = extractCacheBreakdown({
+  cum_input_tokens: 68000,
+  last_step_input_tokens: 24000,
+  cum_cache_read_tokens: 0,
+  last_step_cache_read_tokens: 0,
+  cache_write_tokens: 0,
+  last_step_cache_hit_pct: 0,
+  usage_step_count: 5,
+});
+assert.ok(bdRealMiss);
+assert.equal(bdRealMiss.tone, "low");
+assert.equal(bdRealMiss.isWarmup, false);
+
+// 8. Parent + sub-agent usage rollup (token-weighted & pct-only fallback)
+assert.equal(computeSubagentUsageRollup(null, []), null);
+const rollupWeighted = computeSubagentUsageRollup(
+  { cum_total_tokens: 50000, cum_cache_read_tokens: 32000, cum_uncached_input_tokens: 8000, cache_hit_pct: 80 },
+  [
+    { status: "completed", usage: { cum_total_tokens: 20000, cum_cache_read_tokens: 16000, cum_uncached_input_tokens: 4000, cache_hit_pct: 80 } },
+    { status: "running", usage: { cum_total_tokens: 10000, cum_cache_read_tokens: 2000, cum_uncached_input_tokens: 8000, cache_hit_pct: 20 } },
+  ]
+);
+assert.ok(rollupWeighted);
+assert.equal(rollupWeighted.subagentCount, 2);
+assert.equal(rollupWeighted.runningCount, 1);
+assert.equal(rollupWeighted.subTotalTokens, 30000);
+assert.equal(rollupWeighted.combinedTotalTokens, 80000);
+// Sub-agents weighted: (16000 + 2000) / (20000 + 10000) = 60%
+assert.equal(rollupWeighted.subAvgCacheHitPct, 60);
+// Combined weighted: (32000 + 18000) / (40000 + 30000) = 71.4%
+assert.equal(rollupWeighted.combinedCacheHitPct, 71.4);
+
+const rollupPctOnly = computeSubagentUsageRollup(null, [
+  { status: "completed", usage: { used: 42000, last_step_cache_hit_pct: 86 } },
+  { status: "completed", usage: { used: 18000, cache_hit_pct: 22 } },
+]);
+assert.ok(rollupPctOnly);
+assert.equal(rollupPctOnly.subAvgCacheHitPct, 54);
+assert.equal(rollupPctOnly.subTotalTokens, 60000);
 
 console.log("PASS usageBarLayout.test.ts (all assertions ok)");

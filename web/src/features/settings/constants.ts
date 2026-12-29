@@ -10,7 +10,7 @@ export type SettingsSubTab =
   | "agent"
   | "security"
   | "env"
-  | "locks"
+  | "remote"
   | "logs";
 
 export const PERMISSION_OPTIONS: SelectOption[] = [

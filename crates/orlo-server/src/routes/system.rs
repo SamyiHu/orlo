@@ -157,7 +157,7 @@ pub(crate) async fn api_download_logs(State(state): State<AppState>) -> Response
                 (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
                 (
                     header::CONTENT_DISPOSITION,
-                    "attachment; filename=\"workflow-ade.log\"",
+                    "attachment; filename=\"orlo-desktop.log\"",
                 ),
             ],
             data,
@@ -666,6 +666,9 @@ pub(crate) async fn api_plugin_dsh_config(
                 .unwrap_or_else(|| state.data_dir.to_string_lossy().to_string())
         });
     let folder_ok = Path::new(&workspace).is_dir();
+    if tool_id.trim() == "computer-use" {
+        return crate::routes::desktop::handle_computer_use_dsh_config(&state, workspace).await;
+    }
     let ping = state
         .plugin_bridges
         .invoke(&state.data_dir, &tool_id, json!({ "action": "ping" }))
@@ -734,6 +737,9 @@ pub(crate) async fn api_plugin_dsh_op(
     AxumPath(tool_id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    if tool_id.trim() == "computer-use" {
+        return crate::routes::desktop::handle_computer_use_dsh_op(&state, body).await;
+    }
     match state.plugin_bridges.invoke(&state.data_dir, &tool_id, body).await {
         Ok(val) => Json(val).into_response(),
         Err(e) => mcp_err_resp(e),
@@ -745,6 +751,9 @@ pub(crate) async fn api_plugin_dsh_fallback(
     AxumPath((tool_id, subpath)): AxumPath<(String, String)>,
     req: Request,
 ) -> Response {
+    if tool_id.trim() == "computer-use" {
+        return crate::routes::desktop::handle_computer_use_dsh_subpath(&state, &subpath).await;
+    }
     proxy_plugin_request(&state, tool_id, subpath, req).await
 }
 
@@ -1292,7 +1301,15 @@ pub(crate) async fn api_fs_pick(
     State(state): State<AppState>,
     Json(body): Json<FsPickBody>,
 ) -> Response {
-    let _ = &state;
+    if state.remote_listener_only {
+        return Json(json!({
+            "supported": false,
+            "cancelled": false,
+            "path": Value::Null,
+            "reason": "remote_client",
+        }))
+        .into_response();
+    }
 
     let mode = body
         .mode
@@ -1421,6 +1438,8 @@ pub(crate) async fn api_fs_pick(
 #[derive(Deserialize)]
 pub(crate) struct FsRevealBody {
     path: String,
+    #[serde(default)]
+    cwd: Option<String>,
 }
 
 pub(crate) async fn api_fs_reveal(
@@ -1430,7 +1449,8 @@ pub(crate) async fn api_fs_reveal(
     let dry_run = auth::is_test_mode(&state.data_dir);
     let data_dir = state.data_dir.clone();
     match tokio::task::spawn_blocking(move || {
-        services::reveal_local_path_in(Some(&data_dir), &body.path, dry_run)
+        let cwd_path = body.cwd.as_deref().map(Path::new);
+        services::reveal_local_path_with_cwd(Some(&data_dir), cwd_path, &body.path, dry_run)
     })
     .await
     {
@@ -1779,7 +1799,7 @@ pub(crate) async fn api_generate_theme(
     let gen_prompt = format!(
         "WF_THEME_GENERATE_V1\n\
 你是一个专业 UI 视觉设计师。请根据下面的用户主题需求，生成高对比度、可读性良好的 Orlo 主题配置。\n\
-严格要求：仅输出一个 ```orlo_theme_spec JSON 代码块，字段包含：\n\
+严格要求：仅输出一个 ```wf_theme_spec JSON 代码块，字段包含：\n\
 - id (小写英文短横线 slug), name, description, base_style (apple|google|soft|graphite), mode (dark|light)\n\
 - custom_colors: {{ light: {{ background, foreground, accent }}, dark: {{ background, foreground, accent }} }} (6位 #RRGGBB 十六进制)\n\
 - tokens: 仅限安全 CSS 变量 (--bg, --bg-elev, --panel, --text, --accent, --accent-soft 等)，禁止 url()/javascript:/分号。\n\n\
@@ -1806,7 +1826,7 @@ THEME_REQUEST: {}",
         return structured_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_theme_spec",
-            "Agent did not return a valid ```orlo_theme_spec JSON block",
+            "Agent did not return a valid ```wf_theme_spec JSON block",
         );
     };
     if let Some(obj) = spec.as_object_mut() {

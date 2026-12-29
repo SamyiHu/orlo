@@ -1,7 +1,12 @@
 import { create } from "zustand";
 import { api, appendAuthToken, waitForBackendReady } from "../api/client";
 import type { BotInfo, BotRunInfo, OverviewData, RunRecord, RunSummary } from "../types";
+import { notifyDesktop } from "../utils/desktopNotify";
+import { formatPermissionNotificationLabel } from "../utils/toolCallDescribe";
 import { useWorkbenchStore } from "./workbenchStore";
+
+const seenWaitingHumanRuns = new Set<string>();
+let seededWaitingHumanRuns = false;
 
 export interface FsPickerRequest {
   title: string;
@@ -72,12 +77,14 @@ interface RunState {
   deleteRun: (runId: string) => Promise<void>;
   reloadWorkflows: () => Promise<void>;
   connectEvents: () => () => void;
+  reconnectEvents: () => void;
 }
 
 let nextToastId = 1;
 let refreshDebounce: ReturnType<typeof setTimeout> | null = null;
 let threadRefreshDebounce: ReturnType<typeof setTimeout> | null = null;
 let delegationRefreshDebounce: ReturnType<typeof setTimeout> | null = null;
+let activeEventReconnect: (() => void) | null = null;
 
 export const useRunStore = create<RunState>((set, get) => ({
   overview: null,
@@ -148,7 +155,7 @@ export const useRunStore = create<RunState>((set, get) => ({
         return ov;
       } catch (err) {
         lastErr = err;
-        console.warn(`[WorkflowADE] refreshOverview attempt ${attempt + 1} failed:`, err);
+        console.warn(`[Orlo] refreshOverview attempt ${attempt + 1} failed:`, err);
         if (attempt < 2) {
           await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
         }
@@ -164,7 +171,38 @@ export const useRunStore = create<RunState>((set, get) => ({
     try {
       const q = get().runSearch.trim();
       const res = await api.listRunSummaries({ limit: 40, search: q || undefined });
-      set({ runs: res.items || [], runsTotal: res.total || 0 });
+      const items = res.items || [];
+      if (!q) {
+        if (!seededWaitingHumanRuns) {
+          for (const r of items) {
+            if (r.status === "WAITING_HUMAN") {
+              seenWaitingHumanRuns.add(`${r.run_id}:${r.current_step_id || ""}`);
+            }
+          }
+          seededWaitingHumanRuns = true;
+        } else {
+          for (const r of items) {
+            if (r.status !== "WAITING_HUMAN") continue;
+            const key = `${r.run_id}:${r.current_step_id || ""}`;
+            if (seenWaitingHumanRuns.has(key)) continue;
+            seenWaitingHumanRuns.add(key);
+            void notifyDesktop(
+              "Orlo · 待人工审批 (L2)",
+              `工作流「${r.workflow_name || r.workflow_id}」正等待人工确认（点击前往待办审批）`,
+              {
+                eventKind: "gateWait",
+                dedupeKey: `gate:${key}`,
+                navigateTo: {
+                  kind: "inbox",
+                  filter: "waiting_human",
+                  runId: r.run_id,
+                },
+              }
+            );
+          }
+        }
+      }
+      set({ runs: items, runsTotal: res.total || 0 });
     } catch {
       // non-fatal
     }
@@ -306,132 +344,181 @@ export const useRunStore = create<RunState>((set, get) => ({
   connectEvents: () => {
     let es: EventSource | null = null;
     let closed = false;
-    void waitForBackendReady().then(() => {
+
+    const openStream = () => {
       if (closed) return;
-      es = new EventSource(appendAuthToken("/api/events"));
-      es.onopen = () => set({ sseConnected: true });
-      es.onerror = () => set({ sseConnected: false });
+      if (es) {
+        es.close();
+        es = null;
+      }
+      const nextEs = new EventSource(appendAuthToken("/api/events"));
+      es = nextEs;
+      nextEs.onopen = () => {
+        if (!closed && es === nextEs) set({ sseConnected: true });
+      };
+      nextEs.onerror = () => {
+        if (!closed && es === nextEs) set({ sseConnected: false });
+      };
 
-    const scheduleSync = (refreshOv = false) => {
-      if (refreshDebounce) clearTimeout(refreshDebounce);
-      refreshDebounce = setTimeout(() => {
-        void get().refreshRuns();
-        const active = get().activeRun;
-        if (active) void get().selectRun(active.run_id);
-        if (refreshOv) {
-          void get().refreshOverview();
-          void get().refreshBots();
-        }
-      }, 150);
-    };
+      const scheduleSync = (refreshOv = false) => {
+        if (refreshDebounce) clearTimeout(refreshDebounce);
+        refreshDebounce = setTimeout(() => {
+          void get().refreshRuns();
+          const active = get().activeRun;
+          if (active) void get().selectRun(active.run_id);
+          if (refreshOv) {
+            void get().refreshOverview();
+            void get().refreshBots();
+          }
+        }, 150);
+      };
 
-    es.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        const type = msg.type;
-        const payload = msg.payload || msg;
+      nextEs.onmessage = (ev) => {
+        if (closed || es !== nextEs) return;
+        try {
+          const msg = JSON.parse(ev.data);
+          const type = msg.type;
+          const payload = msg.payload || msg;
 
-        if (type === "connected") {
-          set({ sseConnected: true });
-          return;
-        }
-        if (type === "overview_updated") {
-          void get().refreshOverview();
-          return;
-        }
-        if (type === "theme_updated") {
-          if (typeof window !== "undefined") {
-            window.dispatchEvent(new CustomEvent("wf:theme_updated", { detail: payload }));
+          if (type === "connected") {
+            set({ sseConnected: true });
+            return;
           }
-          return;
-        }
-        if (type === "memory_silent_extracted") {
-          if (typeof window !== "undefined") {
-            window.dispatchEvent(new CustomEvent("wf:memory_silent_extracted", { detail: payload }));
+          if (type === "overview_updated") {
+            void get().refreshOverview();
+            return;
           }
-          return;
-        }
-        if (type === "delegation_updated") {
-          if (delegationRefreshDebounce) clearTimeout(delegationRefreshDebounce);
-          delegationRefreshDebounce = setTimeout(() => {
-            void useWorkbenchStore.getState().refreshDelegations();
-          }, 220);
-          return;
-        }
-        if (type === "swarm_board_message" || type === "swarm_member_state") {
-          if (typeof window !== "undefined") {
-            window.dispatchEvent(
-              new CustomEvent("wf:swarm_board_event", {
-                detail: { type, ...payload },
-              })
-            );
+          if (type === "theme_updated") {
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(new CustomEvent("wf:theme_updated", { detail: payload }));
+            }
+            return;
           }
-          if (delegationRefreshDebounce) clearTimeout(delegationRefreshDebounce);
-          delegationRefreshDebounce = setTimeout(() => {
-            void useWorkbenchStore.getState().refreshDelegations();
-          }, 260);
-          return;
-        }
-        if (type === "supervisor_updated") {
-          const sid = typeof payload.session_id === "string" ? payload.session_id : "";
-          const st = typeof payload.status === "string" ? payload.status : "";
-          const scopeKind = typeof payload.scope_kind === "string" ? payload.scope_kind : "";
-          const title = typeof payload.title === "string" ? payload.title : undefined;
-          if (sid && st) {
-            useWorkbenchStore.getState().patchThreadStatus(sid, st, title);
-          } else if (sid && title) {
-            useWorkbenchStore.getState().patchThreadTitle(sid, title);
+          if (type === "memory_silent_extracted") {
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(new CustomEvent("wf:memory_silent_extracted", { detail: payload }));
+            }
+            return;
           }
-          if (scopeKind === "bot" || sid.startsWith("sub_")) {
+          if (type === "swarm_board_message" || type === "swarm_member_state") {
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(
+                new CustomEvent("wf:swarm_board_event", {
+                  detail: {
+                    kind: type,
+                    parent_session_id: msg.parent_session_id || payload?.parent_session_id || null,
+                    payload,
+                  },
+                })
+              );
+            }
+            return;
+          }
+          if (type === "delegation_updated") {
             if (delegationRefreshDebounce) clearTimeout(delegationRefreshDebounce);
             delegationRefreshDebounce = setTimeout(() => {
               void useWorkbenchStore.getState().refreshDelegations();
             }, 220);
+            return;
           }
-          if (threadRefreshDebounce) clearTimeout(threadRefreshDebounce);
-          threadRefreshDebounce = setTimeout(() => {
-            void useWorkbenchStore.getState().refreshThreads();
-          }, 180);
-          return;
-        }
-        if (type === "run_log") {
-          const cur = get().activeRun;
-          if (cur && payload.run_id === cur.run_id && payload.entry) {
-            set({
-              activeRun: {
-                ...cur,
-                logs: [...cur.logs, payload.entry],
+          if (type === "supervisor_permission") {
+            const sid = typeof payload.session_id === "string" ? payload.session_id : "";
+            const reqId = typeof payload.request_id === "string" ? payload.request_id : "";
+            const runId = typeof payload.run_id === "string" ? payload.run_id : null;
+            const toolLabel = formatPermissionNotificationLabel(payload);
+            if (sid && reqId && !payload.auto_approved) {
+              void notifyDesktop(
+                "Orlo · 需要授权审批",
+                `Agent 请求执行：${toolLabel}（点击回到审批界面）`,
+                {
+                  eventKind: "gateWait",
+                  dedupeKey: `perm:${reqId}`,
+                  navigateTo: {
+                    kind: "thread_permission",
+                    sessionId: sid,
+                    requestId: reqId,
+                    runId,
+                  },
+                }
+              );
+            }
+            scheduleSync(true);
+            return;
+          }
+          if (type === "supervisor_updated") {
+            const sid = typeof payload.session_id === "string" ? payload.session_id : "";
+            const st = typeof payload.status === "string" ? payload.status : "";
+            const scopeKind = typeof payload.scope_kind === "string" ? payload.scope_kind : "";
+            const title = typeof payload.title === "string" ? payload.title : undefined;
+            if (sid && st) {
+              useWorkbenchStore.getState().patchThreadStatus(sid, st, title);
+            } else if (sid && title) {
+              useWorkbenchStore.getState().patchThreadTitle(sid, title);
+            }
+            if (scopeKind === "bot" || sid.startsWith("sub_")) {
+              if (delegationRefreshDebounce) clearTimeout(delegationRefreshDebounce);
+              delegationRefreshDebounce = setTimeout(() => {
+                void useWorkbenchStore.getState().refreshDelegations();
+              }, 220);
+            }
+            if (threadRefreshDebounce) clearTimeout(threadRefreshDebounce);
+            threadRefreshDebounce = setTimeout(() => {
+              void useWorkbenchStore.getState().refreshThreads();
+            }, 180);
+            return;
+          }
+          if (type === "run_log") {
+            const cur = get().activeRun;
+            if (cur && payload.run_id === cur.run_id && payload.entry) {
+              set({
+                activeRun: {
+                  ...cur,
+                  logs: [...cur.logs, payload.entry],
+                },
+              });
+            }
+            return;
+          }
+          if (type === "node_acp_session" && payload.run_id && payload.step_id && payload.session_id) {
+            set((s) => ({
+              liveNodeSessions: {
+                ...s.liveNodeSessions,
+                [`${payload.run_id}:${payload.step_id}`]: String(payload.session_id),
               },
-            });
+            }));
+            return;
           }
-          return;
-        }
-        if (type === "node_acp_session" && payload.run_id && payload.step_id && payload.session_id) {
-          set((s) => ({
-            liveNodeSessions: {
-              ...s.liveNodeSessions,
-              [`${payload.run_id}:${payload.step_id}`]: String(payload.session_id),
-            },
-          }));
-          return;
-        }
-        if (type === "workflows_updated" || type === "proposal_updated") {
-          scheduleSync(true);
-          return;
-        }
-        if (type === "run_updated" || type === "run_created" || type === "run_deleted" || type === "external_db_changed") {
-          scheduleSync(true);
-        }
+          if (type === "workflows_updated" || type === "proposal_updated") {
+            scheduleSync(true);
+            return;
+          }
+          if (type === "run_updated" || type === "run_created" || type === "run_deleted" || type === "external_db_changed") {
+            scheduleSync(true);
+          }
         } catch {
           // ignore keepalive / non-json
         }
       };
-    });
+    };
+
+    const reconnect = () => {
+      void waitForBackendReady().then(() => {
+        if (!closed) openStream();
+      });
+    };
+    activeEventReconnect = reconnect;
+    reconnect();
 
     return () => {
       closed = true;
+      if (activeEventReconnect === reconnect) activeEventReconnect = null;
       es?.close();
+      es = null;
       set({ sseConnected: false });
     };
+  },
+
+  reconnectEvents: () => {
+    activeEventReconnect?.();
   },
 }));

@@ -14,6 +14,7 @@ import type { UiPrefs } from "../../utils/uiPrefs";
 import type { PrivacyAuditResponse, PrivacyTestResult } from "../../types";
 import { MorphActionButton, type MorphButtonStatus } from "../../components/MorphActionButton";
 import { SlidingIndicatorTrack } from "../../components/SlidingIndicatorTrack";
+import { useI18n } from "../../i18n";
 
 export interface SecurityPrivacyTabProps {
   section: "privacy" | "notifications";
@@ -61,7 +62,7 @@ export interface SecurityPrivacyTabProps {
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
 
-export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
+export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = React.memo(({
   section,
   tabPanelAnimClass,
   settings,
@@ -97,6 +98,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
   handleTestNotification,
   showToast,
 }) => {
+  const { pick, t } = useI18n();
   if (section === "notifications") {
     return (
       <div key="panel-notifications" className={`ade-settings-grid ${tabPanelAnimClass}`.trim()}>
@@ -104,7 +106,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
           <div className="ade-settings-section-bar">
             <h3>
               <Bell size={13.5} />
-              <span>系统与外部通知</span>
+              <span>{pick("系统与外部通知", "System & External Notifications")}</span>
             </h3>
             <div style={{ display: "flex", gap: 6 }}>
               <button
@@ -114,7 +116,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
                 onClick={() => void handleTestNotification()}
               >
                 {testingNotif ? <Loader2 size={12} className="spin" /> : <Send size={12} />}
-                <span>发送测试通知</span>
+                <span>{pick("发送测试通知", "Send Test")}</span>
               </button>
               <button
                 type="button"
@@ -123,7 +125,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
                 onClick={() => void handleSaveSecurity()}
               >
                 <Save size={12} />
-                <span>保存</span>
+                <span>{t("common.save")}</span>
               </button>
             </div>
           </div>
@@ -133,11 +135,14 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
                 <div className="ade-notif-top">
                   <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <strong>Windows 原生系统通知</strong>
-                      <span className="badge mono">desktop</span>
+                      <strong>{pick("Windows 原生系统通知", "Native Desktop Notifications")}</strong>
+                      <span className="badge">{pick("桌面端", "Desktop")}</span>
                     </div>
                     <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                      后台任务完成、需要人工确认或出现异常时通过 Windows 通知中心弹窗提醒
+                      {pick(
+                        "后台任务完成、需要人工确认或出现异常时通过 Windows 通知中心弹窗提醒",
+                        "Notify via OS notification center when tasks finish, require approval, or fail"
+                      )}
                     </span>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -146,18 +151,26 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
                       className="btn btn-xs btn-secondary"
                       onClick={async () => {
                         const ok = await notifyDesktop(
-                          "Orlo · 系统通知测试",
-                          "Windows 原生通知已就绪，后台任务完成或等待审批时会在此提醒。",
-                          { force: true }
+                          pick("Orlo · 系统通知测试", "Orlo · Test Notification"),
+                          pick(
+                            "Windows 原生通知已就绪，点击可跳转至待办审批界面。",
+                            "Desktop notifications are ready. Click to open Approvals."
+                          ),
+                          { force: true, navigateTo: { kind: "inbox", filter: "all" } }
                         );
                         showToast(
-                          ok ? "已发送 Windows 原生测试通知" : "未能唤起系统通知，请检查 Windows 通知权限或勿扰模式",
+                          ok
+                            ? pick("已发送 Windows 原生测试通知", "Sent desktop test notification")
+                            : pick(
+                                "未能唤起系统通知，请检查 Windows 通知权限或勿扰模式",
+                                "Could not send notification; check OS permissions or Do Not Disturb"
+                              ),
                           ok ? "ok" : "error"
                         );
                       }}
                     >
                       <Send size={11} />
-                      <span>测试弹窗</span>
+                      <span>{pick("测试弹窗", "Test Alert")}</span>
                     </button>
                     <label className="ade-switch">
                       <input
@@ -167,10 +180,15 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
                           const next = e.target.checked;
                           setDesktopNotifyState(next);
                           setDesktopNotifyEnabled(next);
-                          showToast(next ? "已开启 Windows 原生系统通知" : "已关闭 Windows 原生系统通知", "info");
+                          showToast(
+                            next
+                              ? pick("已开启 Windows 原生系统通知", "Desktop notifications enabled")
+                              : pick("已关闭 Windows 原生系统通知", "Desktop notifications disabled"),
+                            "info"
+                          );
                         }}
                       />
-                      <span>{desktopNotifyEnabled ? "启用" : "停用"}</span>
+                      <span>{desktopNotifyEnabled ? t("common.enabled") : t("common.disabled")}</span>
                     </label>
                   </div>
                 </div>
@@ -182,7 +200,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
                         checked={uiPrefs.notifyOnlyWhenHidden}
                         onChange={(e) => patchUiPrefs({ notifyOnlyWhenHidden: e.target.checked })}
                       />
-                      <span>仅在窗口失焦或最小化时弹出</span>
+                      <span>{pick("仅在窗口失焦或最小化时弹出", "Only when window is unfocused or minimized")}</span>
                     </label>
                     <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
                       <input
@@ -190,7 +208,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
                         checked={uiPrefs.notifyEvents.replyDone}
                         onChange={(e) => patchUiPrefs({ notifyEvents: { ...uiPrefs.notifyEvents, replyDone: e.target.checked } })}
                       />
-                      <span>回复完成</span>
+                      <span>{pick("回复完成", "Reply completed")}</span>
                     </label>
                     <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
                       <input
@@ -198,7 +216,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
                         checked={uiPrefs.notifyEvents.gateWait}
                         onChange={(e) => patchUiPrefs({ notifyEvents: { ...uiPrefs.notifyEvents, gateWait: e.target.checked } })}
                       />
-                      <span>待人工确认</span>
+                      <span>{pick("待人工确认", "Approval required")}</span>
                     </label>
                     <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
                       <input
@@ -206,14 +224,14 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
                         checked={uiPrefs.notifyEvents.runError}
                         onChange={(e) => patchUiPrefs({ notifyEvents: { ...uiPrefs.notifyEvents, runError: e.target.checked } })}
                       />
-                      <span>运行异常</span>
+                      <span>{pick("运行异常", "Run errors")}</span>
                     </label>
                   </div>
                 )}
               </div>
 
               {channels.length === 0 ? (
-                <div className="ade-empty-hint">暂无配置的外部通知渠道</div>
+                <div className="ade-empty-hint">{pick("暂无配置的外部通知渠道", "No external notification channels configured")}</div>
               ) : (
                 channels.map((ch, idx) => (
                   <div key={ch.id} className="ade-notif-item">
@@ -228,7 +246,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
                           checked={Boolean(ch.enabled)}
                           onChange={(e) => updateChannel(idx, { enabled: e.target.checked })}
                         />
-                        <span>{ch.enabled ? "启用" : "停用"}</span>
+                        <span>{ch.enabled ? t("common.enabled") : t("common.disabled")}</span>
                       </label>
                     </div>
                     {ch.kind !== "local_log" && ch.kind !== "log" && (
@@ -258,12 +276,12 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
   <div key="panel-security" className={`ade-settings-grid ${tabPanelAnimClass}`.trim()}>
     <div className="ade-settings-section">
       <div className="ade-settings-section-bar">
-        <h3>隐私模式</h3>
+        <h3>{pick("隐私模式", "Privacy Gate")}</h3>
         <MorphActionButton
           status={saveSecurityStatus}
-          idleLabel="保存配置"
-          loadingLabel="保存中…"
-          doneLabel="已保存"
+          idleLabel={pick("保存配置", "Save Config")}
+          loadingLabel={t("common.saving")}
+          doneLabel={t("common.saved")}
           idleIcon={<Save size={12.5} />}
           className="btn btn-xs btn-primary"
           disabled={saving}
@@ -274,8 +292,8 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
 
       <div className="ade-settings-row">
         <div className="ade-settings-label">
-          <strong>开启隐私模式</strong>
-          <span>自动隐藏密钥、令牌与下方配置的敏感关键词</span>
+          <strong>{pick("开启隐私模式", "Enable Privacy Gate")}</strong>
+          <span>{pick("自动隐藏密钥、令牌与下方配置的敏感关键词", "Automatically redact secrets, tokens, and custom sensitive keywords")}</span>
         </div>
         <label className="ade-switch">
           <input
@@ -283,15 +301,15 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
             checked={privacyEnabled}
             onChange={(e) => setPrivacyEnabled(e.target.checked)}
           />
-          <span>{privacyEnabled ? "已开启" : "已关闭"}</span>
+          <span>{privacyEnabled ? t("common.enabled") : t("common.disabled")}</span>
         </label>
       </div>
 
       <div className="ade-settings-pair">
         <div className="ade-settings-pair-cell">
           <div className="ade-settings-label">
-            <strong>单字段最大字符数</strong>
-            <span>超出后在 AI 视图截断（100 ~ 20000）</span>
+            <strong>{pick("单字段最大字符数", "Max Chars per Field")}</strong>
+            <span>{pick("超出后在 AI 视图截断（100 ~ 20000）", "Truncate strings in AI view beyond this limit (100–20000)")}</span>
           </div>
           <input
             type="number"
@@ -306,8 +324,8 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
 
         <div className="ade-settings-pair-cell">
           <div className="ade-settings-label">
-            <strong>列表最大条目数</strong>
-            <span>AI 视图数组最大项数（5 ~ 500）</span>
+            <strong>{pick("列表最大条目数", "Max List Items")}</strong>
+            <span>{pick("AI 视图数组最大项数（5 ~ 500）", "Max array items shown in AI view (5–500)")}</span>
           </div>
           <input
             type="number"
@@ -323,8 +341,8 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
 
       <div className="ade-settings-col">
         <div className="ade-settings-label">
-          <strong>自定义敏感关键词（逗号分隔）</strong>
-          <span>字段名或内容命中这些词时自动替换为脱敏占位符</span>
+          <strong>{pick("自定义敏感关键词（逗号分隔）", "Custom Sensitive Keywords (comma-separated)")}</strong>
+          <span>{pick("字段名或内容命中这些词时自动替换为脱敏占位符", "Matches on field names or values are automatically redacted")}</span>
         </div>
         <textarea
           className="input mono"
@@ -342,7 +360,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
       <div className="ade-settings-section-bar">
         <h3>
           <Shield size={13.5} />
-          <span>拦截与脱敏记录</span>
+          <span>{pick("拦截与脱敏记录", "Redaction & Block Audit Log")}</span>
         </h3>
         <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
           <button
@@ -352,7 +370,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
             onClick={() => void loadPrivacyAudit()}
           >
             <RefreshCw size={12} className={privacyAuditLoading ? "spin" : ""} />
-            <span>刷新</span>
+            <span>{t("common.refresh")}</span>
           </button>
           <button
             type="button"
@@ -361,7 +379,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
             onClick={() => void handleClearPrivacyAudit()}
           >
             <Trash2 size={12} />
-            <span>清空</span>
+            <span>{t("common.clear")}</span>
           </button>
         </div>
       </div>
@@ -370,24 +388,24 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
       {/* 3-stat protection summary */}
       <div className="ade-privacy-kpi-row">
         <div className="ade-privacy-kpi">
-          <span className="ade-privacy-kpi-label">累计保护</span>
+          <span className="ade-privacy-kpi-label">{pick("累计保护", "Total Protections")}</span>
           <div className="ade-privacy-kpi-val mono">
             <strong>{privacyAudit?.summary?.total ?? 0}</strong>
-            <span>次 · 今日 {privacyAudit?.summary?.today ?? 0}</span>
+            <span>{pick(`次 · 今日 ${privacyAudit?.summary?.today ?? 0}`, `total · ${privacyAudit?.summary?.today ?? 0} today`)}</span>
           </div>
         </div>
         <div className="ade-privacy-kpi">
-          <span className="ade-privacy-kpi-label">自动脱敏</span>
+          <span className="ade-privacy-kpi-label">{pick("自动脱敏", "Auto-Redacted")}</span>
           <div className="ade-privacy-kpi-val mono">
             <strong>{privacyAudit?.summary?.redacted_total ?? 0}</strong>
-            <span>次 · 隐藏 {privacyAudit?.summary?.hit_total ?? 0} 处</span>
+            <span>{pick(`次 · 隐藏 ${privacyAudit?.summary?.hit_total ?? 0} 处`, `runs · ${privacyAudit?.summary?.hit_total ?? 0} hits`)}</span>
           </div>
         </div>
         <div className="ade-privacy-kpi">
-          <span className="ade-privacy-kpi-label">敏感拦截</span>
+          <span className="ade-privacy-kpi-label">{pick("敏感拦截", "Blocked Access")}</span>
           <div className="ade-privacy-kpi-val mono">
             <strong>{privacyAudit?.summary?.blocked_total ?? 0}</strong>
-            <span>次高敏访问</span>
+            <span>{pick("次高敏访问", "sensitive blocks")}</span>
           </div>
         </div>
       </div>
@@ -395,17 +413,20 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
       {/* Interactive self-test bar */}
       <div className="ade-privacy-test-box">
         <div className="ade-privacy-test-head">
-          <span>即时验证脱敏效果</span>
+          <span>{pick("即时验证脱敏效果", "Live Redaction Test")}</span>
           <button
             type="button"
             className="btn btn-xs btn-ghost"
             onClick={() =>
               setPrivacyTestText(
-                "连接内网 192.168.10.25，api_key=sk-demo987654321，本地目录 C:\\Users\\Alice\\Desktop\\secret"
+                pick(
+                  "连接内网 192.168.10.25，api_key=sk-demo987654321，本地目录 C:\\Users\\Alice\\Desktop\\secret",
+                  "Host 192.168.10.25, api_key=sk-demo987654321, local dir C:\\Users\\Alice\\Desktop\\secret"
+                )
               )
             }
           >
-            填入示例
+            {pick("填入示例", "Fill Sample")}
           </button>
         </div>
         <div className="ade-privacy-test-row">
@@ -413,7 +434,10 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
             type="text"
             className="input mono"
             data-testid="privacy-test-input"
-            placeholder="粘贴一段含密钥、IP、本机路径或自定义敏感词的文本，立即验证效果..."
+            placeholder={pick(
+              "粘贴一段含密钥、IP、本机路径或自定义敏感词的文本，立即验证效果...",
+              "Paste text containing secrets, IPs, local paths, or keywords to test…"
+            )}
             value={privacyTestText}
             onChange={(e) => setPrivacyTestText(e.target.value)}
             onKeyDown={(e) => {
@@ -431,7 +455,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
             onClick={() => void handleTestPrivacySample()}
           >
             {privacyTesting ? <Loader2 size={13} className="spin" /> : <Shield size={13} />}
-            <span>测试效果</span>
+            <span>{pick("测试效果", "Run Test")}</span>
           </button>
         </div>
         {privacyTestResult && (
@@ -447,10 +471,10 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
                 }`}
               >
                 {!privacyTestResult.enabled
-                  ? "隐私模式已关闭"
+                  ? pick("隐私模式已关闭", "Privacy Gate Disabled")
                   : privacyTestResult.hit_count > 0
-                    ? `已隐藏 ${privacyTestResult.hit_count} 处`
-                    : "未命中敏感规则"}
+                    ? pick(`已隐藏 ${privacyTestResult.hit_count} 处`, `Redacted ${privacyTestResult.hit_count}`)
+                    : pick("未命中敏感规则", "No Sensitive Matches")}
               </span>
               {privacyTestResult.categories.map((cat) => (
                 <span key={cat} className="ade-privacy-cat-tag">
@@ -465,11 +489,11 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
 
       {/* Filter + Audit Entries */}
       <div className="ade-privacy-audit-toolbar">
-        <SlidingIndicatorTrack activeKey={privacyAuditFilter} className="ade-pill-tabs" role="tablist" ariaLabel="筛选隐私保护记录">
+        <SlidingIndicatorTrack activeKey={privacyAuditFilter} className="ade-pill-tabs" role="tablist" ariaLabel={pick("筛选隐私保护记录", "Filter privacy audit log")}>
           {([
-            ["all", "全部"],
-            ["redacted", "自动脱敏"],
-            ["blocked", "敏感拦截"],
+            ["all", t("common.all")],
+            ["redacted", pick("自动脱敏", "Redacted")],
+            ["blocked", pick("敏感拦截", "Blocked")],
           ] as const).map(([key, label]) => (
             <button
               key={key}
@@ -497,8 +521,11 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
               <Shield size={16} />
               <span>
                 {allEntries.length === 0
-                  ? "暂无拦截或脱敏记录。隐私模式开启后，每次自动隐藏敏感信息或拦截高敏文件都会显示在这里；你也可以点击上方「填入示例」立即体验。"
-                  : "当前筛选分类下暂无记录。"}
+                  ? pick(
+                      "暂无拦截或脱敏记录。隐私模式开启后，每次自动隐藏敏感信息或拦截高敏文件都会显示在这里；你也可以点击上方「填入示例」立即体验。",
+                      "No audit entries yet. When Privacy Gate is enabled, redactions and blocked file accesses appear here. Click \"Fill Sample\" above to test."
+                    )
+                  : pick("当前筛选分类下暂无记录。", "No entries match this filter.")}
               </span>
             </div>
           );
@@ -518,7 +545,7 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
                         isBlocked ? "is-blocked" : "is-redacted"
                       }`}
                     >
-                      {isBlocked ? "敏感拦截" : "自动脱敏"}
+                      {isBlocked ? pick("敏感拦截", "Blocked") : pick("自动脱敏", "Redacted")}
                     </span>
                     <span className="ade-privacy-src-pill">{entry.source}</span>
                     {(entry.categories || []).map((cat) => (
@@ -546,4 +573,4 @@ export const SecurityPrivacyTab: React.FC<SecurityPrivacyTabProps> = ({
     </div>
   </div>
   );
-};
+});

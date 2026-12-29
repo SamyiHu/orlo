@@ -884,7 +884,7 @@ impl UsageQuotaRegistry {
                     .request(method, &url)
                     .timeout(timeout)
                     .header("Accept", "application/json")
-                    .header("User-Agent", "WorkflowADE/2.0");
+                    .header("User-Agent", "Orlo/2.0");
                 if let Some(hdrs) = prov.get("headers").and_then(|v| v.as_object()) {
                     for (k, v) in hdrs {
                         if let Some(vs) = v.as_str() {

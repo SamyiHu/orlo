@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 
 import type { DiffInlineComment } from "../utils/diffComments";
+import { useI18n } from "../i18n";
 export type { DiffInlineComment };
 export { formatDiffCommentsMarkdown } from "../utils/diffComments";
 
@@ -108,6 +109,7 @@ const InlineCommentEditor: React.FC<InlineCommentEditorProps> = ({
   onSendDirect,
   onCancel,
 }) => {
+  const { pick, t } = useI18n();
   const [startLine, setStartLine] = useState(initialStart);
   const [endLine, setEndLine] = useState(initialEnd);
   const [text, setText] = useState("");
@@ -153,16 +155,16 @@ const InlineCommentEditor: React.FC<InlineCommentEditorProps> = ({
       <div className="ade-diff-comment-box-head">
         <span className="ade-diff-comment-range-tag mono">
           <MessageSquare size={11} />
-          <span>{side === "old" ? "原代码" : "变更后"}</span>
+          <span>{side === "old" ? pick("原代码", "Original") : pick("变更后", "Modified")}</span>
         </span>
-        <label className="ade-diff-range-inputs mono" title="可调整起止行号，或按住 Shift 点击行号快速选范围">
+        <label className="ade-diff-range-inputs mono" title={pick("可调整起止行号，或按住 Shift 点击行号快速选范围", "Adjust line range, or Shift+Click another line")}>
           <span>L</span>
           <input
             type="number"
             min={1}
             max={Math.max(1, maxLine || 99999)}
             value={startLine}
-            aria-label="起始行号"
+            aria-label={pick("起始行号", "Start line")}
             onChange={(e) => setStartLine(Number(e.target.value) || 1)}
           />
           <span>–</span>
@@ -171,16 +173,16 @@ const InlineCommentEditor: React.FC<InlineCommentEditorProps> = ({
             min={1}
             max={Math.max(1, maxLine || 99999)}
             value={endLine}
-            aria-label="结束行号"
+            aria-label={pick("结束行号", "End line")}
             onChange={(e) => setEndLine(Number(e.target.value) || startLine)}
           />
         </label>
-        <span className="ade-diff-comment-hint">Shift+点击可选范围 · Ctrl+Enter 加入</span>
+        <span className="ade-diff-comment-hint">{pick("Shift+点击可选范围 · Ctrl+Enter 加入", "Shift+Click for range · Ctrl+Enter to queue")}</span>
         <button
           type="button"
           className="ade-icon-btn sm"
           style={{ marginLeft: "auto" }}
-          title="取消批注"
+          title={pick("取消批注", "Cancel comment")}
           onClick={onCancel}
         >
           <X size={12} />
@@ -190,7 +192,7 @@ const InlineCommentEditor: React.FC<InlineCommentEditorProps> = ({
         ref={textareaRef}
         className="ade-diff-comment-textarea"
         rows={2}
-        placeholder="输入对所选代码行的修改意见或审查批注…"
+        placeholder={pick("输入对所选代码行的修改意见或审查批注…", "Add a review comment or requested change for these lines…")}
         value={text}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
@@ -205,7 +207,7 @@ const InlineCommentEditor: React.FC<InlineCommentEditorProps> = ({
       />
       <div className="ade-diff-comment-box-foot">
         <button type="button" className="btn btn-xs btn-ghost" onClick={onCancel}>
-          取消
+          {t("common.cancel")}
         </button>
         <button
           type="button"
@@ -215,7 +217,7 @@ const InlineCommentEditor: React.FC<InlineCommentEditorProps> = ({
           onClick={handleSubmitQueue}
         >
           <MessageSquarePlus size={11} />
-          <span>加入批注队列</span>
+          <span>{pick("加入批注队列", "Queue Comment")}</span>
         </button>
         <button
           type="button"
@@ -225,7 +227,7 @@ const InlineCommentEditor: React.FC<InlineCommentEditorProps> = ({
           onClick={handleSubmitDirect}
         >
           <Send size={11} />
-          <span>注入对话</span>
+          <span>{pick("注入对话", "Send to Chat")}</span>
         </button>
       </div>
     </div>
@@ -266,6 +268,7 @@ const ChunkedPatchViewer: React.FC<{
   commentsByLine,
   onRemoveComment,
 }) => {
+  const { pick } = useI18n();
   const lines = useMemo(() => {
     if (patch && patch.length > 0) {
       return patch.split(/\r?\n/);
@@ -313,7 +316,7 @@ const ChunkedPatchViewer: React.FC<{
                 <button
                   type="button"
                   className="ade-diff-chunk-add-btn"
-                  title="点击批注此行（Shift+点击选择行范围）"
+                  title={pick("点击批注此行（Shift+点击选择行范围）", "Comment on this line (Shift+Click for range)")}
                   onClick={(e) => onPickLine(lineNo, e.shiftKey)}
                 >
                   <Plus size={10} />
@@ -334,7 +337,7 @@ const ChunkedPatchViewer: React.FC<{
                   <button
                     type="button"
                     className="ade-icon-btn sm"
-                    title="移除该条批注"
+                    title={pick("移除该条批注", "Remove comment")}
                     onClick={() => onRemoveComment(c.id)}
                   >
                     <Trash2 size={11} />
@@ -353,7 +356,10 @@ const ChunkedPatchViewer: React.FC<{
             className="btn btn-xs btn-secondary"
             onClick={() => setVisibleCount((c) => c + CHUNK_STEP_LINES)}
           >
-            加载更多 (+{Math.min(CHUNK_STEP_LINES, remaining)} 行 · 剩余 {remaining} 行)
+            {pick(
+              `加载更多 (+${Math.min(CHUNK_STEP_LINES, remaining)} 行 · 剩余 ${remaining} 行)`,
+              `Load more (+${Math.min(CHUNK_STEP_LINES, remaining)} lines · ${remaining} left)`
+            )}
           </button>
           {remaining <= 2500 && (
             <button
@@ -361,7 +367,7 @@ const ChunkedPatchViewer: React.FC<{
               className="btn btn-xs btn-ghost"
               onClick={() => setVisibleCount(lines.length)}
             >
-              全部展开 ({lines.length} 行)
+              {pick(`全部展开 (${lines.length} 行)`, `Expand all (${lines.length} lines)`)}
             </button>
           )}
         </div>
@@ -387,6 +393,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
   onQuoteToChat,
   onClose,
 }) => {
+  const { pick, t } = useI18n();
   const [theme, setTheme] = useState<"dark" | "light">(() =>
     typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "light"
       ? "light"
@@ -563,7 +570,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
 
   const stMeta = STATUS_BADGE[fileDetail?.status || "M"] || STATUS_BADGE.M;
   const pathParts = (fileDetail?.path || "").split("/");
-  const fileName = pathParts.pop() || fileDetail?.path || "选择文件";
+  const fileName = pathParts.pop() || fileDetail?.path || pick("选择文件", "Select File");
   const fileDir = pathParts.join("/");
 
   return (
@@ -573,33 +580,33 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
     >
       <header className="ade-diff-toolbar">
         <div className="ade-diff-controls-left">
-          <div className="seg-control" title="切换 Diff 视图模式">
+          <div className="seg-control" title={pick("切换 Diff 视图模式", "Switch diff view mode")}>
             <button
               type="button"
               className={`seg-btn ${viewMode === DiffModeEnum.Unified ? "active" : ""}`}
-              title="统一视图 (Unified)"
+              title={pick("统一视图", "Unified")}
               style={{ height: 22, padding: "0 7px", fontSize: 11 }}
               onClick={() => setViewMode(DiffModeEnum.Unified)}
             >
               <Rows2 size={11} />
-              <span className="ade-diff-seg-label">Unified</span>
+              <span className="ade-diff-seg-label">{pick("统一视图", "Unified")}</span>
             </button>
             <button
               type="button"
               className={`seg-btn ${viewMode === DiffModeEnum.Split ? "active" : ""}`}
-              title="分栏视图 (Split)"
+              title={pick("分栏视图", "Split")}
               style={{ height: 22, padding: "0 7px", fontSize: 11 }}
               onClick={() => setViewMode(DiffModeEnum.Split)}
             >
               <Columns2 size={11} />
-              <span className="ade-diff-seg-label">Split</span>
+              <span className="ade-diff-seg-label">{pick("分栏对比", "Split")}</span>
             </button>
           </div>
 
           <button
             type="button"
             className={`btn btn-xs ${wrap ? "btn-tinted" : "btn-ghost"}`}
-            title="自动换行"
+            title={pick("自动换行", "Word Wrap")}
             onClick={() => setWrap((w) => !w)}
           >
             <WrapText size={12} />
@@ -608,7 +615,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
           <button
             type="button"
             className="btn btn-xs btn-ghost"
-            title="上一个改动块 (Prev Hunk)"
+            title={pick("上一个改动块", "Previous Hunk")}
             onClick={() => jumpHunk(-1)}
           >
             <ArrowUp size={12} />
@@ -616,7 +623,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
           <button
             type="button"
             className="btn btn-xs btn-ghost"
-            title="下一个改动块 (Next Hunk)"
+            title={pick("下一个改动块", "Next Hunk")}
             onClick={() => jumpHunk(1)}
           >
             <ArrowDown size={12} />
@@ -629,20 +636,20 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
               <button
                 type="button"
                 className="btn btn-xs btn-tinted"
-                title="引用此 Diff 片段到对话输入框"
+                title={pick("引用此 Diff 片段到对话输入框", "Quote this diff into composer")}
                 onClick={() => onQuoteToChat(fileDetail)}
               >
                 <MessageSquarePlus size={12} />
-                <span>引用</span>
+                <span>{pick("引用", "Quote")}</span>
               </button>
               <button
                 type="button"
                 className="btn btn-xs btn-danger-tinted"
-                title="回滚此文件到 HEAD 状态"
+                title={pick("回滚此文件到 HEAD 状态", "Revert file to HEAD")}
                 onClick={() => onRevert(fileDetail.path)}
               >
                 <RotateCcw size={11} />
-                <span>回滚</span>
+                <span>{pick("回滚", "Revert")}</span>
               </button>
             </>
           )}
@@ -650,7 +657,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
           <button
             type="button"
             className="btn btn-xs btn-ghost"
-            title="刷新当前文件 Diff"
+            title={pick("刷新当前文件 Diff", "Refresh diff")}
             disabled={loading}
             onClick={onRefresh}
           >
@@ -660,7 +667,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
           <button
             type="button"
             className="btn btn-xs btn-ghost"
-            title={layoutMode === "full" ? "切换为与对话左右分屏" : "展开全宽 Diff 审阅"}
+            title={layoutMode === "full" ? pick("切换为与对话左右分屏", "Switch to split view") : pick("展开全宽 Diff 审阅", "Expand full width")}
             onClick={onToggleLayout}
           >
             {layoutMode === "full" ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
@@ -670,7 +677,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
             type="button"
             className="btn btn-xs btn-ghost ade-split-close-btn"
             data-testid="diff-review-close-btn"
-            title="关闭 Diff 审阅视图"
+            title={pick("关闭 Diff 审阅视图", "Close diff review")}
             onClick={onClose}
           >
             <X size={13} />
@@ -693,8 +700,11 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
         </div>
         <div className="ade-diff-file-bar-right">
           {fileDetail && !fileDetail.is_binary && !fileDetail.is_truncated && onAddComment && (
-            <span className="ade-diff-annotate-tip" title="悬停代码行点击 + 发起批注，按住 Shift 再点另一行可选中多行范围">
-              + 行级批注 · Shift 多行
+            <span
+              className="ade-diff-annotate-tip"
+              title={pick("悬停代码行点击 + 发起批注，按住 Shift 再点另一行可选中多行范围", "Hover a line and click + to comment; Shift+Click another line for multi-line range")}
+            >
+              {pick("+ 行级批注 · Shift 多行", "+ Comment · Shift range")}
             </span>
           )}
           {fileDetail && !fileDetail.is_binary && (
@@ -710,9 +720,11 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
         <div className="ade-diff-comment-bar" data-testid="diff-comment-queue-bar">
           <MessageSquare size={12} style={{ color: "var(--accent)", flexShrink: 0 }} />
           <span className="ade-diff-comment-bar-text">
-            待发批注 <strong className="mono">{comments.length}</strong> 条
+            {pick("待发批注 ", "Queued comments ")}
+            <strong className="mono">{comments.length}</strong>
+            {pick(" 条", "")}
             {fileDetail && currentFileComments.length > 0 && currentFileComments.length < comments.length
-              ? `（当前文件 ${currentFileComments.length} 条）`
+              ? pick(`（当前文件 ${currentFileComments.length} 条）`, ` (${currentFileComments.length} in this file)`)
               : ""}
           </span>
           <div className="ade-diff-comment-bar-actions">
@@ -724,7 +736,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
                 onClick={() => onSendCommentsToChat(comments, false)}
               >
                 <Send size={11} />
-                <span>注入对话输入框</span>
+                <span>{pick("注入对话输入框", "Send to Composer")}</span>
               </button>
             )}
             {onClearComments && (
@@ -733,7 +745,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
                 className="btn btn-xs btn-ghost"
                 onClick={onClearComments}
               >
-                清空
+                {t("common.clear")}
               </button>
             )}
           </div>
@@ -750,16 +762,16 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
         {loading ? (
           <div className="ade-diff-placeholder">
             <RefreshCw size={16} className="spin" style={{ color: "var(--accent)" }} />
-            <span>正在加载结构化 Diff...</span>
+            <span>{pick("正在加载结构化 Diff...", "Loading structured diff…")}</span>
           </div>
         ) : !fileDetail ? (
           <div className="ade-diff-placeholder">
-            <span>在右侧变更列表中点击任意文件即可展开宽屏 Diff 审阅</span>
+            <span>{pick("在右侧变更列表中点击任意文件即可展开宽屏 Diff 审阅", "Select any file in the changed-files list to inspect its diff")}</span>
           </div>
         ) : fileDetail.is_binary || fileDetail.is_truncated ? (
           <div className="ade-diff-placeholder">
             <AlertTriangle size={18} style={{ color: "var(--amber)" }} />
-            <div style={{ fontWeight: 600, color: "var(--text)" }}>{fileDetail.reason || "文件已折叠"}</div>
+            <div style={{ fontWeight: 600, color: "var(--text)" }}>{fileDetail.reason || pick("文件已折叠", "File collapsed")}</div>
             <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
               {fileDetail.path} · {(fileDetail.file_size / 1024).toFixed(1)} KB
             </div>
@@ -769,7 +781,10 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
             <div className="ade-diff-fast-banner">
               <Zap size={13} style={{ color: "var(--emerald)", flexShrink: 0 }} />
               <span>
-                大文件高性能预览（{estimatedLines.toLocaleString()} 行 · {(totalChars / 1024).toFixed(0)} KB）· 已分块渲染以保持 60 FPS
+                {pick(
+                  `大文件高性能预览（${estimatedLines.toLocaleString()} 行 · ${(totalChars / 1024).toFixed(0)} KB）· 已分块渲染以保持 60 FPS`,
+                  `Fast chunked preview (${estimatedLines.toLocaleString()} lines · ${(totalChars / 1024).toFixed(0)} KB) to stay at 60 FPS`
+                )}
               </span>
               <button
                 type="button"
@@ -777,7 +792,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
                 style={{ marginLeft: "auto" }}
                 onClick={handleEnableRich}
               >
-                切换完整语法视图
+                {pick("切换完整语法视图", "Switch to Full Syntax View")}
               </button>
             </div>
             <ChunkedPatchViewer
@@ -872,7 +887,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
                     {data.map((c) => (
                       <div key={c.id} className="ade-diff-comment-saved" data-testid="diff-saved-comment-row">
                         <span className="ade-diff-comment-range-tag mono">
-                          {c.side === "old" ? "原" : "新"} L
+                          {c.side === "old" ? pick("原", "Old") : pick("新", "New")} L
                           {c.startLine === c.endLine ? c.startLine : `${c.startLine}-${c.endLine}`}
                         </span>
                         <span className="ade-diff-comment-saved-txt">{c.comment}</span>
@@ -880,7 +895,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
                           <button
                             type="button"
                             className="ade-icon-btn sm"
-                            title="移除该条批注"
+                            title={pick("移除该条批注", "Remove comment")}
                             onClick={() => onRemoveComment(c.id)}
                           >
                             <Trash2 size={11} />
@@ -894,7 +909,7 @@ export const DiffReviewPane: React.FC<DiffReviewPaneProps> = React.memo(({
             />
           </div>
         ) : (
-          <pre className="ade-diff-fallback mono">{fileDetail.patch || "(无文本差异)"}</pre>
+          <pre className="ade-diff-fallback mono">{fileDetail.patch || pick("(无文本差异)", "(No textual diff)")}</pre>
         )}
       </div>
     </section>

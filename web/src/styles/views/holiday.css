@@ -400,11 +400,51 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
 
 /* Active Editorial Conversation Stream */
 .ade-chat-scroll {
+  --sb-thumb: transparent;
+  transition: --sb-thumb 200ms ease;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
-  padding: 22px 36px 72px 24px;
+  padding: 22px 30px 72px 24px;
+}
+
+.ade-chat-scroll[data-scrolling="1"],
+.ade-chat-scroll[data-sb-edge="1"],
+.ade-chat-scroll[data-sb-dragging="1"] {
+  --sb-thumb: var(--scrollbar-thumb);
+}
+
+.ade-chat-scroll[data-sb-dragging="1"] {
+  --sb-thumb: var(--scrollbar-thumb-hover);
+}
+
+.ade-chat-scroll::-webkit-scrollbar {
+  width: 10px;
+}
+
+.ade-chat-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--sb-thumb, transparent);
+  background-clip: padding-box;
+  border: 3px solid transparent;
+  border-radius: 999px;
+  min-height: 36px;
+}
+
+.ade-chat-scroll[data-scrolling="1"]::-webkit-scrollbar-thumb,
+.ade-chat-scroll[data-sb-edge="1"]::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+}
+
+.ade-chat-scroll[data-sb-dragging="1"]::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb-hover);
+  border-width: 2px;
+}
+
+.ade-chat-scroll[data-sb-edge="1"]::-webkit-scrollbar-thumb:hover,
+.ade-chat-scroll::-webkit-scrollbar-thumb:active {
+  background-color: var(--scrollbar-thumb-hover);
+  border-width: 2px;
 }
 
 .ade-chat-scroll.has-minimap {
@@ -418,6 +458,13 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
   flex-direction: column;
   gap: 22px;
   font-size: var(--text-md, 14px);
+}
+
+.ade-chat-column > .ade-msg-ai:nth-last-child(n + 8),
+.ade-chat-column > .ade-msg-user:nth-last-child(n + 8),
+.ade-chat-column > .trace-group:nth-last-child(n + 8) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 160px;
 }
 
 .ade-offline-banner {
@@ -447,17 +494,38 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
 .ade-msg-user {
   display: flex;
   justify-content: flex-end;
+  /* Zero-layout-shift paint buffer so content-visibility:auto never clips hover actions below bubble or flash rings */
+  padding: 3px 3px 32px 3px;
+  margin: -3px -3px -32px -3px;
+}
+
+@keyframes ade-msg-flash-highlight {
+  0% {
+    background-color: color-mix(in srgb, var(--accent) 18%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.ade-msg-ai.is-msg-flash {
+  border-radius: 10px;
+  padding: 6px 8px;
+  margin: -6px -8px;
+  animation: ade-msg-flash-highlight 1.5s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .ade-msg-user-bubble {
   max-width: 82%;
-  padding: 10px 14px;
-  border-radius: 13px 13px 4px 13px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
+  padding: 9px 15px;
+  border-radius: 18px 18px 5px 18px;
+  background: color-mix(in srgb, var(--text) 5.5%, var(--bg-panel));
+  border: 1px solid transparent;
   color: var(--text);
   font-size: var(--text-md);
-  line-height: 1.6;
+  line-height: 1.56;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -634,28 +702,28 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
 }
 
 .ade-chat-column > .trace-group.is-unified + .ade-msg-ai.is-flow {
-  margin-top: -10px;
+  margin-top: -12px;
 }
 
 .ade-chat-column > .trace-group.is-unified.has-visible-prose + .ade-msg-ai.is-flow {
-  margin-top: -14px;
+  margin-top: -12px;
 }
 
 .ade-chat-column > .ade-msg-ai.is-intermediate + .trace-group,
 .ade-chat-column > .ade-msg-ai.is-intermediate + .ade-live-turn {
-  margin-top: -12px;
+  margin-top: -10px;
 }
 
 .ade-chat-column > .trace-group + .trace-group.is-continuation,
 .ade-chat-column > .ade-msg-ai.is-intermediate + .ade-msg-ai.is-flow,
 .ade-chat-column > .ade-live-turn + .ade-msg-ai.is-flow {
-  margin-top: -14px;
+  margin-top: -12px;
 }
 
 .ade-msg-ai-body {
-  padding-left: 27px;
+  padding-left: 0;
   font-size: var(--text-md);
-  line-height: 1.68;
+  line-height: 1.72;
   color: var(--text);
 }
 
@@ -663,8 +731,8 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding-left: 24px;
-  margin-top: 6px;
+  padding-left: 0;
+  margin-top: 10px;
   min-height: 26px;
   color: var(--text-subtle);
   opacity: 0.72;
@@ -672,7 +740,7 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
 }
 
 .ade-msg-ai-foot.is-streaming-foot {
-  opacity: 0.65;
+  opacity: 0.88;
 }
 
 .ade-msg-ai-foot-actions {
@@ -682,11 +750,69 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
   animation: ade-foot-fade-in 180ms ease both;
 }
 
+.ade-msg-ai-live-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1;
+}
+
+.ade-msg-ai-live-spin {
+  flex-shrink: 0;
+  color: var(--accent);
+  opacity: 0.85;
+}
+
 .ade-msg-ai-live-elapsed {
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-subtle);
-  padding-left: 3px;
+  padding-left: 0;
+  white-space: nowrap;
+  flex-shrink: 0;
   line-height: 1;
+}
+
+.ade-msg-ai-live-sep {
+  font-size: 11px;
+  color: var(--text-subtle);
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.ade-msg-ai-live-status {
+  min-width: 0;
+  max-width: min(520px, 65vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  line-height: 1.25;
+  color: var(--text-muted);
+}
+
+.ade-msg-ai-live-status.tone-warn {
+  color: var(--amber);
+}
+
+button.ade-msg-ai-live-status.is-clickable {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font-family: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: color 140ms ease;
+}
+
+button.ade-msg-ai-live-status.is-clickable:hover {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 @keyframes ade-foot-fade-in {
@@ -710,22 +836,22 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
 }
 
 .ade-thought-block {
-  padding-left: 27px;
+  padding-left: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
 .ade-live-turn {
-  padding-left: 27px;
+  padding-left: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 /* Collapsible Tool Call Card */
 .ade-tool-card {
-  margin-left: 27px;
+  margin-left: 0;
   border-radius: 9px;
   border: 1px solid var(--border);
   background: var(--bg-panel);

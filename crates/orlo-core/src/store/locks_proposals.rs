@@ -158,11 +158,20 @@ pub fn renew_lock(
         return Ok(None);
     }
     let conn = ensure_runtime_tables(data_dir)?;
-    let expires_iso = utc_now_plus_secs_iso(ttl_seconds.clamp(30, 86400 * 7));
+    let add_secs = ttl_seconds.clamp(30, 86400 * 7);
     let affected = conn
         .execute(
-            "UPDATE resource_locks SET expires_at = ?1 WHERE resource = ?2",
-            rusqlite::params![expires_iso, resource],
+            "UPDATE resource_locks \
+             SET expires_at = strftime(\
+                 '%Y-%m-%dT%H:%M:%SZ', \
+                 MIN(\
+                     unixepoch('now') + 604800, \
+                     MAX(unixepoch('now'), COALESCE(unixepoch(expires_at), unixepoch('now'))) + ?1\
+                 ), \
+                 'unixepoch'\
+             ) \
+             WHERE resource = ?2",
+            rusqlite::params![add_secs, resource],
         )
         .map_err(|e| format!("renew lock failed: {}", e))?;
     if affected == 0 {

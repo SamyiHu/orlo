@@ -212,7 +212,7 @@ pub struct AcpProviderPatchInput {
 }
 
 /// Generic, zero-private-data default `registry/harnesses.json` used when bootstrapping
-/// standalone clean-machine installs (`%LOCALAPPDATA%\WorkflowADE`).
+/// standalone clean-machine installs (`%LOCALAPPDATA%\Orlo`).
 pub fn default_harnesses_registry_json() -> Value {
     json!({
         "harnesses": {
@@ -1177,6 +1177,11 @@ fn model_options_cache() -> &'static StdMutex<HashMap<String, Value>> {
     CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
+fn effort_options_cache() -> &'static StdMutex<HashMap<String, Value>> {
+    static CACHE: OnceLock<StdMutex<HashMap<String, Value>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
 pub fn record_provider_model_option(provider_id: &str, opt: Value) {
     let pid = provider_id.trim();
     if pid.is_empty() {
@@ -1201,6 +1206,35 @@ pub fn record_provider_model_option(provider_id: &str, opt: Value) {
 pub fn get_cached_provider_model_option(provider_id: &str) -> Option<Value> {
     let pid = provider_id.trim();
     model_options_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(pid).cloned())
+}
+
+pub fn record_provider_effort_option(provider_id: &str, opt: Value) {
+    let pid = provider_id.trim();
+    if pid.is_empty() {
+        return;
+    }
+    let has_choices = opt
+        .get("options")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if !has_choices {
+        return;
+    }
+    if let Ok(mut guard) = effort_options_cache().lock() {
+        if guard.len() >= 64 && !guard.contains_key(pid) {
+            guard.clear();
+        }
+        guard.insert(pid.to_string(), opt);
+    }
+}
+
+pub fn get_cached_provider_effort_option(provider_id: &str) -> Option<Value> {
+    let pid = provider_id.trim();
+    effort_options_cache()
         .lock()
         .ok()
         .and_then(|g| g.get(pid).cloned())
@@ -1762,49 +1796,49 @@ impl AcpClient {
                     continue;
                 }
 
-                // 2. Inbound agent->client request (spawned so waiting for human approval never blocks stdout)
-                if has_id && method.is_some() {
-                    let req_id_val = msg.get("id").cloned().unwrap_or(Value::Null);
-                    let m = method.unwrap();
-                    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
-                    let wr = Arc::clone(&r_writer);
-                    let handler_opt = on_request.clone();
-                    tokio::spawn(async move {
-                        let reply = match handler_opt {
-                            Some(h) => match h(m, params).await {
-                                Ok(res) => json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id_val,
-                                    "result": res
-                                }),
-                                Err(err_msg) => json!({
-                                    "jsonrpc": "2.0",
-                                    "id": req_id_val,
-                                    "error": { "code": -32000, "message": err_msg }
-                                }),
-                            },
-                            None => json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id_val,
-                                "error": { "code": -32601, "message": format!("Client does not implement {}", m) }
-                            }),
-                        };
-                        let mut g = wr.lock().await;
-                        if let Some(w) = g.as_mut() {
-                            let line = format!("{}\n", reply);
-                            let _ = w.write_all(line.as_bytes()).await;
-                            let _ = w.flush().await;
-                        }
-                    });
-                    continue;
-                }
-
-                // 3. Notification (session/update)
-                if let Some(m) = method {
-                    if let Some(ref nh) = on_notification {
+                match (has_id, method) {
+                    // 2. Inbound agent->client request (spawned so waiting for human approval never blocks stdout)
+                    (true, Some(m)) => {
+                        let req_id_val = msg.get("id").cloned().unwrap_or(Value::Null);
                         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
-                        nh(m, params).await;
+                        let wr = Arc::clone(&r_writer);
+                        let handler_opt = on_request.clone();
+                        tokio::spawn(async move {
+                            let reply = match handler_opt {
+                                Some(h) => match h(m, params).await {
+                                    Ok(res) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id_val,
+                                        "result": res
+                                    }),
+                                    Err(err_msg) => json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id_val,
+                                        "error": { "code": -32000, "message": err_msg }
+                                    }),
+                                },
+                                None => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id_val,
+                                    "error": { "code": -32601, "message": format!("Client does not implement {}", m) }
+                                }),
+                            };
+                            let mut g = wr.lock().await;
+                            if let Some(w) = g.as_mut() {
+                                let line = format!("{}\n", reply);
+                                let _ = w.write_all(line.as_bytes()).await;
+                                let _ = w.flush().await;
+                            }
+                        });
                     }
+                    // 3. Notification (session/update)
+                    (false, Some(m)) => {
+                        if let Some(ref nh) = on_notification {
+                            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                            nh(m, params).await;
+                        }
+                    }
+                    _ => {}
                 }
             }
 
@@ -1981,8 +2015,8 @@ impl AcpClient {
     }
 
     /// Starts an ACP/CLI provider while merging optional per-host runtime environment variables
-    /// (e.g. `ORLO_API_URL`, `ORLO_API_TOKEN`, `ORLO_BROWSER_TOKEN`, `ORLO_ROOT`, and
-    /// `WF_EXTRA_PATH_DIR` prepended to `PATH` so agents can invoke `orlo browser ...` directly).
+    /// (e.g. `ORLO_API_URL`, `ORLO_API_TOKEN`, `ORLO_ROOT`, and `WF_EXTRA_PATH_DIR`
+    /// prepended to `PATH` so agents can invoke `wf browser ...` directly from shell tools).
     #[allow(clippy::too_many_arguments)]
     pub fn start_for_provider_with_env(
         spec: &ResolvedAcpProvider,
@@ -2267,9 +2301,13 @@ impl AcpClient {
                     "protocolVersion": ACP_PROTOCOL_VERSION,
                     "clientCapabilities": {
                         "fs": { "readTextFile": true, "writeTextFile": true },
-                        "terminal": false
+                        "terminal": false,
+                        "session": {
+                            "notices": {},
+                            "compaction": {}
+                        }
                     },
-                    "clientInfo": { "name": "orlo-rust", "version": "1.3.1" }
+                    "clientInfo": { "name": "orlo-rust", "version": "2.0.0" }
                 }),
                 Some(timeout),
             )
@@ -2547,6 +2585,12 @@ pub async fn test_provider(data_dir: &Path, provider_id: &str) -> Value {
                             let cat = o.get("category").and_then(|v| v.as_str());
                             if id == "model" || cat == Some("model") {
                                 record_provider_model_option(provider_id, o.clone());
+                            } else if crate::supervisor::extract_effort_option_from_config(
+                                &json!([o]),
+                            )
+                            .is_some()
+                            {
+                                record_provider_effort_option(provider_id, o.clone());
                             }
                             Some(json!({
                                 "id": id,
@@ -2652,7 +2696,7 @@ impl NativeAcpManager {
             "params": {
                 "protocolVersion": 1,
                 "clientCapabilities": {},
-                "clientInfo": { "name": "orlo-rust", "version": "1.3.1" }
+                "clientInfo": { "name": "orlo-rust", "version": "2.0.0" }
             }
         });
         stdin
@@ -2946,7 +2990,7 @@ mod tests {
         // Pure Rust built-in mock-acp probe (zero Python subprocess)
         let res = test_provider(&root, "mock-acp").await;
         assert_eq!(res["ok"], true, "mock-acp probe failed: {}", res);
-        assert_eq!(res["agent_info"]["name"], "orlo-mock-acp-rust");
+        assert_eq!(res["agent_info"]["name"], "workflow-mock-acp-rust");
         assert_eq!(res["supports_resume"], true);
         assert!(res["latency_ms"].as_u64().is_some());
     }

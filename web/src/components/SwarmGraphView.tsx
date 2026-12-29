@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { HarnessAvatar } from "./HarnessAvatar";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
+import { useI18n } from "../i18n";
 import {
   OrchestratorProfileIcon,
   getOrchestratorModeMeta,
@@ -2555,6 +2556,7 @@ export const SwarmGraphView: React.FC<SwarmGraphViewProps> = ({
   onOpenSubSession,
   composerSlot,
 }) => {
+  const { pick } = useI18n();
   const hiveUid = `hive-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const allowMotion = useAllowMotion();
   const messages = snapshot.messages || [];
@@ -3013,7 +3015,7 @@ export const SwarmGraphView: React.FC<SwarmGraphViewProps> = ({
               }`}
               aria-hidden="true"
             />
-            <span>{snapshot.closed ? "收官" : "Live"}</span>
+            <span>{snapshot.closed ? pick("收官", "Closed") : pick("实时", "Live")}</span>
           </button>
         </div>
 
@@ -3233,7 +3235,7 @@ export const SwarmGraphView: React.FC<SwarmGraphViewProps> = ({
 
                   <SvgAgentMedallion x={0} y={-16} size={36} variant="queen" tone="amber" />
                   <text x={0} y={17} textAnchor="middle" className="ade-sb-hex-coord-cap mono">
-                    COORDINATOR
+                    {pick("主协调器", "COORDINATOR")}
                   </text>
                   <text x={0} y={32} textAnchor="middle" className="ade-sb-hex-sub mono">
                     {coordSubLabel}
@@ -3786,7 +3788,7 @@ export const SwarmGraphView: React.FC<SwarmGraphViewProps> = ({
                         textAnchor="middle"
                         className="ade-sb-hex-handle"
                       >
-                        {node.isCoordinator ? "Coordinator" : `@${truncateLabel(node.id, 15)}`}
+                        {node.isCoordinator ? pick("主协调器", "Coordinator") : `@${truncateLabel(node.id, 15)}`}
                       </text>
                       {!node.isCoordinator && node.em && (
                         <text

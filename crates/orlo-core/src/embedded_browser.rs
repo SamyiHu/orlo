@@ -12,12 +12,12 @@ use std::pin::Pin;
 pub type BrowserFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
 
 /// Ephemeral scoped bearer token prefix granting access strictly to `/api/browser/*`.
-pub const BROWSER_RW_TOKEN_PREFIX: &str = "orlob_rw_";
+pub const BROWSER_RW_TOKEN_PREFIX: &str = "wfb_rw_";
 
 /// Ephemeral scoped bearer token prefix granting read-only access to `/api/browser/*`.
-pub const BROWSER_RO_TOKEN_PREFIX: &str = "orlob_ro_";
+pub const BROWSER_RO_TOKEN_PREFIX: &str = "wfb_ro_";
 
-/// Server-side allowlist for `orlob_ro_*` scoped browser tokens.
+/// Server-side allowlist for `wfb_ro_*` scoped browser tokens.
 /// Handlers for `/api/browser/console` and `/api/browser/panel` additionally reject
 /// `clear: true` and `visible: false` when the request carries `ReadOnly` scope.
 pub fn is_browser_readonly_route_allowed(method: &str, path: &str) -> bool {

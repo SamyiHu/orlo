@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
   FileDiff,
   GitBranch,
@@ -37,7 +37,8 @@ export interface GitContextDrawerProps {
   commitMsg: string;
   setCommitMsg: (v: string) => void;
   committing: boolean;
-  suggestingCommit: boolean;
+  suggestingCommit?: boolean;
+  commitFlashSeq?: number;
   worktrees: Array<{ path: string; branch?: string }>;
   newWtTask: string;
   setNewWtTask: (v: string) => void;
@@ -60,7 +61,7 @@ export interface GitContextDrawerProps {
   onRunQuickAction: (actionId: string, label: string) => void;
 }
 
-export const GitContextDrawer: React.FC<GitContextDrawerProps> = ({
+export const GitContextDrawer: React.FC<GitContextDrawerProps> = React.memo(({
   drawerRef,
   drawerOpen,
   resizing,
@@ -81,7 +82,8 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = ({
   commitMsg,
   setCommitMsg,
   committing,
-  suggestingCommit,
+  suggestingCommit = false,
+  commitFlashSeq = 0,
   worktrees,
   newWtTask,
   setNewWtTask,
@@ -103,6 +105,36 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = ({
   onCreateWorktree,
   onRunQuickAction,
 }) => {
+  const [commitFlashing, setCommitFlashing] = useState(false);
+
+  useEffect(() => {
+    if (!commitFlashSeq) return;
+    setCommitFlashing(false);
+    const raf = window.requestAnimationFrame(() => setCommitFlashing(true));
+    const timer = window.setTimeout(() => setCommitFlashing(false), 950);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [commitFlashSeq]);
+
+  if (!drawerOpen) {
+    return (
+      <aside
+        ref={drawerRef}
+        className={`ade-drawer closed ${resizing ? "is-resizing" : ""}`}
+        aria-hidden="true"
+      />
+    );
+  }
+
+  const showDiffTab = Boolean(activeProject?.is_git) || diffFiles.length > 0;
+  const showActionsTab =
+    drawerTab === "actions" ||
+    Boolean(qaOutput) ||
+    (activeProject?.quick_actions?.length ?? 0) > 0 ||
+    !showDiffTab;
+
   return (
     <aside
       ref={drawerRef}
@@ -113,19 +145,21 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = ({
       <div className="ade-drawer-inner">
         <div className="ade-drawer-head">
           <div className="ade-drawer-tabs">
-            <button
-              type="button"
-              className={`ade-drawer-tab ${drawerTab === "diff" ? "active" : ""}`}
-              onClick={() => setDrawerTab("diff")}
-            >
-              <FileDiff size={13} />
-              <span>变更</span>
-              {diffFiles.length > 0 && <span className="ade-nav-count">{diffFiles.length}</span>}
-            </button>
-            {drawerTab === "actions" && (
+            {showDiffTab && (
               <button
                 type="button"
-                className="ade-drawer-tab active"
+                className={`ade-drawer-tab ${drawerTab === "diff" ? "active" : ""}`}
+                onClick={() => setDrawerTab("diff")}
+              >
+                <FileDiff size={13} />
+                <span>变更</span>
+                {diffFiles.length > 0 && <span className="ade-nav-count">{diffFiles.length}</span>}
+              </button>
+            )}
+            {showActionsTab && (
+              <button
+                type="button"
+                className={`ade-drawer-tab ${drawerTab === "actions" ? "active" : ""}`}
                 onClick={() => setDrawerTab("actions")}
               >
                 <Terminal size={13} />
@@ -147,41 +181,33 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = ({
           {drawerTab === "diff" && (
             <div className="ade-drawer-stack">
               <div className="ade-drawer-sec-head">
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                  {diffFiles.length > 0 && activeProject?.is_git && (
-                    <input
-                      type="checkbox"
-                      checked={stagedFilesCount === diffFiles.length && diffFiles.length > 0}
-                      ref={(el) => {
-                        if (el) {
-                          el.indeterminate =
-                            stagedFilesCount > 0 && stagedFilesCount < diffFiles.length;
-                        }
-                      }}
-                      disabled={stagingBusy}
-                      title={
-                        stagedFilesCount === diffFiles.length
-                          ? "取消暂存全部文件"
-                          : "暂存全部变更文件"
-                      }
-                      aria-label="全选暂存变更文件"
-                      onChange={(e) => onToggleStageAll(e.target.checked)}
-                    />
-                  )}
-                  <span>
-                    Git 变更（{diffFiles.length}
-                    {diffFiles.length > 0 ? ` · 已暂存 ${stagedFilesCount}` : ""}）
-                  </span>
+                <div className="ade-drawer-sec-title">
+                  <span>Git 变更</span>
+                  <span className="ade-drawer-sec-count mono">{diffFiles.length}</span>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-xs btn-ghost"
-                  disabled={loadingDiff}
-                  onClick={onRefreshProjectContext}
-                >
-                  <RefreshCw size={11} className={loadingDiff ? "spin" : ""} />
-                  <span>刷新</span>
-                </button>
+                <div className="ade-drawer-sec-actions">
+                  {activeProject?.is_git && diffFiles.length > 0 && stagedFilesCount === 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      disabled={stagingBusy}
+                      title="暂存全部变更文件"
+                      onClick={() => onToggleStageAll(true)}
+                    >
+                      <Plus size={11} />
+                      <span>全部暂存</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    disabled={loadingDiff}
+                    onClick={onRefreshProjectContext}
+                  >
+                    <RefreshCw size={11} className={loadingDiff ? "spin" : ""} />
+                    <span>刷新</span>
+                  </button>
+                </div>
               </div>
 
               {diffComments.length > 0 && (
@@ -217,20 +243,31 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = ({
                   onSelect={onSelectDiffFile}
                   onRevert={onRevertDiffFile}
                   onToggleStage={activeProject?.is_git ? onToggleStageFile : undefined}
+                  onToggleStageAll={activeProject?.is_git ? onToggleStageAll : undefined}
                   stagingBusy={stagingBusy}
                   commentCountsByPath={diffCommentCountsByPath}
                 />
               )}
 
               {/* Compact Git Commit Bar */}
-              {activeProject?.is_git && diffFiles.length > 0 && (
+              {activeProject?.is_git && diffFiles.length > 0 && (() => {
+                const hasDraft = Boolean(commitMsg.trim());
+                const suggestLabel = suggestingCommit
+                  ? hasDraft
+                    ? "正在通过 AI 润色 Commit 说明…"
+                    : "正在通过 AI 生成 Commit 说明…"
+                  : hasDraft
+                    ? "AI 结合改动润色当前 Commit 说明"
+                    : "AI 根据改动生成 Commit 说明";
+                return (
                 <div className="ade-git-commit-bar" data-testid="drawer-git-commit-bar">
                   <div className="ade-git-commit-input-row">
                     <input
                       type="text"
-                      className="input"
+                      className={`input ade-git-commit-input ${commitFlashing ? "is-ai-flashed" : ""}`}
                       style={{ height: 28, fontSize: 12, flex: 1, minWidth: 0 }}
                       data-testid="drawer-git-commit-input"
+                      disabled={suggestingCommit || committing}
                       placeholder={
                         stagedFilesCount > 0
                           ? `提交 ${stagedFilesCount} 个已暂存文件…`
@@ -247,12 +284,15 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = ({
                     />
                     <button
                       type="button"
-                      className="ade-icon-btn sm"
-                      title="按变更文件自动拟定 Commit 说明"
+                      className={`ade-icon-btn sm ${suggestingCommit ? "active" : ""}`}
+                      data-testid="git-suggest-commit-btn"
+                      title={suggestLabel}
+                      aria-label={suggestLabel}
+                      aria-busy={suggestingCommit}
                       disabled={suggestingCommit || committing}
                       onClick={onSuggestCommitMsg}
                     >
-                      {suggestingCommit ? <Loader2 size={12} className="spin" /> : <Sparkles size={12} />}
+                      {suggestingCommit ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />}
                     </button>
                   </div>
                   <div className="ade-git-commit-foot">
@@ -264,7 +304,7 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = ({
                       type="button"
                       className="btn btn-xs btn-primary"
                       data-testid="drawer-git-commit-btn"
-                      disabled={committing || !commitMsg.trim()}
+                      disabled={committing || suggestingCommit || !commitMsg.trim()}
                       onClick={onGitCommit}
                     >
                       {committing ? <Loader2 size={11} className="spin" /> : <GitCommitHorizontal size={12} />}
@@ -272,7 +312,8 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = ({
                     </button>
                   </div>
                 </div>
-              )}
+                );
+              })()}
 
               {/* Active Worktree Quick Merge Banner */}
               {activeProject?.is_git &&
@@ -423,4 +464,4 @@ export const GitContextDrawer: React.FC<GitContextDrawerProps> = ({
       </div>
     </aside>
   );
-};
+});

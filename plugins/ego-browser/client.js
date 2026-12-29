@@ -1266,9 +1266,15 @@
             const embActiveRef = useRef(false);
             const pickerPollTimerRef = useRef(0);
             const syncEmbeddedBoundsRef = useRef(null);
+            const openEmbUrlFromLaunchRef = useRef(null);
 
             const initialParams = splitPane?.getLaunchParams?.() || null;
             const lastLaunchRef = useRef(initialParams);
+            const pendingLaunchUrlRef = useRef(
+              typeof initialParams?.url === "string" && initialParams.url.trim()
+                ? initialParams.url.trim()
+                : ""
+            );
 
             const [engine, setEngine] = useState(() => {
               if (
@@ -1295,6 +1301,7 @@
                     surfaceRectKey: "",
                     aiTurning: false,
                     overlayOccluded: false,
+                    dragging: false,
                     layoutMode: "split",
                     closing: false,
                   }
@@ -1349,8 +1356,9 @@
             // While the AI is driving the page, freeze navigation chrome so the user cannot
             // navigate away from the tab orlo_browser_* is acting on (manual lock keeps toolbar live).
             const aiLockActive = effectiveLocked && !manualLocked;
+            const isHostDragging = Boolean(hostState.dragging);
             const effectiveOccluded = Boolean(
-              hostState.overlayOccluded || spaceMenuOpen || viewportMenuOpen
+              hostState.overlayOccluded || isHostDragging || spaceMenuOpen || viewportMenuOpen
             );
             const effectiveOccludedRef = useRef(effectiveOccluded);
             effectiveOccludedRef.current = effectiveOccluded;
@@ -1418,12 +1426,22 @@
                   const next = splitPane.getHostState();
                   if (next.closing) {
                     hideAllNativeSurfacesNow();
+                  } else if (
+                    next.dragging &&
+                    embActiveRef.current &&
+                    embeddedWebview &&
+                    isEmbDesktop
+                  ) {
+                    // Hide native child WebView2 on frame 0 when floating window drag/resize begins
+                    // so the floating frame moves smoothly via GPU transform without HWND jelly shear.
+                    void embeddedWebview.syncBounds(null, false).catch(() => {});
                   }
                   setHostState((prev) =>
                     prev.surface === next.surface &&
                     prev.surfaceRectKey === next.surfaceRectKey &&
                     prev.aiTurning === next.aiTurning &&
                     prev.overlayOccluded === next.overlayOccluded &&
+                    Boolean(prev.dragging) === Boolean(next.dragging) &&
                     prev.layoutMode === next.layoutMode &&
                     Boolean(prev.closing) === Boolean(next.closing)
                       ? prev
@@ -1437,6 +1455,11 @@
                     if (typeof lp.locked === "boolean") {
                       setManualLocked(lp.locked);
                     }
+                    const launchUrl =
+                      typeof lp.url === "string" && lp.url.trim() ? lp.url.trim() : "";
+                    if (launchUrl) {
+                      pendingLaunchUrlRef.current = launchUrl;
+                    }
                     if (lp.engine === "embedded" || lp.engine === "native_dock") {
                       saveEngine(lp.engine);
                       setEngine(lp.engine);
@@ -1448,6 +1471,10 @@
                       ) {
                         void syncEmbeddedBoundsRef.current?.(true);
                       }
+                    }
+                    if (launchUrl && engineRef.current === "embedded" && embActiveRef.current) {
+                      pendingLaunchUrlRef.current = "";
+                      void openEmbUrlFromLaunchRef.current?.(launchUrl);
                     }
                   }
                 }
@@ -1625,7 +1652,21 @@
                   const activeSpaceTabs = (st?.tabs || []).filter(
                     (t) => t.space === (st.active_space || "default")
                   );
-                  if (activeSpaceTabs.length === 0) {
+                  const pendingUrl = pendingLaunchUrlRef.current;
+                  pendingLaunchUrlRef.current = "";
+                  if (pendingUrl) {
+                    const activeTab = activeSpaceTabs.find((t) => t.tab_id === st?.active_tab_id);
+                    if (activeTab && (!activeTab.url || activeTab.url === "about:blank")) {
+                      next = await embeddedWebview.navigate(pendingUrl, activeTab.tab_id);
+                    } else {
+                      next = await embeddedWebview.openTab({
+                        space: st?.active_space || "default",
+                        url: pendingUrl,
+                        rect,
+                        activate: true,
+                      });
+                    }
+                  } else if (activeSpaceTabs.length === 0) {
                     next = await embeddedWebview.openTab({
                       space: st?.active_space || "default",
                       url: "about:blank",
@@ -2268,6 +2309,86 @@
               }
             };
 
+            const openEmbUrlFromLaunch = useCallback(
+              async (rawUrl) => {
+                const target = resolveNavigableInput(String(rawUrl || "").trim());
+                if (!target) return;
+                if (!isEmbDesktop || !embeddedWebview) {
+                  setUrlDraft(target);
+                  setEmbState((prev) => ({
+                    ...prev,
+                    tabs: prev.tabs.map((t) =>
+                      t.tab_id === prev.active_tab_id
+                        ? { ...t, url: target, title: formatTabTitle({ url: target }) }
+                        : t
+                    ),
+                  }));
+                  return;
+                }
+                try {
+                  const st = await embeddedWebview.status();
+                  const activeSpace = st?.active_space || "default";
+                  const spaceList = (st?.tabs || []).filter(
+                    (t) => !t.space || t.space === activeSpace
+                  );
+                  const curTab = spaceList.find((t) => t.tab_id === st?.active_tab_id);
+                  let res;
+                  if (curTab && (!curTab.url || curTab.url === "about:blank")) {
+                    res = await embeddedWebview.navigate(target, curTab.tab_id);
+                  } else {
+                    res = await embeddedWebview.openTab({
+                      space: activeSpace,
+                      url: target,
+                      rect: measureSlot(),
+                      activate: true,
+                    });
+                  }
+                  embActiveRef.current = true;
+                  applyEmbState(res);
+                  await syncEmbeddedBounds(true);
+                } catch (err) {
+                  notify(err?.message || String(err), "error");
+                }
+              },
+              [isEmbDesktop, measureSlot, applyEmbState, syncEmbeddedBounds]
+            );
+            openEmbUrlFromLaunchRef.current = openEmbUrlFromLaunch;
+
+            const handleEmbOpenExternal = async () => {
+              const activeTab = (embState.tabs || []).find(
+                (t) => t.tab_id === embState.active_tab_id
+              );
+              const candidateRaw =
+                (activeTab && activeTab.url && activeTab.url !== "about:blank"
+                  ? activeTab.url
+                  : String(urlDraft || "").trim()) || "";
+              if (!candidateRaw) {
+                notify("当前没有可在外部浏览器打开的网址", "info");
+                return;
+              }
+              const targetUrl = /^https?:\/\//i.test(candidateRaw)
+                ? candidateRaw
+                : resolveNavigableInput(candidateRaw);
+              if (!/^https?:\/\//i.test(targetUrl)) {
+                notify("仅支持在外部浏览器打开 http:// 或 https:// 网址", "info");
+                return;
+              }
+              try {
+                if (embeddedWebview && typeof embeddedWebview.openExternalUrl === "function") {
+                  const res = await embeddedWebview.openExternalUrl(targetUrl);
+                  if (res && res.ok === false) {
+                    notify(res.error || "无法拉起外部浏览器", "error");
+                  } else {
+                    notify("已在系统默认外部浏览器中打开", "ok");
+                  }
+                } else {
+                  window.open(targetUrl, "_blank", "noopener,noreferrer");
+                }
+              } catch (err) {
+                notify(err?.message || "无法拉起外部浏览器", "error");
+              }
+            };
+
             const handleEmbNavigate = async (e) => {
               if (e && typeof e.preventDefault === "function") e.preventDefault();
               const rawInput = String(urlDraft || "").trim();
@@ -2631,19 +2752,25 @@
 
             const embStageHeading = !isEmbDesktop
               ? "内置浏览器（桌面端可用）"
-              : effectiveOccluded
-                ? "内置浏览器已临时避让顶层菜单/弹窗"
-                : !embState.active_tab_id
-                  ? "暂无打开的标签页"
-                  : "内置浏览器运行中";
+              : isHostDragging
+                ? activeEmbTab && activeEmbTab.title
+                  ? activeEmbTab.title
+                  : activeHost || "调整窗口位置中"
+                : effectiveOccluded
+                  ? "内置浏览器已临时避让顶层菜单/弹窗"
+                  : !embState.active_tab_id
+                    ? "暂无打开的标签页"
+                    : "内置浏览器运行中";
 
             const embStageBody = !isEmbDesktop
               ? "当前为 Web 预览模式。在 Orlo 桌面端中，这里会直接显示内置浏览器页面：支持任意分栏宽度、多空间保留登录状态、点选元素引用到对话、抓取控制台/网络错误、截图，以及 AI 自动化操作。"
-              : effectiveOccluded
-                ? "检测到弹窗、菜单或悬浮层打开，已自动暂隐浏览器页面防止遮挡；关闭后立即恢复显示。"
-                : !embState.active_tab_id
-                  ? "点击标签栏右侧的 + 新建标签页，或在地址栏输入网址/关键词。"
-                  : "页面加载中或处于空白页。可在上方地址栏输入网址或关键词。";
+              : isHostDragging
+                ? `${activeHost ? `${activeHost} · ` : ""}松开鼠标立即恢复画面显示。`
+                : effectiveOccluded
+                  ? "检测到弹窗、菜单或悬浮层打开，已自动暂隐浏览器页面防止遮挡；关闭后立即恢复显示。"
+                  : !embState.active_tab_id
+                    ? "点击标签栏右侧的 + 新建标签页，或在地址栏输入网址/关键词。"
+                    : "页面加载中或处于空白页。可在上方地址栏输入网址或关键词。";
 
             const nativeStageHeading = !isNativeDesktop
               ? "Ego (lite) 原生贴合分栏（桌面端生效）"
@@ -3141,6 +3268,23 @@
                           },
                           svgIcon("bot", 12),
                           h("span", { className: "eb-btn-label" }, "AI 自动锁")
+                        ),
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "eb-btn has-label",
+                            "data-testid": "ego-emb-open-external-btn",
+                            disabled:
+                              !activeHost && !String(urlDraft || "").trim(),
+                            title: activeHost
+                              ? `在系统外部浏览器中打开 ${activeHost}`
+                              : "在系统外部浏览器中打开当前网页",
+                            "aria-label": "在外部浏览器打开当前网页",
+                            onClick: () => void handleEmbOpenExternal(),
+                          },
+                          svgIcon("external", 12),
+                          h("span", { className: "eb-btn-label" }, "外置打开")
                         ),
                         h(
                           "button",

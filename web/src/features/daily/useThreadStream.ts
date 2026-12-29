@@ -1,12 +1,14 @@
 import { useEffect } from "react";
 import { api, appendAuthToken } from "../../api/client";
 import { notifyDesktop } from "../../utils/desktopNotify";
+import { formatPermissionNotificationLabel } from "../../utils/toolCallDescribe";
 import { useWorkbenchStore } from "../../stores/workbenchStore";
 import {
   eventsToMessages,
   mergeSupervisorMessage,
   rawEventToMessage,
 } from "../../utils/supervisorEvents";
+import { formatCompactTokens } from "../../utils/contextWindow";
 import { ActiveStreamSpeedMeter } from "../../utils/usageBarLayout";
 import type { ConfigOptionItem } from "../../components/AgentComposer";
 import type {
@@ -167,12 +169,14 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
 
     let disposed = false;
     const speedMeter = new ActiveStreamSpeedMeter();
+    let lastDeltaChannel: "thought" | "message" | null = null;
     let lastSpeedEmitAt = 0;
     onLiveSpeedUpdate?.(null, false);
     const finalizeSpeed = () => {
       const tps = speedMeter.getTps();
       onLiveSpeedUpdate?.(tps, false);
       speedMeter.reset();
+      lastDeltaChannel = null;
       lastSpeedEmitAt = 0;
     };
     const es = new EventSource(
@@ -208,12 +212,23 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
           }
           const deltaText = String(msg.text);
           const nowPerf = performance.now();
-          speedMeter.onChunk(deltaText, nowPerf);
-          if (nowPerf - lastSpeedEmitAt >= 180) {
-            const liveTps = speedMeter.getTps();
-            if (liveTps !== null) {
-              lastSpeedEmitAt = nowPerf;
-              onLiveSpeedUpdate?.(liveTps, true);
+          const ch: "thought" | "message" = msg.channel === "thought" ? "thought" : "message";
+          if (lastDeltaChannel !== null && lastDeltaChannel !== ch) {
+            speedMeter.pauseBurst();
+          }
+          lastDeltaChannel = ch;
+          // Paragraph-level buffered thought summaries (e.g. Gemini agy-acp) arrive in coarse bursts
+          // rather than live token streams — pause interval anchoring instead of distorting live t/s.
+          if (ch === "thought" && deltaText.length >= 80) {
+            speedMeter.pauseBurst();
+          } else {
+            speedMeter.onChunk(deltaText, nowPerf);
+            if (nowPerf - lastSpeedEmitAt >= 180) {
+              const liveTps = speedMeter.getTps();
+              if (liveTps !== null) {
+                lastSpeedEmitAt = nowPerf;
+                onLiveSpeedUpdate?.(liveTps, true);
+              }
             }
           }
           if (msg.channel === "thought") {
@@ -230,6 +245,7 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
           const parsed = rawEventToMessage(msg.event);
           if (msg.event.kind === "user_message") {
             speedMeter.reset();
+            lastDeltaChannel = null;
             lastSpeedEmitAt = 0;
           }
           if (msg.event.kind === "assistant_message") {
@@ -260,7 +276,18 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
             });
             void notifyDesktop(
               "Orlo · 需要授权审批",
-              `Agent 请求执行：${perm.tool_title || perm.title || perm.tool_kind || perm.kind || "敏感操作"}`
+              `Agent 请求执行：${perm.tool_title || perm.title || perm.tool_kind || perm.kind || "敏感操作"}（点击回到审批界面）`,
+              {
+                eventKind: "gateWait",
+                dedupeKey: `perm:${perm.request_id}`,
+                navigateTo: activeThreadId
+                  ? {
+                      kind: "thread_permission",
+                      sessionId: activeThreadId,
+                      requestId: perm.request_id,
+                    }
+                  : { kind: "inbox", filter: "pending_permission" },
+              }
             );
           }
           if (msg.event.kind === "permission_decision" && msg.event.payload?.request_id) {
@@ -339,12 +366,63 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
           if (msg.event.kind === "delegation_event") {
             void useWorkbenchStore.getState().refreshDelegations();
           }
+          if (
+            msg.event.kind === "swarm_board_message" ||
+            msg.event.kind === "swarm_member_state"
+          ) {
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(
+                new CustomEvent("wf:swarm_board_event", {
+                  detail: {
+                    kind: msg.event.kind,
+                    parent_session_id: activeThreadId,
+                    payload: msg.event.payload || {},
+                  },
+                })
+              );
+            }
+            return;
+          }
           if (msg.event.kind === "session_compacted") {
-            setDetail((d) => (d ? { ...d, usage: { ...(d.usage || {}), used: 0 } } : d));
+            setDetail((d) => {
+              if (!d) return d;
+              const nextUsage = { ...(d.usage || {}) };
+              delete nextUsage.used;
+              delete nextUsage.last_step_input_tokens;
+              delete nextUsage.last_turn_input_tokens;
+              nextUsage.compacted = true;
+              return { ...d, compacting: false, usage: nextUsage };
+            });
+          }
+          if (msg.event.kind === "native_compacted") {
+            const p = msg.event.payload || {};
+            const isDetected = p.source === "detected_drop";
+            const b =
+              typeof p.before_tokens === "number" && p.before_tokens > 0
+                ? formatCompactTokens(p.before_tokens)
+                : "";
+            const a =
+              typeof p.after_tokens === "number" && p.after_tokens > 0
+                ? formatCompactTokens(p.after_tokens)
+                : "";
+            const span = b && a ? `（${b} → ${a}）` : b ? `（压缩前 ${b}）` : "";
+            showToast(
+              isDetected
+                ? `检测到引擎自动压缩了上下文${span}`
+                : `引擎已完成原生上下文压缩${span}`,
+              "info"
+            );
           }
           if (msg.event.kind === "context_pressure") {
-            const pct = Math.round(Number(msg.event.payload?.used_pct || 0));
-            showToast(`上下文占用已达 ${pct}%，建议输入 /compact 或在底栏上下文面板压缩`, "info");
+            const pct = Math.round(
+              Number(msg.event.payload?.used_pct ?? msg.event.payload?.pct ?? 0)
+            );
+            const th = msg.event.payload?.auto_compact_threshold;
+            const hint =
+              typeof th === "number" && th > 0
+                ? `（接近 ${formatCompactTokens(th)} 自动压缩线）`
+                : "";
+            showToast(`上下文占用已达 ${pct}%${hint}，建议输入 /compact 或在底栏上下文面板压缩`, "info");
           }
           if (msg.event.kind === "hook_blocked") {
             const name = String(msg.event.payload?.hook_name || msg.event.payload?.hook_id || "Hook");
@@ -366,7 +444,12 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
             finalizeSpeed();
             void refreshProjectContextRef.current();
             if (typeof document !== "undefined" && document.hidden) {
-              void notifyDesktop("Orlo · 回复已完成", "Agent 已完成当前任务，点击返回查看结果。");
+              void notifyDesktop("Orlo · 回复已完成", "Agent 已完成当前任务，点击返回查看结果。", {
+                eventKind: "replyDone",
+                navigateTo: activeThreadId
+                  ? { kind: "thread", sessionId: activeThreadId }
+                  : undefined,
+              });
             }
           }
           if (
@@ -388,7 +471,18 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
           });
           void notifyDesktop(
             "Orlo · 需要授权审批",
-            `Agent 请求执行：${perm.tool_title || perm.title || perm.tool_kind || perm.kind || "敏感操作"}`
+            `Agent 请求执行：${formatPermissionNotificationLabel(perm)}（点击回到审批界面）`,
+            {
+              eventKind: "gateWait",
+              dedupeKey: `perm:${perm.request_id}`,
+              navigateTo: activeThreadId
+                ? {
+                    kind: "thread_permission",
+                    sessionId: activeThreadId,
+                    requestId: perm.request_id,
+                  }
+                : { kind: "inbox", filter: "pending_permission" },
+            }
           );
           return;
         }
@@ -398,6 +492,28 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
         }
         if (msg.type === "usage" && msg.usage) {
           setDetail((d) => (d ? { ...d, usage: msg.usage } : d));
+          return;
+        }
+        if (msg.type === "session_capabilities") {
+          setDetail((d) =>
+            d
+              ? {
+                  ...d,
+                  native_compact_supported: Boolean(msg.native_compact_supported),
+                }
+              : d
+          );
+          return;
+        }
+        if (msg.type === "compaction_state") {
+          const st = String(msg.status || "");
+          const isRunning = st === "in_progress" || st === "started";
+          setDetail((d) => (d ? { ...d, compacting: isRunning } : d));
+          if (isRunning) {
+            showToast("底层 ACP 引擎正在压缩上下文…", "info");
+          } else if (st === "failed") {
+            showToast("底层 ACP 引擎上下文压缩未完成", "error");
+          }
           return;
         }
         if (msg.type === "bg_task_update" && msg.task) {

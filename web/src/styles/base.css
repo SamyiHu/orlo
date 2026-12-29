@@ -80,9 +80,7 @@ dialog.wf-modal-dialog .ade-prog-modal {
 }
 
 dialog.wf-modal-dialog::backdrop {
-  background: rgba(8, 12, 22, 0.62);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: rgba(8, 12, 22, 0.52);
   overflow: hidden;
   overscroll-behavior: contain;
   opacity: 0;
@@ -114,13 +112,18 @@ html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
   }
 }
 
-/* Sleek always-subtly-visible overlay-feel scrollbars (no native Windows arrows;
- * idle 4px pill inside an 8px grab hitbox, deepens on hover/drag).
+/* Houdini typed custom property enables silky fade-in/out on WebKit scrollbar thumbs.
  * Note: Do NOT set standard scrollbar-width/scrollbar-color on *, as Chromium 121+
  * disables ::-webkit-scrollbar and restores Windows ▲/▼ buttons when they are set. */
+@property --sb-thumb {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 9px;
+  height: 9px;
 }
 
 ::-webkit-scrollbar-button {
@@ -135,20 +138,83 @@ html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
 }
 
 ::-webkit-scrollbar-thumb {
-  background-color: var(--scrollbar-thumb-idle);
+  background-color: var(--sb-thumb, transparent);
   background-clip: padding-box;
-  border: 2px solid transparent;
+  border: 2.5px solid transparent;
   border-radius: var(--radius-pill);
   min-height: 36px;
-}
-
-*:hover::-webkit-scrollbar-thumb {
-  background-color: var(--scrollbar-thumb);
 }
 
 ::-webkit-scrollbar-thumb:hover,
 ::-webkit-scrollbar-thumb:active {
   background-color: var(--scrollbar-thumb-hover);
+  border-width: 2px;
+}
+
+[data-scrolling="1"],
+[data-sb-edge="1"],
+[data-sb-dragging="1"] {
+  --sb-thumb: var(--scrollbar-thumb);
+}
+
+[data-scrolling="1"]::-webkit-scrollbar-thumb,
+[data-sb-edge="1"]::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+}
+
+[data-sb-dragging="1"] {
+  --sb-thumb: var(--scrollbar-thumb-hover);
+}
+
+[data-sb-dragging="1"]::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb-hover);
+  border-width: 2px;
+}
+
+/* Hover-in-area reveal strictly for compact leaf scroll controls (never on root dialog/popover,
+ * because --sb-thumb is an inherited @property whose 180ms transition would restyle every descendant). */
+pre,
+.textarea,
+.sp-list,
+.ade-turn-group-list {
+  --sb-thumb: transparent;
+  transition: --sb-thumb 180ms ease;
+}
+
+pre:hover,
+.textarea:hover,
+.textarea:focus,
+.sp-list:hover,
+.ade-turn-group-list:hover {
+  --sb-thumb: var(--scrollbar-thumb);
+}
+
+pre:hover::-webkit-scrollbar-thumb,
+.textarea:hover::-webkit-scrollbar-thumb,
+.textarea:focus::-webkit-scrollbar-thumb,
+.sp-list:hover::-webkit-scrollbar-thumb,
+.ade-turn-group-list:hover::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+}
+
+html[data-perf-mode="lite"] pre,
+html[data-perf-mode="lite"] .textarea,
+html[data-perf-mode="lite"] .sp-list,
+html[data-perf-mode="lite"] .ade-turn-group-list,
+html[data-perf-mode="lite"] .ade-tree-scroll,
+html[data-perf-mode="lite"] .ade-chat-scroll {
+  transition-property: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  pre,
+  .textarea,
+  .sp-list,
+  .ade-turn-group-list,
+  .ade-tree-scroll,
+  .ade-chat-scroll {
+    transition: none;
+  }
 }
 
 /* ---- Shell Layout ---- */
@@ -463,13 +529,11 @@ html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
   word-break: break-word;
   overflow-wrap: anywhere;
   box-sizing: border-box;
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--text-subtle) 35%, transparent) transparent;
 }
 
 .textarea::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 7px;
+  height: 7px;
 }
 
 .textarea::-webkit-scrollbar-track {
@@ -477,12 +541,15 @@ html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
 }
 
 .textarea::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--text-subtle) 35%, transparent);
+  background-color: var(--sb-thumb, transparent);
+  background-clip: padding-box;
+  border: 2px solid transparent;
   border-radius: 999px;
 }
 
 .textarea::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--text-subtle) 58%, transparent);
+  background-color: var(--scrollbar-thumb-hover);
+  border-width: 1.5px;
 }
 
 .textarea.mono {
@@ -527,8 +594,8 @@ html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
   margin: 0;
   flex-shrink: 0;
   border-radius: 999px;
-  border: 1.5px solid var(--border-strong);
-  background: var(--bg-input, var(--surface-rail));
+  border: 1.5px solid var(--border-control, var(--border-strong));
+  background: transparent;
   cursor: pointer;
   vertical-align: middle;
   transition:
@@ -552,7 +619,8 @@ html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
 }
 
 :where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--accent) 68%, var(--border-strong));
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 :where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):active:not(:disabled) {
@@ -560,11 +628,13 @@ html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
 }
 
 :where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: none;
 }
 
-:where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):checked {
+:where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):checked,
+:where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):indeterminate {
   background: var(--accent);
   border-color: var(--accent);
   box-shadow: 0 1px 5px rgba(var(--accent-rgb), 0.34);
@@ -575,9 +645,29 @@ html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
   transform: translateY(-1px) rotate(-45deg) scale(1);
 }
 
+:where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):indeterminate::after {
+  width: 8.5px;
+  height: 2px;
+  border: none;
+  border-radius: 1px;
+  background: #ffffff;
+  opacity: 1;
+  transform: scale(1);
+}
+
 :where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+@media (forced-colors: active) {
+  :where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox) {
+    border-color: CanvasText;
+  }
+  :where(:not(.ade-switch) > input[type="checkbox"]):not(.orch-role-checkbox):is(:checked, :indeterminate) {
+    background: Highlight;
+    border-color: Highlight;
+  }
 }
 
 /* ---- UI Density & Lightweight Performance Mode ---- */
@@ -653,7 +743,8 @@ html[data-perf-mode="lite"] *::after {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
 }
 
 .wf-perf-body {

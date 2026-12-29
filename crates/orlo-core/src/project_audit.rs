@@ -215,11 +215,9 @@ pub fn parse_intel_hex(text: &str) -> Result<(u32, Vec<u8>), String> {
             _ => {}
         }
     }
-    if mem.is_empty() {
+    let (Some(&min), Some(&max)) = (mem.keys().min(), mem.keys().max()) else {
         return Err("hex image contains no data records".to_string());
-    }
-    let min = *mem.keys().min().unwrap();
-    let max = *mem.keys().max().unwrap();
+    };
     let size = (max - min + 1) as usize;
     let mut flat = vec![0u8; size];
     for (a, b) in mem {

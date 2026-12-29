@@ -31,6 +31,7 @@ import {
   resolvePluginIframeUrl,
 } from "./PluginMiniWidget";
 import { DshPluginHost, type SplitPaneRuntimeBridge } from "./DshPluginHost";
+import { useI18n } from "../i18n";
 
 function hasFloatingOverlayOcclusion(winId: string, winZ: number, minimized: boolean): boolean {
   if (minimized) return true;
@@ -54,9 +55,10 @@ const PluginConsoleWindow: React.FC<{
   pluginId?: string;
   url?: string;
   title: string;
+  dragging?: boolean;
   onToggleMaximize: () => void;
   onClose: () => void;
-}> = ({ win, pluginId, url, title, onToggleMaximize, onClose }) => {
+}> = ({ win, pluginId, url, title, dragging = false, onToggleMaximize, onClose }) => {
   const overview = useRunStore((s) => s.overview);
   const showToast = useRunStore((s) => s.showToast);
   const saved = usePluginUiStore((s) => (pluginId ? s.windowRects[pluginId] : undefined));
@@ -108,11 +110,12 @@ const PluginConsoleWindow: React.FC<{
       layoutMode: win.maximized ? "full" : "split",
       aiTurning: false,
       overlayOccluded,
+      dragging,
       closing: false,
       onToggleLayout: onToggleMaximize,
       onClose,
     }),
-    [win.x, win.y, win.w, win.h, win.maximized, win.minimized, overlayOccluded, onToggleMaximize, onClose]
+    [win.x, win.y, win.w, win.h, win.maximized, win.minimized, overlayOccluded, dragging, onToggleMaximize, onClose]
   );
 
   const updateZoom = (next: number) => {
@@ -288,6 +291,7 @@ const RunLogsWindow: React.FC<{ runId: string }> = ({ runId }) => {
 };
 
 const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
+  const { pick } = useI18n();
   const focusWindow = useWindowStore((s) => s.focusWindow);
   const closeWindow = useWindowStore((s) => s.closeWindow);
   const toggleMinimize = useWindowStore((s) => s.toggleMinimize);
@@ -300,73 +304,184 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
       ? (overview?.plugins || []).find((p) => (p.tool_id || p.id) === win.pluginId) || null
       : null;
 
-  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
-  const resizeRef = useRef<{ startX: number; startY: number; origW: number; origH: number } | null>(null);
+  const winRef = useRef<HTMLDivElement | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
 
-  const onHeaderDown = (e: React.MouseEvent) => {
-    if (win.maximized) return;
+  const onHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || win.maximized) return;
     if ((e.target as HTMLElement).closest("button")) return;
     focusWindow(win.id);
-    dragRef.current = { startX: e.clientX, startY: e.clientY, origX: win.x, origY: win.y };
-    const onMove = (ev: MouseEvent) => {
-      if (!dragRef.current) return;
-      moveWindow(
-        win.id,
-        dragRef.current.origX + (ev.clientX - dragRef.current.startX),
-        dragRef.current.origY + (ev.clientY - dragRef.current.startY)
-      );
+
+    const handleEl = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      handleEl.setPointerCapture(pointerId);
+    } catch {
+      // Ignore if pointer capture is unavailable in synthetic test events
+    }
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origX = win.x;
+    const origY = win.y;
+    let moved = false;
+    let curDx = 0;
+    let curDy = 0;
+    let rafId = 0;
+
+    const applyTransform = () => {
+      rafId = 0;
+      const el = winRef.current;
+      if (el) {
+        el.style.transform = `translate3d(${curDx}px, ${curDy}px, 0)`;
+      }
     };
-    const onUp = () => {
-      dragRef.current = null;
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-      if (win.kind === "plugin_console" && win.pluginId) {
-        const cur = useWindowStore.getState().windows.find((w) => w.id === win.id);
-        if (cur) {
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const rawDx = ev.clientX - startX;
+      const rawDy = ev.clientY - startY;
+      if (!moved) {
+        if (Math.hypot(rawDx, rawDy) < 3) return;
+        moved = true;
+        setIsDragging(true);
+      }
+      const vw = typeof window !== "undefined" ? window.innerWidth : 1920;
+      const vh = typeof window !== "undefined" ? window.innerHeight : 1080;
+      const clampedX = Math.max(-(win.w - 80), Math.min(vw - 80, origX + rawDx));
+      const clampedY = Math.max(0, Math.min(vh - 44, origY + rawDy));
+      curDx = Math.round(clampedX - origX);
+      curDy = Math.round(clampedY - origY);
+      if (!rafId) {
+        rafId = requestAnimationFrame(applyTransform);
+      }
+    };
+
+    const finish = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      try {
+        if (handleEl.hasPointerCapture(pointerId)) {
+          handleEl.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore
+      }
+      const el = winRef.current;
+      if (el) {
+        el.style.transform = "";
+      }
+      if (moved) {
+        const finalX = origX + curDx;
+        const finalY = origY + curDy;
+        if (el) {
+          el.style.left = `${finalX}px`;
+          el.style.top = `${finalY}px`;
+        }
+        moveWindow(win.id, finalX, finalY);
+        setIsDragging(false);
+        if (win.kind === "plugin_console" && win.pluginId) {
           usePluginUiStore.getState().saveWindowRect(win.pluginId, {
-            x: cur.x,
-            y: cur.y,
-            w: cur.w,
-            h: cur.h,
+            x: finalX,
+            y: finalY,
+            w: win.w,
+            h: win.h,
           });
         }
       }
     };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
   };
 
-  const onResizeDown = (e: React.MouseEvent) => {
-    if (win.maximized) return;
+  const onResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || win.maximized) return;
     e.stopPropagation();
     focusWindow(win.id);
-    resizeRef.current = { startX: e.clientX, startY: e.clientY, origW: win.w, origH: win.h };
-    const onMove = (ev: MouseEvent) => {
-      if (!resizeRef.current) return;
-      resizeWindow(
-        win.id,
-        resizeRef.current.origW + (ev.clientX - resizeRef.current.startX),
-        resizeRef.current.origH + (ev.clientY - resizeRef.current.startY)
-      );
+
+    const handleEl = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      handleEl.setPointerCapture(pointerId);
+    } catch {
+      // Ignore
+    }
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origW = win.w;
+    const origH = win.h;
+    let moved = false;
+    let curW = origW;
+    let curH = origH;
+    let rafId = 0;
+
+    const applySize = () => {
+      rafId = 0;
+      const el = winRef.current;
+      if (el) {
+        el.style.width = `${curW}px`;
+        el.style.height = `${curH}px`;
+      }
     };
-    const onUp = () => {
-      resizeRef.current = null;
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-      if (win.kind === "plugin_console" && win.pluginId) {
-        const cur = useWindowStore.getState().windows.find((w) => w.id === win.id);
-        if (cur) {
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const rawDw = ev.clientX - startX;
+      const rawDh = ev.clientY - startY;
+      if (!moved) {
+        if (Math.hypot(rawDw, rawDh) < 3) return;
+        moved = true;
+        setIsDragging(true);
+      }
+      curW = Math.max(400, Math.round(origW + rawDw));
+      curH = Math.max(300, Math.round(origH + rawDh));
+      if (!rafId) {
+        rafId = requestAnimationFrame(applySize);
+      }
+    };
+
+    const finish = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      try {
+        if (handleEl.hasPointerCapture(pointerId)) {
+          handleEl.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Ignore
+      }
+      if (moved) {
+        resizeWindow(win.id, curW, curH);
+        setIsDragging(false);
+        if (win.kind === "plugin_console" && win.pluginId) {
           usePluginUiStore.getState().saveWindowRect(win.pluginId, {
-            x: cur.x,
-            y: cur.y,
-            w: cur.w,
-            h: cur.h,
+            x: win.x,
+            y: win.y,
+            w: curW,
+            h: curH,
           });
         }
       }
     };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
   };
 
   const Icon =
@@ -400,7 +515,8 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
 
   return (
     <div
-      className="float-win"
+      ref={winRef}
+      className={`float-win ${isDragging ? "is-dragging" : ""}`}
       role="dialog"
       aria-label={win.title}
       style={{
@@ -410,7 +526,7 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
       }}
       onMouseDown={() => focusWindow(win.id)}
     >
-      <div className="float-win-header" onMouseDown={onHeaderDown} onDoubleClick={() => toggleMaximize(win.id)}>
+      <div className="float-win-header" onPointerDown={onHeaderPointerDown} onDoubleClick={() => toggleMaximize(win.id)}>
         <div className="float-win-title">
           {win.kind === "plugin_console" && win.pluginId ? (
             <PluginGlyph plugin={pluginInfo} pluginId={win.pluginId} size={14} />
@@ -427,8 +543,8 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
               <button
                 type="button"
                 className="btn btn-xs btn-ghost"
-                title="贴回右侧分栏"
-                aria-label="贴回右侧分栏"
+                title={pick("贴回右侧分栏", "Dock back to split pane")}
+                aria-label={pick("贴回右侧分栏", "Dock back to split pane")}
                 data-testid="float-win-dock-back-btn"
                 onClick={() => {
                   const pid = win.pluginId!;
@@ -443,7 +559,7 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
             <button
               type="button"
               className="btn btn-xs btn-ghost"
-              title="收起为三态悬浮球"
+              title={pick("收起为三态悬浮球", "Collapse to floating orb")}
               onClick={() => {
                 usePluginUiStore.getState().setBubbleEnabled(win.pluginId!, true);
                 closeWindow(win.id);
@@ -455,7 +571,7 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
           <button
             type="button"
             className="btn btn-xs btn-ghost"
-            title="最小化到底部栏"
+            title={pick("最小化到底部栏", "Minimize to dock")}
             onClick={() => toggleMinimize(win.id)}
           >
             <Minus size={13} />
@@ -463,7 +579,7 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
           <button
             type="button"
             className="btn btn-xs btn-ghost"
-            title={win.maximized ? "还原窗口" : "最大化"}
+            title={win.maximized ? pick("还原窗口", "Restore") : pick("最大化", "Maximize")}
             onClick={() => toggleMaximize(win.id)}
           >
             {win.maximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
@@ -471,7 +587,7 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
           <button
             type="button"
             className="btn btn-xs btn-ghost"
-            title="关闭窗口"
+            title={pick("关闭窗口", "Close window")}
             onClick={() => closeWindow(win.id)}
           >
             <X size={13} />
@@ -499,6 +615,7 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
             pluginId={win.pluginId}
             url={win.url}
             title={win.title}
+            dragging={isDragging}
             onToggleMaximize={() => toggleMaximize(win.id)}
             onClose={() => closeWindow(win.id)}
           />
@@ -509,7 +626,7 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
         {win.kind === "perf" && <PerformanceWindow />}
       </div>
 
-      {!win.maximized && <div className="float-resize-handle" onMouseDown={onResizeDown} />}
+      {!win.maximized && <div className="float-resize-handle" onPointerDown={onResizePointerDown} />}
     </div>
   );
 };

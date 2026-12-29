@@ -1,11 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  DEFAULT_SIDEBAR_FOLDED_TABS,
   DEFAULT_UI_PREFS,
   HOME_LAYOUT_OPTIONS,
+  USER_BUBBLE_STYLE_OPTIONS,
   migrateUiPrefs,
   resolveSidebarItemPlacement,
   type HomeLayoutPreset,
+  type UserBubbleStyle,
 } from "../src/utils/uiPrefs.ts";
 
 describe("migrateUiPrefs (homeLayout backward & forward compatibility)", () => {
@@ -89,6 +92,43 @@ describe("migrateUiPrefs (homeLayout backward & forward compatibility)", () => {
     assert.equal(migrateUiPrefs({ busySendMode: "invalid_mode" }).busySendMode, "queue");
   });
 
+  it("backfills userBubbleStyle='soft_cloud', validates enum safely, and keeps unknown keys", () => {
+    const validStyles: UserBubbleStyle[] = ["soft_cloud", "accent_frost", "porcelain"];
+    assert.deepEqual(
+      USER_BUBBLE_STYLE_OPTIONS.map((o) => o.id),
+      validStyles
+    );
+    assert.equal(migrateUiPrefs({}).userBubbleStyle, "soft_cloud");
+    for (const style of validStyles) {
+      assert.equal(migrateUiPrefs({ userBubbleStyle: style }).userBubbleStyle, style);
+    }
+    assert.equal(migrateUiPrefs({ userBubbleStyle: "future_bubble_v9" }).userBubbleStyle, "soft_cloud");
+    assert.equal(migrateUiPrefs({ userBubbleStyle: 42 }).userBubbleStyle, "soft_cloud");
+    const migrated = migrateUiPrefs({
+      userBubbleStyle: "porcelain",
+      x_future_bubble_opt: true,
+    }) as Record<string, unknown>;
+    assert.equal(migrated.userBubbleStyle, "porcelain");
+    assert.equal(migrated.x_future_bubble_opt, true);
+  });
+
+  it("backfills sidebarFoldedTabs with plugins unfolded, preserves explicit [], and keeps unknown future IDs", () => {
+    assert.equal(DEFAULT_SIDEBAR_FOLDED_TABS.includes("plugins"), false);
+    assert.deepEqual(migrateUiPrefs({}).sidebarFoldedTabs, [...DEFAULT_SIDEBAR_FOLDED_TABS]);
+    assert.deepEqual(migrateUiPrefs({ sidebarFoldedTabs: "invalid" }).sidebarFoldedTabs, [
+      ...DEFAULT_SIDEBAR_FOLDED_TABS,
+    ]);
+    // Explicit empty array (user unfolded everything) MUST be preserved
+    assert.deepEqual(migrateUiPrefs({ sidebarFoldedTabs: [] }).sidebarFoldedTabs, []);
+    // Custom subset + future unknown tab IDs preserved losslessly, deduplicated, non-strings dropped
+    assert.deepEqual(
+      migrateUiPrefs({
+        sidebarFoldedTabs: ["plugins", "history", "plugins", 42, "  future_tab_v9  ", ""],
+      }).sidebarFoldedTabs,
+      ["plugins", "history", "future_tab_v9"]
+    );
+  });
+
   it("backfills sidebarItemPlacement={} and showPinnedSection=true by default", () => {
     const migrated = migrateUiPrefs({});
     assert.deepEqual(migrated.sidebarItemPlacement, {});
@@ -101,7 +141,6 @@ describe("migrateUiPrefs (homeLayout backward & forward compatibility)", () => {
         inbox: "hidden",
         studio: "top",
         bots: "more",
-        locks: "hidden",
         "plugin:project-mode": "top",
         "plugin:serialkit": "hidden",
         "  trimmed_future  ": "more",
@@ -115,7 +154,6 @@ describe("migrateUiPrefs (homeLayout backward & forward compatibility)", () => {
       inbox: "hidden",
       studio: "top",
       bots: "more",
-      locks: "hidden",
       "plugin:project-mode": "top",
       "plugin:serialkit": "hidden",
       trimmed_future: "more",
@@ -124,7 +162,8 @@ describe("migrateUiPrefs (homeLayout backward & forward compatibility)", () => {
     assert.equal(migrateUiPrefs({ showPinnedSection: "yes" }).showPinnedSection, true);
   });
 
-  it("transparently migrates legacy sidebarFoldedTabs into sidebarItemPlacement when placement map is absent", () => {
+  it("seamlessly migrates legacy sidebarFoldedTabs (folded + unfolded + empty []) into sidebarItemPlacement", () => {
+    // Partial fold: folded items become "more", default-folded tabs the user unfolded become "top"
     const migrated = migrateUiPrefs({
       sidebarFoldedTabs: ["studio", "history", "  future_tab  ", 42, ""],
       x_unknown_future: "keep-me",
@@ -133,8 +172,21 @@ describe("migrateUiPrefs (homeLayout backward & forward compatibility)", () => {
       studio: "more",
       history: "more",
       future_tab: "more",
+      programs: "top",
+      bots: "top",
+      memory: "top",
     });
     assert.equal(migrated.x_unknown_future, "keep-me");
+
+    // Empty array (user unfolded everything) preserves all default-folded tabs as "top"
+    const unfoldedAll = migrateUiPrefs({ sidebarFoldedTabs: [] });
+    assert.deepEqual(unfoldedAll.sidebarItemPlacement, {
+      studio: "top",
+      programs: "top",
+      history: "top",
+      bots: "top",
+      memory: "top",
+    });
 
     // Explicit sidebarItemPlacement (including empty reset `{}`) takes precedence over legacy sidebarFoldedTabs
     const reset = migrateUiPrefs({
@@ -159,5 +211,49 @@ describe("migrateUiPrefs (homeLayout backward & forward compatibility)", () => {
       resolveSidebarItemPlacement("plugin:demo", "focus", { "plugin:demo": "hidden" }, false),
       "hidden"
     );
+  });
+
+  it("backfills footerBar visibility defaults, preserves partial overrides, and ignores invalid types", () => {
+    assert.deepEqual(migrateUiPrefs({}).footerBar, {
+      visible: true,
+      speed: true,
+      cache: true,
+      pluginDock: true,
+      quota: true,
+      context: true,
+    });
+
+    const partial = migrateUiPrefs({
+      footerBar: {
+        visible: true,
+        speed: false,
+        cache: false,
+        pluginDock: "nope",
+        quota: false,
+      },
+    });
+    assert.deepEqual(partial.footerBar, {
+      visible: true,
+      speed: false,
+      cache: false,
+      pluginDock: true,
+      quota: false,
+      context: true,
+    });
+
+    assert.equal(migrateUiPrefs({ footerBar: { visible: false } }).footerBar.visible, false);
+
+    // Auto-heal inconsistent state where visible=true but all 5 modules are off
+    const allOff = migrateUiPrefs({
+      footerBar: {
+        visible: true,
+        speed: false,
+        cache: false,
+        pluginDock: false,
+        quota: false,
+        context: false,
+      },
+    });
+    assert.equal(allOff.footerBar.visible, false);
   });
 });

@@ -592,6 +592,18 @@ mod tests {
         assert_eq!(ov["_engine"], "rust-native");
         assert!(ov["workflows"].as_array().unwrap().len() >= 3);
         assert!(ov["bots_count"].as_u64().unwrap() >= 1);
+        let plugins = ov["plugins"].as_array().unwrap();
+        assert!(
+            plugins.iter().all(|p| p.get("has_native_dock").and_then(|v| v.as_bool()).is_some()),
+            "every overview plugin entry must expose boolean has_native_dock"
+        );
+        assert!(
+            plugins.iter().all(|p| p.get("native_dock").is_none()),
+            "overview plugin entries must not expose raw native_dock config"
+        );
+        if let Some(ego) = plugins.iter().find(|p| p["tool_id"] == "ego-browser") {
+            assert_eq!(ego["has_native_dock"], json!(true));
+        }
     }
 
     #[test]
@@ -600,7 +612,7 @@ mod tests {
         let logs_dir = dir.join("runs").join("logs");
         fs::create_dir_all(&logs_dir).unwrap();
         fs::write(
-            logs_dir.join("workflow-ade.log"),
+            logs_dir.join("orlo-desktop.log"),
             "2026-12-20 INFO workflow.server started\n2026-12-20 ERROR workflow.acp boom\n2026-12-20 WARNING workflow.http slow\n",
         )
         .unwrap();

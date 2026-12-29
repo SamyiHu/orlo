@@ -1,4 +1,5 @@
 import type { SupervisorMessage } from "../types";
+import { formatCompactTokens } from "./contextWindow";
 
 export interface RawSupervisorEvent {
   seq?: number;
@@ -135,18 +136,55 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
       id: ev.seq,
       role: "system",
       kind: "session_compacted",
-      content: `上下文已语义压缩：保留最近 ${kept} 轮（原 ${before} 轮）${files > 0 ? ` · 追踪 ${files} 个文件` : ""} · 已归档要点至记忆库`,
+      content: `上下文已记忆压实并重建会话：保留最近 ${kept} 轮（原 ${before} 轮）${files > 0 ? ` · 追踪 ${files} 个文件` : ""} · 已归档要点至记忆库`,
+      created_at: ev.created_at,
+      meta: payload,
+    };
+  }
+  if (kind === "native_compacted") {
+    const source = String(payload.source || "native_acp");
+    const beforeTok =
+      typeof payload.before_tokens === "number" && payload.before_tokens > 0
+        ? formatCompactTokens(payload.before_tokens)
+        : "";
+    const afterTok =
+      typeof payload.after_tokens === "number" && payload.after_tokens > 0
+        ? formatCompactTokens(payload.after_tokens)
+        : "";
+    const span =
+      beforeTok && afterTok
+        ? `（${beforeTok} → ${afterTok}）`
+        : beforeTok
+          ? `（压缩前 ${beforeTok}）`
+          : "";
+    const rawSummary = typeof payload.summary === "string" ? payload.summary.trim() : "";
+    const summarySnippet = rawSummary
+      ? ` · ${rawSummary.length > 140 ? `${rawSummary.slice(0, 140)}…` : rawSummary}`
+      : "";
+    const title =
+      source === "detected_drop"
+        ? `检测到引擎自动压缩上下文${span}`
+        : `引擎已完成原生上下文压缩${span}`;
+    return {
+      id: ev.seq,
+      role: "system",
+      kind: "native_compacted",
+      content: `${title}${summarySnippet}`,
       created_at: ev.created_at,
       meta: payload,
     };
   }
   if (kind === "context_pressure") {
-    const pct = Math.round(Number(payload.used_pct || 0));
+    const pct = Math.round(Number(payload.used_pct ?? payload.pct ?? 0));
+    const autoTh =
+      typeof payload.auto_compact_threshold === "number" && payload.auto_compact_threshold > 0
+        ? `（接近约 ${formatCompactTokens(payload.auto_compact_threshold)} 自动压缩线）`
+        : "";
     return {
       id: ev.seq,
       role: "system",
       kind: "context_pressure",
-      content: `上下文窗口占用已达 ${pct}%，可在底栏上下文面板点击「压缩上下文」或输入 /compact 保持高缓存命中`,
+      content: `上下文窗口占用已达 ${pct}%${autoTh}，可在底栏上下文面板点击压缩或输入 /compact 保持高缓存命中`,
       created_at: ev.created_at,
       meta: payload,
     };

@@ -192,7 +192,7 @@ export const PluginWorkbenchView: React.FC<{ pluginId: string }> = ({ pluginId }
               flexShrink: 0,
             }}
           >
-            <PluginGlyph pluginId={pluginId} size={15} />
+            <PluginGlyph plugin={plugin} pluginId={pluginId} size={15} />
           </span>
           <span
             title={displayTitle}

@@ -504,6 +504,32 @@ pub(super) fn extract_nested_cache_read(obj: &serde_json::Map<String, Value>) ->
     None
 }
 
+pub(super) fn has_explicit_split_cache_keys(obj: &serde_json::Map<String, Value>) -> bool {
+    let has_inclusive_prompt_key = [
+        "prompt_tokens",
+        "promptTokens",
+        "prompt_tokens_details",
+        "promptTokensDetails",
+    ]
+    .iter()
+    .any(|k| obj.contains_key(*k));
+    if has_inclusive_prompt_key {
+        return false;
+    }
+    [
+        "cachedReadTokens",
+        "cacheReadTokens",
+        "cacheReadInputTokens",
+        "cached_read_tokens",
+        "cache_read_input_tokens",
+        "cacheCreationInputTokens",
+        "cachedWriteTokens",
+        "cacheWriteTokens",
+    ]
+    .iter()
+    .any(|k| obj.contains_key(*k))
+}
+
 pub(super) fn infer_input_excludes_cache(
     in_tok: u64,
     cache_read: u64,
@@ -511,6 +537,7 @@ pub(super) fn infer_input_excludes_cache(
     out_tok: Option<u64>,
     thought_tok: Option<u64>,
     total_tok: Option<u64>,
+    split_cache_keys: bool,
 ) -> bool {
     if cache_read == 0 && cache_write == 0 {
         return false;
@@ -532,7 +559,7 @@ pub(super) fn infer_input_excludes_cache(
             .min(add_in.saturating_add(out).saturating_add(th).abs_diff(tot));
         return diff_excl < diff_incl;
     }
-    false
+    split_cache_keys
 }
 
 pub(super) fn compute_cache_hit_pct(input: u64, cache_read: u64, cache_write: u64) -> Option<f64> {
@@ -571,7 +598,7 @@ pub(crate) fn estimate_chunk_tokens(text: &str) -> f64 {
             other += 1.0;
         }
     }
-    cjk * 1.45 + other / 4.0
+    cjk * 0.78 + other / 4.0
 }
 
 pub(crate) const MAX_STREAM_INTERVAL_GAP_SECS: f64 = 2.5;
@@ -593,9 +620,28 @@ fn is_terminal_tool_status(status: &str) -> bool {
 pub(crate) struct ActiveStreamSpeedMeter {
     llm_step_started_at: Option<Instant>,
     first_chunk_in_step_at: Option<Instant>,
+    first_chunk_tokens_est: f64,
+    step_tokens_est: f64,
+    step_chunk_count: u32,
+    last_thought_in_step_at: Option<Instant>,
+    first_msg_in_step_at: Option<Instant>,
+    last_msg_in_step_at: Option<Instant>,
+    first_msg_tokens_est: f64,
+    step_msg_tokens_est: f64,
+    step_msg_chunks: u32,
+    step_msg_gaps: Vec<f64>,
     active_tools: HashSet<String>,
     in_permission_wait: bool,
+    had_tool_activity: bool,
     llm_gen_secs: f64,
+    pure_stream_decode_secs: f64,
+    /// Wall-clock seconds of visible-message windows whose token rate is directly observable.
+    msg_rate_secs: f64,
+    /// Estimated visible tokens generated inside `msg_rate_secs` windows.
+    msg_rate_est: f64,
+    /// Estimated visible tokens across all streamed message chunks of the turn.
+    msg_est_total: f64,
+    first_turn_thought_tokens_est: f64,
     step_stall_secs: f64,
     last_chunk_at: Option<Instant>,
     last_chunk_is_thought: bool,
@@ -603,6 +649,7 @@ pub(crate) struct ActiveStreamSpeedMeter {
     stream_interval_tokens: f64,
     pub(crate) thought_tokens_est: f64,
     pub(crate) msg_tokens_est: f64,
+    pub(crate) thought_chunk_count: u32,
     pub(crate) chunk_count: u32,
 }
 
@@ -616,19 +663,38 @@ impl ActiveStreamSpeedMeter {
         if text.is_empty() {
             return;
         }
-        if self.llm_step_started_at.is_none()
-            && self.active_tools.is_empty()
-            && !self.in_permission_wait
-        {
+        // Whenever tokens arrive on the stream, the LLM is actively generating even if
+        // an async/background ACP tool remains `in_progress` in `active_tools`.
+        if self.llm_step_started_at.is_none() {
+            self.in_permission_wait = false;
             self.llm_step_started_at = Some(now);
         }
+        let est = estimate_chunk_tokens(text);
         if self.first_chunk_in_step_at.is_none() {
             self.first_chunk_in_step_at = Some(now);
+            self.first_chunk_tokens_est = est;
         }
-        let est = estimate_chunk_tokens(text);
+        self.step_tokens_est += est;
+        self.step_chunk_count += 1;
         if is_thought {
+            if self.thought_chunk_count == 0 {
+                self.first_turn_thought_tokens_est = est;
+            }
+            self.last_thought_in_step_at = Some(now);
             self.thought_tokens_est += est;
+            self.thought_chunk_count += 1;
         } else {
+            if self.first_msg_in_step_at.is_none() {
+                self.first_msg_in_step_at = Some(now);
+                self.first_msg_tokens_est = est;
+            }
+            if let Some(prev_msg) = self.last_msg_in_step_at {
+                self.step_msg_gaps
+                    .push(now.saturating_duration_since(prev_msg).as_secs_f64());
+            }
+            self.last_msg_in_step_at = Some(now);
+            self.step_msg_tokens_est += est;
+            self.step_msg_chunks += 1;
             self.msg_tokens_est += est;
         }
         if let Some(prev) = self.last_chunk_at {
@@ -648,25 +714,93 @@ impl ActiveStreamSpeedMeter {
         self.chunk_count += 1;
     }
 
-    fn close_llm_step_at(&mut self, now: Instant) {
+    fn close_llm_step_at(&mut self, now: Instant, ended_by_tool: bool) {
+        let first_opt = self.first_chunk_in_step_at.take();
+        let last_opt = self.last_chunk_at.take();
+        let last_th_opt = self.last_thought_in_step_at.take();
+        let first_msg_opt = self.first_msg_in_step_at.take();
+        let last_msg_opt = self.last_msg_in_step_at.take();
+        let first_msg_est = std::mem::take(&mut self.first_msg_tokens_est);
+        let step_msg_est = std::mem::take(&mut self.step_msg_tokens_est);
+        let step_msg_chunks = std::mem::take(&mut self.step_msg_chunks);
+        let mut step_msg_gaps = std::mem::take(&mut self.step_msg_gaps);
+        let stall = std::mem::take(&mut self.step_stall_secs);
+        let step_est = std::mem::take(&mut self.step_tokens_est);
+        let first_est = std::mem::take(&mut self.first_chunk_tokens_est);
+        let step_chunks = std::mem::take(&mut self.step_chunk_count);
+
+        if ended_by_tool {
+            self.had_tool_activity = true;
+        }
+
         if let Some(started) = self.llm_step_started_at.take() {
             let raw_wall = now.saturating_duration_since(started).as_secs_f64();
-            let ttft = if let Some(first) = self.first_chunk_in_step_at.take() {
+            let ttft = if let Some(first) = first_opt {
                 first.saturating_duration_since(started).as_secs_f64().min(1.2)
             } else {
                 (raw_wall * 0.2).min(1.0)
             };
-            let stall = std::mem::take(&mut self.step_stall_secs);
             self.llm_gen_secs += (raw_wall - ttft - stall).max(0.0);
+
+            if let (Some(first), Some(last)) = (first_opt, last_opt) {
+                let span = (last.saturating_duration_since(first).as_secs_f64() - stall).max(0.0);
+                let step_decode = if step_chunks >= 2 && span > 0.01 && step_est > first_est {
+                    let scale = (step_est / (step_est - first_est)).clamp(1.0, 1.45);
+                    span * scale
+                } else {
+                    0.0
+                };
+                // Only count post-last-chunk tail when a tool call immediately follows
+                // (silent tool-call JSON generation). At turn end (`!ended_by_tool`),
+                // `now - last` is pure RPC teardown / usage flush latency and must be excluded.
+                let tool_tail = if ended_by_tool {
+                    now.saturating_duration_since(last).as_secs_f64().min(45.0)
+                } else {
+                    0.0
+                };
+                self.pure_stream_decode_secs += step_decode + tool_tail;
+            }
+
+            if let (Some(first_msg), Some(last_msg)) = (first_msg_opt, last_msg_opt) {
+                self.msg_est_total += step_msg_est;
+                step_msg_gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let median_gap = step_msg_gaps
+                    .get(step_msg_gaps.len() / 2)
+                    .copied()
+                    .unwrap_or(0.0);
+                let span = (last_msg.saturating_duration_since(first_msg).as_secs_f64() - stall)
+                    .max(0.0);
+                if step_msg_chunks >= 3
+                    && median_gap > 0.02
+                    && span >= 0.15
+                    && step_msg_est > first_msg_est
+                {
+                    // Real incremental streaming: fencepost-safe chunk-interval window
+                    // (Chunk 1 only anchors the clock; its tokens are excluded from the window).
+                    self.msg_rate_secs += span;
+                    self.msg_rate_est += step_msg_est - first_msg_est;
+                } else if let Some(last_th) = last_th_opt {
+                    // Too few chunks to measure intervals: anchor on the preceding thought chunk
+                    // only when the message starts essentially immediately after it (<=250ms),
+                    // otherwise the gap contains silent thinking / summary latency.
+                    if first_msg >= last_th {
+                        let gap = first_msg.saturating_duration_since(last_th).as_secs_f64();
+                        let window = (last_msg.saturating_duration_since(last_th).as_secs_f64()
+                            - stall)
+                            .max(0.0);
+                        if gap <= 0.25 && window >= 0.18 {
+                            self.msg_rate_secs += window;
+                            self.msg_rate_est += step_msg_est;
+                        }
+                    }
+                }
+            }
         }
-        self.first_chunk_in_step_at = None;
-        self.step_stall_secs = 0.0;
-        self.last_chunk_at = None;
     }
 
     pub(crate) fn on_tool_start_at(&mut self, tool_call_id: &str, status: &str, now: Instant) {
         if is_terminal_tool_status(status) {
-            self.close_llm_step_at(now);
+            self.close_llm_step_at(now, true);
             if !tool_call_id.is_empty() {
                 self.active_tools.remove(tool_call_id);
             }
@@ -678,7 +812,7 @@ impl ActiveStreamSpeedMeter {
             }
             return;
         }
-        self.close_llm_step_at(now);
+        self.close_llm_step_at(now, true);
         if !tool_call_id.is_empty() {
             self.active_tools.insert(tool_call_id.to_string());
         }
@@ -696,7 +830,7 @@ impl ActiveStreamSpeedMeter {
                 self.llm_step_started_at = Some(now);
             }
         } else {
-            self.close_llm_step_at(now);
+            self.close_llm_step_at(now, true);
             if !tool_call_id.is_empty() {
                 self.active_tools.insert(tool_call_id.to_string());
             }
@@ -704,7 +838,7 @@ impl ActiveStreamSpeedMeter {
     }
 
     pub(crate) fn on_permission_start_at(&mut self, now: Instant) {
-        self.close_llm_step_at(now);
+        self.close_llm_step_at(now, true);
         self.in_permission_wait = true;
     }
 
@@ -743,7 +877,7 @@ impl ActiveStreamSpeedMeter {
                     let tol = (tot / 20).max(16);
                     if diff_sep < diff_incl && diff_sep <= tol {
                         o.saturating_add(th)
-                    } else if diff_incl <= 4 && diff_sep > diff_incl {
+                    } else if diff_incl < diff_sep && diff_incl <= tol {
                         o
                     } else if o < th
                         || (streamed_total > 0 && (o as f64) < (streamed_total as f64) * 0.78)
@@ -774,14 +908,75 @@ impl ActiveStreamSpeedMeter {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn finalize_tps_at(
         &mut self,
         reported_effective_tokens: Option<u64>,
         now: Instant,
     ) -> Option<f64> {
-        self.close_llm_step_at(now);
+        self.finalize_tps_with_breakdown_at(reported_effective_tokens, None, now)
+    }
+
+    pub(crate) fn finalize_tps_with_breakdown_at(
+        &mut self,
+        reported_effective_tokens: Option<u64>,
+        reported_thought_tokens: Option<u64>,
+        now: Instant,
+    ) -> Option<f64> {
+        self.close_llm_step_at(now, false);
         if let Some(tok) = reported_effective_tokens.filter(|&t| t >= 4) {
-            let denom = self.llm_gen_secs.max(self.stream_interval_secs);
+            let rep_th = reported_thought_tokens.unwrap_or(0);
+            let avg_th_chunk = if self.thought_chunk_count > 0 {
+                self.thought_tokens_est / (self.thought_chunk_count as f64)
+            } else {
+                0.0
+            };
+            let has_silent_or_buffered_thought = rep_th > 0
+                && (self.thought_chunk_count == 0
+                    || self.first_turn_thought_tokens_est >= 18.0
+                    || avg_th_chunk >= 20.0
+                    || (rep_th as f64) > (self.thought_tokens_est * 1.35).max(self.thought_tokens_est + 16.0));
+
+            if has_silent_or_buffered_thought && !self.had_tool_activity {
+                let visible_tok = tok.saturating_sub(rep_th);
+                // Primary: observable visible-message decode window, scaled from estimated to
+                // provider-reported visible tokens (thought is hidden/summarized, so only the
+                // visible channel exposes true per-token timing). Matches the live UI meter.
+                if visible_tok >= 12
+                    && self.msg_rate_secs >= 0.15
+                    && self.msg_rate_est > 0.0
+                    && self.msg_est_total > 0.0
+                {
+                    let frac = (self.msg_rate_est / self.msg_est_total).clamp(0.05, 1.0);
+                    let window_tok = ((visible_tok as f64) * frac).round();
+                    if window_tok >= 8.0 {
+                        return compute_tokens_per_sec(window_tok as u64, self.msg_rate_secs);
+                    }
+                }
+                // Hidden/summarized thinking with no observable visible decode window
+                // (single packet, burst-flushed chunks, or summary-only timing): any wall-clock
+                // ratio would mix in silent thinking / prefill / summary latency. Report nothing
+                // so the last trustworthy reading is kept instead of a fake 13.9 or 35 t/s.
+                return None;
+            }
+
+            let streamed_est = self.total_streamed_est();
+            // Distinguish live-streamed replies (where `started -> first_chunk` is pure prefill TTFT
+            // and `last_chunk -> turn_end` is RPC teardown) from buffered / silent-tool generation
+            // where the bulk of reported tokens were generated without intermediate chunks.
+            let has_unstreamed_bulk =
+                (tok as f64) > (streamed_est * 1.65).max(streamed_est + 36.0);
+            if !has_unstreamed_bulk {
+                let denom = self.pure_stream_decode_secs.max(self.stream_interval_secs);
+                if denom < 0.15 {
+                    return None;
+                }
+                return compute_tokens_per_sec(tok, denom);
+            }
+            let denom = self
+                .llm_gen_secs
+                .max(self.pure_stream_decode_secs)
+                .max(self.stream_interval_secs);
             if denom < 0.25 {
                 return None;
             }
@@ -839,6 +1034,28 @@ pub(crate) fn merge_acp_usage_with_step_delta(
             changed = true;
         }
     }
+    if let Some(auto_thr) = extract_u64_keys(
+        obj,
+        &[
+            "autoCompactThreshold",
+            "auto_compact_threshold",
+            "compactionThreshold",
+            "compaction_threshold",
+        ],
+    ) {
+        if auto_thr > 0 {
+            next.insert("auto_compact_threshold".to_string(), json!(auto_thr));
+            changed = true;
+        }
+    }
+    if let Some(auto_flag) = obj
+        .get("compactsAutomatically")
+        .or_else(|| obj.get("compacts_automatically"))
+        .and_then(|v| v.as_bool())
+    {
+        next.insert("compacts_automatically".to_string(), json!(auto_flag));
+        changed = true;
+    }
 
     let in_tok = extract_u64_keys(
         obj,
@@ -869,7 +1086,6 @@ pub(crate) fn merge_acp_usage_with_step_delta(
         .or_else(|| obj.get("output_tokens_details"))
         .and_then(|v| v.as_object())
         .and_then(|d| extract_u64_keys(d, &["reasoning_tokens", "reasoningTokens", "thought_tokens"]));
-    let thought_included_in_out = direct_thought_tok.is_none() && nested_thought_tok.is_some();
     let thought_tok = direct_thought_tok.or(nested_thought_tok);
     let total_tok = extract_u64_keys(obj, &["totalTokens", "total_tokens"]);
 
@@ -894,11 +1110,19 @@ pub(crate) fn merge_acp_usage_with_step_delta(
         }
     }
 
+    let split_cache_keys = has_explicit_split_cache_keys(obj);
     let norm_in_pair = in_tok.map(|in_val| {
         let cr = cache_read.unwrap_or(0);
         let cw = cache_write.unwrap_or(0);
-        let excludes_cache =
-            infer_input_excludes_cache(in_val, cr, cw, out_tok, thought_tok, total_tok);
+        let excludes_cache = infer_input_excludes_cache(
+            in_val,
+            cr,
+            cw,
+            out_tok,
+            thought_tok,
+            total_tok,
+            split_cache_keys,
+        );
         let norm_total_in = if excludes_cache {
             in_val.saturating_add(cr).saturating_add(cw)
         } else {
@@ -911,6 +1135,22 @@ pub(crate) fn merge_acp_usage_with_step_delta(
         };
         (norm_total_in, norm_uncached_in)
     });
+
+    let thought_included_in_out = if direct_thought_tok.is_none() && nested_thought_tok.is_some() {
+        true
+    } else if let (Some((norm_total_in, _)), Some(o), Some(th), Some(tot)) = (
+        norm_in_pair,
+        out_tok,
+        thought_tok.filter(|&t| t > 0),
+        total_tok.filter(|&t| t > 0),
+    ) {
+        let diff_incl = norm_total_in.saturating_add(o).abs_diff(tot);
+        let diff_sep = norm_total_in.saturating_add(o).saturating_add(th).abs_diff(tot);
+        let tol = (tot / 50).max(8);
+        diff_incl < diff_sep && diff_incl <= tol
+    } else {
+        false
+    };
 
     if is_turn_result {
         if let Some((norm_total_in, norm_uncached_in)) = norm_in_pair {
@@ -1002,6 +1242,10 @@ pub(crate) fn merge_acp_usage_with_step_delta(
                 "last_turn_thought_included_in_output".to_string(),
                 json!(thought_included_in_out),
             );
+            next.insert(
+                "thought_included_in_output".to_string(),
+                json!(thought_included_in_out),
+            );
             next.insert("cum_thought_tokens".to_string(), json!(cum));
             next.insert("thought_tokens".to_string(), json!(cum));
             changed = true;
@@ -1055,8 +1299,16 @@ pub(crate) fn merge_acp_usage_with_step_delta(
         }
         if let Some(v) = thought_tok {
             next.insert("last_turn_thought_tokens".to_string(), json!(v));
+            next.insert(
+                "last_turn_thought_included_in_output".to_string(),
+                json!(thought_included_in_out),
+            );
             if !has_cum_history {
                 next.insert("thought_tokens".to_string(), json!(v));
+                next.insert(
+                    "thought_included_in_output".to_string(),
+                    json!(thought_included_in_out),
+                );
             }
             changed = true;
         }
@@ -1089,10 +1341,33 @@ pub(crate) fn merge_acp_usage_with_step_delta(
             next.insert("last_step_uncached_input_tokens".to_string(), json!(s_uncached));
             if let Some(spct) = compute_cache_hit_pct(s_in, s_cr, s_cw) {
                 next.insert("last_step_cache_hit_pct".to_string(), json!(spct));
+                // Consecutive low-hit steps: implicit caches (Gemini/OpenAI/DeepSeek) are
+                // best-effort, so a single-step miss is normal; only sustained lows signal invalidation.
+                let prev_streak = next
+                    .get("cache_low_streak")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let streak = if spct < 40.0 { prev_streak.saturating_add(1) } else { 0 };
+                next.insert("cache_low_streak".to_string(), json!(streak));
             }
+            let prev_steps = next
+                .get("usage_step_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            next.insert("usage_step_count".to_string(), json!(prev_steps.saturating_add(1)));
             *prev_turn_snap = Some((norm_total_in, cr, cw));
             changed = true;
         }
+    } else if is_turn_result
+        && (norm_in_pair.is_some() || out_tok.is_some())
+        && next
+            .get("usage_step_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            == 0
+    {
+        next.insert("usage_step_count".to_string(), json!(1));
+        changed = true;
     }
 
     // Recompute last-turn and cumulative cache hit percentages when cache_read is known
@@ -1130,6 +1405,144 @@ pub(crate) fn merge_acp_usage_with_step_delta(
     }
 
     changed
+}
+
+pub(crate) fn effective_context_used(usage: &Value) -> Option<(u64, &'static str)> {
+    let obj = usage.as_object()?;
+    if let Some(u) = obj.get("used").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+        return Some((u, "engine"));
+    }
+    if let Some(u) = obj
+        .get("last_step_input_tokens")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+    {
+        return Some((u, "api_step"));
+    }
+    if let Some(u) = obj
+        .get("last_turn_input_tokens")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+    {
+        return Some((u, "api_turn"));
+    }
+    None
+}
+
+/// Returns `(inferred_context_window, inferred_auto_compact_threshold)` when recognizable
+/// from model name / provider. Returns `(None, None)` for unknown models rather than inventing
+/// an inaccurate denominator.
+pub(crate) fn infer_model_context_window_and_compact(
+    model_name: Option<&str>,
+    provider_id: &str,
+) -> (Option<u64>, Option<u64>) {
+    let m = model_name.unwrap_or("").trim().to_ascii_lowercase();
+    let p = provider_id.trim().to_ascii_lowercase();
+    let key = format!("{} {}", m, p);
+    if key.contains("gemini")
+        || key.contains("neon")
+        || key.contains("carbon")
+        || key.contains("hydrogen")
+        || key.contains("helium")
+        || p.contains("agy")
+    {
+        let compact_hint = if p.contains("agy") {
+            Some(500_000)
+        } else {
+            None
+        };
+        return (Some(1_048_576), compact_hint);
+    }
+    if key.contains("claude")
+        || key.contains("sonnet")
+        || key.contains("opus")
+        || key.contains("haiku")
+    {
+        if key.contains("1m") {
+            return (Some(1_000_000), Some(800_000));
+        }
+        return (Some(200_000), Some(160_000));
+    }
+    if key.contains("deepseek") || p.contains("dsh") {
+        return (Some(128_000), None);
+    }
+    if key.contains("glm-5") || key.contains("glm-4.5") || key.contains("glm-4") {
+        return (Some(128_000), None);
+    }
+    if key.contains("gpt-4.1") {
+        return (Some(1_000_000), None);
+    }
+    if key.contains("gpt-5") {
+        return (Some(400_000), None);
+    }
+    if key.contains("gpt-4o") || key.contains("gpt-4") {
+        return (Some(128_000), None);
+    }
+    if key.contains("o3") || key.contains("o4") || key.contains("o1") || p.contains("codex") {
+        return (Some(200_000), None);
+    }
+    if key.contains("kimi-k2") || key.contains("qwen3") {
+        return (Some(256_000), None);
+    }
+    if key.contains("qwen") || key.contains("kimi") || key.contains("minimax") {
+        return (Some(128_000), None);
+    }
+    (None, None)
+}
+
+/// Detects an unannounced native auto-compaction / truncation when real context usage
+/// abruptly drops by >= 35% and >= 20K tokens from a peak >= 40K tokens without an explicit
+/// compaction event.
+pub(crate) fn detect_silent_compaction_drop(prev_peak: u64, new_ctx: u64) -> Option<(u64, u64)> {
+    if prev_peak < 40_000 || new_ctx == 0 {
+        return None;
+    }
+    let drop = prev_peak.saturating_sub(new_ctx);
+    if drop >= 20_000 && (new_ctx as f64) <= (prev_peak as f64) * 0.65 {
+        Some((prev_peak, new_ctx))
+    } else {
+        None
+    }
+}
+
+/// Unified post-usage compaction reconciliation shared by `usage_update`, `turn_end`,
+/// and delayed DSH `session_projcache` enrichment:
+/// 1. Clears transient `compacted: true` and backfills `last_compacted_after_tokens` once
+///    the first real post-compaction usage arrives (preventing a duplicate `detected_drop`).
+/// 2. Otherwise detects unannounced silent auto-compaction drops (>=35% & >=20K from >=40K peak)
+///    and updates `last_context_peak_tokens`.
+pub(super) fn reconcile_post_usage_compaction(
+    next: &mut serde_json::Map<String, Value>,
+    st: &mut LiveSessionState,
+) -> Option<(u64, u64)> {
+    let (cur_ctx, _) = effective_context_used(&Value::Object(next.clone()))?;
+    if st.native_compacting {
+        return None;
+    }
+    if next.get("compacted").and_then(|v| v.as_bool()) == Some(true) {
+        next.remove("compacted");
+        if next.get("last_compacted_after_tokens").is_none() {
+            next.insert("last_compacted_after_tokens".to_string(), json!(cur_ctx));
+        }
+        st.last_context_peak_tokens = cur_ctx;
+        return None;
+    }
+    if let Some((prev_peak, after_ctx)) =
+        detect_silent_compaction_drop(st.last_context_peak_tokens, cur_ctx)
+    {
+        let prev_cnt = next
+            .get("compaction_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        next.insert("compaction_count".to_string(), json!(prev_cnt + 1));
+        next.insert("last_compacted_before_tokens".to_string(), json!(prev_peak));
+        next.insert("last_compacted_after_tokens".to_string(), json!(after_ctx));
+        next.insert("last_compacted_source".to_string(), json!("detected_drop"));
+        st.last_context_peak_tokens = after_ctx;
+        return Some((prev_peak, after_ctx));
+    }
+    st.last_context_peak_tokens = st.last_context_peak_tokens.max(cur_ctx);
+    None
 }
 
 pub(super) fn is_dsh_provider(provider_id: &str) -> bool {
@@ -1213,25 +1626,55 @@ pub(super) fn enrich_dsh_projcache_usage_from_path(
     let total_in = uncached_in
         .saturating_add(cache_read)
         .saturating_add(cache_write);
-    let total_all = total_in.saturating_add(out_tok);
     if total_in == 0 && out_tok == 0 {
         return false;
     }
 
-    next.insert("uncached_input_tokens".to_string(), json!(uncached_in));
-    next.insert("cum_input_tokens".to_string(), json!(total_in));
-    next.insert("input_tokens".to_string(), json!(total_in));
-    next.insert("cum_cache_read_tokens".to_string(), json!(cache_read));
-    next.insert("cache_read_tokens".to_string(), json!(cache_read));
-    next.insert("cached_tokens".to_string(), json!(cache_read));
-    next.insert("cum_cache_write_tokens".to_string(), json!(cache_write));
-    next.insert("cache_write_tokens".to_string(), json!(cache_write));
-    next.insert("cum_output_tokens".to_string(), json!(out_tok));
-    next.insert("output_tokens".to_string(), json!(out_tok));
-    next.insert("cum_total_tokens".to_string(), json!(total_all));
-    next.insert("total_tokens".to_string(), json!(total_all));
+    // Preserve monotonic thread-wide cumulative totals across semantic rebuilds where a
+    // brand-new DSH ACP session starts its own `session_projcache` totals from zero.
+    let base_uncached = next
+        .get("_cum_base_uncached_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let base_cr = next
+        .get("_cum_base_cache_read_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let base_cw = next
+        .get("_cum_base_cache_write_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let base_in = next
+        .get("_cum_base_input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let base_out = next
+        .get("_cum_base_output_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
 
-    if let Some(pct) = compute_cache_hit_pct(total_in, cache_read, cache_write) {
+    let eff_uncached = base_uncached.saturating_add(uncached_in);
+    let eff_cr = base_cr.saturating_add(cache_read);
+    let eff_cw = base_cw.saturating_add(cache_write);
+    let eff_in = base_in.saturating_add(total_in);
+    let eff_out = base_out.saturating_add(out_tok);
+    let eff_all = eff_in.saturating_add(eff_out);
+
+    next.insert("uncached_input_tokens".to_string(), json!(eff_uncached));
+    next.insert("cum_uncached_input_tokens".to_string(), json!(eff_uncached));
+    next.insert("cum_input_tokens".to_string(), json!(eff_in));
+    next.insert("input_tokens".to_string(), json!(eff_in));
+    next.insert("cum_cache_read_tokens".to_string(), json!(eff_cr));
+    next.insert("cache_read_tokens".to_string(), json!(eff_cr));
+    next.insert("cached_tokens".to_string(), json!(eff_cr));
+    next.insert("cum_cache_write_tokens".to_string(), json!(eff_cw));
+    next.insert("cache_write_tokens".to_string(), json!(eff_cw));
+    next.insert("cum_output_tokens".to_string(), json!(eff_out));
+    next.insert("output_tokens".to_string(), json!(eff_out));
+    next.insert("cum_total_tokens".to_string(), json!(eff_all));
+    next.insert("total_tokens".to_string(), json!(eff_all));
+
+    if let Some(pct) = compute_cache_hit_pct(eff_in, eff_cr, eff_cw) {
         next.insert("cache_hit_pct".to_string(), json!(pct));
     }
 
@@ -1317,6 +1760,14 @@ impl SupervisorManager {
         let queued_prompts = live_state
             .map(|st| Self::serialize_queued_prompts(&st.prompt_queue))
             .unwrap_or_default();
+        let native_compact_supported = live_state
+            .map(|st| {
+                st.native_slash_commands
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case("compact"))
+            })
+            .unwrap_or(false);
+        let compacting = live_state.map(|st| st.native_compacting).unwrap_or(false);
 
         json!({
             "session_id": rec.session_id,
@@ -1348,6 +1799,8 @@ impl SupervisorManager {
             "queued_count": queued_count,
             "queued_prompts": queued_prompts,
             "queue_rev": queue_rev,
+            "native_compact_supported": native_compact_supported,
+            "compacting": compacting,
             "_engine": "rust-native",
         })
     }
@@ -1466,6 +1919,43 @@ impl SupervisorManager {
         Some((sup_sid, live))
     }
 
+    fn handle_acp_step_wake_bg_tasks(&self, live: &Arc<LiveSession>, st: &LiveSessionState) {
+        let Some(bg) = self.bg_tasks.get() else {
+            return;
+        };
+        for rec in bg.complete_wake_tasks_for_session(&st.record.session_id) {
+            let _ = live.stream_tx.send(json!({
+                "type": "bg_task_update",
+                "task": rec,
+            }));
+        }
+        for tc in st.tool_calls.values() {
+            let tc_status = tc.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if !matches!(tc_status, "in_progress" | "running") {
+                continue;
+            }
+            let tc_id = tc.get("tool_call_id").and_then(|v| v.as_str()).unwrap_or("");
+            if tc_id.is_empty() {
+                continue;
+            }
+            if let Some(task_rec) = bg.promote_inflight_acp_tool(
+                &st.record.session_id,
+                st.record.project_id.as_deref(),
+                st.record.cwd.as_deref(),
+                tc_id,
+                tc.get("title").and_then(|v| v.as_str()).unwrap_or("tool"),
+                tc.get("kind").and_then(|v| v.as_str()).unwrap_or("other"),
+                tc.get("raw_input").unwrap_or(&Value::Null),
+                tc_status,
+            ) {
+                let _ = live.stream_tx.send(json!({
+                    "type": "bg_task_update",
+                    "task": task_rec,
+                }));
+            }
+        }
+    }
+
     pub(super) async fn handle_pooled_notification(
         &self,
         conn: Arc<PooledConnection>,
@@ -1523,6 +2013,7 @@ impl SupervisorManager {
             "agent_thought_chunk" => {
                 let text = extract_chunk_text(update);
                 if !text.is_empty() {
+                    self.handle_acp_step_wake_bg_tasks(&live, &st);
                     let now = Instant::now();
                     st.last_activity = now;
                     st.speed_meter.record_chunk_at(&text, true, now);
@@ -1543,6 +2034,7 @@ impl SupervisorManager {
             "agent_message_chunk" => {
                 let text = extract_chunk_text(update);
                 if !text.is_empty() {
+                    self.handle_acp_step_wake_bg_tasks(&live, &st);
                     let now = Instant::now();
                     st.last_activity = now;
                     st.speed_meter.record_chunk_at(&text, false, now);
@@ -1689,6 +2181,145 @@ impl SupervisorManager {
                     }));
                 }
             }
+            "available_commands_update" => {
+                if let Some(cmds) = update
+                    .get("availableCommands")
+                    .or_else(|| update.get("available_commands"))
+                    .and_then(|v| v.as_array())
+                {
+                    let mut names: Vec<String> = Vec::new();
+                    for item in cmds {
+                        if let Some(name) = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().trim_start_matches('/').to_string())
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                                names.push(name);
+                            }
+                        }
+                    }
+                    let native_compact = names.iter().any(|c| c.eq_ignore_ascii_case("compact"));
+                    st.native_slash_commands = names.clone();
+                    let _ = live.stream_tx.send(json!({
+                        "type": "session_capabilities",
+                        "native_compact_supported": native_compact,
+                        "native_slash_commands": names,
+                    }));
+                }
+            }
+            "compaction_summary_chunk" => {
+                if let Some(chunk) = update
+                    .get("content")
+                    .and_then(|c| c.get("text").and_then(|t| t.as_str()).or_else(|| c.as_str()))
+                    .or_else(|| update.get("text").and_then(|t| t.as_str()))
+                    .or_else(|| update.get("delta").and_then(|t| t.as_str()))
+                {
+                    if st.compaction_summary_buf.len() < 8192 {
+                        st.compaction_summary_buf.push_str(chunk);
+                    }
+                }
+            }
+            "compaction_update" => {
+                let status_str = update
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let before_tok = extract_u64_keys(
+                    update.as_object().unwrap_or(&serde_json::Map::new()),
+                    &["beforeTokens", "before_tokens", "beforeTokenCount", "before_token_count"],
+                );
+                let after_tok = extract_u64_keys(
+                    update.as_object().unwrap_or(&serde_json::Map::new()),
+                    &["afterTokens", "after_tokens", "afterTokenCount", "after_token_count"],
+                );
+                if matches!(status_str.as_str(), "started" | "in_progress" | "running" | "compacting") {
+                    st.native_compacting = true;
+                    st.compaction_summary_buf.clear();
+                    st.compaction_before_tokens = before_tok
+                        .or_else(|| effective_context_used(&st.record.usage).map(|(u, _)| u));
+                    let _ = live.stream_tx.send(json!({
+                        "type": "compaction_state",
+                        "status": "in_progress",
+                        "before_tokens": st.compaction_before_tokens,
+                    }));
+                } else if status_str == "completed" {
+                    st.native_compacting = false;
+                    st.pending_explicit_native_compact = None;
+                    let before_val = before_tok
+                        .or_else(|| st.compaction_before_tokens.take())
+                        .or_else(|| effective_context_used(&st.record.usage).map(|(u, _)| u));
+                    let summary_raw = update
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| std::mem::take(&mut st.compaction_summary_buf).trim().to_string());
+                    let summary_preview: String = summary_raw.chars().take(480).collect();
+
+                    let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
+                    if let Some(after) = after_tok {
+                        next.insert("used".to_string(), json!(after));
+                    } else {
+                        next.remove("used");
+                    }
+                    next.remove("last_step_input_tokens");
+                    next.remove("last_turn_input_tokens");
+                    next.insert("compacted".to_string(), json!(true));
+                    let prev_cnt = next
+                        .get("compaction_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    next.insert("compaction_count".to_string(), json!(prev_cnt + 1));
+                    if let Some(b) = before_val {
+                        next.insert("last_compacted_before_tokens".to_string(), json!(b));
+                    }
+                    if let Some(a) = after_tok {
+                        next.insert("last_compacted_after_tokens".to_string(), json!(a));
+                    } else {
+                        next.remove("last_compacted_after_tokens");
+                    }
+                    next.insert("last_compacted_source".to_string(), json!("native_acp"));
+                    st.record.usage = Value::Object(next);
+                    st.last_context_peak_tokens = after_tok.unwrap_or(0);
+                    st.prev_turn_usage_snapshot = None;
+                    let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+                    let _ = live.stream_tx.send(json!({
+                        "type": "usage",
+                        "usage": st.record.usage,
+                    }));
+                    let _ = live.stream_tx.send(json!({
+                        "type": "compaction_state",
+                        "status": "completed",
+                        "before_tokens": before_val,
+                        "after_tokens": after_tok,
+                    }));
+                    self.persist_and_emit(
+                        &live,
+                        &st.record,
+                        "native_compacted",
+                        json!({
+                            "source": "native_acp",
+                            "before_tokens": before_val,
+                            "after_tokens": after_tok,
+                            "summary": summary_preview,
+                        }),
+                    );
+                } else if matches!(status_str.as_str(), "failed" | "error" | "cancelled") {
+                    st.native_compacting = false;
+                    st.pending_explicit_native_compact = None;
+                    st.compaction_summary_buf.clear();
+                    st.compaction_before_tokens = None;
+                    let _ = live.stream_tx.send(json!({
+                        "type": "compaction_state",
+                        "status": "failed",
+                    }));
+                }
+            }
             "usage_update" => {
                 let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
                 let mut changed = merge_acp_usage_with_step_delta(
@@ -1724,12 +2355,25 @@ impl SupervisorManager {
                     st.record.acp_session_id.as_deref(),
                 );
                 if changed {
+                    let silent_drop = reconcile_post_usage_compaction(&mut next, &mut st);
                     st.record.usage = Value::Object(next);
                     let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
                     let _ = live.stream_tx.send(json!({
                         "type": "usage",
                         "usage": st.record.usage,
                     }));
+                    if let Some((before_val, after_val)) = silent_drop {
+                        self.persist_and_emit(
+                            &live,
+                            &st.record,
+                            "native_compacted",
+                            json!({
+                                "source": "detected_drop",
+                                "before_tokens": before_val,
+                                "after_tokens": after_val,
+                            }),
+                        );
+                    }
                 }
             }
             "session_info_update" => {

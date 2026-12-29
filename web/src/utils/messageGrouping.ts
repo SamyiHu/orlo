@@ -407,3 +407,39 @@ export function groupMessagesForRender(
 
   return finalBlocks;
 }
+
+export interface TraceGroupBodyStateInput {
+  useTimelineLayout: boolean;
+  segmentsCount: number;
+  collapsedEntriesCount: number;
+  isLive: boolean;
+  liveThought?: string;
+  expanded: boolean;
+}
+
+export interface TraceGroupBodyState {
+  hasLiveThought: boolean;
+  hasTraceBody: boolean;
+  effectiveExpanded: boolean;
+}
+
+/**
+ * Determines whether TurnTraceGroup actually has expandable trace content.
+ * Prevents rendering an empty "执行轨迹" stub or interactive chevron while a live turn
+ * is still waiting for its first thought token or tool call.
+ */
+export function computeTraceGroupBodyState(
+  input: TraceGroupBodyStateInput
+): TraceGroupBodyState {
+  const hasLiveThought = Boolean(input.isLive && (input.liveThought ?? "").trim().length > 0);
+  const hasTraceBody = Boolean(
+    (input.useTimelineLayout && input.segmentsCount > 0) ||
+      input.collapsedEntriesCount > 0 ||
+      hasLiveThought
+  );
+  return {
+    hasLiveThought,
+    hasTraceBody,
+    effectiveExpanded: hasTraceBody && input.expanded,
+  };
+}

@@ -128,7 +128,7 @@ export const SectionGuideFloat: React.FC = () => {
     <aside
       className={`ade-tour-float${activeTab === "studio" ? " is-studio" : ""}${activeTab === "threads" ? " is-threads" : ""}`}
       role="region"
-      aria-label={`${spec.title}提示`}
+      aria-label={pick(`${spec.title}提示`, `${spec.title} Tips`)}
       data-testid="section-guide-float"
       data-guide-tab={spec.id}
     >
@@ -142,7 +142,7 @@ export const SectionGuideFloat: React.FC = () => {
         <button
           type="button"
           className="ade-tour-close"
-          aria-label="关闭提示"
+          aria-label={pick("关闭提示", "Dismiss tip")}
           data-testid="section-guide-close-btn"
           onClick={handleDismiss}
         >

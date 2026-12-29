@@ -567,6 +567,33 @@ mod tests {
         assert_eq!(clean_arr.as_array().unwrap().len(), 6);
         assert!(clean_arr[5].as_str().unwrap().contains("2 more items"));
 
+        // sanitize_json_with_limit preserves long payloads up to caller budget while still redacting secrets/IPs/keywords
+        let long_payload = json!({
+            "brief": format!(
+                "{} host=10.20.30.40 customer=ACME_CORP api_key=MYSECRETKEY9999 {}",
+                "A".repeat(1600),
+                "B".repeat(1600)
+            )
+        });
+        let default_capped = gate.sanitize_json(&long_payload);
+        assert!(
+            default_capped["brief"]
+                .as_str()
+                .unwrap()
+                .contains("truncated"),
+            "default sanitize_json must keep enforcing max_string_chars"
+        );
+        let wide = gate.sanitize_json_with_limit(&long_payload, 16_000);
+        let wide_s = wide["brief"].as_str().unwrap();
+        assert!(!wide_s.contains("truncated"), "wide limit must not truncate 3200-char string");
+        assert!(wide_s.starts_with(&"A".repeat(64)) && wide_s.ends_with(&"B".repeat(64)));
+        assert!(!wide_s.contains("10.20.30.40"));
+        assert!(!wide_s.contains("ACME_CORP"));
+        assert!(!wide_s.contains("MYSECRETKEY9999"));
+        assert!(wide_s.contains("[REDACTED_IP]"));
+        assert!(wide_s.contains("[REDACTED_PRIVATE]"));
+        assert!(wide_s.contains("[REDACTED_SECRET]"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

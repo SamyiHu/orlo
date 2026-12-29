@@ -803,8 +803,8 @@ export const EditorialPosterStage: React.FC<EditorialPosterStageProps> = ({
       <div className="ade-poster-topbar">
         <span className="ade-poster-colophon" style={{ color: p.inkMuted }}>
           <span className="ade-poster-colophon-dot" style={{ background: p.primary }} aria-hidden="true" />
-          <span className="ade-poster-colophon-text" title={chapterTag || "Orlo"}>
-            {chapterTag || "Orlo"}
+          <span className="ade-poster-colophon-text" title={chapterTag || "WORKFLOW ADE"}>
+            {chapterTag || "WORKFLOW ADE"}
           </span>
         </span>
         {chapterNum && (

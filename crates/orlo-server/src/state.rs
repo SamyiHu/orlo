@@ -154,8 +154,21 @@ pub struct ServerConfig {
     pub embedded_browser: Option<Arc<dyn orlo_core::embedded_browser::EmbeddedBrowserHost>>,
 }
 
+pub(crate) struct RemoteListenerHandle {
+    pub(crate) bind_addr: SocketAddr,
+    pub(crate) bind_mode: String,
+    pub(crate) shutdown_tx: watch::Sender<bool>,
+    pub(crate) task: tokio::task::JoinHandle<()>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserTokenScope {
+    ReadWrite,
+    ReadOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopTokenScope {
     ReadWrite,
     ReadOnly,
 }
@@ -167,7 +180,11 @@ pub struct AppState {
     pub access_token: String,
     pub browser_rw_token: String,
     pub browser_ro_token: String,
+    pub desktop_rw_token: String,
+    pub desktop_ro_token: String,
     pub local_port: u16,
+    pub remote_listener_only: bool,
+    pub(crate) remote_listener: Arc<tokio::sync::Mutex<Option<RemoteListenerHandle>>>,
     pub upstream: Arc<dyn UpstreamResolver>,
     pub http_client: reqwest::Client,
     pub events_tx: broadcast::Sender<Value>,
@@ -188,6 +205,7 @@ pub struct AppState {
     pub usage_registry: Arc<UsageQuotaRegistry>,
     pub cli_probe_cache: Arc<StdMutex<Option<Value>>>,
     pub embedded_browser: Option<Arc<dyn orlo_core::embedded_browser::EmbeddedBrowserHost>>,
+    pub desktop_use: Arc<dyn orlo_core::desktop_use::DesktopUseHost>,
 }
 
 pub struct ServerHandle {
@@ -195,6 +213,8 @@ pub struct ServerHandle {
     pub token: String,
     pub browser_rw_token: String,
     pub browser_ro_token: String,
+    pub desktop_rw_token: String,
+    pub desktop_ro_token: String,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) task: tokio::task::JoinHandle<()>,
 }
@@ -342,7 +362,58 @@ pub(crate) async fn auth_middleware(
         .unwrap_or_default();
     let provided = if !bearer.is_empty() { bearer } else { q_tok };
 
-    // Scoped ephemeral browser tokens (`orlob_rw_*` / `orlob_ro_*`) checked BEFORE empty-token fallback
+    let is_mobile_prefix = provided.starts_with(orlo_core::remote_access::MOBILE_TOKEN_PREFIX);
+
+    // 1. Secondary LAN / Tailscale listener ONLY accepts valid mobile scoped tokens.
+    //    Never allows desktop admin access or unauthenticated calls even if main access_token is empty.
+    if state.remote_listener_only {
+        let cfg = orlo_core::remote_access::load_remote_access_config(&state.data_dir);
+        if !cfg.enabled
+            || cfg.mobile_token.is_empty()
+            || provided.is_empty()
+            || !constant_time_eq(&provided, &cfg.mobile_token)
+        {
+            return structured_error(
+                StatusCode::UNAUTHORIZED,
+                "mobile_unauthorized",
+                "远程签批凭证无效或已被吊销，请在桌面端重新扫码配对",
+            );
+        }
+        if !orlo_core::remote_access::is_mobile_scoped_route_allowed(&method, &path) {
+            return structured_error(
+                StatusCode::FORBIDDEN,
+                "mobile_scope_forbidden",
+                "移动端签批凭证仅限访问待办审批，禁止调用桌面管理或配置写入接口",
+            );
+        }
+        return next.run(req).await;
+    }
+
+    // 2. Primary loopback listener: check desktop master token first
+    if !state.access_token.is_empty() && !provided.is_empty() && constant_time_eq(&provided, &state.access_token) {
+        return next.run(req).await;
+    }
+
+    // 2b. Capability-path iframe proxy auth (primary loopback listener only):
+    //     Allows relative sub-requests (static JS, API, EventSource) inside plugin iframes
+    //     to inherit the master token from `/api/plugins/{tool_id}/frame/{token}/...`
+    //     without leaking cookies or `?token=` query params across origins.
+    if !state.remote_listener_only && provided.is_empty() && !state.access_token.is_empty() {
+        if let Some(frame_tok) = extract_plugin_frame_path_token(&path) {
+            if !frame_tok.starts_with(orlo_core::remote_access::MOBILE_TOKEN_PREFIX)
+                && !frame_tok.starts_with(orlo_core::embedded_browser::BROWSER_RW_TOKEN_PREFIX)
+                && !frame_tok.starts_with(orlo_core::embedded_browser::BROWSER_RO_TOKEN_PREFIX)
+                && !frame_tok.starts_with(orlo_core::desktop_use::DESKTOP_RW_TOKEN_PREFIX)
+                && !frame_tok.starts_with(orlo_core::desktop_use::DESKTOP_RO_TOKEN_PREFIX)
+                && constant_time_eq(&frame_tok, &state.access_token)
+            {
+                return next.run(req).await;
+            }
+        }
+    }
+
+    // 2c. Scoped ephemeral browser tokens (`wfb_rw_*` / `wfb_ro_*`) on primary loopback listener.
+    //     Checked BEFORE Step 4 empty-token fallback so forged prefixes are always rejected.
     if provided.starts_with(orlo_core::embedded_browser::BROWSER_RW_TOKEN_PREFIX)
         || provided.starts_with(orlo_core::embedded_browser::BROWSER_RO_TOKEN_PREFIX)
     {
@@ -379,27 +450,72 @@ pub(crate) async fn auth_middleware(
         );
     }
 
+    // 2d. Scoped ephemeral desktop tokens (`wfd_rw_*` / `wfd_ro_*`) on primary loopback listener.
+    if provided.starts_with(orlo_core::desktop_use::DESKTOP_RW_TOKEN_PREFIX)
+        || provided.starts_with(orlo_core::desktop_use::DESKTOP_RO_TOKEN_PREFIX)
+    {
+        if !state.desktop_rw_token.is_empty()
+            && constant_time_eq(&provided, &state.desktop_rw_token)
+        {
+            if !path.starts_with("/api/desktop/") {
+                return structured_error(
+                    StatusCode::FORBIDDEN,
+                    "desktop_scope_forbidden",
+                    "桌面操控受限凭证仅限访问 /api/desktop/* 接口",
+                );
+            }
+            req.extensions_mut().insert(DesktopTokenScope::ReadWrite);
+            return next.run(req).await;
+        }
+        if !state.desktop_ro_token.is_empty()
+            && constant_time_eq(&provided, &state.desktop_ro_token)
+        {
+            if !orlo_core::desktop_use::is_desktop_readonly_route_allowed(&method, &path) {
+                return structured_error(
+                    StatusCode::FORBIDDEN,
+                    "desktop_readonly_forbidden",
+                    "只读桌面凭证禁止执行窗口绑定、急停或键鼠操控动作",
+                );
+            }
+            req.extensions_mut().insert(DesktopTokenScope::ReadOnly);
+            return next.run(req).await;
+        }
+        return structured_error(
+            StatusCode::UNAUTHORIZED,
+            "desktop_unauthorized",
+            "桌面操控凭证无效",
+        );
+    }
+
+    // 3. Explicit mobile scoped token presented on primary listener (e.g. loopback preview / E2E tests)
+    if is_mobile_prefix || (!state.access_token.is_empty() && !provided.is_empty()) {
+        let cfg = orlo_core::remote_access::load_remote_access_config(&state.data_dir);
+        if cfg.enabled
+            && !cfg.mobile_token.is_empty()
+            && !provided.is_empty()
+            && constant_time_eq(&provided, &cfg.mobile_token)
+        {
+            if !orlo_core::remote_access::is_mobile_scoped_route_allowed(&method, &path) {
+                return structured_error(
+                    StatusCode::FORBIDDEN,
+                    "mobile_scope_forbidden",
+                    "移动端签批凭证仅限访问待办审批，禁止调用桌面管理或配置写入接口",
+                );
+            }
+            return next.run(req).await;
+        }
+        if is_mobile_prefix {
+            return structured_error(
+                StatusCode::UNAUTHORIZED,
+                "mobile_unauthorized",
+                "移动端签批凭证无效或已被吊销，请在桌面端重新扫码配对",
+            );
+        }
+    }
+
+    // 4. Loopback dev/test mode with empty desktop access_token and no mobile token
     if state.access_token.is_empty() {
         return next.run(req).await;
-    }
-
-    if !provided.is_empty() && constant_time_eq(&provided, &state.access_token) {
-        return next.run(req).await;
-    }
-
-    // Capability-path iframe proxy auth (loopback listener):
-    // Allows relative sub-requests (static JS, API, EventSource) inside plugin iframes
-    // to inherit the master token from `/api/plugins/{tool_id}/frame/{token}/...`
-    // without leaking cookies or `?token=` query params across origins.
-    if provided.is_empty() && !state.access_token.is_empty() {
-        if let Some(frame_tok) = extract_plugin_frame_path_token(&path) {
-            if !frame_tok.starts_with(orlo_core::embedded_browser::BROWSER_RW_TOKEN_PREFIX)
-                && !frame_tok.starts_with(orlo_core::embedded_browser::BROWSER_RO_TOKEN_PREFIX)
-                && constant_time_eq(&frame_tok, &state.access_token)
-            {
-                return next.run(req).await;
-            }
-        }
     }
 
     structured_error(
