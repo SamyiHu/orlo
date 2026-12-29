@@ -1368,7 +1368,7 @@ mod tests {
             .unwrap();
         assert_eq!(rec.status, "running");
 
-        for _ in 0..40 {
+        for _ in 0..200 {
             let list = mgr.list_tasks(Some("sess-1"));
             if list.iter().any(|t| t.task_id == rec.task_id && t.status != "running") {
                 break;

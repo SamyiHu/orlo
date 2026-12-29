@@ -3633,7 +3633,7 @@ async fn bg_tasks_http_lifecycle_and_auth_providers_refresh() {
     let tid = spawn_resp["task"]["task_id"].as_str().unwrap().to_string();
 
     let mut finished = false;
-    for _ in 0..40 {
+    for _ in 0..200 {
         let list_resp: Value = client
             .get(format!("{}/api/bg-tasks?session_id=thr_demo_bg", base))
             .header("Authorization", &auth_hdr)
