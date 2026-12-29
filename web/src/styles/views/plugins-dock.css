@@ -1128,6 +1128,45 @@ html[data-reduce-motion="1"] .ade-plugin-dock-popover {
    Inline Read-Only Code Preview Split Pane (P2)
    ========================================================================== */
 
+.ade-code-preview {
+  container: code-preview / inline-size;
+}
+
+.ade-code-preview .ade-diff-toolbar {
+  gap: 6px;
+  min-width: 0;
+}
+
+.ade-code-preview .ade-diff-controls-left {
+  min-width: 0;
+  overflow: hidden;
+  gap: 5px;
+}
+
+.ade-code-preview .ade-diff-controls-right {
+  flex-shrink: 0;
+  gap: 3px;
+}
+
+@container code-preview (max-width: 540px) {
+  .ade-code-preview .ade-preview-btn-label {
+    display: none;
+  }
+  .ade-code-preview .ade-code-preview-lines-meta {
+    display: none;
+  }
+}
+
+@container code-preview (max-width: 440px) {
+  .ade-code-preview [data-testid="code-preview-encoding-badge"] {
+    display: none;
+  }
+  .ade-code-preview .ade-md-mode-btn span,
+  .ade-code-preview .ade-diff-controls-right .btn-ghost span {
+    display: none;
+  }
+}
+
 .ade-code-preview-lines-meta {
   font-size: 11px;
   color: var(--text-muted);
@@ -1151,7 +1190,66 @@ html[data-reduce-motion="1"] .ade-plugin-dock-popover {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  scrollbar-gutter: stable;
   background: var(--bg-code, var(--bg-canvas));
+}
+
+.ade-code-preview-body.is-frame-host {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  scrollbar-gutter: auto;
+}
+
+.ade-html-preview-frame {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 360px;
+  border: none;
+  background: var(--bg-canvas);
+}
+
+.ade-media-preview-stage {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 20px;
+  background: var(--bg-canvas);
+}
+
+.ade-media-preview-img {
+  max-width: 100%;
+  max-height: calc(100vh - 220px);
+  object-fit: contain;
+  border-radius: var(--radius-card, 10px);
+  border: 1px solid var(--border);
+  background: var(--surface-card, var(--bg-panel));
+  box-shadow: var(--shadow-sm);
+  cursor: zoom-in;
+}
+
+.ade-media-preview-video {
+  max-width: 100%;
+  max-height: calc(100vh - 220px);
+  border-radius: var(--radius-card, 10px);
+  border: 1px solid var(--border);
+  background: var(--bg-code, var(--surface-card));
+}
+
+.ade-media-preview-audio {
+  width: min(460px, 100%);
+}
+
+.ade-media-preview-caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 .ade-code-preview-lines {

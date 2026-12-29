@@ -170,6 +170,7 @@ pub async fn start_on_listener_with_desktop(
         cli_probe_cache: Arc::new(StdMutex::new(None)),
         embedded_browser: config.embedded_browser,
         desktop_use,
+        preview_assets: Arc::new(StdMutex::new(crate::state::PreviewAssetRegistry::default())),
     };
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);

@@ -3190,7 +3190,7 @@ pub async fn run_quick_action(
     }))
 }
 
-fn is_sensitive_preview_file(path: &Path) -> bool {
+pub fn is_sensitive_preview_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -3423,11 +3423,62 @@ fn percent_decode_utf8_preview(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
+pub fn detect_preview_kind_and_mime(name: &str) -> (&'static str, &'static str) {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "md" | "mdx" | "markdown" => ("markdown", "text/markdown; charset=utf-8"),
+        "html" | "htm" => ("html", "text/html; charset=utf-8"),
+        "png" => ("image", "image/png"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "webp" => ("image", "image/webp"),
+        "gif" => ("image", "image/gif"),
+        "bmp" => ("image", "image/bmp"),
+        "ico" => ("image", "image/x-icon"),
+        "svg" => ("image", "image/svg+xml"),
+        "mp4" | "m4v" => ("video", "video/mp4"),
+        "webm" => ("video", "video/webm"),
+        "mov" => ("video", "video/quicktime"),
+        "mp3" => ("audio", "audio/mpeg"),
+        "wav" => ("audio", "audio/wav"),
+        "ogg" => ("audio", "audio/ogg"),
+        "pdf" => ("pdf", "application/pdf"),
+        _ => ("text", "text/plain; charset=utf-8"),
+    }
+}
+
+fn agent_artifact_preview_roots() -> Vec<PathBuf> {
+    let home = crate::paths::user_home_dir();
+    if home == "." || home.trim().is_empty() {
+        return Vec::new();
+    }
+    let home_path = PathBuf::from(home);
+    let candidates = [
+        home_path.join(".gemini").join("antigravity").join("brain"),
+        home_path
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain"),
+        home_path.join(".claude").join("plans"),
+        home_path.join(".codex").join("sessions"),
+        home_path.join(".agents"),
+    ];
+    candidates
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .map(|p| canonical_for_compare(&p))
+        .collect()
+}
+
 fn resolve_allowed_local_file_with_cwd(
     data_dir: &Path,
     cwd: Option<&Path>,
     raw_path: &str,
-) -> Result<(PathBuf, fs::Metadata), GitError> {
+    for_write: bool,
+) -> Result<(PathBuf, fs::Metadata, bool), GitError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err(GitError::bad_request("文件路径不能为空"));
@@ -3514,8 +3565,13 @@ fn resolve_allowed_local_file_with_cwd(
     let canon_target =
         fs::canonicalize(&candidate).unwrap_or_else(|_| canonical_for_compare(&candidate));
 
-    // Strict workspace whitelist: registered projects, runs (excluding logs), workflows, knowledge, docs
-    let mut allowed_roots: Vec<PathBuf> = load_projects_registry(data_dir)
+    // Strict workspace whitelist:
+    // - Writable roots: registered projects, runs (excluding logs), workflows, knowledge, docs,
+    //   and explicitly configured trusted writable roots.
+    // - Read-only preview roots (for_write = false only): trusted readonly roots, active thread
+    //   cwd (e.g. opened worktree/folder), and standard local AI agent artifact/brain directories.
+    let trusted = crate::workspace::TrustedWorkspaceRoots::load(data_dir, &[]);
+    let mut writable_roots: Vec<PathBuf> = load_projects_registry(data_dir)
         .into_iter()
         .filter_map(|p| {
             p.get("path")
@@ -3524,14 +3580,41 @@ fn resolve_allowed_local_file_with_cwd(
         })
         .collect();
     for sub in ["runs", "workflows", "knowledge", "docs"] {
-        allowed_roots.push(canonical_for_compare(&data_dir.join(sub)));
+        writable_roots.push(canonical_for_compare(&data_dir.join(sub)));
+    }
+    for root in &trusted.writable_roots {
+        writable_roots.push(canonical_for_compare(root));
     }
     let logs_root = canonical_for_compare(&data_dir.join("runs").join("logs"));
-    let in_allowed = allowed_roots.iter().any(|root| canon_target.starts_with(root))
-        && !canon_target.starts_with(&logs_root);
-    if !in_allowed {
+    let in_logs = canon_target.starts_with(&logs_root);
+    let in_writable = !in_logs && writable_roots.iter().any(|root| canon_target.starts_with(root));
+
+    let in_readonly_extra = if !for_write && !in_writable && !in_logs {
+        let mut readonly_roots: Vec<PathBuf> = trusted
+            .readonly_roots
+            .iter()
+            .map(|p| canonical_for_compare(p))
+            .collect();
+        if let Some(c) = cwd.filter(|p| p.is_dir()) {
+            readonly_roots.push(canonical_for_compare(c));
+        }
+        readonly_roots.extend(agent_artifact_preview_roots());
+        readonly_roots
+            .iter()
+            .any(|root| canon_target.starts_with(root))
+    } else {
+        false
+    };
+
+    if for_write {
+        if !in_writable {
+            return Err(GitError::forbidden(
+                "安全限制：仅允许写入已登记工程目录、Worktree 或可写工作区文件",
+            ));
+        }
+    } else if !in_writable && !in_readonly_extra {
         return Err(GitError::forbidden(
-            "安全限制：仅允许访问已登记工程目录、Worktree 或运行产物文件",
+            "安全限制：仅允许访问已登记工程目录、Worktree、受信任目录或 Agent 产物文件",
         ));
     }
 
@@ -3541,7 +3624,7 @@ fn resolve_allowed_local_file_with_cwd(
         ));
     }
 
-    Ok((canon_target, meta))
+    Ok((canon_target, meta, !in_writable))
 }
 
 pub fn preview_local_file(
@@ -3558,7 +3641,8 @@ pub fn preview_local_file_with_cwd(
     raw_path: &str,
     max_bytes: usize,
 ) -> Result<Value, GitError> {
-    let (canon_target, meta) = resolve_allowed_local_file_with_cwd(data_dir, cwd, raw_path)?;
+    let (canon_target, meta, read_only) =
+        resolve_allowed_local_file_with_cwd(data_dir, cwd, raw_path, false)?;
 
     let name = canon_target
         .file_name()
@@ -3566,13 +3650,29 @@ pub fn preview_local_file_with_cwd(
         .unwrap_or("file")
         .to_string();
     let size_bytes = meta.len();
+    let (detected_kind, mime_type) = detect_preview_kind_and_mime(&name);
+    let is_svg = name.to_ascii_lowercase().ends_with(".svg");
+    let is_binary_media = matches!(detected_kind, "image" | "video" | "audio" | "pdf") && !is_svg;
 
-    if is_binary_file(&canon_target) {
+    if is_binary_media || (!is_svg && is_binary_file(&canon_target)) {
+        let preview_kind = if is_binary_media {
+            detected_kind
+        } else {
+            "binary"
+        };
+        let final_mime = if is_binary_media {
+            mime_type
+        } else {
+            "application/octet-stream"
+        };
         return Ok(json!({
             "ok": true,
             "path": norm_slash(&canon_target),
             "name": name,
             "language": "plaintext",
+            "preview_kind": preview_kind,
+            "mime_type": final_mime,
+            "read_only": read_only,
             "size_bytes": size_bytes,
             "is_binary": true,
             "is_truncated": false,
@@ -3604,6 +3704,9 @@ pub fn preview_local_file_with_cwd(
         "path": norm_slash(&canon_target),
         "name": name,
         "language": detect_language(&name),
+        "preview_kind": detected_kind,
+        "mime_type": mime_type,
+        "read_only": read_only,
         "encoding": encoding_label,
         "size_bytes": size_bytes,
         "is_binary": false,
@@ -3631,7 +3734,8 @@ pub fn save_local_file_with_cwd(
     content: &str,
     max_bytes: usize,
 ) -> Result<Value, GitError> {
-    let (canon_target, _) = resolve_allowed_local_file_with_cwd(data_dir, cwd, raw_path)?;
+    let (canon_target, _, _) =
+        resolve_allowed_local_file_with_cwd(data_dir, cwd, raw_path, true)?;
     if canon_target
         .components()
         .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
@@ -4399,6 +4503,48 @@ mod tests {
 
         // NUL byte rejected
         assert!(save_local_file(&data_dir, &md_path.to_string_lossy(), "bad\0text", 1_048_576).is_err());
+
+        // Active cwd external folder is previewable read-only, detects rich media/html kinds,
+        // and still rejects writes.
+        let ext_cwd = base.join("external_session");
+        fs::create_dir_all(&ext_cwd).unwrap();
+        let ext_html = ext_cwd.join("manual.html");
+        fs::write(&ext_html, "<!doctype html><html><body>Hi</body></html>").unwrap();
+        let ext_png = ext_cwd.join("hero.png");
+        fs::write(&ext_png, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let html_prev = preview_local_file_with_cwd(
+            &data_dir,
+            Some(&ext_cwd),
+            &ext_html.to_string_lossy(),
+            65536,
+        )
+        .unwrap();
+        assert_eq!(html_prev["preview_kind"], "html");
+        assert_eq!(html_prev["read_only"], true);
+        assert_eq!(html_prev["is_binary"], false);
+
+        let png_prev = preview_local_file_with_cwd(
+            &data_dir,
+            Some(&ext_cwd),
+            &ext_png.to_string_lossy(),
+            65536,
+        )
+        .unwrap();
+        assert_eq!(png_prev["preview_kind"], "image");
+        assert_eq!(png_prev["mime_type"], "image/png");
+        assert_eq!(png_prev["read_only"], true);
+        assert_eq!(png_prev["is_binary"], true);
+
+        // Read-only external cwd must still reject writes!
+        assert!(save_local_file_with_cwd(
+            &data_dir,
+            Some(&ext_cwd),
+            &ext_html.to_string_lossy(),
+            "<h1>hack</h1>",
+            65536,
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

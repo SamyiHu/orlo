@@ -5,9 +5,11 @@ import {
   File,
   FileArchive,
   FileCode2,
+  FileImage,
   FileJson,
   FileSpreadsheet,
   FileText,
+  Film,
   FolderOpen,
   Globe,
 } from "lucide-react";
@@ -77,6 +79,15 @@ function renderFileLinkIcon(ext: string, isDir: boolean): React.ReactNode {
   }
   if (["zip", "tar", "gz", "tgz", "7z", "rar", "bz2", "xz"].includes(ext)) {
     return <FileArchive size={13.5} className="md-file-icon" aria-hidden="true" />;
+  }
+  if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svg"].includes(ext)) {
+    return <FileImage size={13.5} className="md-file-icon" aria-hidden="true" />;
+  }
+  if (["mp4", "m4v", "webm", "mov", "mp3", "wav", "ogg"].includes(ext)) {
+    return <Film size={13.5} className="md-file-icon" aria-hidden="true" />;
+  }
+  if (["html", "htm"].includes(ext)) {
+    return <Globe size={13.5} className="md-file-icon" aria-hidden="true" />;
   }
   if (["json", "jsonl", "yaml", "yml", "toml", "xml", "svd"].includes(ext)) {
     return <FileJson size={13.5} className="md-file-icon" aria-hidden="true" />;
@@ -181,10 +192,15 @@ const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }
                 "点击在右侧渲染预览与编辑 Markdown · 拖拽至输入框引用 · Alt+点击定位 · Shift+点击复制路径",
                 "Click to preview/edit Markdown · Drag to composer · Alt+Click to reveal · Shift+Click to copy path"
               )
-            : pick(
-                "点击在右侧内联预览代码 · 拖拽至输入框引用 · Alt+点击定位 · Shift+点击复制路径",
-                "Click to preview code · Drag to composer · Alt+Click to reveal · Shift+Click to copy path"
-              )
+            : ["html", "htm", "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "pdf", "mp4", "webm", "mov", "mp3", "wav"].includes(parsed.ext)
+              ? pick(
+                  "点击在右侧直接内联预览 · 拖拽至输入框引用 · Alt+点击定位 · Shift+点击复制路径",
+                  "Click to preview inline · Drag to composer · Alt+Click to reveal · Shift+Click to copy path"
+                )
+              : pick(
+                  "点击在右侧内联预览代码 · 拖拽至输入框引用 · Alt+点击定位 · Shift+点击复制路径",
+                  "Click to preview code · Drag to composer · Alt+Click to reveal · Shift+Click to copy path"
+                )
       }`}
       onClick={(e) => void handleClick(e)}
     >

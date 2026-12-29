@@ -1012,6 +1012,10 @@ export const api = {
       path: string;
       name: string;
       language: string;
+      preview_kind?: "markdown" | "html" | "image" | "video" | "audio" | "pdf" | "text" | "binary";
+      mime_type?: string;
+      read_only?: boolean;
+      preview_asset_url?: string;
       encoding?: string;
       size_bytes: number;
       is_binary: boolean;

@@ -1,8 +1,8 @@
 {
-  "name": "workflow-ade-tauri",
-  "version": "2.0.19",
+  "name": "orlo-desktop",
+  "version": "1.4.0",
   "private": true,
-  "description": "Tauri v2 native desktop shell for Workflow ADE (Windows-first)",
+  "description": "Tauri v2 native desktop shell for Orlo (Windows-first)",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",

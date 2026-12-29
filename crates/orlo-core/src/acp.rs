@@ -2307,7 +2307,7 @@ impl AcpClient {
                             "compaction": {}
                         }
                     },
-                    "clientInfo": { "name": "orlo-rust", "version": "2.0.0" }
+                    "clientInfo": { "name": "orlo-rust", "version": env!("CARGO_PKG_VERSION") }
                 }),
                 Some(timeout),
             )
@@ -2696,7 +2696,7 @@ impl NativeAcpManager {
             "params": {
                 "protocolVersion": 1,
                 "clientCapabilities": {},
-                "clientInfo": { "name": "orlo-rust", "version": "2.0.0" }
+                "clientInfo": { "name": "orlo-rust", "version": env!("CARGO_PKG_VERSION") }
             }
         });
         stdin

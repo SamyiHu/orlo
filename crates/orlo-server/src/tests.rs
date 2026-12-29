@@ -5875,3 +5875,143 @@ async fn desktop_use_http_routes_dsh_bridge_scoped_tokens_and_guards() {
     handle.signal_shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn fs_preview_rich_media_and_capability_asset_guard() {
+    let dir = std::env::temp_dir().join(format!("ade_fs_preview_cap_{}", uuid::Uuid::new_v4()));
+    let docs_dir = dir.join("docs");
+    let img_dir = docs_dir.join("images");
+    fs::create_dir_all(&img_dir).unwrap();
+
+    let html_path = docs_dir.join("manual_手册.html");
+    fs::write(
+        &html_path,
+        "<!doctype html><html><body><img src=\"images/hero.png\"></body></html>",
+    )
+    .unwrap();
+    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\nFAKEPNGDATA";
+    let png_path = img_dir.join("hero.png");
+    fs::write(&png_path, png_bytes).unwrap();
+    let env_path = docs_dir.join(".env");
+    fs::write(&env_path, "SECRET=should_never_leak").unwrap();
+
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some("fs-cap-tok".to_string()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: None,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let master_hdr = "Bearer fs-cap-tok";
+
+    // 1. HTML preview returns preview_kind=html + scoped preview_asset_url
+    let html_prev: Value = client
+        .get(format!(
+            "{}/api/fs/preview?path={}",
+            base,
+            html_path.to_string_lossy().replace('\\', "/")
+        ))
+        .header("Authorization", master_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(html_prev["ok"], json!(true));
+    assert_eq!(html_prev["preview_kind"], json!("html"));
+    let html_asset_url = html_prev["preview_asset_url"]
+        .as_str()
+        .expect("html preview_asset_url")
+        .to_string();
+    assert!(html_asset_url.starts_with("/api/fs/preview-asset/pva_"));
+
+    // 2. Fetching HTML and relative sibling image via capability URL works WITHOUT master token
+    let html_resp = client
+        .get(format!("{}{}", base, html_asset_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    assert!(html_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .starts_with("text/html"));
+    let cap_prefix = html_asset_url.rsplit_once('/').unwrap().0;
+    let rel_img_resp = client
+        .get(format!("{}{}/images/hero.png", base, cap_prefix))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rel_img_resp.status(), StatusCode::OK);
+    assert_eq!(rel_img_resp.bytes().await.unwrap().as_ref(), png_bytes);
+
+    // 3. Sensitive file (.env) and traversal blocked on HTML directory capability
+    assert_eq!(
+        client
+            .get(format!("{}{}/.env", base, cap_prefix))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!("{}{}/..%2Fdocs%2F.env", base, cap_prefix))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. Direct image preview issues exact-file capability that blocks sibling access
+    let img_prev: Value = client
+        .get(format!(
+            "{}/api/fs/preview?path={}",
+            base,
+            png_path.to_string_lossy().replace('\\', "/")
+        ))
+        .header("Authorization", master_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(img_prev["preview_kind"], json!("image"));
+    let img_asset_url = img_prev["preview_asset_url"].as_str().unwrap();
+    let img_resp = client
+        .get(format!("{}{}", base, img_asset_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(img_resp.status(), StatusCode::OK);
+    assert_eq!(img_resp.bytes().await.unwrap().as_ref(), png_bytes);
+    let img_cap_prefix = img_asset_url.rsplit_once('/').unwrap().0;
+    assert_eq!(
+        client
+            .get(format!("{}{}/other.png", base, img_cap_prefix))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    handle.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

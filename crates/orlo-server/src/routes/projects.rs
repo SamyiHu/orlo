@@ -619,6 +619,19 @@ pub(crate) struct FsPreviewQuery {
     cwd: Option<String>,
 }
 
+fn percent_encode_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.as_bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 pub(crate) async fn api_fs_preview(
     State(state): State<AppState>,
     Query(q): Query<FsPreviewQuery>,
@@ -632,10 +645,156 @@ pub(crate) async fn api_fs_preview(
     })
     .await
     {
-        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Ok(mut val)) => {
+            let preview_kind = val
+                .get("preview_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("text")
+                .to_string();
+            let path_str = val
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let file_name = val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !path_str.is_empty() && !file_name.is_empty() {
+                let scope = if preview_kind == "html" {
+                    Path::new(&path_str).parent().map(|p| {
+                        PreviewAssetScope::Directory {
+                            root_dir: p.to_path_buf(),
+                        }
+                    })
+                } else if matches!(
+                    preview_kind.as_str(),
+                    "image" | "video" | "audio" | "pdf"
+                ) {
+                    Some(PreviewAssetScope::ExactFile(PathBuf::from(&path_str)))
+                } else {
+                    None
+                };
+                if let Some(sc) = scope {
+                    if let Ok(mut reg) = state.preview_assets.lock() {
+                        let cap_id = reg.register(sc);
+                        let asset_url = format!(
+                            "/api/fs/preview-asset/{}/{}",
+                            cap_id,
+                            percent_encode_path_segment(&file_name)
+                        );
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("preview_asset_url".to_string(), json!(asset_url));
+                        }
+                    }
+                }
+            }
+            Json(val).into_response()
+        }
         Ok(Err(e)) => git_err_resp(e),
         Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
     }
+}
+
+pub(crate) async fn api_fs_preview_asset(
+    State(state): State<AppState>,
+    AxumPath((cap_id, rel_path)): AxumPath<(String, String)>,
+    req_headers: HeaderMap,
+) -> Response {
+    let target_res = {
+        let Ok(reg) = state.preview_assets.lock() else {
+            return structured_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lock_error",
+                "预览资源锁异常",
+            );
+        };
+        reg.resolve(&cap_id, &rel_path)
+    };
+    let file_path = match target_res {
+        Ok(p) => p,
+        Err(status) => {
+            return structured_error(status, "preview_asset_denied", "预览资源不可访问或已过期");
+        }
+    };
+    let bytes = match tokio::fs::read(&file_path).await {
+        Ok(b) => b,
+        Err(e) => {
+            return structured_error(StatusCode::INTERNAL_SERVER_ERROR, "io_error", e.to_string());
+        }
+    };
+    let ext = file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let media = match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "pdf" => "application/pdf",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "txt" | "log" | "md" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(media));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=60"),
+    );
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if ext == "svg" {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox"),
+        );
+    }
+    if let Some(range_val) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        let total = bytes.len();
+        if let Some((start, end)) =
+            crate::routes::workflows::parse_single_byte_range(range_val, total)
+        {
+            let slice = bytes[start..=end].to_vec();
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes {}-{}/{}", start, end, total)) {
+                headers.insert(header::CONTENT_RANGE, hv);
+            }
+            if let Ok(hv) = HeaderValue::from_str(&slice.len().to_string()) {
+                headers.insert(header::CONTENT_LENGTH, hv);
+            }
+            return (StatusCode::PARTIAL_CONTENT, headers, slice).into_response();
+        }
+        if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{}", total)) {
+            headers.insert(header::CONTENT_RANGE, hv);
+        }
+        return (StatusCode::RANGE_NOT_SATISFIABLE, headers, Vec::<u8>::new()).into_response();
+    }
+    if let Ok(hv) = HeaderValue::from_str(&bytes.len().to_string()) {
+        headers.insert(header::CONTENT_LENGTH, hv);
+    }
+    (StatusCode::OK, headers, bytes).into_response()
 }
 
 #[derive(Deserialize)]

@@ -3,10 +3,14 @@ import {
   AlertTriangle,
   Columns2,
   Copy,
+  ExternalLink,
   Eye,
   FileCode2,
+  FileImage,
   FileText,
+  Film,
   FolderOpen,
+  Globe,
   ListOrdered,
   Maximize2,
   MessageSquarePlus,
@@ -15,11 +19,14 @@ import {
   RefreshCw,
   Save,
   X,
+  ZoomIn,
 } from "lucide-react";
-import { api } from "../api/client";
+import { api, resolveApiUrl } from "../api/client";
 import { AgentMarkdown } from "./AgentMarkdown";
 import { MorphActionButton } from "./MorphActionButton";
 import { useRunStore } from "../stores/runStore";
+import { useWindowStore } from "../stores/windowStore";
+import { openUrlInExternalBrowser } from "../utils/browserNav";
 import { useI18n } from "../i18n";
 
 const EXECUTABLE_SCRIPT_EXTS = new Set(["cmd", "bat", "ps1", "sh", "vbs", "reg", "exe", "msi"]);
@@ -49,10 +56,16 @@ interface CodePreviewSplitPaneProps {
   onClose: () => void;
 }
 
+type PreviewKind = "markdown" | "html" | "image" | "video" | "audio" | "pdf" | "text" | "binary";
+
 interface PreviewFileData {
   path: string;
   name: string;
   language: string;
+  preview_kind?: PreviewKind;
+  mime_type?: string;
+  read_only?: boolean;
+  preview_asset_url?: string;
   encoding?: string;
   size_bytes: number;
   is_binary: boolean;
@@ -63,10 +76,22 @@ interface PreviewFileData {
 
 type MdViewMode = "preview" | "split" | "edit" | "lines";
 
-function isMarkdownFile(filePath?: string | null, language?: string | null): boolean {
-  if ((language || "").toLowerCase() === "markdown") return true;
+function inferPreviewKind(filePath?: string | null, language?: string | null): PreviewKind {
+  if ((language || "").toLowerCase() === "markdown") return "markdown";
   const clean = (filePath || "").split("#")[0].trim().toLowerCase();
-  return clean.endsWith(".md") || clean.endsWith(".mdx") || clean.endsWith(".markdown");
+  const dotIdx = clean.lastIndexOf(".");
+  const ext = dotIdx > 0 ? clean.slice(dotIdx + 1) : "";
+  if (["md", "mdx", "markdown"].includes(ext)) return "markdown";
+  if (["html", "htm"].includes(ext)) return "html";
+  if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svg"].includes(ext)) return "image";
+  if (["mp4", "m4v", "webm", "mov"].includes(ext)) return "video";
+  if (["mp3", "wav", "ogg"].includes(ext)) return "audio";
+  if (ext === "pdf") return "pdf";
+  return "text";
+}
+
+function isMarkdownFile(filePath?: string | null, language?: string | null): boolean {
+  return inferPreviewKind(filePath, language) === "markdown";
 }
 
 function parseLineRange(tag?: string): { start: number; end: number } | null {
@@ -105,7 +130,8 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
     const parsed = parseLineRange(target?.lineTag);
     setSelectedRange(parsed);
     anchorLineRef.current = parsed?.start ?? null;
-    if (isMarkdownFile(target?.path)) {
+    const guessedKind = inferPreviewKind(target?.path);
+    if (guessedKind === "markdown" || guessedKind === "html" || guessedKind === "image") {
       setMdMode(parsed ? "lines" : "preview");
     } else {
       setMdMode("lines");
@@ -188,9 +214,29 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
     };
   }, [target?.path, target?.cwd, reloadNonce]);
 
-  const isMarkdown = isMarkdownFile(data?.path || target?.path, data?.language);
-  const effectiveMode: MdViewMode = isMarkdown && data && !data.is_binary ? mdMode : "lines";
-  const canEditMd = Boolean(isMarkdown && data && !data.is_binary && !data.is_truncated);
+  const previewKind: PreviewKind =
+    data?.preview_kind || inferPreviewKind(data?.path || target?.path, data?.language);
+  const isMarkdown = previewKind === "markdown";
+  const isHtml = previewKind === "html";
+  const isImage = previewKind === "image";
+  const isVideo = previewKind === "video";
+  const isAudio = previewKind === "audio";
+  const isPdf = previewKind === "pdf";
+  const isSvg = (data?.path || target?.path || "").split("#")[0].trim().toLowerCase().endsWith(".svg");
+  const isRichVisual = isHtml || isImage || isVideo || isAudio || isPdf;
+  const assetUrl = data?.preview_asset_url ? resolveApiUrl(data.preview_asset_url) : null;
+  const canToggleSource = Boolean((isHtml || (isSvg && data && !data.is_binary)) && assetUrl);
+  const effectiveMode: MdViewMode =
+    isMarkdown && data && !data.is_binary
+      ? mdMode
+      : isRichVisual
+        ? canToggleSource && mdMode === "lines"
+          ? "lines"
+          : "preview"
+        : "lines";
+  const canEditMd = Boolean(
+    isMarkdown && data && !data.is_binary && !data.is_truncated && !data.read_only
+  );
   const isDirty = canEditMd && draftContent !== savedContent;
 
   const lines = useMemo(() => {
@@ -319,8 +365,18 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
     >
       <header className="ade-diff-toolbar">
         <div className="ade-diff-controls-left">
-          <span className="badge mono">{data?.language || (isMarkdown ? "markdown" : "text")}</span>
-          {data?.encoding && !data.is_binary && (
+          <span className="badge mono">
+            {isRichVisual ? previewKind : data?.language || (isMarkdown ? "markdown" : "text")}
+          </span>
+          {data?.read_only && (
+            <span
+              className="badge badge-muted"
+              title={pick("该文件位于只读或 Agent 产物目录，支持预览不可直接覆盖保存", "Read-only external or agent artifact — preview supported, direct edit disabled")}
+            >
+              {pick("只读", "Read-only")}
+            </span>
+          )}
+          {data?.encoding && !data.is_binary && !isRichVisual && (
             <span
               className="badge badge-muted mono"
               data-testid="code-preview-encoding-badge"
@@ -329,8 +385,15 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
               {data.encoding}
             </span>
           )}
-          {data && !data.is_binary && (
+          {data && !data.is_binary && (!isRichVisual || effectiveMode === "lines") && (
             <span className="ade-code-preview-lines-meta mono">{lines.length} 行</span>
+          )}
+          {data && isRichVisual && effectiveMode !== "lines" && (
+            <span className="ade-code-preview-lines-meta mono">
+              {data.size_bytes >= 1024 * 1024
+                ? `${(data.size_bytes / (1024 * 1024)).toFixed(2)} MB`
+                : `${(data.size_bytes / 1024).toFixed(1)} KB`}
+            </span>
           )}
           {isDirty && (
             <span className="ade-md-dirty-pill" data-testid="md-dirty-badge">
@@ -346,6 +409,72 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
         </div>
 
         <div className="ade-diff-controls-right">
+          {canToggleSource && (
+            <div
+              className="ade-md-mode-seg"
+              role="tablist"
+              aria-label={pick("文件预览视图模式", "File preview view mode")}
+              data-testid="rich-preview-mode-switch"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveMode === "preview"}
+                className={`ade-md-mode-btn ${effectiveMode === "preview" ? "is-active" : ""}`}
+                onClick={() => setMdMode("preview")}
+              >
+                <Eye size={11.5} />
+                <span>{pick("预览", "Preview")}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveMode === "lines"}
+                className={`ade-md-mode-btn ${effectiveMode === "lines" ? "is-active" : ""}`}
+                onClick={() => setMdMode("lines")}
+              >
+                <ListOrdered size={11.5} />
+                <span>{pick("源码", "Source")}</span>
+              </button>
+            </div>
+          )}
+
+          {isImage && assetUrl && (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              title={pick("在灯箱中放大查看", "Zoom in lightbox")}
+              aria-label={pick("在灯箱中放大查看", "Zoom in lightbox")}
+              onClick={() =>
+                useWindowStore.getState().openImageLightbox([
+                  {
+                    id: displayPath,
+                    src: assetUrl,
+                    title: fileName,
+                    filePath: displayPath,
+                    mimeType: data?.mime_type,
+                  },
+                ])
+              }
+            >
+              <ZoomIn size={12} />
+              <span className="ade-preview-btn-label">{pick("放大", "Zoom")}</span>
+            </button>
+          )}
+
+          {(isHtml || isPdf) && assetUrl && (
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              title={pick("在系统外部浏览器中打开", "Open in external browser")}
+              aria-label={pick("在系统外部浏览器中打开", "Open in external browser")}
+              onClick={() => void openUrlInExternalBrowser(assetUrl)}
+            >
+              <ExternalLink size={12} />
+              <span className="ade-preview-btn-label">{pick("浏览器打开", "Open in Browser")}</span>
+            </button>
+          )}
+
           {isMarkdown && data && !data.is_binary && (
             <div
               className="ade-md-mode-seg"
@@ -364,32 +493,34 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
                 <Eye size={11.5} />
                 <span>预览</span>
               </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={effectiveMode === "split"}
-                className={`ade-md-mode-btn ${effectiveMode === "split" ? "is-active" : ""}`}
-                data-testid="md-mode-split"
-                disabled={!canEditMd}
-                title={canEditMd ? "左侧编辑、右侧实时渲染预览" : "文件被截断，暂不支持编辑"}
-                onClick={() => setMdMode("split")}
-              >
-                <Columns2 size={11.5} />
-                <span>双栏</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={effectiveMode === "edit"}
-                className={`ade-md-mode-btn ${effectiveMode === "edit" ? "is-active" : ""}`}
-                data-testid="md-mode-edit"
-                disabled={!canEditMd}
-                title={canEditMd ? "纯编辑 Markdown 源码" : "文件被截断，暂不支持编辑"}
-                onClick={() => setMdMode("edit")}
-              >
-                <Pencil size={11.5} />
-                <span>编辑</span>
-              </button>
+              {canEditMd && (
+                <>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveMode === "split"}
+                    className={`ade-md-mode-btn ${effectiveMode === "split" ? "is-active" : ""}`}
+                    data-testid="md-mode-split"
+                    title="左侧编辑、右侧实时渲染预览"
+                    onClick={() => setMdMode("split")}
+                  >
+                    <Columns2 size={11.5} />
+                    <span>双栏</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={effectiveMode === "edit"}
+                    className={`ade-md-mode-btn ${effectiveMode === "edit" ? "is-active" : ""}`}
+                    data-testid="md-mode-edit"
+                    title="纯编辑 Markdown 源码"
+                    onClick={() => setMdMode("edit")}
+                  >
+                    <Pencil size={11.5} />
+                    <span>编辑</span>
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 role="tab"
@@ -418,7 +549,7 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
             </button>
           )}
 
-          {data && !data.is_binary && (
+          {data && !data.is_binary && (!isRichVisual || effectiveMode === "lines") && (
             <>
               {effectiveMode === "lines" && (
                 <button
@@ -433,7 +564,7 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
                   onClick={handleQuote}
                 >
                   <MessageSquarePlus size={12} />
-                  <span>{rangeBadge ? `引用 ${rangeBadge}` : "引用代码"}</span>
+                  <span className="ade-preview-btn-label">{rangeBadge ? `引用 ${rangeBadge}` : "引用代码"}</span>
                 </button>
               )}
               <MorphActionButton
@@ -496,6 +627,12 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
         <div className="ade-diff-file-meta">
           {isMarkdown ? (
             <FileText size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+          ) : isImage ? (
+            <FileImage size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+          ) : isHtml ? (
+            <Globe size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+          ) : isVideo || isAudio ? (
+            <Film size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
           ) : (
             <FileCode2 size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
           )}
@@ -510,27 +647,37 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
         </div>
         <div className="ade-diff-file-bar-right">
           <span className="ade-diff-annotate-tip">
-            {isMarkdown && effectiveMode !== "lines"
-              ? canEditMd
-                ? "Markdown 实时渲染 · 支持 Ctrl+S 保存"
-                : "文件已截断 · 仅限只读预览"
-              : "点击行号选行 · Shift 多行"}
+            {isImage && effectiveMode !== "lines"
+              ? pick("点击图片可灯箱放大缩放", "Click image to zoom in lightbox")
+              : isHtml && effectiveMode !== "lines"
+                ? pick("安全沙箱交互预览 · 可切源码或外部浏览器打开", "Sandboxed live preview · switch to source or open externally")
+                : isVideo || isAudio
+                  ? pick("原生流式媒体播放", "Native media playback")
+                  : isPdf
+                    ? pick("原生 PDF 预览", "Native PDF preview")
+                    : isMarkdown && effectiveMode !== "lines"
+                      ? canEditMd
+                        ? pick("Markdown 实时渲染 · 支持 Ctrl+S 保存", "Live Markdown · Ctrl+S to save")
+                        : data?.read_only
+                          ? pick("只读预览（外部或 Agent 产物）", "Read-only preview (external/agent artifact)")
+                          : pick("文件已截断 · 仅限只读预览", "Truncated · read-only preview")
+                      : pick("点击行号选行 · Shift 多行", "Click line numbers · Shift for range")}
           </span>
         </div>
       </div>
 
-      {data?.is_truncated && (
+      {data?.is_truncated && (!isHtml || effectiveMode === "lines") && (
         <div className="ade-code-preview-notice">
           <AlertTriangle size={12} style={{ color: "var(--amber)", flexShrink: 0 }} />
           <span>文件超过 256 KB，当前仅展示前段内容以保持流畅（已禁用保存以防截断覆写）。</span>
         </div>
       )}
 
-      <div ref={bodyRef} className="ade-code-preview-body ade-md-pane-host">
+      <div ref={bodyRef} className={`ade-code-preview-body ade-md-pane-host ${(isHtml || isPdf) && effectiveMode !== "lines" ? "is-frame-host" : ""}`}>
         {loading ? (
           <div className="ade-diff-placeholder">
             <RefreshCw size={16} className="spin" style={{ color: "var(--accent)" }} />
-            <span>正在加载{isMarkdown ? " Markdown 预览" : "代码预览"}…</span>
+            <span>正在加载{isMarkdown ? " Markdown 预览" : isImage ? "图片预览" : isHtml ? "网页预览" : "文件预览"}…</span>
           </div>
         ) : errorMsg ? (
           <div className="ade-diff-placeholder">
@@ -541,16 +688,82 @@ export const CodePreviewSplitPane: React.FC<CodePreviewSplitPaneProps> = ({
               <span>在资源管理器中查看</span>
             </button>
           </div>
+        ) : isImage && assetUrl && effectiveMode !== "lines" ? (
+          <div className="ade-media-preview-stage" data-testid="image-inline-preview">
+            <img
+              src={assetUrl}
+              alt={fileName}
+              className="ade-media-preview-img"
+              onClick={() =>
+                useWindowStore.getState().openImageLightbox([
+                  {
+                    id: displayPath,
+                    src: assetUrl,
+                    title: fileName,
+                    filePath: displayPath,
+                    mimeType: data?.mime_type,
+                  },
+                ])
+              }
+            />
+            <div className="ade-media-preview-caption mono">
+              <span>{fileName}</span>
+              {data && (
+                <span>
+                  {data.size_bytes >= 1024 * 1024
+                    ? `${(data.size_bytes / (1024 * 1024)).toFixed(2)} MB`
+                    : `${(data.size_bytes / 1024).toFixed(1)} KB`}
+                </span>
+              )}
+            </div>
+          </div>
+        ) : isHtml && assetUrl && effectiveMode !== "lines" ? (
+          <iframe
+            key={assetUrl}
+            src={assetUrl}
+            title={fileName}
+            className="ade-html-preview-frame"
+            data-testid="html-inline-preview"
+            sandbox="allow-scripts allow-forms allow-modals allow-popups"
+          />
+        ) : isPdf && assetUrl ? (
+          <iframe
+            key={assetUrl}
+            src={assetUrl}
+            title={fileName}
+            className="ade-html-preview-frame"
+            data-testid="pdf-inline-preview"
+          />
+        ) : isVideo && assetUrl ? (
+          <div className="ade-media-preview-stage" data-testid="video-inline-preview">
+            <video src={assetUrl} controls playsInline className="ade-media-preview-video" />
+            <div className="ade-media-preview-caption mono">
+              <span>{fileName}</span>
+              {data && <span>{(data.size_bytes / (1024 * 1024)).toFixed(2)} MB</span>}
+            </div>
+          </div>
+        ) : isAudio && assetUrl ? (
+          <div className="ade-media-preview-stage" data-testid="audio-inline-preview">
+            <audio src={assetUrl} controls className="ade-media-preview-audio" />
+            <div className="ade-media-preview-caption mono">
+              <span>{fileName}</span>
+            </div>
+          </div>
         ) : data?.is_binary ? (
           <div className="ade-diff-placeholder">
             <AlertTriangle size={18} style={{ color: "var(--amber)" }} />
-            <div style={{ fontWeight: 600, color: "var(--text)" }}>二进制文件暂不支持文本预览</div>
+            <div style={{ fontWeight: 600, color: "var(--text)" }}>
+              {pick("该二进制格式暂不支持直接内联渲染", "This binary format cannot be rendered inline")}
+            </div>
             <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              {fileName} · {(data.size_bytes / 1024).toFixed(1)} KB
+              {fileName} ·{" "}
+              {data.size_bytes >= 1024 * 1024
+                ? `${(data.size_bytes / (1024 * 1024)).toFixed(2)} MB`
+                : `${(data.size_bytes / 1024).toFixed(1)} KB`}
             </div>
             <button type="button" className="btn btn-xs btn-secondary" onClick={() => void handleReveal()}>
               <FolderOpen size={12} />
-              <span>在资源管理器中打开</span>
+              <span>{pick("在资源管理器中定位", "Reveal in Explorer")}</span>
             </button>
           </div>
         ) : effectiveMode === "preview" ? (

@@ -3,7 +3,60 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+fn same_dir_path(a: &Path, b: &Path) -> bool {
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    let na = norm_slash(&ca).trim_end_matches('/').to_string();
+    let nb = norm_slash(&cb).trim_end_matches('/').to_string();
+    #[cfg(target_os = "windows")]
+    {
+        na.eq_ignore_ascii_case(&nb)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        na == nb
+    }
+}
+
+fn standalone_app_data_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|local_app| PathBuf::from(local_app).join("Orlo"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Returns `true` when `dir` is a packaged desktop install directory or the standalone
+/// `%LOCALAPPDATA%\Orlo` fallback directory. Those directories may contain auto-seeded
+/// `registry/` + `workflows/` folders, so they must NEVER be mistaken for a source repo
+/// checkout (`cwd_repo_root`) that overrides `workspace_pointer.json`.
+fn is_app_install_or_standalone_dir(dir: &Path) -> bool {
+    if dir.join("orlo-desktop.exe").is_file()
+        || dir.join("uninstall.exe").is_file()
+        || dir.join("workflow-ade.exe").is_file()
+        || dir.join("workspace_pointer.json").is_file()
+    {
+        return true;
+    }
+    if let Some(standalone) = standalone_app_data_dir() {
+        if same_dir_path(dir, &standalone) {
+            return true;
+        }
+    }
+    false
+}
+
 fn looks_like_repo_root(dir: &Path) -> bool {
+    if is_app_install_or_standalone_dir(dir) {
+        return false;
+    }
     dir.join("registry").is_dir() && dir.join("workflows").is_dir()
 }
 
@@ -81,18 +134,48 @@ pub fn pointer_file_path() -> Option<PathBuf> {
     }
 }
 
-/// Reads the persisted workspace pointer if configured and pointing to an existing directory.
-/// Under `#[cfg(test)]`, skips the real user pointer unless `ORLO_POINTER_FILE` is set
-/// so unit tests remain hermetic.
-pub fn read_workspace_pointer() -> Option<(PathBuf, PathBuf)> {
-    if cfg!(test)
-        && std::env::var_os("ORLO_POINTER_FILE").is_none()
-        && std::env::var_os("WORKFLOW_ADE_POINTER_FILE").is_none()
+fn legacy_pointer_file_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
     {
-        return None;
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join("WorkflowADE")
+                        .join("workspace_pointer.json"),
+                );
+            }
+        }
+        None
     }
-    let ptr_file = pointer_file_path()?;
-    let raw = std::fs::read_to_string(&ptr_file).ok()?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    PathBuf::from(trimmed)
+                        .join("WorkflowADE")
+                        .join("workspace_pointer.json"),
+                );
+            }
+        }
+        let home = user_home_dir();
+        if home != "." {
+            return Some(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("WorkflowADE")
+                    .join("workspace_pointer.json"),
+            );
+        }
+        None
+    }
+}
+
+fn read_pointer_from_file(ptr_file: &Path) -> Option<(PathBuf, PathBuf)> {
+    let raw = std::fs::read_to_string(ptr_file).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
     let target = val
         .get("data_dir")
@@ -101,10 +184,36 @@ pub fn read_workspace_pointer() -> Option<(PathBuf, PathBuf)> {
         .filter(|s| !s.is_empty())?;
     let p = PathBuf::from(target);
     if p.is_dir() {
-        Some((ptr_file, p))
+        Some((ptr_file.to_path_buf(), p))
     } else {
         None
     }
+}
+
+/// Reads the persisted workspace pointer if configured and pointing to an existing directory.
+/// Falls back to legacy `WorkflowADE/workspace_pointer.json` when no custom env override is set
+/// and `Orlo/workspace_pointer.json` does not exist yet.
+/// Under `#[cfg(test)]`, skips the real user pointer unless `ORLO_POINTER_FILE` is set
+/// so unit tests remain hermetic.
+pub fn read_workspace_pointer() -> Option<(PathBuf, PathBuf)> {
+    let has_env_override = std::env::var_os("ORLO_POINTER_FILE").is_some()
+        || std::env::var_os("WORKFLOW_ADE_POINTER_FILE").is_some();
+    if cfg!(test) && !has_env_override {
+        return None;
+    }
+    if let Some(ptr_file) = pointer_file_path() {
+        if let Some(found) = read_pointer_from_file(&ptr_file) {
+            return Some(found);
+        }
+    }
+    if !has_env_override {
+        if let Some(legacy_ptr) = legacy_pointer_file_path() {
+            if let Some(found) = read_pointer_from_file(&legacy_ptr) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 /// Persists `target_dir` into the global workspace pointer file so Desktop and CLI
@@ -257,7 +366,7 @@ fn resolve_data_dir_with_cwd(cwd: Option<&Path>) -> DataDirResolution {
                     pointer_file: ptr_file,
                     pointer_configured: false,
                     warning: Some(
-                        "Using fallback %LOCALAPPDATA%\\Orlo (no repo in cwd and no workspace pointer set). Run `wf workspace use <repo_dir>` if you want Desktop and CLI to share a repo workspace."
+                        "Using fallback %LOCALAPPDATA%\\Orlo (no repo in cwd and no workspace pointer set). Run `orlo workspace use <repo_dir>` if you want Desktop and CLI to share a repo workspace."
                             .to_string(),
                     ),
                 };
@@ -414,6 +523,48 @@ mod tests {
         assert_eq!(clear_workspace_pointer().unwrap(), true);
         assert!(read_workspace_pointer().is_none());
         assert_eq!(clear_workspace_pointer().unwrap(), false);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pointer_file_beats_seeded_install_dir_cwd() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore(vec![
+            ("ORLO_POINTER_FILE", std::env::var("ORLO_POINTER_FILE").ok()),
+            ("ORLO_DATA_DIR", std::env::var("ORLO_DATA_DIR").ok()),
+            ("ORLO_ROOT", std::env::var("ORLO_ROOT").ok()),
+        ]);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "orlo_install_ptr_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let install_dir = tmp.join("Orlo");
+        let pinned_repo = tmp.join("user_repo");
+        std::fs::create_dir_all(pinned_repo.join("registry")).unwrap();
+        std::fs::create_dir_all(pinned_repo.join("workflows")).unwrap();
+
+        // Simulate first-run seeding inside NSIS install directory (%LOCALAPPDATA%\Orlo),
+        // which creates registry/ + workflows/ alongside orlo-desktop.exe and workspace_pointer.json.
+        seed_clean_user_data_dir(&install_dir);
+        std::fs::write(install_dir.join("orlo-desktop.exe"), b"").unwrap();
+        let ptr = install_dir.join("workspace_pointer.json");
+
+        std::env::set_var("ORLO_POINTER_FILE", &ptr);
+        std::env::remove_var("ORLO_DATA_DIR");
+        std::env::remove_var("ORLO_ROOT");
+        write_workspace_pointer(&pinned_repo).unwrap();
+
+        // Launching Orlo desktop from its install dir MUST honor pointer_file instead of
+        // mistaking the seeded install dir for a cwd_repo_root.
+        assert!(!looks_like_repo_root(&install_dir));
+        let res = resolve_data_dir_with_cwd(Some(&install_dir));
+        assert_eq!(res.source, "pointer_file");
+        assert_eq!(
+            norm_slash(&std::fs::canonicalize(&res.path).unwrap()),
+            norm_slash(&std::fs::canonicalize(&pinned_repo).unwrap())
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

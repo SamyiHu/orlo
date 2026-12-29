@@ -173,6 +173,86 @@ pub enum DesktopTokenScope {
     ReadOnly,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum PreviewAssetScope {
+    ExactFile(PathBuf),
+    Directory { root_dir: PathBuf },
+}
+
+#[derive(Default)]
+pub(crate) struct PreviewAssetRegistry {
+    entries: HashMap<String, PreviewAssetScope>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl PreviewAssetRegistry {
+    pub(crate) fn register(&mut self, scope: PreviewAssetScope) -> String {
+        let cap_id = format!("pva_{}", uuid::Uuid::new_v4().simple());
+        self.entries.insert(cap_id.clone(), scope);
+        self.order.push_back(cap_id.clone());
+        while self.order.len() > 64 {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+        cap_id
+    }
+
+    pub(crate) fn has_cap(&self, cap_id: &str) -> bool {
+        cap_id.starts_with("pva_") && self.entries.contains_key(cap_id)
+    }
+
+    pub(crate) fn resolve(&self, cap_id: &str, rel_path: &str) -> Result<PathBuf, StatusCode> {
+        let Some(scope) = self.entries.get(cap_id) else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        let cleaned = rel_path.trim().trim_start_matches('/');
+        if cleaned.is_empty()
+            || cleaned.contains('\0')
+            || cleaned.contains('\\')
+            || cleaned.contains(':')
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let rel = Path::new(cleaned);
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(_) => {}
+                _ => return Err(StatusCode::FORBIDDEN),
+            }
+        }
+        match scope {
+            PreviewAssetScope::ExactFile(target) => {
+                let expected_name = target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or(StatusCode::NOT_FOUND)?;
+                if cleaned != expected_name {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                if orlo_core::git::is_sensitive_preview_file(target) || !target.is_file() {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                Ok(target.clone())
+            }
+            PreviewAssetScope::Directory { root_dir } => {
+                let candidate = root_dir.join(rel);
+                let canon_root = std::fs::canonicalize(root_dir)
+                    .unwrap_or_else(|_| orlo_core::git::canonical_for_compare(root_dir));
+                let canon_file =
+                    std::fs::canonicalize(&candidate).map_err(|_| StatusCode::NOT_FOUND)?;
+                if !canon_file.starts_with(&canon_root)
+                    || !canon_file.is_file()
+                    || orlo_core::git::is_sensitive_preview_file(&canon_file)
+                {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                Ok(canon_file)
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -206,6 +286,7 @@ pub struct AppState {
     pub cli_probe_cache: Arc<StdMutex<Option<Value>>>,
     pub embedded_browser: Option<Arc<dyn orlo_core::embedded_browser::EmbeddedBrowserHost>>,
     pub desktop_use: Arc<dyn orlo_core::desktop_use::DesktopUseHost>,
+    pub(crate) preview_assets: Arc<StdMutex<PreviewAssetRegistry>>,
 }
 
 pub struct ServerHandle {
@@ -394,10 +475,23 @@ pub(crate) async fn auth_middleware(
         return next.run(req).await;
     }
 
-    // 2b. Capability-path iframe proxy auth (primary loopback listener only):
-    //     Allows relative sub-requests (static JS, API, EventSource) inside plugin iframes
-    //     to inherit the master token from `/api/plugins/{tool_id}/frame/{token}/...`
-    //     without leaking cookies or `?token=` query params across origins.
+    // 2b. Capability-path iframe proxy & read-only local preview asset auth (primary loopback listener only):
+    //     Allows relative sub-requests inside plugin iframes or sandboxed local file previews
+    //     without leaking the master token into query strings or cross-origin headers.
+    if !state.remote_listener_only && req.method() == Method::GET {
+        if let Some(rest) = path.strip_prefix("/api/fs/preview-asset/") {
+            if let Some((cap_id, _)) = rest.split_once('/') {
+                let valid = state
+                    .preview_assets
+                    .lock()
+                    .map(|reg| reg.has_cap(cap_id))
+                    .unwrap_or(false);
+                if valid {
+                    return next.run(req).await;
+                }
+            }
+        }
+    }
     if !state.remote_listener_only && provided.is_empty() && !state.access_token.is_empty() {
         if let Some(frame_tok) = extract_plugin_frame_path_token(&path) {
             if !frame_tok.starts_with(orlo_core::remote_access::MOBILE_TOKEN_PREFIX)

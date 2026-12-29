@@ -534,6 +534,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/fs/browse", get(api_fs_browse))
         .route("/api/fs/pick", post(api_fs_pick))
         .route("/api/fs/preview", get(api_fs_preview))
+        .route(
+            "/api/fs/preview-asset/{cap_id}/{*rel_path}",
+            get(api_fs_preview_asset),
+        )
         .route("/api/fs/write", post(api_fs_write))
         .route("/api/fs/reveal", post(api_fs_reveal))
         .route("/api/logs", get(api_get_logs).delete(api_clear_logs))
