@@ -43,7 +43,7 @@ import type {
 } from "../../types";
 import type { HolidayThemeId, HomeLayoutPreset, SendShortcutMode } from "../../utils/uiPrefs";
 import { measureRelativeBox } from "../../utils/measureOffset";
-import { formatRelativeTimeI18n, useI18n } from "../../i18n";
+import { formatRelativeTimeI18n, localizeOrchestratorProfile, useI18n } from "../../i18n";
 import { getHeroStarters, type HeroStarterItem } from "./constants";
 
 /*
@@ -304,13 +304,16 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
                   padding: "0 4px",
                 }}
                 value={orchProfileId}
-                options={orchProfiles.map((p) => ({
-                  value: p.id,
-                  label: p.name,
-                  shortLabel: p.name.replace(/[（(][^）)]*[）)]/g, "").trim() || p.name,
-                  subtitle: p.description,
-                  icon: <OrchestratorProfileIcon icon={p.icon} mode={p.mode} size={13} />,
-                }))}
+                options={orchProfiles.map((p) => {
+                  const loc = localizeOrchestratorProfile(p, locale);
+                  return {
+                    value: p.id,
+                    label: loc.name,
+                    shortLabel: loc.name.replace(/[（(][^）)]*[）)]/g, "").trim() || loc.name,
+                    subtitle: loc.description,
+                    icon: <OrchestratorProfileIcon icon={p.icon} mode={p.mode} size={13} />,
+                  };
+                })}
                 onChange={(val) => setOrchProfileId(val)}
               />
             </div>

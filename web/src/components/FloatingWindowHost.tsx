@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Activity,
   CircleDot,
@@ -32,6 +33,13 @@ import {
 } from "./PluginMiniWidget";
 import { DshPluginHost, type SplitPaneRuntimeBridge } from "./DshPluginHost";
 import { useI18n } from "../i18n";
+import {
+  clearFloatingEscapeHandled,
+  markFloatingEscapeHandled,
+  resolveFloatingLayerPromotion,
+  shouldFloatingLayerHandleEscape,
+} from "../utils/floatingLayer";
+import { formatRunLogTime, normalizeRunLogEntry } from "../utils/runLogs";
 
 function hasFloatingOverlayOcclusion(winId: string, winZ: number, minimized: boolean): boolean {
   if (minimized) return true;
@@ -41,7 +49,8 @@ function hasFloatingOverlayOcclusion(winId: string, winZ: number, minimized: boo
   for (const el of openPopovers) {
     if (
       !el.classList.contains("wf-toast-stack") &&
-      !el.classList.contains("ade-thread-hover-card")
+      !el.classList.contains("ade-thread-hover-card") &&
+      !el.classList.contains("floating-layer")
     ) {
       return true;
     }
@@ -256,18 +265,22 @@ const PluginConsoleWindow: React.FC<{
 };
 
 const RunLogsWindow: React.FC<{ runId: string }> = ({ runId }) => {
+  const { pick } = useI18n();
   const activeRun = useRunStore((s) => s.activeRun);
-  const logs = activeRun?.run_id === runId ? activeRun.logs || [] : [];
+  const rawLogs = activeRun?.run_id === runId ? activeRun.logs || [] : [];
+  const logs = rawLogs.map((entry) => normalizeRunLogEntry(entry));
 
   return (
     <div className="acp-stream" style={{ fontFamily: '"JetBrains Mono", monospace', fontSize: 11.5 }}>
       {logs.length === 0 ? (
-        <div style={{ color: "var(--text-subtle)", padding: 14 }}>暂无运行日志</div>
+        <div style={{ color: "var(--text-subtle)", padding: 14 }}>
+          {pick("暂无运行日志", "No run logs yet")}
+        </div>
       ) : (
         logs.map((entry, idx) => (
           <div key={idx} style={{ display: "flex", gap: 8, lineHeight: 1.5 }}>
             <span style={{ color: "var(--text-subtle)", flexShrink: 0 }}>
-              {entry.ts?.slice(11, 19) || ""}
+              {formatRunLogTime(entry.ts)}
             </span>
             <span
               style={{
@@ -635,6 +648,65 @@ export const FloatingWindowHost: React.FC = () => {
   const windows = useWindowStore((s) => s.windows);
   const focusWindow = useWindowStore((s) => s.focusWindow);
   const closeWindow = useWindowStore((s) => s.closeWindow);
+  const topLayerRef = useRef<HTMLDivElement | null>(null);
+  const [modalHost, setModalHost] = useState<{ el: HTMLDialogElement; baselineZ: number } | null>(null);
+  const modalHostElRef = useRef<HTMLDialogElement | null>(null);
+
+  // Track the topmost open native `<dialog>` so floating windows opened or focused from
+  // inside a modal (e.g. Settings -> PerformanceWindow or Ctrl+Shift+P) can portal into
+  // that `<dialog>` and promote to the browser Top Layer via `showPopover()`.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const syncTopModal = () => {
+      const openDialogs = Array.from(
+        document.querySelectorAll<HTMLDialogElement>("dialog.wf-modal-dialog[open]")
+      );
+      const topDialog = openDialogs.length > 0 ? openDialogs[openDialogs.length - 1] : null;
+      if (topDialog === modalHostElRef.current) return;
+      modalHostElRef.current = topDialog;
+      if (!topDialog) {
+        setModalHost(null);
+        return;
+      }
+      const curWins = useWindowStore.getState().windows;
+      const baselineZ = curWins.reduce((maxZ, w) => (w.z > maxZ ? w.z : maxZ), 0);
+      setModalHost({ el: topDialog, baselineZ });
+    };
+    syncTopModal();
+    const mo = new MutationObserver(syncTopModal);
+    // `ModalDialog` always portals `<dialog>` as a direct child of <body> and opens it in the
+    // same layout effect, so watching body's direct children is enough. Avoid `subtree: true`,
+    // which would re-run this on every streamed chat token / DOM mutation.
+    mo.observe(document.body, { childList: true });
+    return () => mo.disconnect();
+  }, []);
+
+  const isPromotedAboveModal = resolveFloatingLayerPromotion(
+    Boolean(modalHost?.el?.isConnected && modalHost.el.open),
+    windows,
+    modalHost?.baselineZ ?? 0
+  );
+  const promotedDialog = isPromotedAboveModal ? modalHost?.el ?? null : null;
+  const topWindowZ = windows.reduce((maxZ, w) => (w.z > maxZ ? w.z : maxZ), 0);
+
+  useLayoutEffect(() => {
+    const el = topLayerRef.current;
+    if (!el || typeof el.showPopover !== "function") return;
+    if (!promotedDialog) {
+      try {
+        if (el.matches(":popover-open")) el.hidePopover();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    try {
+      if (el.matches(":popover-open")) el.hidePopover();
+      el.showPopover();
+    } catch {
+      // fallback to in-dialog fixed positioning
+    }
+  }, [promotedDialog, windows.length, topWindowZ]);
 
   // Mutual exclusion: if a plugin opens in the right split pane (header, dock, ai_reveal,
   // or plugin splitPane.open()), close its floating console window so both surfaces never
@@ -654,30 +726,57 @@ export const FloatingWindowHost: React.FC = () => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       const target = e.target as HTMLElement | null;
+      const inTextField = Boolean(
+        target?.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")
+      );
+      // When the floating window sits ABOVE an open modal, a focused text field inside the
+      // underlying modal (e.g. Settings' autofocused search box) must not steal Escape from the
+      // visually-topmost floating window. Only text fields inside a floating window keep Escape.
+      const textFieldBlocks =
+        inTextField && (!isPromotedAboveModal || Boolean(target?.closest(".float-win")));
+      const hasBlockingOverlay = Boolean(
+        textFieldBlocks ||
+        target?.closest(".ade-dsh-host-surface, .dshv-overlayDialog, .dshv-tour") ||
+          document.querySelector(
+            ".modal-backdrop, .sp-popover, .model-picker-popover, .ade-qsearch-backdrop, .wf-switcher-popover, .dshv-overlayDialog"
+          )
+      );
+      const visible = useWindowStore.getState().windows.filter((w) => !w.minimized);
+      const hasOpenModal = Boolean(document.querySelector("dialog.wf-modal-dialog[open]"));
       if (
-        target?.closest(".ade-dsh-host-surface, .dshv-overlayDialog, .dshv-tour, input, textarea, select") ||
-        document.querySelector(".modal-backdrop, .sp-popover, .model-picker-popover, .ade-qsearch-backdrop, .wf-switcher-popover, .dshv-overlayDialog")
+        !shouldFloatingLayerHandleEscape({
+          hasVisibleWindow: visible.length > 0,
+          hasOpenModal,
+          isPromotedAboveModal,
+          hasBlockingOverlay,
+        })
       ) {
+        // This Escape is not ours (no promoted window left to close). Drop any stale guard
+        // from a previous press whose async dialog `cancel` never arrived, so the modal
+        // closes on this deliberate press instead of being swallowed. Runs in capture phase,
+        // i.e. before the dialog's close-request handling of this same keypress.
+        clearFloatingEscapeHandled();
         return;
       }
-      const visible = useWindowStore.getState().windows.filter((w) => !w.minimized);
-      if (visible.length === 0) return;
       const topWin = visible.reduce((a, b) => (b.z > a.z ? b : a));
+      if (isPromotedAboveModal) {
+        markFloatingEscapeHandled();
+        e.preventDefault();
+        e.stopPropagation();
+      }
       closeWindow(topWin.id);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [closeWindow]);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [closeWindow, isPromotedAboveModal]);
 
   const minimized = windows.filter((w) => w.minimized);
 
-  return (
+  const layerContent = (
     <>
-      <div className="floating-layer">
-        {windows.map((win) => (
-          <DraggableWindow key={win.id} win={win} />
-        ))}
-      </div>
+      {windows.map((win) => (
+        <DraggableWindow key={win.id} win={win} />
+      ))}
 
       {minimized.length > 0 && (
         <div className="window-dock">
@@ -707,4 +806,20 @@ export const FloatingWindowHost: React.FC = () => {
       )}
     </>
   );
+
+  if (promotedDialog) {
+    return createPortal(
+      <div
+        ref={topLayerRef}
+        {...({ popover: "manual" } as Record<string, string>)}
+        className="floating-layer is-top-layer"
+        data-top-layer-promoted="true"
+      >
+        {layerContent}
+      </div>,
+      promotedDialog
+    );
+  }
+
+  return <div className="floating-layer">{layerContent}</div>;
 };

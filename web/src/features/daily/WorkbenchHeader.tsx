@@ -26,7 +26,7 @@ import {
 import { useRunStore } from "../../stores/runStore";
 import { NO_PROJECT_ID } from "../../stores/workbenchStore";
 import { useWindowStore } from "../../stores/windowStore";
-import { useI18n } from "../../i18n";
+import { localizeOrchestratorProfile, useI18n } from "../../i18n";
 import type {
   BackgroundTaskItem,
   DelegationItem,
@@ -159,7 +159,7 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
   onTogglePluginSplit,
   showToast,
 }) => {
-  const { pick } = useI18n();
+  const { locale, pick } = useI18n();
   const overview = useRunStore((s) => s.overview);
   const activeTab = useGraphStore((s) => s.activeTab);
   const setActiveTab = useGraphStore((s) => s.setActiveTab);
@@ -394,6 +394,7 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
       <div className="ade-header-right">
         {activeThreadId && orchProfiles.length > 0 && (() => {
           const curProf = orchProfiles.find((p) => p.id === orchProfileId);
+          const curProfLoc = curProf ? localizeOrchestratorProfile(curProf, locale) : null;
           return (
             <SelectPopover
               size="xs"
@@ -411,26 +412,33 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
               }
               className={`ade-header-orch ${orchProfileId !== "single" ? "is-multi" : ""}`}
               title={pick(
-                `编排模式：${shortOrchLabel(curProf?.name || orchProfileId)} · 点击切换当前会话的多 ACP 模型编排`,
-                `Orchestration: ${shortOrchLabel(curProf?.name || orchProfileId)} · Click to switch profile`
+                `编排模式：${shortOrchLabel(curProfLoc?.name || orchProfileId)} · 点击切换当前会话的多 ACP 模型编排`,
+                `Orchestration: ${shortOrchLabel(curProfLoc?.name || orchProfileId)} · Click to switch profile`
               )}
               value={orchProfileId}
-              options={orchProfiles.map((p) => ({
-                value: p.id,
-                label: p.name,
-                shortLabel: shortOrchLabel(p.name),
-                subtitle: p.description,
-                icon: <OrchestratorProfileIcon icon={p.icon} mode={p.mode} size={13} />,
-              }))}
+              options={orchProfiles.map((p) => {
+                const loc = localizeOrchestratorProfile(p, locale);
+                return {
+                  value: p.id,
+                  label: loc.name,
+                  shortLabel: shortOrchLabel(loc.name),
+                  subtitle: loc.description,
+                  icon: <OrchestratorProfileIcon icon={p.icon} mode={p.mode} size={13} />,
+                };
+              })}
               onChange={(val) => {
                 setOrchProfileId(val);
+                const nextProf = orchProfiles.find((p) => p.id === val);
+                const nextName = nextProf
+                  ? localizeOrchestratorProfile(nextProf, locale).name
+                  : val;
                 void api
                   .setSessionOrchestratorProfile(activeThreadId, val)
                   .then(() =>
                     showToast(
                       pick(
-                        `已切换编排模式：${shortOrchLabel(orchProfiles.find((p) => p.id === val)?.name || val)}`,
-                        `Switched orchestration profile: ${shortOrchLabel(orchProfiles.find((p) => p.id === val)?.name || val)}`
+                        `已切换编排模式：${shortOrchLabel(nextName)}`,
+                        `Switched orchestration profile: ${shortOrchLabel(nextName)}`
                       ),
                       "ok"
                     )

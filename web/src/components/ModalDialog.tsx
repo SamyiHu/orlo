@@ -1,5 +1,9 @@
 import React, { useEffect, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
+import {
+  consumeRecentFloatingEscapeHandled,
+  shouldModalDeferEscape,
+} from "../utils/floatingLayer";
 
 export interface ModalDialogProps {
   open: boolean;
@@ -20,7 +24,9 @@ function hasOpenInlinePopover(): boolean {
 
 function isTargetInsideAuxTopLayer(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
-  return Boolean(target.closest(".sp-popover, .model-picker-popover, .wf-toast-stack"));
+  return Boolean(
+    target.closest(".sp-popover, .model-picker-popover, .wf-toast-stack, .float-win, .window-dock")
+  );
 }
 
 /**
@@ -74,7 +80,15 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
 
     const handleCancel = (e: Event) => {
       e.preventDefault();
-      if (!closeOnEsc || hasOpenInlinePopover()) return;
+      if (
+        !closeOnEsc ||
+        shouldModalDeferEscape({
+          recentFloatingEscapeConsumed: consumeRecentFloatingEscapeHandled(),
+          hasOpenInlinePopover: hasOpenInlinePopover(),
+        })
+      ) {
+        return;
+      }
       onCloseRef.current();
     };
 

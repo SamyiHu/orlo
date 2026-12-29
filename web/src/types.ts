@@ -261,7 +261,7 @@ export interface RunRecord {
   duration_ms?: number | null;
   steps: StepRecord[];
   artifacts: ArtifactRecord[];
-  logs: RunLogEntry[];
+  logs: Array<RunLogEntry | string>;
   suspend_info?: Record<string, any>;
   graph_snapshot?: GraphIR | null;
 }
@@ -834,12 +834,18 @@ export interface SessionUsageInfo {
   last_step_cache_read_tokens?: number | null;
   last_step_cache_write_tokens?: number | null;
   last_step_cache_hit_pct?: number | null;
+  usage_step_count?: number | null;
+  cache_low_streak?: number | null;
   cum_input_tokens?: number | null;
   cum_uncached_input_tokens?: number | null;
   cum_cache_read_tokens?: number | null;
   cum_cache_write_tokens?: number | null;
   cum_output_tokens?: number | null;
   cum_total_tokens?: number | null;
+  last_turn_output_tokens?: number | null;
+  last_turn_thought_tokens?: number | null;
+  last_turn_thought_included_in_output?: boolean | null;
+  thought_included_in_output?: boolean | null;
   thought_tokens?: number | null;
   total_tokens?: number | null;
   instructions_tokens?: number | null;

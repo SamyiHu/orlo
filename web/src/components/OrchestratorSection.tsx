@@ -19,7 +19,7 @@ import { useRunStore } from "../stores/runStore";
 import { HarnessAvatar } from "./HarnessAvatar";
 import { ModalDialog } from "./ModalDialog";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
-import { useI18n } from "../i18n";
+import { localizeOrchestratorProfile, useI18n } from "../i18n";
 import {
   ORCHESTRATOR_ICON_OPTIONS,
   OrchestratorProfileIcon,
@@ -156,7 +156,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
   onClearSearch,
   onMatchCountChange,
 }) => {
-  const { pick } = useI18n();
+  const { locale, pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const overviewProviders = useRunStore((s) => s.overview?.acp_providers || []);
   const defaultOverviewPid = useRunStore((s) => s.overview?.default_provider_id || "");
@@ -731,10 +731,11 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
           return `${rn} ${rc.label || ""} ${getRoleMeta(rn).short} ${rc.provider_id} ${rc.model || ""} ${mdl.label} ${rc.effort || ""} ${eff.shortLabel}`;
         })
         .join(" ");
-      const hay = `${prof.name} ${prof.id} ${prof.mode} ${modeLabel} ${prof.description || ""} ${roleHay}`.toLowerCase();
+      const locProf = localizeOrchestratorProfile(prof, locale);
+      const hay = `${prof.name} ${locProf.name} ${prof.id} ${prof.mode} ${modeLabel} ${prof.description || ""} ${locProf.description} ${roleHay}`.toLowerCase();
       return hay.includes(queryLower);
     });
-  }, [profiles, queryLower, getProviderEffortConfig, getProviderModelConfig]);
+  }, [profiles, queryLower, locale, getProviderEffortConfig, getProviderModelConfig]);
 
   useEffect(() => {
     onMatchCountChange?.(filteredProfiles.length);
@@ -935,8 +936,11 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                   </span>
                   <div className="orch-preset-main">
                     <div className="orch-preset-top">
-                      <span className="orch-preset-name" title={prof.name}>
-                        {prof.name}
+                      <span
+                        className="orch-preset-name"
+                        title={localizeOrchestratorProfile(prof, locale).name}
+                      >
+                        {localizeOrchestratorProfile(prof, locale).name}
                       </span>
                       {isDefault && (
                         <span className="orch-rail-default-pill" title="当前默认编排预设">
@@ -989,6 +993,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
               ].filter(Boolean))
             );
 
+            const locProf = localizeOrchestratorProfile(prof, locale);
             return (
               <div className="orch-detail-panel" data-testid={`orch-detail-${prof.id}`}>
                 <div className="orch-detail-head">
@@ -997,7 +1002,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                       <OrchestratorProfileIcon icon={prof.icon} mode={prof.mode} size={17} />
                     </span>
                     <div className="orch-detail-title-wrap">
-                      <h4 className="orch-detail-title">{prof.name}</h4>
+                      <h4 className="orch-detail-title">{locProf.name}</h4>
                       <div className="orch-detail-sub">
                         <span className="orch-mode-tag">{modeMeta.label}</span>
                         <span className="orch-sub-dot" aria-hidden="true">·</span>
@@ -1054,7 +1059,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                   </div>
                 </div>
 
-                {prof.description && <p className="orch-detail-desc">{prof.description}</p>}
+                {locProf.description && <p className="orch-detail-desc">{locProf.description}</p>}
 
                 {/* Hairline-divided tabular-nums telemetry strip */}
                 <div className="orch-telemetry-strip">
