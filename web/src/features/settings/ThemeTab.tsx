@@ -391,7 +391,7 @@ export const ThemeTab: React.FC<ThemeTabProps> = React.memo(({
                         <div className="ade-bubble-style-stage" aria-hidden="true">
                           <div className="ade-bubble-preview-user-row">
                             <span className={`ade-bubble-preview-pill is-${opt.id}`}>
-                              {pick("空白概览测试", "Quick preview")}
+                              {pick("并行审计本次 PR 变更", "Audit this PR in parallel")}
                             </span>
                           </div>
                           <div className="ade-bubble-preview-ai">

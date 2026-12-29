@@ -27,7 +27,9 @@ orlo/
 │   │   ├── src/hooks.rs        # 确定性 Hooks 护栏（PreToolUse / PostTurn / PreMerge）
 │   │   ├── src/eval.rs         # 黄金轨迹回归评测套件与指标报告
 │   │   ├── src/background_tasks.rs # 托管与 ACP 后台命令追踪、日志流与中止控制
-│   │   ├── src/mcp_stdio.rs    # Stdio MCP Server（25 个 orlo_* 工具）
+│   │   ├── src/embedded_browser.rs # 内置协同浏览器后端（多标签、快照、元素点选与控制台抓取）
+│   │   ├── src/desktop_use/    # Windows 原生 UIA 桌面协同引擎、日志直读与单窗口截图
+│   │   ├── src/mcp_stdio.rs    # Stdio MCP Server（41 个 orlo_* 工具）
 │   │   ├── src/batch_tools.rs  # 纯 Rust 批处理加速与受控代码模式工具（search / read / edit / checks / code_exec）
 │   │   ├── src/paths.rs        # data_dir 解析与全局 workspace_pointer.json 指针
 │   │   └── src/process_guard.rs# Windows Win32 Job Object 进程树清理守护与轻量 OS 沙箱

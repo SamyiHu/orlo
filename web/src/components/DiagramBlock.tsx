@@ -151,6 +151,36 @@ function sanitizeSvgMarkup(raw: string): string | null {
   }
 }
 
+function normalizeMermaidSvgSizing(rawSvg: string): string {
+  const vbMatch = rawSvg.match(/viewBox\s*=\s*["']\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i);
+  if (!vbMatch) return rawSvg;
+  const vbW = Number.parseFloat(vbMatch[1]);
+  const vbH = Number.parseFloat(vbMatch[2]);
+  if (!Number.isFinite(vbW) || !Number.isFinite(vbH) || vbW <= 0 || vbH <= 0) return rawSvg;
+
+  const naturalW = Math.round(vbW);
+  const minReadableW = Math.round(Math.min(vbW, Math.max(vbW * 0.65, Math.min(vbW, 420)), 720));
+  return rawSvg.replace(/<svg\b([^>]*)>/i, (_full, attrs: string) => {
+    let existingStyle = "";
+    const styleMatch = attrs.match(/\sstyle\s*=\s*"([^"]*)"/i) || attrs.match(/\sstyle\s*=\s*'([^']*)'/i);
+    if (styleMatch) {
+      existingStyle = styleMatch[1]
+        .split(";")
+        .map((part) => part.trim())
+        .filter((part) => part && !/^(max-width|min-width|width|height)\s*:/i.test(part))
+        .join(";");
+    }
+    const cleaned = attrs
+      .replace(/\sstyle\s*=\s*"[^"]*"/gi, "")
+      .replace(/\sstyle\s*=\s*'[^']*'/gi, "")
+      .replace(/\swidth\s*=\s*["'][^"']*["']/gi, "")
+      .replace(/\sheight\s*=\s*["'][^"']*["']/gi, "");
+    const sizing = `width:${naturalW}px;max-width:100%;min-width:${minReadableW}px;height:auto;`;
+    const mergedStyle = existingStyle ? `${existingStyle};${sizing}` : sizing;
+    return `<svg${cleaned} style="${mergedStyle}">`;
+  });
+}
+
 let mermaidLoaderPromise: Promise<typeof import("mermaid")["default"]> | null = null;
 function loadMermaid() {
   if (!mermaidLoaderPromise) {
@@ -275,11 +305,23 @@ export const MermaidDiagramBlock: React.FC<{ code: string; open?: boolean }> = R
             securityLevel: "strict",
             theme: theme === "dark" ? "dark" : "neutral",
             fontFamily: "var(--font-sans)",
+            themeVariables: {
+              fontSize: "14px",
+            },
+            flowchart: {
+              useMaxWidth: false,
+              padding: 14,
+              nodeSpacing: 34,
+              rankSpacing: 44,
+            },
+            sequence: {
+              useMaxWidth: false,
+            },
           });
           const renderId = `wf_mmd_${reactId}_${theme}`;
           const { svg: rendered } = await mermaid.render(renderId, code.trim());
           if (!cancelled) {
-            setSvg(rendered);
+            setSvg(normalizeMermaidSvgSizing(rendered));
             setErrorMsg("");
           }
         } catch (err: any) {

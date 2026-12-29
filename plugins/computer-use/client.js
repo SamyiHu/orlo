@@ -817,7 +817,7 @@
                   { className: "cu-desc cu-ellipsis", title: bound ? `${bound.process_name} — ${bound.title}` : undefined },
                   bound
                     ? `${bound.process_name} · ${bound.title}`
-                    : "绑定上位机、示波器、Keil 或 EDA 窗口后，AI 将通过 UIA 语义树与局部标尺图高效协作。"
+                    : "绑定任意桌面应用窗口后，AI 将通过 UIA 语义树、文本直读与局部标尺图高效协作。"
                 ),
                 err ? h("div", { className: "cu-banner danger" }, err) : null,
                 h(
@@ -1575,7 +1575,7 @@
                         h(
                           "p",
                           null,
-                          "请先在顶部选择目标应用（如 MCU 烧录工具、示波器上位机、Keil 或嘉立创 EDA）。绑定后支持后台 UIA 控件定位、日志免 OCR 直读及单窗口局部放大网格截图。"
+                          "请先在顶部选择目标桌面窗口（如本地 IDE、构建/测试上位机、调试工具或任意 Windows 应用）。绑定后支持后台 UIA 控件定位、文本/日志免 OCR 直读与单窗口局部高清截图。"
                         ),
                         h(
                           "button",
@@ -2081,7 +2081,7 @@
                               : h(
                                   "div",
                                   { key: "logempty", className: "cu-empty" },
-                                  h("h3", null, "直读 Keil 编译输出 / 烧录器日志"),
+                                  h("h3", null, "直读目标窗口日志 / 文本输出"),
                                   h("p", null, "通过 UIA TextPattern / ValuePattern / WM_GETTEXT 毫秒级提取日志原文，免截图 OCR。")
                                 ),
                           ]

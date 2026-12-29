@@ -155,11 +155,12 @@ export function parseInlineMathSpan(text: string, startIdx: number): InlineMathM
   if (!trimmed) return null;
   if (PURE_NUMBER_RE.test(trimmed)) return null;
   if (SHELL_VAR_RE.test(trimmed) && trimmed.length >= 2) return null;
-  // Require at least one math signal or single-variable symbol when ambiguous prose follows
+  // Require at least one math signal, function notation like S(N)/O(n), or single-variable symbol
   const hasMathSignal =
     /[=^_{}\\]/.test(trimmed) ||
     /[+\-*/<>≤≥≈≠±×÷∑∫√∞πΩαβγδθλμρσφω]/.test(trimmed) ||
-    /^[A-Za-z]$/.test(trimmed);
+    /^[A-Za-z]$/.test(trimmed) ||
+    /^[A-Za-z][A-Za-z0-9]*\([^()]{1,24}\)$/.test(trimmed);
   if (!hasMathSignal) return null;
 
   return { tex: trimmed, endIdx: close + 1 };

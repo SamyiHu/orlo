@@ -1537,7 +1537,10 @@ pub fn score_probe_metrics(m: &ProbeMetrics) -> f64 {
     let fail_penalty = m.failed_steps as f64 * 25.0;
     let rule_bonus = (m.rule_hits.min(4) as f64) * 1.5;
     let art_bonus = (m.artifact_count.min(3) as f64) * 1.0;
-    let latency_penalty = (m.duration_ms as f64 / 5000.0).min(12.0);
+    // Use a 5s deadband so sub-5s OS/CI scheduling jitter (or WAITING_HUMAN base runs
+    // whose duration_ms is 0) never causes false Base fallbacks, while still penalizing
+    // genuine multi-second latency regressions.
+    let latency_penalty = (m.duration_ms.saturating_sub(5_000) as f64 / 10_000.0).min(12.0);
     let verifier_delta = match m.verifier_passed {
         Some(true) => 100.0,
         Some(false) => -60.0,
@@ -1632,6 +1635,7 @@ async fn run_isolated_probe(
         trusted.readonly_roots,
     );
 
+    let exec_t0 = Instant::now();
     let fut = probe_engine.start_and_execute(workflow_id, Some(probe_params.clone()), "harness_probe");
     let run_rec = tokio::time::timeout(Duration::from_secs(timeout_sec.clamp(5, 120)), fut)
         .await
@@ -1644,10 +1648,11 @@ async fn run_isolated_probe(
         metrics.verifier_passed = Some(passed);
         metrics.verifier_summary = Some(summary);
     }
-    let dur = t0.elapsed().as_millis() as u64;
+    let exec_dur = exec_t0.elapsed().as_millis() as u64;
     if metrics.duration_ms == 0 {
-        metrics.duration_ms = dur;
+        metrics.duration_ms = exec_dur;
     }
+    let dur = t0.elapsed().as_millis() as u64;
     Ok((cand_tree, metrics, run_rec.run_id, dur))
 }
 
@@ -3079,5 +3084,31 @@ mod tests {
         assert!(!prop_str.contains("TOPSECRET_BOARD"), "PrivacyGate failed: {}", prop_str);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn score_probe_metrics_ignores_sub_5s_jitter_but_penalizes_real_latency_regression() {
+        let base = ProbeMetrics {
+            status: "WAITING_HUMAN".to_string(),
+            succeeded_steps: 4,
+            failed_steps: 0,
+            waiting_human_steps: 1,
+            total_steps: 6,
+            duration_ms: 0,
+            rule_hits: 0,
+            artifact_count: 2,
+            verifier_passed: None,
+            verifier_summary: None,
+        };
+        let jittered = ProbeMetrics {
+            duration_ms: 2_400,
+            ..base.clone()
+        };
+        let regressed = ProbeMetrics {
+            duration_ms: 35_000,
+            ..base.clone()
+        };
+        assert_eq!(score_probe_metrics(&base), score_probe_metrics(&jittered));
+        assert!(score_probe_metrics(&regressed) + 2.5 < score_probe_metrics(&base));
     }
 }

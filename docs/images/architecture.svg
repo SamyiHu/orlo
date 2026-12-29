@@ -40,14 +40,14 @@
   <text x="176" y="94" class="s h1">Orlo Studio</text>
   <text x="688" y="94" text-anchor="end" class="m code">Tauri v2 · React 19 · TypeScript</text>
   <line x1="176" y1="106" x2="688" y2="106" stroke="#ececef"/>
-  <text x="176" y="129" class="s sub">日常多 ACP 会话工作台  /  可视化并行 DAG 画布  /  L2 审批门与产物预览  /  插件坞</text>
+  <text x="176" y="129" class="s sub">多引擎并发工作台  /  可视化并行 DAG 画布  /  L2 审批门与产物预览  /  协同分屏与插件坞</text>
 
   <!-- Orlo CLI / MCP -->
   <rect x="726" y="68" width="402" height="84" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
   <text x="744" y="94" class="s h1">orlo CLI &amp; Stdio MCP</text>
   <text x="1110" y="94" text-anchor="end" class="m code">orlo-cli</text>
   <line x1="744" y1="106" x2="1110" y2="106" stroke="#ececef"/>
-  <text x="744" y="129" class="m code" fill="#3f3f46">serve · run · approve · mcp (19 tools) · sync · workspace</text>
+  <text x="744" y="129" class="m code" fill="#3f3f46">serve · run · approve · eval · mcp (41 tools) · sync</text>
 
   <!-- Wires 01 -> 02 & 03 -->
   <line x1="432" y1="152" x2="432" y2="188" stroke="#18181b" stroke-width="1.25" marker-start="url(#arr-acc)" marker-end="url(#arr-acc)"/>
@@ -90,8 +90,8 @@
     <!-- Cell 2 -->
     <rect x="188" y="0" width="176" height="80" rx="5" fill="#ffffff" stroke="#d4d4d8"/>
     <text x="200" y="24" class="s h2">Multi-ACP</text>
-    <text x="200" y="44" class="s sub">主从委派 · 写审分离</text>
-    <text x="200" y="64" class="m code">ACP v1 multiplex</text>
+    <text x="200" y="44" class="s sub">并发委派 · 异构蜂群</text>
+    <text x="200" y="64" class="m code">ACP v1 · warm pool</text>
 
     <!-- Cell 3 -->
     <rect x="376" y="0" width="176" height="80" rx="5" fill="#ffffff" stroke="#d4d4d8"/>
@@ -109,8 +109,8 @@
     <rect x="752" y="0" width="182" height="80" rx="5" fill="#fffaf5" stroke="#c2410c" stroke-width="1.2"/>
     <circle cx="766" cy="19" r="3" fill="#c2410c"/>
     <text x="775" y="24" class="s h2" fill="#9a3412">Safety &amp; Policy</text>
-    <text x="764" y="44" class="s sub" fill="#7c2d12">硬 L2 门禁 · 隐私脱敏</text>
-    <text x="764" y="64" class="m code" fill="#9a3412">readonly confinement</text>
+    <text x="764" y="44" class="s sub" fill="#7c2d12">硬 L2 门禁 · Hooks 护栏</text>
+    <text x="764" y="64" class="m code" fill="#9a3412">PrivacyGate · sandbox</text>
   </g>
 
   <!-- ==================== SECURITY BOUNDARY LINE ==================== -->
@@ -132,17 +132,17 @@
   <rect x="158" y="484" width="308" height="92" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
   <text x="176" y="509" class="s h2">Local ACP Engines</text>
   <text x="176" y="528" class="s sub">本机协议热插拔，零额度可直跑</text>
-  <text x="176" y="556" class="m code">AGY · DSH · Trae · OpenCode · mock-acp</text>
+  <text x="176" y="556" class="m code">Claude · Codex · OpenCode · AGY · mock-acp</text>
 
   <!-- Card 4B: Plugin Ecosystem -->
   <rect x="486" y="484" width="314" height="92" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
   <text x="504" y="509" class="s h2">Native Plugin Ecosystem</text>
-  <text x="504" y="528" class="s sub">Dock / 悬浮球 / 内嵌三态扩展</text>
-  <text x="504" y="556" class="m code">serialkit (UART) · dsh-visio · Custom MCP</text>
+  <text x="504" y="528" class="s sub">分屏 / 坞栏 / 悬浮窗 / 一级工作台扩展</text>
+  <text x="504" y="556" class="m code">Browser · Computer Use · serialkit · MCP</text>
 
   <!-- Card 4C: Local Storage -->
   <rect x="820" y="484" width="308" height="92" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
   <text x="838" y="509" class="s h2">Local-First Storage</text>
-  <text x="838" y="528" class="s sub">纯本机落盘，原始日志不入库</text>
-  <text x="838" y="556" class="m code">runtime.db · runs/ · workspace_pointer.json</text>
+  <text x="838" y="528" class="s sub">纯本机落盘，原始日志永不出本机</text>
+  <text x="838" y="556" class="m code">runtime.db · memory.db · runs/</text>
 </svg>

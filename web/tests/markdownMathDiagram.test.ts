@@ -27,6 +27,11 @@ describe("markdown math parser", () => {
       tex: "I_{LED} = \\frac{V}{R}",
       endIdx: p2.indexOf("\\)") + 2,
     });
+
+    const p3 = "$S(N)$: 多引擎有效并发加速比，复杂度 $O(n)$";
+    assert.deepEqual(parseInlineMathSpan(p3, 0), { tex: "S(N)", endIdx: 6 });
+    const idx3 = p3.indexOf("$O(n)$");
+    assert.deepEqual(parseInlineMathSpan(p3, idx3), { tex: "O(n)", endIdx: idx3 + 6 });
   });
 
   it("rejects currency amounts, env vars, escaped dollar, and whitespace-padded spans", () => {

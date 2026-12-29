@@ -1,35 +1,35 @@
 {
-    "name":  "orlo-web",
-    "private":  true,
-    "version":  "1.3.1",
-    "license":  "Apache-2.0",
-    "type":  "module",
-    "scripts":  {
-                    "dev":  "vite",
-                    "typecheck":  "tsc --noEmit",
-                    "test":  "node --import ./tests/_ts-resolve-hook.mjs --test tests/*.test.ts",
-                    "build":  "tsc --noEmit \u0026\u0026 vite build",
-                    "preview":  "vite preview"
-                },
-    "dependencies":  {
-                         "@git-diff-view/file":  "^0.1.8",
-                         "@git-diff-view/react":  "^0.1.8",
-                         "@xterm/addon-fit":  "^0.11.0",
-                         "@xterm/xterm":  "^6.0.0",
-                         "@xyflow/react":  "^12.6.0",
-                         "katex":  "^0.19.4",
-                         "lucide-react":  "^0.511.0",
-                         "mermaid":  "^13.0.0",
-                         "react":  "^19.1.0",
-                         "react-dom":  "^19.1.0",
-                         "zustand":  "^5.0.5"
-                     },
-    "devDependencies":  {
-                            "@types/katex":  "^0.16.8",
-                            "@types/react":  "^19.1.2",
-                            "@types/react-dom":  "^19.1.2",
-                            "@vitejs/plugin-react":  "^4.4.1",
-                            "typescript":  "^5.8.3",
-                            "vite":  "^6.3.5"
-                        }
+  "name": "orlo-web",
+  "private": true,
+  "version": "1.3.1",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import ./tests/_ts-resolve-hook.mjs --test tests/*.test.ts",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@git-diff-view/file": "^0.1.8",
+    "@git-diff-view/react": "^0.1.8",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "@xyflow/react": "^12.6.0",
+    "katex": "^0.19.4",
+    "lucide-react": "^0.511.0",
+    "mermaid": "^13.0.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zustand": "^5.0.5"
+  },
+  "devDependencies": {
+    "@types/katex": "^0.16.8",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
 }

@@ -337,11 +337,7 @@
 
 /* KaTeX Math Formulas & Vector Diagram Cards */
 .md-math-inline {
-  display: inline-block;
-  vertical-align: middle;
-  max-width: 100%;
-  overflow-x: auto;
-  overflow-y: hidden;
+  display: inline;
   padding: 0 1px;
   color: var(--text);
 }
@@ -426,25 +422,28 @@
 }
 
 .md-diagram-stage {
-  padding: 14px 16px;
+  padding: 12px 14px;
   overflow: auto;
   background: var(--bg-canvas, var(--surface-card));
   scrollbar-gutter: stable;
 }
 
 .md-diagram-zoom-inner {
-  width: fit-content;
-  min-width: 100%;
+  width: 100%;
   display: flex;
-  justify-content: center;
+  justify-content: safe center;
 }
 
 .md-diagram-svg {
-  max-width: 100%;
+  display: flex;
+  justify-content: safe center;
+  width: 100%;
+  min-width: 0;
 }
 
 .md-diagram-svg svg {
   display: block;
+  flex-shrink: 0;
   max-width: 100%;
   height: auto;
 }
