@@ -22,7 +22,7 @@ A local-first multi-engine AI engineering workbench built in pure Rust + Tauri v
 
 ## Why Orlo
 
-Most frontier coding subscriptions today (Claude Code, Codex, Gemini / Antigravity, DeepSeek, OpenCode, Trae, etc.) **bundle their model quota tightly with their own proprietary CLI or IDE harness**. In day-to-day engineering, that creates immediate friction:
+Most AI coding subscriptions today (Claude Code, Codex, Gemini / Antigravity, Trae, CodeBuddy, etc.) **bundle their plan quota tightly with their own proprietary CLI or IDE harness** — alongside pay-as-you-go API engines (such as DeepSeek via OpenCode / DSH). In day-to-day engineering, that creates immediate friction:
 
 1. **Siloed subscriptions that cannot collaborate**: Paying for two or three plans means juggling separate terminals, copy-pasting context by hand, guessing which quota bucket is about to hit a 5-hour or weekly cap, and having no clean way to pair Engine A for planning or independent review with Engine B for parallel implementation.
 2. **Workflow & asset lock-in**: Model quality fluctuates across releases and rate limits run out mid-task. When your workflows, repo rules, MCP toolchains, and custom UI tools live inside one vendor's harness config, switching subscriptions means rebuilding your setup from scratch.

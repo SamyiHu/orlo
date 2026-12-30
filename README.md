@@ -22,7 +22,7 @@
 
 ## 为什么做 Orlo
 
-现在的 AI 编程订阅（Claude Code、Codex、Gemini / Antigravity、DeepSeek、OpenCode、Trae 等）大多把**模型额度与自家专属 CLI / IDE Harness 强绑定**。在实际工程里，这很快会带来一连串摩擦：
+现在的 AI 编程会员订阅（如 Claude Code、Codex、Gemini / Antigravity、Trae、CodeBuddy 等）大多把**套餐额度与自家专属 CLI / IDE Harness 强绑定**；再叠加上日常配合使用的按量 API 引擎（如通过 OpenCode / DSH 接入 DeepSeek 等 API），在实际工程里，这很快会带来一连串摩擦：
 
 1. **多份订阅割裂，混用成本极高**：同时订了两三家会员，却要在不同终端和界面间来回切窗口、手动搬运上下文，既没法统一看各家剩余额度，也很难让「A 订阅做架构拆解 / 独立交叉审查、B 订阅并行改代码」。
 2. **工作流与资产被单一 Harness 锁定**：模型能力常随版本波动，周额度或 5 小时窗口也随时可能见底；一旦把自己的工作流、项目规范、MCP 工具链与自定义面板绑死在某家私有配置里，想换订阅就得推倒重配。
