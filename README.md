@@ -4,7 +4,7 @@
 
 **让多个本地 AI 引擎并发干活，但方向盘始终握在你手里。**
 
-纯 Rust + Tauri v2 打造的 Local-First AI 工程工作台 —— 零 Docker、零云端托管、数据永不出本机。
+纯 Rust + Tauri v2 打造的 Local-First AI 工程工作台 —— 零 Docker、零云端托管。
 
 [![CI](https://github.com/SamyiHu/orlo/actions/workflows/ci.yml/badge.svg)](https://github.com/SamyiHu/orlo/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/SamyiHu/orlo?include_prereleases&label=Release)](https://github.com/SamyiHu/orlo/releases)
