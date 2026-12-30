@@ -122,7 +122,7 @@
   <rect x="486" y="484" width="314" height="92" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
   <text x="504" y="509" class="s h2">Native Plugin Ecosystem</text>
   <text x="504" y="528" class="s sub">Split-pane / Dock / Floating / Workbench</text>
-  <text x="504" y="556" class="m code">Browser · Computer Use · serialkit · MCP</text>
+  <text x="504" y="556" class="m code">Browser · Computer Use · Custom UI · MCP</text>
 
   <rect x="820" y="484" width="308" height="92" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
   <text x="838" y="509" class="s h2">Local-First Storage</text>

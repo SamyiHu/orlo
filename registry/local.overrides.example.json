@@ -13,23 +13,14 @@
     }
   },
   "tools": {
-    "serialkit": {
+    "custom-mcp-tool": {
       "enabled": false,
-      "web_url": "http://127.0.0.1:8787",
-      "api_url": "http://127.0.0.1:8787/api",
-      "uartd_bin": "C:/path/to/serialkit/uartd.exe",
-      "auto_start_hub": true,
+      "label": "Custom Local MCP Tool",
       "mcp": {
-        "command": "C:/path/to/serialkit/uartd.exe",
-        "args": ["stdio"],
-        "env": {
-          "UART_ORCHESTRATOR_PROFILES": "${ORLO_ROOT}/knowledge/serialkit_profiles"
-        }
+        "command": "node",
+        "args": ["C:/path/to/custom-mcp-server/index.mjs"],
+        "env": {}
       }
-    },
-    "dsh-visio": {
-      "enabled": false,
-      "bridge_script": "C:/path/to/dsh-visio/engine/visio_bridge.py"
     }
   },
   "readonly_roots": []

@@ -2,9 +2,9 @@
 
 # Orlo
 
-**让多个本地 AI 引擎并发干活，但方向盘始终握在你手里。**
+**把你的工作流、记忆与工具链从单一厂商 Harness 中解耦，让多份 AI 订阅在同一张本地工作台上协同干活。**
 
-纯 Rust + Tauri v2 打造的 Local-First AI 工程工作台 —— 零 Docker、零云端托管。
+纯 Rust + Tauri v2 打造的 Local-First 多引擎工程工作台 —— 零 Docker、零云端中转，底层订阅随切随换，工程资产始终留在本地。
 
 [![CI](https://github.com/SamyiHu/orlo/actions/workflows/ci.yml/badge.svg)](https://github.com/SamyiHu/orlo/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/SamyiHu/orlo?include_prereleases&label=Release)](https://github.com/SamyiHu/orlo/releases)
@@ -22,11 +22,18 @@
 
 ## 为什么做 Orlo
 
-聊天窗太零散，自动化脚本太脆弱，全托管 Agent 又不敢放手 —— **Orlo**（**Or**chestrate + **Lo**cal）把多引擎并发协作、可视化工作流编排与关键节点的确定性把关，收进一个轻量级纯本地桌面应用。
+现在的 AI 编程订阅（Claude Code、Codex、Gemini / Antigravity、DeepSeek、OpenCode、Trae 等）大多把**模型额度与自家专属 CLI / IDE Harness 强绑定**。在实际工程里，这很快会带来一连串摩擦：
 
-- **多引擎协同，过程始终可控**：通过标准 ACP 协议直连本机多个 AI 引擎，从单会话 `/swarm` 并行派发、跨仓库矩阵统筹到 7×24 后台哨兵，全流程可观测、可插队、可打回。
-- **大胆放手自动，底线硬把关**：高风险节点强制停在不可绕过的 **L2 人工确认门**，叠加确定性 Hooks 护栏、`orlo eval` 黄金轨迹回归评测、OS 轻沙箱与本地 Privacy Gate 脱敏出口。
-- **纯本地单二进制工艺**：核心内核与桌面壳完全由 Rust + Axum + SQLite FTS5 + Tauri v2 驱动，开箱内置模拟引擎 `mock-acp` 与 4 套示例流程，无需配置 API Key 即可跑通完整链路。
+1. **多份订阅割裂，混用成本极高**：同时订了两三家会员，却要在不同终端和界面间来回切窗口、手动搬运上下文，既没法统一看各家剩余额度，也很难让「A 订阅做架构拆解 / 独立交叉审查、B 订阅并行改代码」。
+2. **工作流与资产被单一 Harness 锁定**：模型能力常随版本波动，周额度或 5 小时窗口也随时可能见底；一旦把自己的工作流、项目规范、MCP 工具链与自定义面板绑死在某家私有配置里，想换订阅就得推倒重配。
+3. **跨工具记忆断层，重复交学费**：在 A 工具里刚踩过的坑、沉淀的仓库约束，切到 B 工具又得从头交代一遍；会话分叉、跨会话 `@` 引用与上下文压缩体验也参差不齐。
+4. **放手自动化缺少本地硬护栏**：当多引擎开始并发改代码或跑后台任务时，单靠 Prompt 约束不够安全，需要独立于任何模型的本地硬门禁。
+
+**Orlo**（**Or**chestrate + **Lo**cal）通过标准 **ACP 协议**把本机各家官方 CLI 引擎收进同一个纯本地桌面宿主——**底层模型与订阅只是可热插拔的算力节点，上层工程资产永久属于你自己**：
+
+- **多订阅同台混排，零摩擦热切换**：在同一工作台直连并复用多个本地 ACP 引擎；新对话首页即可预选模型与思考深度，支持跨会话 `@` 引用、无损会话分叉、`Ctrl+E` 侧边只读追问、`/swarm` 异构并发派发以及多家额度同屏盯盘。
+- **工作流、记忆与插件彻底脱离厂商绑定**：可视化 DAG 工作流、SQLite FTS5 双时态共享记忆库、MCP 工具集以及桌面操控 / 协同浏览器插件全部沉淀在本地；今天哪家模型稳、哪家有额度，一键切过去就能接着跑同一套流程。
+- **确定性本地硬护栏 + 纯 Rust 单二进制**：高风险动作强制停在不可绕过的 **L2 人工确认门**，叠加确定性 Hooks、`orlo eval` 黄金轨迹回归、OS 轻沙箱与本地 Privacy Gate 脱敏出口；Rust + Axum + Tauri v2 原生驱动，开箱自带 `mock-acp` 与 4 套示例流程，不配 API Key 也能跑通全链路。
 
 ---
 
@@ -97,7 +104,7 @@
 | **桌面与浏览器协同** | Windows 桌面协同操控（`orlo_desktop_*`）· 双引擎协同浏览器（`orlo_browser_*`） | 原生 UIA 控件语义树（`@uN` 免截图定位）、日志免 OCR 直读、单窗口局部标尺图与高危操作护栏；内置 WebView2 多标签浏览器支持元素点选与控制台抓取 |
 | **安全治理与演进** | 硬 L2 人工门 · 确定性 Hooks · `orlo eval` · Harness² `/evolve` | `PreToolUse / PostTurn / PreMerge` 规则拦截、轻量 OS 沙箱、Privacy Gate 敏感信息脱敏、工具包单调缩权与基于真实轨迹的闭环演进提案 |
 | **共享大脑与主题系统** | SQLite FTS5 双时态记忆 · 4 套设计语言 × 明暗 + 壁纸 | 跨会话跨引擎共享工程记忆（一键提炼、主动整合与定期静默提取）、`/theme` 自然语言换肤、Top-Layer 弹窗分层与完整中英双语切换 |
-| **开放协议与插件宿主** | **41 个 `orlo_*` Stdio MCP 工具** · 多形态原生插件宿主 | 覆盖工作流、记忆、蜂群留言板、后台任务、受控代码执行 `orlo_code_exec`、浏览器与桌面操控；支持分屏、坞栏、悬浮窗与独立一级工作台（如 [serialkit](https://github.com/SamyiHu/serialkit) / [dsh-visio](https://github.com/SamyiHu/dsh-visio)） |
+| **开放协议与插件宿主** | **41 个 `orlo_*` Stdio MCP 工具** · 多形态原生插件宿主 | 覆盖工作流、记忆、蜂群留言板、后台任务、受控代码执行 `orlo_code_exec`、浏览器与桌面操控；支持分屏、坞栏、悬浮窗与独立一级工作台扩展 |
 
 ---
 

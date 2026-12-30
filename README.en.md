@@ -2,9 +2,9 @@
 
 # Orlo
 
-**Let multiple local AI engines work in parallel — while keeping your hands on the wheel.**
+**Decouple your workflows, memory, and toolchain from single-vendor harnesses — put all your AI subscriptions to work on one local desk.**
 
-A local-first AI engineering workbench built in pure Rust + Tauri v2 — zero Docker, zero cloud relay, and your data never leaves your machine.
+A local-first multi-engine AI engineering workbench built in pure Rust + Tauri v2 — zero Docker, zero cloud relay. Swap model subscriptions freely while keeping every engineering asset on your machine.
 
 [![CI](https://github.com/SamyiHu/orlo/actions/workflows/ci.yml/badge.svg)](https://github.com/SamyiHu/orlo/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/SamyiHu/orlo?include_prereleases&label=Release)](https://github.com/SamyiHu/orlo/releases)
@@ -22,11 +22,18 @@ A local-first AI engineering workbench built in pure Rust + Tauri v2 — zero Do
 
 ## Why Orlo
 
-Chat threads get scattered, ad-hoc scripts are brittle, and fully autonomous agents are hard to trust on real repositories. **Orlo** (**Or**chestrate + **Lo**cal) brings multi-engine parallel collaboration, visual DAG workflows, and hard human-in-the-loop checkpoints into one lightweight native desktop app.
+Most frontier coding subscriptions today (Claude Code, Codex, Gemini / Antigravity, DeepSeek, OpenCode, Trae, etc.) **bundle their model quota tightly with their own proprietary CLI or IDE harness**. In day-to-day engineering, that creates immediate friction:
 
-- **Multi-engine orchestration, always steerable**: Connect multiple local AI CLIs and engines over the open ACP protocol. From single-thread `/swarm` fan-out and multi-repo programs to 24/7 background sentinels, every run stays observable, steerable mid-flight, and reversible.
-- **Automate boldly with hard guardrails**: High-risk actions pause unconditionally at a non-bypassable **L2 Human Gate**, backed by deterministic Hooks, `orlo eval` golden-trajectory regressions, lightweight OS sandboxing, and a local Privacy Gate redaction layer.
-- **Pure Rust, single-binary craft**: Powered natively by Rust, Axum, SQLite FTS5, and Tauri v2 — zero Docker, Python, or Node.js required at runtime. Ships with a zero-LLM simulator (`mock-acp`) and 4 starter examples so you can run the full loop without an API key.
+1. **Siloed subscriptions that cannot collaborate**: Paying for two or three plans means juggling separate terminals, copy-pasting context by hand, guessing which quota bucket is about to hit a 5-hour or weekly cap, and having no clean way to pair Engine A for planning or independent review with Engine B for parallel implementation.
+2. **Workflow & asset lock-in**: Model quality fluctuates across releases and rate limits run out mid-task. When your workflows, repo rules, MCP toolchains, and custom UI tools live inside one vendor's harness config, switching subscriptions means rebuilding your setup from scratch.
+3. **Fragmented memory across tools**: Hard-won debugging lessons and codebase conventions taught to Tool A vanish the moment you switch to Tool B, while thread forking, cross-thread `@` references, and context compaction behave differently everywhere.
+4. **No model-agnostic safety floor for automation**: Once multiple engines edit repositories or run background sentinels concurrently, prompt instructions alone are not a safety boundary — you need deterministic local gates outside any model's control.
+
+**Orlo** (**Or**chestrate + **Lo**cal) connects your local vendor CLIs over the open **ACP protocol** into one lightweight native desktop host — **treating model subscriptions as hot-swappable compute while keeping your engineering stack permanently yours**:
+
+- **Mix, match, and hot-swap subscriptions in one workspace**: Run multiple local ACP engines side by side. Pre-select model, reasoning effort, and mode before Turn 1; fork threads non-destructively; `@`-reference context across threads; open `Ctrl+E` read-only side questions; fan out heterogeneous `/swarm` workers; and pin live quota buckets right on the footer bar.
+- **Portable workflows, shared memory & native plugins**: Visual DAG workflows, a shared SQLite FTS5 bi-temporal Memory Bank, MCP server bindings, and built-in Computer Use / Collaborative Browser plugins stay unified on disk — switch to whichever subscription performs best today and keep running the exact same pipeline.
+- **Hard local guardrails in a pure-Rust binary**: High-risk actions pause unconditionally at a non-bypassable **L2 Human Gate**, backed by deterministic Hooks, `orlo eval` golden-trajectory regressions, OS sandboxing, and local Privacy Gate redaction. Powered by Rust, Axum, and Tauri v2 with zero Docker, Python, or Node.js required at runtime — plus a built-in `mock-acp` simulator and 4 starter examples ready without an API key.
 
 ---
 
@@ -97,7 +104,7 @@ One unified local kernel spans four layers of engineering collaboration — from
 | **Desktop & Browser Control** | Windows Computer Use (`orlo_desktop_*`) · Dual-engine Collaborative Browser (`orlo_browser_*`) | Native Win32 UIA semantic tree (`@uN` zero-screenshot targeting), zero-OCR text/log reads, single-window ROI capture & high-risk guardrails; embedded WebView2 multi-tab browser with element picking & console capture |
 | **Governance & Evolution** | Hard L2 Human Gate · Deterministic Hooks · `orlo eval` · Harness² `/evolve` | `PreToolUse / PostTurn / PreMerge` policy checks, lightweight OS sandbox, Privacy Gate redaction, monotonic tool-pack narrowing, and trace-backed harness evolution proposals |
 | **Shared Memory & Theming** | SQLite FTS5 bi-temporal memory · 4 design systems × Light/Dark + Wallpapers | Cross-thread, cross-engine shared engineering memory (one-click distill, active consolidation & scheduled silent extraction), `/theme` natural-language theming, Top-Layer dialogs, and live `en-US / zh-CN` i18n |
-| **Open Protocols & Plugins** | **41 `orlo_*` Stdio MCP tools** · Native multi-surface plugin host | Workflows, memory, swarm board, background tasks, controlled `orlo_code_exec`, browser & desktop automation; supports split-pane, dock, floating, and full workbench surfaces (e.g. [serialkit](https://github.com/SamyiHu/serialkit), [dsh-visio](https://github.com/SamyiHu/dsh-visio)) |
+| **Open Protocols & Plugins** | **41 `orlo_*` Stdio MCP tools** · Native multi-surface plugin host | Workflows, memory, swarm board, background tasks, controlled `orlo_code_exec`, browser & desktop automation; supports split-pane, dock, floating, and full workbench surfaces |
 
 ---
 

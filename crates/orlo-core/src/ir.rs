@@ -3171,7 +3171,7 @@ pub fn scaffold_workflow(data_dir: &Path, req: CreateWorkflowInput) -> Result<Va
 
     let rel_path = format!("workflows/{}.graph.json", wid);
     let tools_txt = if selected_tools.is_empty() {
-        "按需选用 serialkit / dsh-visio / 本地脚本".to_string()
+        "按需选用已启用 MCP 插件 / 本地脚本".to_string()
     } else {
         selected_tools.join("、")
     };

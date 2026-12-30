@@ -138,7 +138,7 @@
   <rect x="486" y="484" width="314" height="92" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
   <text x="504" y="509" class="s h2">Native Plugin Ecosystem</text>
   <text x="504" y="528" class="s sub">分屏 / 坞栏 / 悬浮窗 / 一级工作台扩展</text>
-  <text x="504" y="556" class="m code">Browser · Computer Use · serialkit · MCP</text>
+  <text x="504" y="556" class="m code">Browser · Computer Use · Custom UI · MCP</text>
 
   <!-- Card 4C: Local Storage -->
   <rect x="820" y="484" width="308" height="92" rx="6" fill="#fafafa" stroke="#d4d4d8"/>

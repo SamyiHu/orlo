@@ -25,9 +25,9 @@ Orlo 支持 4 种渐进式插件形态，可按需**单独使用或自由组合*
 | 形态 | 适用场景 | 运行方式 | 宿主入口 | 典型案例 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Tier 1：Stdio MCP 工具插件** | 给 AI 扩展命令行/查询/硬件/业务工具 | Stdio MCP 子进程 | ACP 对话自动透传 + 工作流节点 | 自定义 Stdio MCP 服务 |
-| **Tier 2：本地 Web + 多表面 UI 插件** | 已有本地 Web 控制台（React/Vue/FastAPI/Rust Hub） | 本地 HTTP 服务 + 宿主反向代理 + `iframe` | 底栏 Dock、悬浮窗、三态悬浮球、对话内联卡片 | `serialkit`、本地 Web 服务 |
-| **Tier 3：无端口桥接插件（`bridge_script`）** | 轻量脚本工具（文件解析/出图/本地计算），不想常驻占用端口 | 长驻 `python <script> --serve` JSONL Worker 池 | `POST /api/plugins/{id}/bridge` 与 `/dsh/op` | `dsh-visio` |
-| **Tier 4：原生嵌入式前端模块（`client.js`）** | 零 `iframe`、原生桌面质感、深度复用宿主主题/React/目录选择器，且兼容 DSH | 宿主 `DshPluginHost` 加载 `client.js` | 悬浮窗原生模式（若同时配置 `web_url` 支持「原生/网页」一键切换） | `dsh-visio` 编辑器 |
+| **Tier 2：本地 Web + 多表面 UI 插件** | 已有本地 Web 控制台（React/Vue/FastAPI/Rust Hub） | 本地 HTTP 服务 + 宿主反向代理 + `iframe` | 底栏 Dock、悬浮窗、三态悬浮球、对话内联卡片 | 本地 Web 仪表盘 / Hub 服务 |
+| **Tier 3：无端口桥接插件（`bridge_script`）** | 轻量脚本工具（文件解析/出图/本地计算），不想常驻占用端口 | 长驻 `python <script> --serve` JSONL Worker 池 | `POST /api/plugins/{id}/bridge` 与 `/dsh/op` | 本地无端口桥接脚本 |
+| **Tier 4：原生嵌入式前端模块（`client.js`）** | 零 `iframe`、原生桌面质感、深度复用宿主主题/React/目录选择器，且兼容 DSH | 宿主 `DshPluginHost` 加载 `client.js` | 悬浮窗 / 分栏 / 工作台原生模式 | `ego-browser`、`computer-use` |
 
 > **推荐组合**：
 > - 仅给 AI 增工具 → **Tier 1**
@@ -108,7 +108,7 @@ Orlo 支持 4 种渐进式插件形态，可按需**单独使用或自由组合*
 | `mcp` | `object \| null` | Stdio MCP 启动定义：`{ command, args, env }`。通过 `wf sync` 同步到外部 harness 时支持展开 `${ORLO_ROOT}`、`${USER_HOME}`、`${ORLO_BIN}` |
 | `native_dock` | `object \| null` | 可选（仅桌面端 Tauri）：声明式原生外部窗口贴合配置（`exe_names`、`window_classes`、`env_exe_vars`、`env_cli_vars`、`exe_path`、`cli_path`、`search_subpaths`、`cli_subpaths`、`cli_versioned_parent`、`cli_exe_name`）。宿主严格按 `plugin_id` 校验 `enabled == true` 且禁止路径穿越 `..` / 绝对相对子路径；`orlo_list` 会自动剥离 `native_dock`，总览 API 仅投影布尔字段 `has_native_dock` |
 | `ui.surface` | `Array<"dock" \| "floating" \| "inline" \| "workbench" \| "header" \| "split_pane">` | 声明支持的宿主 UI 载体；含 `"workbench"` 时可挂载为左侧一级导航全屏工作台，含 `"header"` 可挂载至工作台顶栏快捷图标，含 `"split_pane"` 可作为通用右侧分栏面板（`PluginSplitPaneHost`）打开 |
-| `ui.renderer` | `"iframe" \| "serialkit" \| "visio" \| "client_js"` | 渲染器类型。纯原生前端插件设为 `"client_js"`，第三方 Web 插件设为 `"iframe"`（若同时提供 `client.js`，悬浮窗/分栏/工作台会自动优先加载 `DshPluginHost` 原生视图） |
+| `ui.renderer` | `"client_js" \| "iframe"` | 渲染器类型。纯原生前端插件设为 `"client_js"`，第三方 Web 插件设为 `"iframe"`（若同时提供 `client.js`，悬浮窗/分栏/工作台会自动优先加载 `DshPluginHost` 原生视图） |
 | `ui.dock_enabled` | `boolean` | 默认是否出现在对话输入框下方的 Dock 工具条（用户可在界面自行开关，偏好存于 `localStorage`） |
 | `ui.dock_label` | `string` | 可选：底栏 Dock 胶囊短标签（缺省回退 `label` / `tool_id`） |
 | `ui.dock_action` | `"popover" \| "split_pane" \| "floating" \| "workbench"` | 可选：点击底栏 Dock 胶囊时的默认打开行为（缺省 `"popover"`） |
@@ -534,7 +534,7 @@ Orlo 后端（`crates/orlo-server/src/lib.rs`）运行一个 **60 秒周期的�
 
 | 组件 / 插件类型 | 自动回收策略（60s 巡检） | 手动「压缩内存」阈值 | 运行中保护 | 对插件的实际影响 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 2 独立 Web / HTTP 服务与外部 Hub**（如 SerialKit Hub、自建本地端口服务） | **永不回收** | **永不回收** | — | 宿主仅通过回环代理和健康探活访问，**不会关闭或重启**你的常驻进程 |
+| **Tier 2 独立 Web / HTTP 服务与外部 Hub**（如本地常驻 Hub、自建本地端口服务） | **永不回收** | **永不回收** | — | 宿主仅通过回环代理和健康探活访问，**不会关闭或重启**你的常驻进程 |
 | **外部客户端连接的 `wf mcp`** | **永不回收** | **永不回收** | — | 属于外部宿主生命周期，不受桌面端回收器影响 |
 | **平台守护进程**（`BotScheduler`、定时静默记忆提取、`DbVersionWatcher`、SSE） | **永不回收** | **永不回收** | — | 持续保活；任何 `RUNNING` / `WAITING_HUMAN` / `WAITING_PERMISSION` 工作流均受保护 |
 | **Tier 3 `bridge_script` Worker**（`PluginBridgePool`） | 连续无调用 **10 分钟**结束子进程 | 闲置 **3 分钟** | `try_lock` 跳过执行中请求，**绝不中断** | 下次调用自动重新 `spawn`（冷启动约数百 ms）；**纯内存未落盘态会被重置** |
@@ -544,7 +544,7 @@ Orlo 后端（`crates/orlo-server/src/lib.rs`）运行一个 **60 秒周期的�
 ### 9.2 长期有状态插件的推荐架构（避坑指南）
 
 1. **需要长期保持硬件句柄、串口、TCP/WebSocket 长连接或内存数据库**：
-   - **必须**采用 **Tier 2 独立本地服务 / Hub**（可配合 Tier 1 Stdio MCP 作为薄代理连接该 Hub，参考 `serialkit` 架构：串口连接由独立 Hub 进程持有，即使 ACP/stdio MCP 闲置重启也不会断串口）。
+   - **必须**采用 **Tier 2 独立本地服务 / Hub**（可配合 Tier 1 Stdio MCP 作为薄代理连接该 Hub：硬件或长连接由独立 Hub 进程持有，即使 ACP/stdio MCP 闲置重启也不会中断连接）。
    - **不要**把长期硬件句柄或不可丢的内存状态放在 Tier 3 `bridge_script` 或无独立后端的 Tier 1 Stdio MCP 进程内部。
 2. **使用 Tier 3 `bridge_script` 时的设计要求**：
    - 将 Worker 视为**可随时被安全重启的短周期执行器**：所有用户编辑产物、项目索引或关键状态应及时落盘（或由前端 `client.js` 持有），重启后首次请求无需额外握手即可幂等恢复。

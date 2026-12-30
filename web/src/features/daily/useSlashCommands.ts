@@ -132,8 +132,7 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
               const lbl = (p.label || "").toLowerCase();
               return pid === q || pid.includes(q) || lbl.includes(q);
             })
-          : uiPlugins.find((p) => (p.tool_id || p.id) === "serialkit" && p.enabled) ||
-            uiPlugins.find((p) => p.enabled) ||
+          : uiPlugins.find((p) => p.enabled) ||
             uiPlugins[0];
         if (!matched) {
           showToast(pick(`未匹配到插件「${args}」`, `No matching plugin "${args}"`), "info");

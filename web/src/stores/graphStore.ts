@@ -206,7 +206,7 @@ function makeDefaultNode(kind: NodeKind, existingIds: Set<string>): GraphNode {
       inputs: {},
       input_ports: [],
       outputs: [{ key: "ok", label: "状态", type: "boolean" }],
-      config: { tool_id: "serialkit", action: "list_ports" },
+      config: { tool_id: "orlo-runtime", action: "" },
     };
   }
   if (kind === "agent_skill") {
