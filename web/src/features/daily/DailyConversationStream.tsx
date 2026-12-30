@@ -641,8 +641,8 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
                           <span>
                             {pct > 0
                               ? pick(
-                                  `上下文占用已达 ${pct}%${thText}，建议压缩或输入 /compact 生成高保真交接摘要`,
-                                  `Context reached ${pct}%${thText} — compact or run /compact for a high-fidelity handoff`
+                                  `上下文占用已达 ${pct}%${thText}，建议压缩上下文或输入 /compact`,
+                                  `Context reached ${pct}%${thText} — compact context or run /compact`
                                 )
                               : m.content}
                           </span>

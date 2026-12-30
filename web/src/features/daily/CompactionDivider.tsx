@@ -72,12 +72,8 @@ export const CompactionDivider: React.FC<CompactionDividerProps> = React.memo(({
       : "";
 
   const headline = isDetectedDrop
-    ? pick("检测到引擎自动压缩", "Auto-compaction detected")
-    : isNative
-      ? pick("原生上下文压缩", "Native compaction")
-      : isHandoff
-        ? pick("高保真交接压缩", "High-fidelity handoff")
-        : pick("本地结构化压实", "Local compaction");
+    ? pick("上下文已自动压缩", "Context auto-compacted")
+    : pick("上下文已压缩", "Context compacted");
 
   const primaryParts = [headline];
   if (tokenSpan) primaryParts.push(tokenSpan);
@@ -92,12 +88,12 @@ export const CompactionDivider: React.FC<CompactionDividerProps> = React.memo(({
   const primaryLabel = primaryParts.join(" · ");
 
   const modeBadge = isDetectedDrop
-    ? pick("引擎自动触发", "Engine Auto")
+    ? pick("自动压缩", "Auto")
     : isNative
-      ? pick("原生 /compact", "Native /compact")
+      ? "/compact"
       : isHandoff
-        ? pick("热缓存模型提炼", "Model-Distilled")
-        : pick("本地规则快照", "Local Snapshot");
+        ? pick("摘要压缩", "Summary")
+        : pick("快速截取", "Trimmed");
 
   const handleCopySummary = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -131,7 +127,7 @@ export const CompactionDivider: React.FC<CompactionDividerProps> = React.memo(({
           disabled={!hasDetails}
           title={
             hasDetails
-              ? pick("点击展开查看上下文交接摘要", "Click to inspect handoff summary")
+              ? pick("点击展开查看上下文摘要", "Click to inspect context summary")
               : primaryLabel
           }
           onClick={() => {

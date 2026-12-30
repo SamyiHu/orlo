@@ -664,12 +664,12 @@ export function useThreadActions({
         showToast(
           isHandoff
             ? pick(
-                `高保真交接压缩完成：已由热缓存模型提炼摘要并重建干净会话（保留最近 ${kept} 轮）`,
-                `High-fidelity handoff complete: model-distilled summary applied to a clean session (kept last ${kept} turns)`
+                `上下文已压缩（保留最近 ${kept} 轮）`,
+                `Context compacted (kept last ${kept} turns)`
               )
             : pick(
-                `上下文已本地压实并重建会话（保留最近 ${kept} 轮）${fallbackNote}`,
-                `Context compacted locally into a clean session (kept last ${kept} turns)`
+                `上下文已压缩（保留最近 ${kept} 轮）${fallbackNote}`,
+                `Context compacted (kept last ${kept} turns)`
               ),
           "ok"
         );

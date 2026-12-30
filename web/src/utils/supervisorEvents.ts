@@ -141,8 +141,8 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
         : "";
     const span = beforeTok ? `（${beforeTok} → 新会话）` : "";
     const headline = modelSummarized
-      ? `高保真交接压缩${span}`
-      : `上下文已本地压实并重建会话${span}`;
+      ? `上下文已压缩${span}`
+      : `上下文已截取压缩${span}`;
     return {
       id: ev.seq,
       role: "system",
@@ -174,8 +174,8 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
       : "";
     const title =
       source === "detected_drop"
-        ? `检测到引擎自动压缩上下文${span}`
-        : `引擎已完成原生上下文压缩${span}`;
+        ? `上下文已自动压缩${span}`
+        : `上下文已压缩${span}`;
     return {
       id: ev.seq,
       role: "system",
@@ -207,7 +207,7 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
       id: ev.seq,
       role: "system",
       kind: "context_pressure",
-      content: `上下文窗口占用已达 ${pct}%${autoTh}，可在底栏上下文面板压缩或输入 /compact 生成高保真交接摘要`,
+      content: `上下文窗口占用已达 ${pct}%${autoTh}，可在底栏上下文面板压缩或输入 /compact`,
       created_at: ev.created_at,
       meta: payload,
     };

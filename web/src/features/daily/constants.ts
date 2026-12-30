@@ -43,8 +43,8 @@ export const THREAD_SLASH_COMMANDS: SlashCommandDef[] = [
   },
   {
     cmd: "compact",
-    label: "高保真压缩上下文",
-    desc: "优先原生 /compact；否则由热缓存模型提炼交接摘要并重开干净会话（可加 handoff / rebuild / 备注）",
+    label: "压缩上下文",
+    desc: "压缩当前会话上下文，释放窗口空间",
     kind: "action",
   },
   {
@@ -297,7 +297,7 @@ export const THREAD_SLASH_COMMANDS_EN: SlashCommandDef[] = [
   {
     cmd: "compact",
     label: "Compact Context",
-    desc: "Run native /compact or distill a warm-cache model handoff into a clean session (optional: handoff / rebuild / note)",
+    desc: "Compact the current conversation context to free up window space",
     kind: "action",
   },
   { cmd: "evolve", label: "Evolve Playbook", desc: "Generate a sanitized playbook improvement proposal (L2 approval)", kind: "action" },

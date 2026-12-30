@@ -1392,12 +1392,12 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                     title={
                       nativeCompactSupported
                         ? pick(
-                            "优先调用底层引擎原生 /compact（保留原生会话状态与工具缓存）",
-                            "Run engine-native /compact (preserves session state and tool cache)"
+                            "压缩当前会话上下文（调用 /compact）",
+                            "Compact current session context (/compact)"
                           )
                         : pick(
-                            "由当前热缓存模型提炼结构化交接摘要并重开干净会话（离线时自动退回本地规则压实）",
-                            "Distill a structured handoff summary via the warm-cache model and open a clean session (falls back locally if offline)"
+                            "压缩当前会话上下文并提炼摘要",
+                            "Compact current session context with summary"
                           )
                     }
                     onClick={() => {
@@ -1408,12 +1408,8 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                     <Minimize2 size={11.5} />
                     <span>
                       {isCompactingAny
-                        ? compactionStage === "summarizing"
-                          ? pick("提炼摘要中…", "Summarizing…")
-                          : pick("压缩中…", "Compacting…")
-                        : nativeCompactSupported
-                          ? pick("原生 /compact", "Native /compact")
-                          : pick("高保真压缩", "Smart Compact")}
+                        ? pick("压缩中…", "Compacting…")
+                        : pick("压缩", "Compact")}
                     </span>
                   </button>
                 )}
@@ -1426,17 +1422,17 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                 <span>
                   {compactionStage === "summarizing"
                     ? pick(
-                        "正在由当前热缓存模型提炼高保真交接摘要…",
-                        "Distilling high-fidelity handoff summary from warm session…"
+                        "正在提炼上下文摘要…",
+                        "Summarizing context…"
                       )
                     : compactionStage === "rebuilding"
                       ? pick(
-                          "正在保存交接摘要并无缝重建干净会话…",
-                          "Saving handoff summary and opening a clean session…"
+                          "正在应用摘要并重建会话…",
+                          "Applying summary to clean session…"
                         )
                       : pick(
-                          "引擎正在压缩上下文，完成后将自动刷新占用…",
-                          "Engine is compacting context — usage will refresh automatically…"
+                          "正在压缩上下文，完成后自动刷新占用…",
+                          "Compacting context — usage will refresh automatically…"
                         )}
                 </span>
               </div>
@@ -1513,12 +1509,8 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                     data-testid="usage-autocompact-tick"
                     style={{ left: `${metrics.ctx.autoCompactPct}%` }}
                     title={pick(
-                      `自动压缩警戒线：约 ${formatTokens(metrics.ctx.autoCompactThreshold)} tokens（${
-                        metrics.ctx.autoCompactSource === "engine" ? "引擎声明" : "引擎参考值"
-                      }）`,
-                      `Auto-compact threshold: ~${formatTokens(metrics.ctx.autoCompactThreshold)} tokens (${
-                        metrics.ctx.autoCompactSource === "engine" ? "engine" : "reference"
-                      })`
+                      `自动压缩阈值：约 ${formatTokens(metrics.ctx.autoCompactThreshold)} tokens`,
+                      `Auto-compact threshold: ~${formatTokens(metrics.ctx.autoCompactThreshold)} tokens`
                     )}
                   />
                 )}
@@ -1534,12 +1526,8 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
               >
                 <span>
                   {pick(
-                    `自动压缩警戒线约 ${formatTokens(metrics.ctx.autoCompactThreshold)}（${
-                      metrics.ctx.autoCompactSource === "engine" ? "引擎声明" : "引擎参考"
-                    }）`,
-                    `Auto-compact threshold ~${formatTokens(metrics.ctx.autoCompactThreshold)} (${
-                      metrics.ctx.autoCompactSource === "engine" ? "engine" : "reference"
-                    })`
+                    `自动压缩阈值约 ${formatTokens(metrics.ctx.autoCompactThreshold)}`,
+                    `Auto-compact threshold ~${formatTokens(metrics.ctx.autoCompactThreshold)}`
                   )}
                 </span>
               </div>
@@ -1614,28 +1602,8 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
               <div className="ade-ctx-history-row" data-testid="usage-compaction-history">
                 <span>
                   {pick(
-                    `本会话已压缩 ${metrics.ctx.compactionCount} 次${
-                      metrics.ctx.lastCompactedSource === "native_acp"
-                        ? "（原生压缩）"
-                        : metrics.ctx.lastCompactedSource === "detected_drop"
-                          ? "（检测到自动压缩）"
-                          : metrics.ctx.lastCompactedSource === "handoff"
-                            ? "（高保真交接）"
-                            : metrics.ctx.lastCompactedSource === "rebuild"
-                              ? "（本地规则压实）"
-                              : ""
-                    }`,
-                    `Compacted ${metrics.ctx.compactionCount}×${
-                      metrics.ctx.lastCompactedSource === "native_acp"
-                        ? " (native)"
-                        : metrics.ctx.lastCompactedSource === "detected_drop"
-                          ? " (auto-compacted)"
-                          : metrics.ctx.lastCompactedSource === "handoff"
-                            ? " (handoff)"
-                            : metrics.ctx.lastCompactedSource === "rebuild"
-                              ? " (local rebuild)"
-                              : ""
-                    }`
+                    `本会话已压缩 ${metrics.ctx.compactionCount} 次`,
+                    `Compacted ${metrics.ctx.compactionCount}×`
                   )}
                 </span>
                 {metrics.ctx.lastCompactedBefore !== null && (
@@ -1653,8 +1621,8 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
               <div className="ade-ctx-rebuild-row">
                 <span className="ade-ctx-rebuild-hint">
                   {nativeCompactSupported
-                    ? pick("也可由模型提炼摘要并重开干净会话", "Or distill a handoff into a clean session")
-                    : pick("需零等待瞬时压缩？", "Need instant zero-LLM compaction?")}
+                    ? pick("也可提炼摘要并重建新会话", "Or summarize into a fresh session")
+                    : pick("不调用模型，仅保留最近对话", "Trim locally without calling model")}
                 </span>
                 <button
                   type="button"
@@ -1667,8 +1635,8 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                   }}
                 >
                   {nativeCompactSupported
-                    ? pick("高保真交接重开", "Handoff Rebuild")
-                    : pick("快速本地压实", "Fast Local Rebuild")}
+                    ? pick("摘要重开", "Summarize & Reset")
+                    : pick("快速截取", "Quick Trim")}
                 </button>
               </div>
             )}

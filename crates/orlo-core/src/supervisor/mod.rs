@@ -2412,14 +2412,14 @@ impl SupervisorManager {
         let chars = packet.chars().count();
         let summary_preview = if sanitized_llm_summary.is_some() {
             format!(
-                "高保真交接压缩 {} 轮对话（模型提炼摘要、追踪 {} 个近期文件、保留最近 {} 条记录）",
+                "已压缩 {} 轮对话（提炼摘要、追踪 {} 个近期文件、保留最近 {} 条记录）",
                 handoff_turns,
                 touched_files.len(),
                 kept_lines.len()
             )
         } else {
             format!(
-                "压实 {} 轮对话（提炼 {} 条决策、{} 个涉及文件、保留最近 {} 条记录）",
+                "已压缩 {} 轮对话（提炼 {} 条决策、{} 个涉及文件、保留最近 {} 条记录）",
                 handoff_turns,
                 decisions.len(),
                 touched_files.len(),
@@ -2574,7 +2574,7 @@ impl SupervisorManager {
 
         if req_mode == "native" && !supports_native {
             return Err(SupervisorError::bad_request(
-                "当前 ACP 引擎未声明原生 /compact 指令，请使用「高保真交接压缩」或「快速本地压实」",
+                "当前引擎未声明 /compact 指令，请直接使用「压缩」功能",
             ));
         }
 

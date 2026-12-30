@@ -452,8 +452,8 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
                 : "";
             showToast(
               pickRef.current(
-                `上下文占用已达 ${pct}%${hintZh}，可在底栏上下文面板压缩或输入 /compact 生成高保真交接摘要`,
-                `Context reached ${pct}%${hintEn} — compact from the footer bar or run /compact for a high-fidelity handoff`
+                `上下文占用已达 ${pct}%${hintZh}，可在底栏上下文面板压缩或输入 /compact`,
+                `Context reached ${pct}%${hintEn} — compact from the footer bar or run /compact`
               ),
               "info"
             );
@@ -558,16 +558,16 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
             if (stage === "summarizing") {
               showToast(
                 pickRef.current(
-                  "正在由当前热缓存模型提炼高保真交接摘要…",
-                  "Distilling high-fidelity handoff summary from warm session…"
+                  "正在提炼上下文摘要…",
+                  "Summarizing context…"
                 ),
                 "info"
               );
             } else if (stage !== "rebuilding") {
               showToast(
                 pickRef.current(
-                  "底层 ACP 引擎正在压缩上下文…",
-                  "ACP engine is compacting context…"
+                  "正在压缩上下文…",
+                  "Compacting context…"
                 ),
                 "info"
               );
