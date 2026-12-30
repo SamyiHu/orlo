@@ -141,6 +141,8 @@ export const enUS: Record<I18nKey, string> = {
   "settings.tab.notifications.sub": "Desktop notifications and webhook alerts",
   "settings.tab.agent": "Chat & Agent",
   "settings.tab.agent.sub": "Default engine, tool permissions, Git worktrees, and multi-agent approval",
+  "settings.tab.usage": "Usage & Cost",
+  "settings.tab.usage.sub": "Token activity heatmap, consumption trend chart, daily quota target, and API cost equivalent",
   "settings.tab.security": "Privacy Gate",
   "settings.tab.security.sub": "Redaction rules, live sanitizer tester, and audit log",
   "settings.tab.env": "Environment & Storage",

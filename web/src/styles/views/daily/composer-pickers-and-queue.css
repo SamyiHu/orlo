@@ -705,7 +705,7 @@ html[data-reduce-motion="1"] .ade-queue-dock {
 
 .popover-item:hover,
 .popover-item.active {
-  background: rgba(15, 23, 42, 0.055);
+  background: var(--sel-menu-bg, var(--bg-hover));
 }
 
 [data-theme="dark"] .popover-item:hover,

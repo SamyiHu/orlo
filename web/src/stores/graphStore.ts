@@ -38,6 +38,13 @@ export function makePluginWorkbenchTab(pluginId: string): PluginWorkbenchTab {
   return `plugin:${pluginId}`;
 }
 
+export interface StudioSubSessionTarget {
+  runId: string;
+  stepId: string;
+  sessionId?: string;
+  providerId?: string;
+}
+
 interface GraphState {
   activeGraph: GraphIR | null;
   savedSnapshot: string;
@@ -57,8 +64,11 @@ interface GraphState {
   loadingGraph: boolean;
   recentlyPatchedNodeIds: string[];
   commandBarOpen: boolean;
+  studioSubSession: StudioSubSessionTarget | null;
 
   setMode: (mode: StudioMode) => void;
+  openStudioSubSession: (target: StudioSubSessionTarget) => void;
+  closeStudioSubSession: () => void;
   setActiveTab: (tab: StudioTab) => void;
   closeSettingsModal: () => void;
   setRightTab: (tab: RightDockTab) => void;
@@ -347,7 +357,7 @@ export const useGraphStore = create<GraphState>((set, get) => {
     mode: "build",
     activeTab: "threads",
     settingsModalOpen: false,
-    rightTab: "copilot",
+    rightTab: "inspector",
     edgeDrawKind: "control",
     past: [],
     future: [],
@@ -355,8 +365,16 @@ export const useGraphStore = create<GraphState>((set, get) => {
     loadingGraph: false,
     recentlyPatchedNodeIds: [],
     commandBarOpen: false,
+    studioSubSession: null,
 
-    setMode: (mode) => set({ mode, rightTab: "copilot" }),
+    setMode: (mode) =>
+      set((s) => ({
+        mode,
+        rightTab: "inspector",
+        studioSubSession: mode === "build" ? null : s.studioSubSession,
+      })),
+    openStudioSubSession: (studioSubSession) => set({ studioSubSession }),
+    closeStudioSubSession: () => set({ studioSubSession: null }),
     setActiveTab: (activeTab) =>
       set((s) => {
         if (activeTab === "settings") {
@@ -365,6 +383,7 @@ export const useGraphStore = create<GraphState>((set, get) => {
         return {
           activeTab,
           settingsModalOpen: false,
+          studioSubSession: activeTab === "studio" ? s.studioSubSession : null,
         };
       }),
     closeSettingsModal: () => set({ settingsModalOpen: false }),
@@ -414,6 +433,7 @@ export const useGraphStore = create<GraphState>((set, get) => {
           isDirty: false,
           selectedNodeId: null,
           selectedEdgeId: null,
+          studioSubSession: null,
           past: [],
           future: [],
           loadingGraph: false,

@@ -17,12 +17,23 @@ import {
 } from "lucide-react";
 import type { GraphNode, NodeKind, StepRecord } from "../types";
 import { useI18n } from "../i18n";
+import { useRunStore } from "../stores/runStore";
+import { resolveProviderDisplayName } from "../utils/providerIdentity";
+
+export interface LiveNodeActivity {
+  statusText: string;
+  toolCount: number;
+  pendingPerms: number;
+  resolvedProvider?: string;
+}
 
 export interface WorkflowFlowNodeData extends Record<string, unknown> {
   node: GraphNode;
   step?: StepRecord;
   errorCount: number;
   liveSessionId?: string;
+  liveActivity?: LiveNodeActivity;
+  runParams?: Record<string, unknown>;
   isRunMode: boolean;
   recentlyPatched?: boolean;
   onOpenAcp?: (nodeId: string, providerId: string, sessionId?: string, titleOverride?: string) => void;
@@ -55,8 +66,19 @@ const STATUS_BADGE: Record<string, { label: string; enLabel: string; cls: string
 
 export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
   const { isEn, pick } = useI18n();
-  const { node, step, errorCount, liveSessionId, isRunMode, recentlyPatched, onOpenAcp, onOpenGate } =
-    data as WorkflowFlowNodeData;
+  const acpProviders = useRunStore((s) => s.overview?.acp_providers);
+  const {
+    node,
+    step,
+    errorCount,
+    liveSessionId,
+    liveActivity,
+    runParams,
+    isRunMode,
+    recentlyPatched,
+    onOpenAcp,
+    onOpenGate,
+  } = data as WorkflowFlowNodeData;
   const meta = KIND_META[node.kind] || KIND_META.script;
   const Icon = meta.icon;
   const stBadge = step ? STATUS_BADGE[step.status] : null;
@@ -88,7 +110,33 @@ export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
     node.kind === "agent_skill" || node.kind === "agent_router" || node.kind === "foreach"
       ? node.config?.skills || []
       : [];
-  const providerId: string = node.config?.provider_id || node.config?.self_heal?.provider_id || "agy-acp";
+  const rawProviderId: string =
+    node.config?.provider_id || node.config?.self_heal?.provider_id || "agy-acp";
+  const roleLabel: string =
+    node.kind === "agent_skill" || node.kind === "agent_router"
+      ? String(step?.output?.role || node.config?.role || "").trim()
+      : "";
+  const resolvedProviderLabel: string = (() => {
+    const fromStep = String(step?.output?.resolved_provider || liveActivity?.resolvedProvider || "").trim();
+    if (fromStep) return resolveProviderDisplayName(fromStep, acpProviders, isEn);
+    if (rawProviderId.includes("{{")) {
+      const fromRunParam = String(runParams?.ai_provider || "").trim();
+      if (fromRunParam && fromRunParam !== "role" && fromRunParam !== "auto") {
+        return resolveProviderDisplayName(fromRunParam, acpProviders, isEn);
+      }
+      return pick("按角色路由", "role-routed");
+    }
+    if (rawProviderId === "role" || rawProviderId === "auto") {
+      return pick("按角色路由", "role-routed");
+    }
+    return resolveProviderDisplayName(rawProviderId, acpProviders, isEn);
+  })();
+  const providerId: string =
+    String(step?.output?.resolved_provider || liveActivity?.resolvedProvider || "").trim() ||
+    (!rawProviderId.includes("{{") && rawProviderId !== "role" ? rawProviderId : "agy-acp");
+  const isStrictReadonly =
+    (node.kind === "agent_skill" || node.kind === "agent_router") &&
+    (step?.output?.writable === false || node.config?.writable === false);
   const providerPool: string[] = Array.isArray(node.config?.provider_pool) ? node.config.provider_pool : [];
   const fieldsCount: number = node.kind === "input" ? (node.config?.fields || []).length : 0;
   const reworkCount = step?.rework_count || 0;
@@ -154,7 +202,12 @@ export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
           )}
           {(node.kind === "agent_skill" || node.kind === "agent_router") && (
             <span className="badge badge-violet mono" style={{ height: 18, fontSize: 10 }}>
-              {providerId}
+              {roleLabel ? `${roleLabel} · ${resolvedProviderLabel}` : resolvedProviderLabel}
+            </span>
+          )}
+          {isStrictReadonly && (
+            <span className="badge" style={{ height: 18, fontSize: 10 }}>
+              {pick("只读", "Read-only")}
             </span>
           )}
           {node.kind === "foreach" && (
@@ -201,11 +254,11 @@ export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
               → {chosenBranch}
             </span>
           )}
-          {skills.slice(0, 1).map((sk) => (
-            <span key={sk} className="badge" style={{ height: 18, fontSize: 10 }}>
-              {sk}
+          {skills.length > 0 && (
+            <span className="badge" style={{ height: 18, fontSize: 10 }}>
+              {skills.length > 1 ? `${skills[0]} +${skills.length - 1}` : skills[0]}
             </span>
-          ))}
+          )}
           {step?.duration_ms != null && (
             <span className="badge mono" style={{ height: 18, fontSize: 10 }}>
               {step.duration_ms}ms
@@ -245,6 +298,30 @@ export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
           </div>
         )}
 
+        {/* Live in-node AI subagent activity ticker (eliminates black-box waiting) */}
+        {isRunMode &&
+          (node.kind === "agent_skill" || node.kind === "agent_router") &&
+          step?.status === "RUNNING" && (
+            <div
+              className={`wf-node-live-strip ${(liveActivity?.pendingPerms || 0) > 0 ? "is-perm-wait" : ""}`}
+            >
+              <span
+                className={`wf-node-live-dot ${(liveActivity?.pendingPerms || 0) > 0 ? "amber" : ""}`}
+              />
+              <span
+                className="wf-node-live-text"
+                title={liveActivity?.statusText || pick("子代理正在执行节点任务…", "Subagent executing node task…")}
+              >
+                {liveActivity?.statusText || pick("子代理正在执行节点任务…", "Subagent executing node task…")}
+              </span>
+              {(liveActivity?.toolCount || 0) > 0 && (
+                <span className="wf-node-live-count mono">
+                  {pick(`${liveActivity!.toolCount} 步`, `${liveActivity!.toolCount} ops`)}
+                </span>
+              )}
+            </div>
+          )}
+
         {(canOpenAcp || canOpenGate) && (
           <div className="wf-node-actions">
             {canOpenGate && (
@@ -258,13 +335,19 @@ export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
                 }}
               >
                 <ShieldCheck size={12} />
-                <span>打开审核门</span>
+                <span>{pick("打开审核门", "Review Gate")}</span>
               </button>
             )}
             {canOpenAcp && (
               <button
                 type="button"
-                className="btn btn-xs btn-primary nodrag nopan"
+                className={`btn btn-xs ${
+                  (liveActivity?.pendingPerms || 0) > 0
+                    ? "btn-amber"
+                    : step?.status === "RUNNING"
+                      ? "btn-primary"
+                      : "btn-secondary"
+                } nodrag nopan`}
                 style={{ flex: 1 }}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -275,8 +358,16 @@ export const WorkflowNodeCard: React.FC<NodeProps> = ({ data, selected }) => {
                   );
                 }}
               >
-                <SquareTerminal size={12} />
-                <span>{healedRounds > 0 ? "查看自愈终端" : "监督终端"}</span>
+                <Bot size={12} />
+                <span>
+                  {(liveActivity?.pendingPerms || 0) > 0
+                    ? pick("处理权限确认", "Approve Permission")
+                    : healedRounds > 0
+                      ? pick("查看自愈子代理", "Inspect Self-Heal")
+                      : step?.status === "RUNNING"
+                        ? pick("查看子代理 · 实时", "Inspect Subagent · Live")
+                        : pick("查看子代理记录", "Subagent Trace")}
+                </span>
               </button>
             )}
           </div>

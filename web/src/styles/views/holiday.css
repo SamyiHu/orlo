@@ -398,25 +398,89 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
   }
 }
 
-/* Active Editorial Conversation Stream */
+/* Active Editorial Conversation Stream
+ * IMPORTANT: Style `::-webkit-scrollbar-thumb` directly without mutating any inherited CSS custom property on
+ * `.ade-chat-scroll`, so scrolling/dragging never invalidates styles across the 5,000+ chat descendant DOM nodes. */
 .ade-chat-scroll {
-  --sb-thumb: transparent;
-  transition: --sb-thumb 200ms ease;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  will-change: scroll-position;
   scrollbar-gutter: stable;
-  padding: 22px 30px 72px 24px;
+  padding: 22px 30px 36px 24px;
 }
 
-.ade-chat-scroll[data-scrolling="1"],
-.ade-chat-scroll[data-sb-edge="1"],
-.ade-chat-scroll[data-sb-dragging="1"] {
-  --sb-thumb: var(--scrollbar-thumb);
+/* Disable legacy Blink LayoutCustomScrollbar on main chat streams paired with <ChatOverlayScrollbar>
+ * so scrollbar thumb dragging runs at full 120-144+ FPS on the GPU compositor layer. */
+.ade-chat-scroll.has-overlay-sb {
+  scrollbar-width: none;
+  scrollbar-gutter: auto;
+  padding-right: 34px;
 }
 
-.ade-chat-scroll[data-sb-dragging="1"] {
-  --sb-thumb: var(--scrollbar-thumb-hover);
+.ade-chat-scroll.has-overlay-sb::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.ade-overlay-sb-track {
+  position: absolute;
+  top: 4px;
+  right: 1px;
+  bottom: 6px;
+  width: 13px;
+  z-index: 26;
+  contain: layout style paint;
+  touch-action: none;
+  user-select: none;
+  cursor: default;
+}
+
+.ade-overlay-sb-track[data-overflow="0"] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ade-overlay-sb-thumb {
+  position: absolute;
+  top: 0;
+  right: 3px;
+  width: 4.5px;
+  min-height: 36px;
+  border-radius: var(--radius-pill, 999px);
+  background-color: var(--scrollbar-thumb);
+  opacity: 0;
+  will-change: transform, opacity;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity 160ms ease,
+    width 130ms ease,
+    right 130ms ease,
+    background-color 130ms ease;
+}
+
+.ade-overlay-sb-track[data-scrolling="1"] .ade-overlay-sb-thumb,
+.ade-overlay-sb-track:hover .ade-overlay-sb-thumb,
+.ade-overlay-sb-track[data-dragging="1"] .ade-overlay-sb-thumb {
+  opacity: 1;
+}
+
+.ade-overlay-sb-track:hover .ade-overlay-sb-thumb,
+.ade-overlay-sb-track[data-dragging="1"] .ade-overlay-sb-thumb {
+  width: 6.5px;
+  right: 2px;
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+html[data-perf-mode="lite"] .ade-overlay-sb-thumb {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-overlay-sb-thumb {
+    transition: none;
+  }
 }
 
 .ade-chat-scroll::-webkit-scrollbar {
@@ -424,7 +488,7 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
 }
 
 .ade-chat-scroll::-webkit-scrollbar-thumb {
-  background-color: var(--sb-thumb, transparent);
+  background-color: transparent;
   background-clip: padding-box;
   border: 3px solid transparent;
   border-radius: 999px;
@@ -460,11 +524,14 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
   font-size: var(--text-md, 14px);
 }
 
-.ade-chat-column > .ade-msg-ai:nth-last-child(n + 8),
-.ade-chat-column > .ade-msg-user:nth-last-child(n + 8),
-.ade-chat-column > .trace-group:nth-last-child(n + 8) {
+/* Keep the default 40-block active window pre-laid-out on GPU compositor tiles so scrollbar
+ * dragging never triggers mid-drag intrinsic-height explosions or SVG diagram re-layouts.
+ * Apply content-visibility strictly to deep history blocks (>44) when the user expands full history. */
+.ade-chat-column > .ade-msg-ai:nth-last-child(n + 45),
+.ade-chat-column > .ade-msg-user:nth-last-child(n + 45),
+.ade-chat-column > .trace-group:nth-last-child(n + 45) {
   content-visibility: auto;
-  contain-intrinsic-size: auto 160px;
+  contain-intrinsic-size: auto 320px;
 }
 
 .ade-offline-banner {
@@ -645,20 +712,33 @@ html[data-perf-mode="lite"] .ade-proj-chevron {
 .ade-msg-ai-head {
   display: flex;
   align-items: center;
-  gap: 7px;
-  font-size: 11.5px;
+  gap: 8px;
+  font-size: 12.5px;
   font-weight: 600;
-  color: var(--text-muted);
+  color: var(--text);
+}
+
+.ade-msg-ai-name {
+  font-family: var(--font-heading, var(--font-sans));
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  color: var(--text);
+  line-height: 1.2;
 }
 
 .ade-ai-avatar {
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
-  background: var(--accent-soft);
-  color: var(--accent);
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: var(--surface-card, var(--bg-panel));
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  color: var(--text);
   display: grid;
   place-items: center;
+  flex-shrink: 0;
+  overflow: hidden;
 }
 
 .ade-turn-provider-eyebrow {
@@ -951,14 +1031,11 @@ button.ade-msg-ai-live-status.is-clickable:hover {
 }
 
 .ade-composer-dock {
+  position: relative;
+  z-index: 8;
   flex-shrink: 0;
-  padding: 16px 24px 18px;
-  background: linear-gradient(
-    to bottom,
-    transparent 0px,
-    color-mix(in srgb, var(--shell-card-bg) 84%, transparent) 14px,
-    var(--shell-card-bg) 28px
-  );
+  padding: 4px 24px 16px;
+  background: var(--bg-panel);
 }
 
 .ade-composer-dock-inner {

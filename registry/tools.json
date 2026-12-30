@@ -1,133 +1,131 @@
 {
-    "tools":  {
-                  "orlo-runtime":  {
-                                       "enabled":  true,
-                                       "label":  "Orlo 核心引擎",
-                                       "description":  "Personal AI Workflow Runtime (stateful DAG runs, checkpoints, knowledge query, evolution proposals)",
-                                       "web_url":  "http://127.0.0.1:8765",
-                                       "mcp":  {
-                                                   "command":  "${ORLO_BIN}",
-                                                   "args":  [
-                                                                "mcp"
-                                                            ],
-                                                   "env":  {
-                                                               "ORLO_ROOT":  "${ORLO_ROOT}"
-                                                           }
-                                               }
-                                   },
-                  "ego-browser":  {
-                                      "enabled":  false,
-                                      "label":  "协同浏览器（内置 / Ego lite）",
-                                      "description":  "双引擎协同浏览器：默认使用桌面端内置浏览器（多标签、独立登录空间、元素点选引用、控制台抓取、orlo_browser_* AI 自动化），也可切换为本机 Ego lite 原生窗口贴合（在 local.overrides.json 中启用并绑定本机 ego-browser）",
-                                      "web_url":  null,
-                                      "bridge_script":  null,
-                                      "client_script":  "plugins/ego-browser/client.js",
-                                      "ui":  {
-                                                 "surface":  [
-                                                                 "header",
-                                                                 "split_pane",
-                                                                 "dock",
-                                                                 "floating",
-                                                                 "inline"
-                                                             ],
-                                                 "renderer":  "client_js",
-                                                 "dock_enabled":  true,
-                                                 "dock_label":  "浏览器",
-                                                 "dock_action":  "split_pane",
-                                                 "header_enabled":  true,
-                                                 "header_icon":  "globe",
-                                                 "header_label":  "协同浏览器",
-                                                 "header_order":  10,
-                                                 "header_action":  "split_pane",
-                                                 "split_pane_enabled":  true,
-                                                 "split_pane_title":  "浏览器",
-                                                 "split_pane_default_width":  560,
-                                                 "bubble_enabled":  false,
-                                                 "nav_icon":  "globe",
-                                                 "tool_prefixes":  [
-                                                                       "space_open",
-                                                                       "code_run",
-                                                                       "code_poll",
-                                                                       "code_kill",
-                                                                       "device_list",
-                                                                       "device_rename",
-                                                                       "device_skill",
-                                                                       "file_upload",
-                                                                       "file_download",
-                                                                       "ego_",
-                                                                       "orlo_browser_",
-                                                                       "wf_browser_"
-                                                                   ],
-                                                 "default_width":  920,
-                                                 "default_height":  640
-                                             },
-                                      "embedded_webview":  {
-                                                               "enabled":  true
-                                                           },
-                                      "native_dock":  {
-                                                          "exe_names":  [
-                                                                            "ego.exe"
-                                                                        ],
-                                                          "window_classes":  [
-                                                                                 "Chrome_WidgetWin_1"
-                                                                             ],
-                                                          "env_exe_vars":  [
-                                                                               "EGO_BROWSER_EXE"
-                                                                           ],
-                                                          "env_cli_vars":  [
-                                                                               "EGO_BROWSER_BIN"
-                                                                           ],
-                                                          "search_subpaths":  [
-                                                                                  "Citro Labs/ego lite/Application/ego.exe"
-                                                                              ],
-                                                          "cli_subpaths":  [
-                                                                               "Citro Labs/ego lite/Application/Current/ego-browser.exe"
-                                                                           ],
-                                                          "cli_versioned_parent":  "Citro Labs/ego lite/Application",
-                                                          "cli_exe_name":  "ego-browser.exe",
-                                                          "launch_args":  [
-
-                                                                          ]
-                                                      },
-                                      "mcp":  null
-                                  },
-                  "computer-use":  {
-                                       "enabled":  false,
-                                       "label":  "桌面协同操控（Computer Use）",
-                                       "description":  "Windows 原生桌面协同引擎：面向上位机、示波器、串口工具与 IDE/EDA 的 UIA 语义树（@uN 免截图定位）、日志免 OCR 直读、单窗口后台截图/ROI 标尺网格与高危动作护栏",
-                                       "web_url":  null,
-                                       "bridge_script":  null,
-                                       "client_script":  "plugins/computer-use/client.js",
-                                       "ui":  {
-                                                  "surface":  [
-                                                                  "header",
-                                                                  "split_pane",
-                                                                  "dock",
-                                                                  "floating",
-                                                                  "inline"
-                                                              ],
-                                                  "renderer":  "client_js",
-                                                  "dock_enabled":  true,
-                                                  "dock_label":  "桌面操控",
-                                                  "dock_action":  "split_pane",
-                                                  "header_enabled":  true,
-                                                  "header_icon":  "monitor",
-                                                  "header_label":  "桌面操控",
-                                                  "header_order":  15,
-                                                  "header_action":  "split_pane",
-                                                  "split_pane_enabled":  true,
-                                                  "split_pane_title":  "桌面操控",
-                                                  "split_pane_default_width":  560,
-                                                  "bubble_enabled":  false,
-                                                  "nav_icon":  "monitor",
-                                                  "tool_prefixes":  [
-                                                                        "orlo_desktop_",
-                                                                        "wf_desktop_"
-                                                                    ],
-                                                  "default_width":  940,
-                                                  "default_height":  660
-                                              },
-                                       "mcp":  null
-                                   }
-              }
+  "tools": {
+    "orlo-runtime": {
+      "enabled": true,
+      "label": "Orlo 核心引擎",
+      "description": "Personal AI Workflow Runtime (stateful DAG runs, checkpoints, knowledge query, evolution proposals)",
+      "web_url": "http://127.0.0.1:8765",
+      "mcp": {
+        "command": "${ORLO_BIN}",
+        "args": [
+          "mcp"
+        ],
+        "env": {
+          "ORLO_ROOT": "${ORLO_ROOT}"
+        }
+      }
+    },
+    "ego-browser": {
+      "enabled": false,
+      "label": "协同浏览器（内置 / Ego lite）",
+      "description": "双引擎协同浏览器：默认使用桌面端内置浏览器（多标签、独立登录空间、元素点选引用、控制台抓取、orlo_browser_* AI 自动化），也可切换为本机 Ego lite 原生窗口贴合（在 local.overrides.json 中启用并绑定本机 ego-browser）",
+      "web_url": null,
+      "bridge_script": null,
+      "client_script": "plugins/ego-browser/client.js",
+      "ui": {
+        "surface": [
+          "header",
+          "split_pane",
+          "dock",
+          "floating",
+          "inline"
+        ],
+        "renderer": "client_js",
+        "dock_enabled": true,
+        "dock_label": "浏览器",
+        "dock_action": "split_pane",
+        "header_enabled": true,
+        "header_icon": "globe",
+        "header_label": "协同浏览器",
+        "header_order": 10,
+        "header_action": "split_pane",
+        "split_pane_enabled": true,
+        "split_pane_title": "浏览器",
+        "split_pane_default_width": 560,
+        "bubble_enabled": false,
+        "nav_icon": "globe",
+        "tool_prefixes": [
+          "space_open",
+          "code_run",
+          "code_poll",
+          "code_kill",
+          "device_list",
+          "device_rename",
+          "device_skill",
+          "file_upload",
+          "file_download",
+          "ego_",
+          "orlo_browser_",
+          "wf_browser_"
+        ],
+        "default_width": 920,
+        "default_height": 640
+      },
+      "embedded_webview": {
+        "enabled": true
+      },
+      "native_dock": {
+        "exe_names": [
+          "ego.exe"
+        ],
+        "window_classes": [
+          "Chrome_WidgetWin_1"
+        ],
+        "env_exe_vars": [
+          "EGO_BROWSER_EXE"
+        ],
+        "env_cli_vars": [
+          "EGO_BROWSER_BIN"
+        ],
+        "search_subpaths": [
+          "Citro Labs/ego lite/Application/ego.exe"
+        ],
+        "cli_subpaths": [
+          "Citro Labs/ego lite/Application/Current/ego-browser.exe"
+        ],
+        "cli_versioned_parent": "Citro Labs/ego lite/Application",
+        "cli_exe_name": "ego-browser.exe",
+        "launch_args": []
+      },
+      "mcp": null
+    },
+    "computer-use": {
+      "enabled": false,
+      "label": "桌面协同操控（Computer Use）",
+      "description": "Windows 原生桌面协同引擎：面向上位机、示波器、串口工具与 IDE/EDA 的 UIA 语义树（@uN 免截图定位）、日志免 OCR 直读、单窗口后台截图/ROI 标尺网格与高危动作护栏",
+      "web_url": null,
+      "bridge_script": null,
+      "client_script": "plugins/computer-use/client.js",
+      "ui": {
+        "surface": [
+          "header",
+          "split_pane",
+          "dock",
+          "floating",
+          "inline"
+        ],
+        "renderer": "client_js",
+        "dock_enabled": true,
+        "dock_label": "桌面操控",
+        "dock_action": "split_pane",
+        "header_enabled": true,
+        "header_icon": "monitor",
+        "header_label": "桌面操控",
+        "header_order": 15,
+        "header_action": "split_pane",
+        "split_pane_enabled": true,
+        "split_pane_title": "桌面操控",
+        "split_pane_default_width": 560,
+        "bubble_enabled": false,
+        "nav_icon": "monitor",
+        "tool_prefixes": [
+          "orlo_desktop_",
+          "wf_desktop_"
+        ],
+        "default_width": 940,
+        "default_height": 660
+      },
+      "mcp": null
+    }
+  }
 }

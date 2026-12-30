@@ -14,7 +14,7 @@ use crate::settings::utc_now_iso;
 use crate::store::{
     self, ArtifactRecord, RunRecord, StepRecord, ToolCallRecord,
 };
-use crate::supervisor::SupervisorManager;
+use crate::supervisor::{GraphNodeTaskOpts, SupervisorManager};
 use crate::swarm::{BotControlEnvelope, SpawnParams, SwarmEngine};
 use crate::tool_packs::{self, ResolveToolPacksInput};
 use crate::workspace::{normalize_lexical, resolve_confined_under, EffectiveWorkspace};
@@ -1448,10 +1448,10 @@ impl RunEngine {
             .and_then(|v| v.as_i64())
             .unwrap_or(2)
             .clamp(1, 5) as usize;
-        let heal_provider = heal_cfg
-            .and_then(|c| c.get("provider_id"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
+        let heal_provider_owned = heal_cfg
+            .and_then(|c| c.as_object())
+            .and_then(|m| self.resolve_node_ai_routing(m, scope).0);
+        let heal_provider = heal_provider_owned.as_deref();
 
         let mut accumulated_patch = Map::new();
         for round in 0..=if heal_enabled { max_rounds } else { 0 } {
@@ -2721,6 +2721,105 @@ impl RunEngine {
                     Err(e) => NodeExecOutput::failed(e),
                 }
             }
+            "binary_guard" => {
+                let cfg_loc = &node.config;
+                let bin_raw = cfg_loc
+                    .get("binary_path")
+                    .map(|v| resolve_value(v, scope))
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default();
+                let clean_raw = cfg_loc
+                    .get("clean_dir")
+                    .map(|v| resolve_value(v, scope))
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default();
+                let parse_str_list = |key: &str| -> Vec<String> {
+                    cfg_loc
+                        .get(key)
+                        .map(|v| resolve_value(v, scope))
+                        .and_then(|v| match v {
+                            Value::Array(a) => Some(
+                                a.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                                    .filter(|s| !s.is_empty())
+                                    .collect(),
+                            ),
+                            Value::String(s) => Some(
+                                s.split(',')
+                                    .map(|p| p.trim().to_string())
+                                    .filter(|p| !p.is_empty())
+                                    .collect(),
+                            ),
+                            _ => None,
+                        })
+                        .unwrap_or_default()
+                };
+                let must_contain = parse_str_list("must_contain_hex");
+                let forbid = parse_str_list("forbid_hex");
+                let forbid_globs = parse_str_list("forbid_globs");
+                let max_scan_files = cfg_loc
+                    .get("max_scan_files")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(500) as usize;
+                let fail_on_violation = cfg_loc
+                    .get("fail_on_violation")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+
+                let bin_path = if !bin_raw.trim().is_empty() {
+                    match ws.resolve_read(&bin_raw, false) {
+                        Ok(p) => Some(p),
+                        Err(e) => return NodeExecOutput::failed(e),
+                    }
+                } else {
+                    None
+                };
+                let clean_path = if !clean_raw.trim().is_empty() {
+                    match ws.resolve_read(&clean_raw, true) {
+                        Ok(p) => Some(p),
+                        Err(e) => return NodeExecOutput::failed(e),
+                    }
+                } else {
+                    None
+                };
+                if bin_path.is_none() && clean_path.is_none() {
+                    return NodeExecOutput::failed(
+                        "binary_guard requires config.binary_path or config.clean_dir".to_string(),
+                    );
+                }
+                match crate::project_audit::binary_guard(
+                    bin_path.as_deref(),
+                    &must_contain,
+                    &forbid,
+                    clean_path.as_deref(),
+                    &forbid_globs,
+                    max_scan_files,
+                ) {
+                    Ok(detail) => {
+                        let ok = detail["guard_ok"].as_bool().unwrap_or(false);
+                        let summary = format!(
+                            "Binary guard {}: sum24={}, missing={}, forbidden_bytes={}, forbidden_files={}",
+                            if ok { "PASS" } else { "FAIL" },
+                            detail["sum24"].as_str().unwrap_or("-"),
+                            detail["missing_required"].as_array().map(|a| a.len()).unwrap_or(0),
+                            detail["forbidden_hits"].as_array().map(|a| a.len()).unwrap_or(0),
+                            detail["forbidden_files"].as_array().map(|a| a.len()).unwrap_or(0),
+                        );
+                        let payload = json!({
+                            "summary": summary,
+                            "metrics": detail,
+                        });
+                        if !ok && fail_on_violation {
+                            let mut out = NodeExecOutput::failed(summary);
+                            out.output = payload;
+                            out
+                        } else {
+                            NodeExecOutput::ok(payload)
+                        }
+                    }
+                    Err(e) => NodeExecOutput::failed(e),
+                }
+            }
             other => NodeExecOutput::failed(format!("Unknown builtin_op: {}", other)),
         }
     }
@@ -3261,14 +3360,14 @@ impl RunEngine {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            let pid = node
+            let pid_owned = node
                 .config
                 .get("ai_prereview")
-                .and_then(|c| c.get("provider_id"))
-                .and_then(|v| v.as_str());
+                .and_then(|c| c.as_object())
+                .and_then(|m| self.resolve_node_ai_routing(m, scope).0);
             if let Ok(brief) = self
                 .supervisor
-                .run_gate_prereview(run_id, workflow_id, &node.id, ai_view, pid)
+                .run_gate_prereview(run_id, workflow_id, &node.id, ai_view, pid_owned.as_deref())
                 .await
             {
                 payload["ai_prereview"] = brief.clone();
@@ -3280,6 +3379,193 @@ impl RunEngine {
             payload,
             &format!("Awaiting human L2 approval at gate '{}'.", node.name),
         )
+    }
+
+    /// Resolves AI provider, role binding, supervision mode, and model/effort overrides for a graph node.
+    /// Priority:
+    /// 1) Explicit `config.provider_id` (after template resolution) unless empty or `"auto"`/`"role"`/`"default"`.
+    /// 2) `config.role` looked up against `config.orchestrator_profile` (if set), then `default_profile`
+    ///    in `registry/orchestrator_profiles.json`, with semantic role aliases (`reviewer -> verifier`,
+    ///    `coder -> backend`) and safe fallback to `lead_worker_agy_dsh` / `lead.provider_id`.
+    /// 3) `None` (falls back to Supervisor's default provider).
+    fn resolve_node_ai_routing(
+        &self,
+        cfg: &Map<String, Value>,
+        scope: &Value,
+    ) -> (Option<String>, Option<String>, Option<String>, HashMap<String, String>) {
+        let mut overrides: HashMap<String, String> = HashMap::new();
+        let role_name = cfg
+            .get("role")
+            .map(|v| resolve_value(v, scope))
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+
+        let explicit_pid = cfg
+            .get("provider_id")
+            .map(|v| resolve_value(v, scope))
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "auto" | "role" | "default"));
+
+        if let Some(pid) = explicit_pid {
+            return (Some(pid), role_name, None, overrides);
+        }
+
+        if let Some(ref role) = role_name {
+            let explicit_profile = cfg
+                .get("orchestrator_profile")
+                .map(|v| resolve_value(v, scope))
+                .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty());
+            let reg_path = self.data_dir.join("registry").join("orchestrator_profiles.json");
+            if let Ok(raw) = fs::read_to_string(&reg_path) {
+                if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+                    let def_id = doc
+                        .get("default_profile")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("lead_worker_agy_dsh");
+                    if let Some(profiles) = doc.get("profiles").and_then(|v| v.as_array()) {
+                        let role_low = role.to_ascii_lowercase();
+                        let role_candidates: Vec<&str> = match role_low.as_str() {
+                            "reviewer" => vec![role.as_str(), "verifier"],
+                            "coder" => vec![role.as_str(), "backend", "worker", "builder"],
+                            "planner" => vec![role.as_str(), "architect"],
+                            "researcher" => vec![role.as_str(), "explorer", "planner"],
+                            _ => vec![role.as_str()],
+                        };
+                        let mut profile_ids: Vec<&str> = Vec::new();
+                        if let Some(ref ep) = explicit_profile {
+                            profile_ids.push(ep.as_str());
+                        }
+                        if !profile_ids.contains(&def_id) {
+                            profile_ids.push(def_id);
+                        }
+                        if !profile_ids.contains(&"lead_worker_agy_dsh") {
+                            profile_ids.push("lead_worker_agy_dsh");
+                        }
+
+                        for pid_key in &profile_ids {
+                            let Some(prof) = profiles
+                                .iter()
+                                .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(*pid_key))
+                            else {
+                                continue;
+                            };
+                            let Some(roles_obj) = prof.get("roles").and_then(|r| r.as_object()) else {
+                                continue;
+                            };
+                            let matched_rcfg = role_candidates
+                                .iter()
+                                .find_map(|rk| roles_obj.get(*rk).and_then(|v| v.as_object()));
+                            if let Some(rcfg) = matched_rcfg {
+                                let r_pid = rcfg
+                                    .get("provider_id")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from);
+                                let r_sup = rcfg
+                                    .get("supervision_mode")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from);
+                                if r_pid.is_some() {
+                                    if let Some(model) = rcfg
+                                        .get("model")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        overrides.insert("model".to_string(), model.to_string());
+                                    }
+                                    if let Some(effort) = rcfg
+                                        .get("effort")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+                                    {
+                                        overrides.insert("effort".to_string(), effort.to_string());
+                                    }
+                                }
+                                return (r_pid, role_name, r_sup, overrides);
+                            }
+                        }
+
+                        // Last-resort fallback to active profile's `lead.provider_id` without forcing dev mode
+                        let active = profiles
+                            .iter()
+                            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(def_id))
+                            .or_else(|| profiles.first());
+                        if let Some(lead_pid) = active
+                            .and_then(|p| p.get("lead"))
+                            .and_then(|l| l.get("provider_id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return (Some(lead_pid.to_string()), role_name, None, overrides);
+                        }
+                    }
+                }
+            }
+        }
+        (None, role_name, None, overrides)
+    }
+
+    /// Builds a compact Skill & Playbook grounding block from `config.skills` and `config.playbooks`.
+    fn build_skill_and_playbook_context(
+        &self,
+        cfg: &Map<String, Value>,
+        scope: &Value,
+    ) -> (String, Vec<String>) {
+        let mut sections: Vec<String> = Vec::new();
+        let mut injected_skills: Vec<String> = Vec::new();
+        if let Some(skills) = cfg.get("skills").and_then(|v| v.as_array()) {
+            for sk in skills {
+                let resolved = resolve_value(sk, scope);
+                let Some(name) = resolved.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if let Some(info) = crate::skills::read_skill_content(&self.data_dir, name, 1800) {
+                    let fpath = info.get("skill_file").and_then(|v| v.as_str()).unwrap_or("");
+                    let content = info.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    injected_skills.push(name.to_string());
+                    sections.push(format!(
+                        "### 挂载技能: `{}`\n路径: `{}`\n{}\n",
+                        name,
+                        fpath.replace('\\', "/"),
+                        content.trim()
+                    ));
+                } else {
+                    sections.push(format!("### 挂载技能: `{}`（请优先按名称在本地技能库检索并遵循）\n", name));
+                }
+            }
+        }
+        if let Some(pbs) = cfg.get("playbooks").and_then(|v| v.as_array()) {
+            let mut pb_lines: Vec<String> = Vec::new();
+            for pb in pbs {
+                let resolved = resolve_value(pb, scope);
+                if let Some(p) = resolved.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let full = if Path::new(p).is_absolute() {
+                        PathBuf::from(p)
+                    } else {
+                        self.data_dir.join(p)
+                    };
+                    pb_lines.push(format!("- `{}`", full.to_string_lossy().replace('\\', "/")));
+                }
+            }
+            if !pb_lines.is_empty() {
+                sections.push(format!("### 必读私有规范/规则文件\n{}\n", pb_lines.join("\n")));
+            }
+        }
+        if sections.is_empty() {
+            (String::new(), injected_skills)
+        } else {
+            (
+                format!("\n\n---\n## 节点挂载技能与规范（执行前务必遵循）\n{}\n---\n", sections.join("\n")),
+                injected_skills,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3294,15 +3580,23 @@ impl RunEngine {
         rework_feedback: Option<&str>,
     ) -> NodeExecOutput {
         let cfg = &node.config;
-        let provider_id = cfg
-            .get("provider_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
+        let (provider_id_owned, role_name, role_sup_mode, config_overrides) =
+            self.resolve_node_ai_routing(cfg, scope);
+        let provider_id = provider_id_owned.as_deref();
+        let node_writable_cfg = cfg.get("writable").and_then(|v| v.as_bool());
+        // `ws.is_bound_workspace_writable()` (GraphIR `writable_paths` ∩ host `writable_roots`) is the
+        // hard privilege ceiling; node-level `writable: false` only downgrades a node to strict readonly
+        // triage mode and can NEVER escalate past a readonly workspace policy.
+        let effective_writable = ws.is_bound_workspace_writable() && node_writable_cfg.unwrap_or(true);
         let mut prompt = cfg
             .get("prompt_template")
             .map(|v| resolve_value(v, scope))
             .and_then(|v| v.as_str().map(String::from))
             .unwrap_or_else(|| format!("执行节点任务：{}", node.name));
+        let (skill_ctx, injected_skills) = self.build_skill_and_playbook_context(cfg, scope);
+        if !skill_ctx.is_empty() {
+            prompt.push_str(&skill_ctx);
+        }
         let step_out_dir = run_dir.join(&node.id);
         let _ = fs::create_dir_all(&step_out_dir);
         let contract = cfg.get("output_contract").cloned().unwrap_or_else(|| json!({}));
@@ -3315,8 +3609,11 @@ impl RunEngine {
             prompt.push_str(&format!(
                 "WORKSPACE_DIR = {}\nWORKSPACE_ACCESS = {}\n",
                 crate::paths::norm_slash(bdir),
-                if ws.is_bound_workspace_writable() { "writable" } else { "readonly" },
+                if effective_writable { "writable" } else { "readonly" },
             ));
+        }
+        if !effective_writable {
+            prompt.push_str("NODE_PERMISSION_GUARD = STRICT_READONLY (严禁调用任何文件写入/编辑工具，连 OUTPUT_DIR 也不要用工具写！请直接把完整报告 Markdown 写在回复正文中，并在 ```wf_node_outputs JSON 里将该 report_ref 字段设为目标文件名如 \"report.md\"，引擎会自动安全落盘到 OUTPUT_DIR)\n");
         }
         if let Some(fb) = rework_feedback.filter(|s| !s.trim().is_empty()) {
             prompt.push_str(&format!("REWORK_FEEDBACK: {}\n", fb.trim()));
@@ -3333,6 +3630,24 @@ impl RunEngine {
             .get("reuse_pool")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let inject_memory = cfg
+            .get("inject_memory")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let project_id_owned = cfg
+            .get("project_id")
+            .map(|v| resolve_value(v, scope))
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        let perm_policy_override = cfg
+            .get("permission_policy")
+            .map(|v| resolve_value(v, scope))
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        let timeout_sec = cfg
+            .get("timeout_sec")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(300);
         let verify_cmd_opt = cfg
             .get("verify_cmd")
             .map(|v| resolve_value(v, scope))
@@ -3363,18 +3678,27 @@ impl RunEngine {
                 prompt.clone()
             };
 
-            let (outputs, reply) = match self
+            let (mut outputs, reply) = match self
                 .supervisor
-                .run_graph_node_task_with_options(
+                .run_graph_node_task_v2(
                     run_id,
                     workflow_id,
                     &node.id,
                     &attempt_prompt,
-                    provider_id,
                     &agent_cwd,
-                    &node_packs,
-                    ws.is_bound_workspace_writable(),
-                    reuse_pool,
+                    GraphNodeTaskOpts {
+                        provider_id,
+                        node_title: Some(&node.name),
+                        tool_packs: &node_packs,
+                        writable_workspace: effective_writable,
+                        reuse_pool,
+                        timeout_sec,
+                        inject_memory,
+                        project_id: project_id_owned.as_deref(),
+                        supervision_mode_override: role_sup_mode.as_deref(),
+                        permission_policy_override: perm_policy_override.as_deref(),
+                        config_overrides: config_overrides.clone(),
+                    },
                 )
                 .await
             {
@@ -3385,11 +3709,71 @@ impl RunEngine {
                         retry_feedback = Some(last_err.clone());
                         continue;
                     }
-                    return NodeExecOutput::failed(last_err);
+                    let last_sid = store::list_supervisor_sessions_for_run(&self.data_dir, run_id, 30)
+                        .ok()
+                        .and_then(|rows| {
+                            rows.into_iter()
+                                .find(|r| r.step_id.as_deref() == Some(node.id.as_str()))
+                                .map(|r| r.session_id)
+                        });
+                    let mut failed_out = NodeExecOutput::failed(last_err);
+                    if let Some(sid) = last_sid {
+                        failed_out.output = json!({
+                            "session_id": sid,
+                            "resolved_provider": provider_id_owned,
+                            "role": role_name,
+                            "writable": effective_writable,
+                        });
+                    }
+                    return failed_out;
                 }
             };
 
-            // 1. Automatic Output Contract schema validation + self-repair feedback
+            let node_session_id = outputs
+                .as_object_mut()
+                .and_then(|m| m.remove("__node_session_id"))
+                .and_then(|v| v.as_str().map(String::from));
+
+            // 1. Engine-side safe materialization of `report_ref` outputs for STRICT_READONLY nodes
+            // (so readonly triage agents never need file-write permission even into OUTPUT_DIR)
+            if !effective_writable {
+                if let (Some(omap), Some(cmap)) = (outputs.as_object_mut(), contract.as_object()) {
+                    let clean_md = if let Some(idx) = reply.rfind("```wf_node_outputs") {
+                        reply[..idx].trim()
+                    } else {
+                        reply.trim()
+                    };
+                    for (k, spec) in cmap {
+                        let ktype = spec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if ktype != "report_ref" {
+                            continue;
+                        }
+                        let raw_val = omap.get(k).and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let existing_ok = !raw_val.is_empty()
+                            && resolve_confined_under(&step_out_dir, raw_val)
+                                .map(|p| p.is_file())
+                                .unwrap_or(false);
+                        if !existing_ok && !clean_md.is_empty() {
+                            let fname_candidate = Path::new(raw_val)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !s.is_empty() && s.ends_with(".md"))
+                                .map(String::from)
+                                .unwrap_or_else(|| format!("{}.md", k));
+                            let safe_name: String = fname_candidate
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' })
+                                .collect();
+                            let dest = step_out_dir.join(safe_name);
+                            if fs::write(&dest, clean_md).is_ok() {
+                                omap.insert(k.clone(), json!(dest.to_string_lossy().replace('\\', "/")));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Automatic Output Contract schema validation + self-repair feedback
             let mut missing_keys = Vec::new();
             let mut artifacts = Vec::new();
             if let Some(omap) = outputs.as_object() {
@@ -3504,9 +3888,14 @@ impl RunEngine {
             let mut out = NodeExecOutput::ok(json!({
                 "summary": reply.chars().take(180).collect::<String>(),
                 "outputs": outputs,
+                "session_id": node_session_id,
                 "attempts_used": attempt,
                 "verify_passed": verify_passed,
                 "pooled": reuse_pool,
+                "resolved_provider": provider_id_owned,
+                "role": role_name,
+                "skills_injected": injected_skills,
+                "writable": effective_writable,
             }));
             out.artifacts = artifacts;
             return out;
@@ -3524,21 +3913,23 @@ impl RunEngine {
         ws: &EffectiveWorkspace,
     ) -> NodeExecOutput {
         let cfg = &node.config;
-        let provider_id = cfg
-            .get("provider_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
+        let (provider_id_owned, _role, _sup, _ov) = self.resolve_node_ai_routing(cfg, scope);
+        let provider_id = provider_id_owned.as_deref();
         let routes = cfg.get("routes").cloned().unwrap_or_else(|| json!([]));
         let default_h = cfg
             .get("default_handle")
             .and_then(|v| v.as_str())
             .unwrap_or("default")
             .to_string();
-        let prompt = cfg
+        let mut prompt = cfg
             .get("prompt_template")
             .map(|v| resolve_value(v, scope))
             .and_then(|v| v.as_str().map(String::from))
             .unwrap_or_else(|| format!("评估路由：{}", node.name));
+        let (skill_ctx, _) = self.build_skill_and_playbook_context(cfg, scope);
+        if !skill_ctx.is_empty() {
+            prompt.push_str(&skill_ctx);
+        }
         let full_prompt = format!(
             "{}\n\nCONTEXT_PARAMS_JSON = {}\nAVAILABLE_ROUTES_JSON = {}\n请返回 ```wf_route_decision JSON 代码块。",
             prompt,
@@ -3637,11 +4028,7 @@ impl RunEngine {
             let run_id_c = run_id.to_string();
             let wf_id_c = workflow_id.to_string();
             let node_id_c = node.id.clone();
-            let prov = cfg
-                .get("provider_id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(String::from);
+            let (prov, _role, _sup, _ov) = self.resolve_node_ai_routing(cfg, scope);
             let tpl = cfg
                 .get("prompt_template")
                 .and_then(|v| v.as_str())

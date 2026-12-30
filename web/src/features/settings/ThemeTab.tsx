@@ -243,6 +243,49 @@ export const ThemeTab: React.FC<ThemeTabProps> = React.memo(({
   const homeLayoutOptions = getHomeLayoutOptions(locale);
   const userBubbleOptions = getUserBubbleStyleOptions(locale);
 
+  // Optimistic pill states so clicking Light/Dark, Visual Style, or UI Density starts
+  // the GPU-composited .wf-sliding-thumb glide on Frame 0 before the heavy root restyle runs.
+  const [optimisticTheme, setOptimisticTheme] = React.useState<"dark" | "light">(theme);
+  const [optimisticStyle, setOptimisticStyle] = React.useState<UiPrefs["uiStyle"]>(
+    uiPrefs.uiStyle || "apple"
+  );
+  const [optimisticDensity, setOptimisticDensity] = React.useState<UiPrefs["uiDensity"]>(
+    uiPrefs.uiDensity
+  );
+  const deferredCommitRafRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    setOptimisticTheme(theme);
+  }, [theme]);
+  React.useEffect(() => {
+    setOptimisticStyle(uiPrefs.uiStyle || "apple");
+  }, [uiPrefs.uiStyle]);
+  React.useEffect(() => {
+    setOptimisticDensity(uiPrefs.uiDensity);
+  }, [uiPrefs.uiDensity]);
+  React.useEffect(
+    () => () => {
+      if (deferredCommitRafRef.current !== null) {
+        window.cancelAnimationFrame(deferredCommitRafRef.current);
+      }
+    },
+    []
+  );
+
+  const scheduleAfterPillGlideStarts = (commitFn: () => void) => {
+    if (deferredCommitRafRef.current !== null) {
+      window.cancelAnimationFrame(deferredCommitRafRef.current);
+    }
+    // Wait one paint frame so the browser starts the GPU transform transition on .wf-sliding-thumb
+    // immediately on click with 0ms freeze, then commit the root attribute change on the next frame.
+    deferredCommitRafRef.current = window.requestAnimationFrame(() => {
+      deferredCommitRafRef.current = window.requestAnimationFrame(() => {
+        deferredCommitRafRef.current = null;
+        commitFn();
+      });
+    });
+  };
+
   if (section === "appearance") {
     return (
       <div key="panel-appearance" className={`ade-settings-grid ${tabPanelAnimClass}`.trim()} data-testid="settings-appearance-section">
@@ -256,21 +299,33 @@ export const ThemeTab: React.FC<ThemeTabProps> = React.memo(({
                 <strong>{t("appearance.themeMode")}</strong>
                 <span>{t("appearance.themeModeDesc")}</span>
               </div>
-              <SlidingIndicatorTrack activeKey={theme} className="ag-seg-pill" role="radiogroup" ariaLabel={t("appearance.themeMode")}>
+              <SlidingIndicatorTrack activeKey={optimisticTheme} className="ag-seg-pill" role="radiogroup" ariaLabel={t("appearance.themeMode")}>
                 <button
                   type="button"
-                  className={`ag-seg-opt ${theme === "light" ? "active" : ""}`}
+                  className={`ag-seg-opt ${optimisticTheme === "light" ? "active" : ""}`}
                   title={t("appearance.light")}
-                  onClick={() => theme !== "light" && onToggleTheme()}
+                  onClick={() => {
+                    if (optimisticTheme === "light") return;
+                    setOptimisticTheme("light");
+                    scheduleAfterPillGlideStarts(() => {
+                      if (theme !== "light") onToggleTheme();
+                    });
+                  }}
                 >
                   <Sun size={14} />
                   <span>{t("appearance.light")}</span>
                 </button>
                 <button
                   type="button"
-                  className={`ag-seg-opt ${theme === "dark" ? "active" : ""}`}
+                  className={`ag-seg-opt ${optimisticTheme === "dark" ? "active" : ""}`}
                   title={t("appearance.dark")}
-                  onClick={() => theme !== "dark" && onToggleTheme()}
+                  onClick={() => {
+                    if (optimisticTheme === "dark") return;
+                    setOptimisticTheme("dark");
+                    scheduleAfterPillGlideStarts(() => {
+                      if (theme !== "dark") onToggleTheme();
+                    });
+                  }}
                 >
                   <Moon size={14} />
                   <span>{t("appearance.dark")}</span>
@@ -282,16 +337,16 @@ export const ThemeTab: React.FC<ThemeTabProps> = React.memo(({
               <div className="ade-settings-label">
                 <strong>{t("appearance.uiStyle")}</strong>
                 <span>
-                  {uiPrefs.uiStyle === "google"
+                  {optimisticStyle === "google"
                     ? pick("Google M3 · 胶囊按钮、蓝调色调填充与开阔排版", "Google M3 · Pill controls, tonal blue accents, and airy spacing")
-                    : uiPrefs.uiStyle === "soft"
+                    : optimisticStyle === "soft"
                       ? pick("暖灰柔光 · 大圆角同心曲线与暖米灰底色", "Warm Soft · Generous concentric radii with warm stone surfaces")
-                      : uiPrefs.uiStyle === "graphite"
+                      : optimisticStyle === "graphite"
                         ? pick("极简工程师 · 紧凑利落方角与高对比细描边", "Graphite Engineer · Crisp compact radii and high-contrast hairlines")
                         : pick("Apple HIG · macOS 同心圆角、纯净分层与克制控件", "Apple HIG · Concentric macOS radii, clean layering, and restrained chrome")}
                 </span>
               </div>
-              <SlidingIndicatorTrack activeKey={uiPrefs.uiStyle || "apple"} className="ag-seg-pill" role="radiogroup" ariaLabel={t("appearance.uiStyle")}>
+              <SlidingIndicatorTrack activeKey={optimisticStyle || "apple"} className="ag-seg-pill" role="radiogroup" ariaLabel={t("appearance.uiStyle")}>
                 {([
                   { id: "apple", label: "Apple HIG" },
                   { id: "google", label: "Google M3" },
@@ -301,8 +356,12 @@ export const ThemeTab: React.FC<ThemeTabProps> = React.memo(({
                   <button
                     key={item.id}
                     type="button"
-                    className={`ag-seg-opt ${(uiPrefs.uiStyle || "apple") === item.id ? "active" : ""}`}
-                    onClick={() => patchUiPrefs({ uiStyle: item.id })}
+                    className={`ag-seg-opt ${(optimisticStyle || "apple") === item.id ? "active" : ""}`}
+                    onClick={() => {
+                      if ((optimisticStyle || "apple") === item.id) return;
+                      setOptimisticStyle(item.id);
+                      scheduleAfterPillGlideStarts(() => patchUiPrefs({ uiStyle: item.id }));
+                    }}
                   >
                     <span>{item.label}</span>
                   </button>
@@ -488,7 +547,7 @@ export const ThemeTab: React.FC<ThemeTabProps> = React.memo(({
                 <strong>{t("appearance.density")}</strong>
                 <span>{t("appearance.densityDesc")}</span>
               </div>
-              <SlidingIndicatorTrack activeKey={uiPrefs.uiDensity} className="ag-seg-pill" role="radiogroup" ariaLabel={t("appearance.density")}>
+              <SlidingIndicatorTrack activeKey={optimisticDensity} className="ag-seg-pill" role="radiogroup" ariaLabel={t("appearance.density")}>
                 {([
                   { id: "compact", label: t("appearance.densityCompact") },
                   { id: "default", label: t("appearance.densityDefault") },
@@ -497,8 +556,12 @@ export const ThemeTab: React.FC<ThemeTabProps> = React.memo(({
                   <button
                     key={item.id}
                     type="button"
-                    className={`ag-seg-opt ${uiPrefs.uiDensity === item.id ? "active" : ""}`}
-                    onClick={() => patchUiPrefs({ uiDensity: item.id })}
+                    className={`ag-seg-opt ${optimisticDensity === item.id ? "active" : ""}`}
+                    onClick={() => {
+                      if (optimisticDensity === item.id) return;
+                      setOptimisticDensity(item.id);
+                      scheduleAfterPillGlideStarts(() => patchUiPrefs({ uiDensity: item.id }));
+                    }}
                   >
                     <span>{item.label}</span>
                   </button>

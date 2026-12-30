@@ -299,12 +299,28 @@ CREATE VIRTUAL TABLE IF NOT EXISTS supervisor_messages_fts USING fts5(
     fts_tokens
 );
 
+CREATE TABLE IF NOT EXISTS usage_ledger (
+    ledger_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
+    uncached_input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    thought_tokens INTEGER NOT NULL DEFAULT 0,
+    step_delta INTEGER NOT NULL DEFAULT 0,
+    recorded_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_sup_sessions_run ON supervisor_sessions(run_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sup_events_session ON supervisor_events(session_id, seq ASC);
 CREATE INDEX IF NOT EXISTS idx_bot_runs_bot ON bot_runs(bot_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_prog_units_prog ON program_units(program_id);
 CREATE INDEX IF NOT EXISTS idx_prog_slices_unit ON program_slices(program_id, unit_id, slice_order ASC);
 CREATE INDEX IF NOT EXISTS idx_prog_board_prog ON program_board_reviews(program_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_ledger_recorded_at ON usage_ledger(recorded_at);
+CREATE INDEX IF NOT EXISTS idx_usage_ledger_session ON usage_ledger(session_id);
 ";
 
 fn table_columns(conn: &Connection, table: &str) -> Vec<(String, i64)> {

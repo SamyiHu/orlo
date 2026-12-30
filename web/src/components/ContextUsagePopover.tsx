@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { CacheIndicator } from "./MiniCacheMeter";
+import { ModalDialog } from "./ModalDialog";
 import { SelectPopover } from "./SelectPopover";
 import {
   DEFAULT_FOOTER_BAR_VISIBILITY,
@@ -448,6 +449,18 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
     if (!configOpen) return;
     void loadProviders();
   }, [configOpen, loadProviders]);
+
+  const openConfigModal = useCallback(() => {
+    setOpenPanel(null);
+    setConfigOpen(true);
+  }, []);
+
+  useEffect(() => {
+    if (!openPanel) return;
+    const onModalOpened = () => setOpenPanel(null);
+    window.addEventListener("wf:modal-opened", onModalOpened);
+    return () => window.removeEventListener("wf:modal-opened", onModalOpened);
+  }, [openPanel]);
 
   const updatePanelCoords = useCallback(() => {
     const el = rootRef.current;
@@ -1282,7 +1295,7 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
               onClick={() =>
                 hasData
                   ? setOpenPanel((cur) => (cur === "quota" ? null : "quota"))
-                  : setConfigOpen(true)
+                  : openConfigModal()
               }
               title={
                 hasData
@@ -1832,7 +1845,7 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                 <button
                   type="button"
                   className="ade-usage-text-btn"
-                  onClick={() => setConfigOpen(true)}
+                  onClick={openConfigModal}
                   title={pick("配置自定义用量 / 额度统计数据源", "Configure custom usage & quota sources")}
                 >
                   <Settings2 size={12} />
@@ -1852,7 +1865,7 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                 <button
                   type="button"
                   className="btn btn-secondary btn-xs"
-                  onClick={() => setConfigOpen(true)}
+                  onClick={openConfigModal}
                 >
                   <Plus size={12} />
                   <span>{pick("添加自定义额度源 / 查看推送接口", "Add Quota Source / Push API")}</span>
@@ -1991,16 +2004,14 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
           document.body
         )}
 
-      {/* Custom Usage / Quota Provider Configuration Modal */}
-      {configOpen &&
-        createPortal(
-          <div
-            className="modal-backdrop"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setConfigOpen(false);
-            }}
-          >
-            <div className="modal-card ade-quota-modal">
+      {/* Custom Usage / Quota Provider Configuration Modal (Native Top-Layer <dialog>) */}
+      <ModalDialog
+        open={configOpen}
+        onClose={() => setConfigOpen(false)}
+        ariaLabel={pick("自定义用量与额度统计接口", "Custom Usage & Quota Sources")}
+        testId="custom-quota-sources-modal"
+      >
+        <div className="modal-card ade-quota-modal">
               <div className="modal-header">
                 <span className="modal-title">{pick("自定义用量与额度统计接口", "Custom Usage & Quota Sources")}</span>
                 <button
@@ -2179,9 +2190,7 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                 </div>
               </div>
             </div>
-          </div>,
-          document.body
-        )}
+      </ModalDialog>
     </div>
   );
 };

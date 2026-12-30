@@ -242,8 +242,18 @@ export const useRunStore = create<RunState>((set, get) => ({
 
   selectRun: async (runId) => {
     try {
-      const run = await api.getRun(runId, get().viewMode);
+      const [run, sessRes] = await Promise.all([
+        api.getRun(runId, get().viewMode),
+        api.listRunSessions(runId).catch(() => null),
+      ]);
       const nextSessions = { ...get().liveNodeSessions };
+      for (const s of sessRes?.sessions || []) {
+        if (s.step_id && s.step_id !== "__run_tracker__" && s.session_id) {
+          if (!nextSessions[`${run.run_id}:${s.step_id}`]) {
+            nextSessions[`${run.run_id}:${s.step_id}`] = String(s.session_id);
+          }
+        }
+      }
       for (const st of run.steps || []) {
         const sid = st.output?.session_id || st.suspend_payload?.snapshot?.session_id;
         if (sid) nextSessions[`${run.run_id}:${st.step_id}`] = String(sid);
@@ -361,6 +371,7 @@ export const useRunStore = create<RunState>((set, get) => ({
         if (!closed && es === nextEs) set({ sseConnected: false });
       };
 
+      let externalDbDebounce: ReturnType<typeof setTimeout> | null = null;
       const scheduleSync = (refreshOv = false) => {
         if (refreshDebounce) clearTimeout(refreshDebounce);
         refreshDebounce = setTimeout(() => {
@@ -371,7 +382,16 @@ export const useRunStore = create<RunState>((set, get) => ({
             void get().refreshOverview();
             void get().refreshBots();
           }
-        }, 150);
+        }, 180);
+      };
+      const scheduleLightweightRunSync = () => {
+        if (externalDbDebounce) clearTimeout(externalDbDebounce);
+        externalDbDebounce = setTimeout(() => {
+          externalDbDebounce = null;
+          void get().refreshRuns();
+          const active = get().activeRun;
+          if (active) void get().selectRun(active.run_id);
+        }, 1200);
       };
 
       nextEs.onmessage = (ev) => {
@@ -499,8 +519,17 @@ export const useRunStore = create<RunState>((set, get) => ({
             scheduleSync(true);
             return;
           }
-          if (type === "run_updated" || type === "run_created" || type === "run_deleted" || type === "external_db_changed") {
-            scheduleSync(true);
+          if (type === "external_db_changed") {
+            scheduleLightweightRunSync();
+            return;
+          }
+          if (type === "run_updated" || type === "run_created" || type === "run_deleted") {
+            const src = String(msg.source || payload.source || "");
+            const needsOverview =
+              src.startsWith("plugin") ||
+              src.startsWith("serialkit") ||
+              src.startsWith("workflow");
+            scheduleSync(needsOverview);
           }
         } catch {
           // ignore keepalive / non-json

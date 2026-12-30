@@ -3,18 +3,27 @@ import { OrchestratorSection } from "./OrchestratorSection";
 import { HarnessAvatar } from "./HarnessAvatar";
 import { AcpProviderModal } from "./AcpProviderModal";
 import { ExternalPluginModal } from "./ExternalPluginModal";
+import {
+  PluginInstallModal,
+  PluginMarketplaceSection,
+  PluginMarketplaceSourcesModal,
+  PluginScaffoldModal,
+} from "./PluginHubModals";
 import { ModalDialog } from "./ModalDialog";
 import { SelectPopover } from "./SelectPopover";
 import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
 import { MorphActionButton, type MorphButtonStatus } from "./MorphActionButton";
+import { resolveProviderDisplayName } from "../utils/providerIdentity";
 import { useI18n } from "../i18n";
 import {
   AlertCircle,
+  ArrowUpCircle,
   Check,
   CheckCircle2,
   CircleDot,
   Copy,
   Cpu,
+  Download,
   Edit3,
   ExternalLink,
   Eye,
@@ -24,6 +33,7 @@ import {
   Loader2,
   LogIn,
   MessageSquare,
+  Package,
   Play,
   Plug,
   Plus,
@@ -33,6 +43,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Wand2,
   X,
 } from "lucide-react";
 import { api } from "../api/client";
@@ -58,13 +69,14 @@ import type {
   AcpProviderTestResult,
   AcpProviderUpsertPayload,
   AuthProviderStatus,
+  MarketplaceCatalogItem,
   McpServerConfig,
   PluginInfo,
   SkillInfo,
 } from "../types";
 
 export const PluginsView: React.FC = () => {
-  const { t, pick } = useI18n();
+  const { t, isEn, pick } = useI18n();
   const overview = useRunStore((s) => s.overview);
   const showToast = useRunStore((s) => s.showToast);
   const refreshOverview = useRunStore((s) => s.refreshOverview);
@@ -78,6 +90,7 @@ export const PluginsView: React.FC = () => {
   const setBubbleEnabled = usePluginUiStore((s) => s.setBubbleEnabled);
   const preferredProviderId = useWorkbenchStore((s) => s.preferredProviderId);
   const setPreferredProviderId = useWorkbenchStore((s) => s.setPreferredProviderId);
+  const setSelectedProjectId = useWorkbenchStore((s) => s.setSelectedProjectId);
   const startNewThreadDraft = useWorkbenchStore((s) => s.startNewThreadDraft);
 
   const [plugins, setPlugins] = useState<PluginInfo[]>(() => overview?.plugins || []);
@@ -95,6 +108,17 @@ export const PluginsView: React.FC = () => {
   const [showPluginModal, setShowPluginModal] = useState(false);
   const [pluginModalTab, setPluginModalTab] = useState<"import" | "form">("import");
   const [editingPlugin, setEditingPlugin] = useState<PluginInfo | null>(null);
+  const [pluginsSubTab, setPluginsSubTab] = useState<"installed" | "marketplace">("installed");
+  const [marketplaceItems, setMarketplaceItems] = useState<MarketplaceCatalogItem[]>([]);
+  const [marketplaceSources, setMarketplaceSources] = useState<string[]>([]);
+  const [loadingMarketplace, setLoadingMarketplace] = useState(false);
+  const [installingMarketId, setInstallingMarketId] = useState<string | null>(null);
+  const [checkingPluginUpdates, setCheckingPluginUpdates] = useState(false);
+  const [updatingPluginId, setUpdatingPluginId] = useState<string | null>(null);
+  const [packingPluginId, setPackingPluginId] = useState<string | null>(null);
+  const [showInstallModal, setShowInstallModal] = useState(false);
+  const [showScaffoldModal, setShowScaffoldModal] = useState(false);
+  const [showMarketSourcesModal, setShowMarketSourcesModal] = useState(false);
   const [togglingPluginId, setTogglingPluginId] = useState<string | null>(null);
   const [togglingWorkbenchId, setTogglingWorkbenchId] = useState<string | null>(null);
   const [togglingSurfaceKey, setTogglingSurfaceKey] = useState<string | null>(null);
@@ -229,6 +253,8 @@ export const PluginsView: React.FC = () => {
   useEffect(() => {
     if (sectionFilter === "acp") {
       void handleRefreshAllAuth(true, false);
+    } else if (sectionFilter === "plugins" && marketplaceItems.length === 0) {
+      void loadMarketplace(false);
     }
   }, [sectionFilter]);
 
@@ -558,11 +584,162 @@ export const PluginsView: React.FC = () => {
       if (Array.isArray(res.plugins)) {
         setPlugins(res.plugins);
       }
+      if (usePluginUiStore.getState().activeSplitPluginId === pid) {
+        usePluginUiStore.getState().closePluginSplitPane();
+      }
       void refreshOverview();
-      showToast(`已删除自定义插件「${p.label || pid}」`, "info");
+      void load(false);
+      void loadMarketplace(false);
+      showToast(pick(`已卸载插件「${p.label || pid}」`, `Uninstalled plugin "${p.label || pid}"`), "info");
     } catch (err: any) {
-      showToast(err?.message || "删除插件失败", "error");
+      showToast(err?.message || pick("卸载插件失败", "Failed to uninstall plugin"), "error");
     }
+  };
+
+  const loadMarketplace = async (forceRefresh = false) => {
+    setLoadingMarketplace(true);
+    try {
+      const res = await api.getPluginMarketplace(forceRefresh);
+      setMarketplaceItems(res.plugins || []);
+      setMarketplaceSources(res.sources || []);
+    } catch (err: any) {
+      if (forceRefresh) {
+        showToast(err?.message || pick("刷新插件市场失败", "Failed to refresh plugin marketplace"), "error");
+      }
+    } finally {
+      setLoadingMarketplace(false);
+    }
+  };
+
+  const handleInstallFromMarket = async (item: MarketplaceCatalogItem) => {
+    const src = item.download_url || item.repo || "";
+    if (!src) {
+      showToast(pick("该目录条目缺少仓库或下载链接", "Catalog entry is missing repository or download URL"), "error");
+      return;
+    }
+    setInstallingMarketId(item.id);
+    try {
+      const res = await api.installPlugin({
+        source: src,
+        version: item.download_url ? item.version || undefined : undefined,
+        sha256: item.sha256 || undefined,
+        asset_pattern: item.asset_pattern || undefined,
+        companion_asset_pattern: item.companion_asset_pattern || undefined,
+        plugin_overlay: item.plugin_overlay || undefined,
+        expected_id: item.id,
+        enable: true,
+      });
+      if (Array.isArray(res.plugins)) {
+        setPlugins(res.plugins);
+      }
+      void refreshOverview();
+      void load(true);
+      void loadMarketplace(false);
+      showToast(
+        pick(
+          `已安装「${item.name || item.id}」${res.version ? ` (v${res.version})` : ""}`,
+          `Installed "${item.name_en || item.name || item.id}"${res.version ? ` (v${res.version})` : ""}`
+        ),
+        "ok"
+      );
+    } catch (err: any) {
+      showToast(err?.message || pick("从市场安装失败", "Failed to install from marketplace"), "error");
+    } finally {
+      setInstallingMarketId(null);
+    }
+  };
+
+  const handleCheckPluginUpdates = async () => {
+    setCheckingPluginUpdates(true);
+    try {
+      const res = await api.checkPluginUpdates();
+      if (Array.isArray(res.plugins)) {
+        setPlugins(res.plugins);
+      }
+      void loadMarketplace(false);
+      if (res.checked === 0) {
+        showToast(
+          pick("当前暂无从 GitHub 安装的托管插件", "No GitHub-managed plugins installed yet"),
+          "info"
+        );
+      } else if (res.updates_available > 0) {
+        showToast(
+          pick(
+            `检测到 ${res.updates_available} 个插件有新版本可升级`,
+            `${res.updates_available} plugin update(s) available`
+          ),
+          "ok"
+        );
+      } else {
+        showToast(
+          pick(`已检查 ${res.checked} 个插件，均为最新版本`, `Checked ${res.checked} plugin(s); all up to date`),
+          "ok"
+        );
+      }
+    } catch (err: any) {
+      showToast(err?.message || pick("检查插件更新失败", "Failed to check plugin updates"), "error");
+    } finally {
+      setCheckingPluginUpdates(false);
+    }
+  };
+
+  const handleUpgradeInstalledPlugin = async (p: PluginInfo) => {
+    const pid = p.tool_id || p.id || "";
+    if (!pid) return;
+    setUpdatingPluginId(pid);
+    try {
+      const res = await api.updatePlugin(pid);
+      if (Array.isArray(res.plugins)) {
+        setPlugins(res.plugins);
+      }
+      void refreshOverview();
+      void load(true);
+      void loadMarketplace(false);
+      showToast(
+        pick(
+          `已将「${p.label || pid}」升级至 v${res.version || "latest"}`,
+          `Upgraded "${p.label || pid}" to v${res.version || "latest"}`
+        ),
+        "ok"
+      );
+    } catch (err: any) {
+      showToast(err?.message || pick("升级插件失败", "Failed to upgrade plugin"), "error");
+    } finally {
+      setUpdatingPluginId(null);
+    }
+  };
+
+  const handlePackInstalledPlugin = async (p: PluginInfo) => {
+    const pid = p.tool_id || p.id || "";
+    const instDir = p.install_meta?.install_dir;
+    if (!pid || !instDir) return;
+    setPackingPluginId(pid);
+    try {
+      const res = await api.packPlugin(instDir);
+      void navigator.clipboard?.writeText(res.zip_path);
+      showToast(
+        pick(
+          `已打包 ${res.zip_path}（路径已复制，SHA-256: ${res.sha256.slice(0, 12)}…）`,
+          `Packed ${res.zip_path} (path copied, SHA-256: ${res.sha256.slice(0, 12)}…)`
+        ),
+        "ok"
+      );
+    } catch (err: any) {
+      showToast(err?.message || pick("打包插件失败", "Failed to package plugin"), "error");
+    } finally {
+      setPackingPluginId(null);
+    }
+  };
+
+  const handleDevelopPluginInChat = async (pid: string, projectId?: string | null, openSplit = false) => {
+    await refreshOverview();
+    const targetProject = projectId || `plugin-${pid}`;
+    setSelectedProjectId(targetProject);
+    startNewThreadDraft();
+    if (openSplit) {
+      usePluginUiStore.getState().openPluginSplitPane(pid);
+    }
+    setActiveTab("threads");
   };
 
   const handleToggleSkillPreview = async (name: string) => {
@@ -793,7 +970,7 @@ export const PluginsView: React.FC = () => {
                 className={`ade-pill-tab ${sectionFilter === "plugins" ? "active" : ""}`}
                 onClick={() => switchSection("plugins")}
               >
-                <span>外部插件</span>
+                <span>{pick("外部插件", "Plugins")}</span>
                 {queryLower && filteredPlugins.length > 0 && (
                   <span className="badge badge-accent mono" style={{ height: 16, padding: "0 5px", fontSize: 10 }}>
                     {filteredPlugins.length}
@@ -808,7 +985,7 @@ export const PluginsView: React.FC = () => {
               onClick={() => void load(true)}
             >
               <RefreshCw size={13} className={probing ? "spin" : ""} />
-              <span>{probing ? "检测中..." : "检测状态"}</span>
+              <span>{probing ? pick("检测中...", "Probing…") : pick("检测状态", "Probe Status")}</span>
             </button>
           </div>
         </div>
@@ -923,11 +1100,14 @@ export const PluginsView: React.FC = () => {
                       <div className={`ade-engine-card ${avail ? "" : "is-muted"}`}>
                         <div className="ade-engine-card-top">
                           <div className={`ade-dir-icon ${avail ? getProviderTone(pid) : "tone-slate"}`}>
-                            <HarnessAvatar providerId={pid} size={20} />
+                            <HarnessAvatar providerId={pid} icon={prov.icon} size={20} />
                           </div>
                           <div className="ade-dir-body">
                             <div className="ade-dir-title-row">
-                              <span className="ade-dir-name">{prov.label || prov.name || pid}</span>
+                              <span className="ade-dir-name" title={`${resolveProviderDisplayName(pid, [prov], isEn)} (${pid})`}>
+                                {resolveProviderDisplayName(pid, [prov], isEn)}
+                              </span>
+                              <span className="ade-dir-tag mono" style={{ opacity: 0.78 }}>{pid}</span>
                               <span
                                 className={`ade-dir-dot ${avail ? "online" : ""}`}
                                 title={avail ? "已就绪" : prov.enabled === false ? "已停用" : "未检测到命令"}
@@ -1498,37 +1678,84 @@ export const PluginsView: React.FC = () => {
           </section>
         )}
 
-        {/* Section 2: External Tool / Hardware Plugins */}
+        {/* Section 2: External Tool / Hardware Plugins & Marketplace */}
         {sectionFilter === "plugins" && (
           <section className="ade-dir-section">
             <div
               className="ade-dir-section-head"
               style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}
             >
-              <div>
-                <h3>外部工具与硬件插件</h3>
+              <div style={{ flex: "1 1 280px", minWidth: 0 }}>
+                <h3>{pick("外部工具与硬件插件", "External Tools & Hardware Plugins")}</h3>
                 <p>
-                  工作流与日常 Agent 均可通过 MCP / 工具总线调用（{effectivePlugins.filter((x) => x.enabled).length}/{effectivePlugins.length} 已启用 · {onlinePluginsCount} 在线）。
+                  {pick(
+                    `支持 UI 面板 + MCP 工具 + SKILL.md 三位一体按需安装（${effectivePlugins.filter((x) => x.enabled).length}/${effectivePlugins.length} 已启用 · ${onlinePluginsCount} 在线）。`,
+                    `Install UI panels, MCP servers, and bundled SKILL.md packages on demand (${effectivePlugins.filter((x) => x.enabled).length}/${effectivePlugins.length} enabled · ${onlinePluginsCount} online).`
+                  )}
                 </p>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", flexShrink: 0 }}>
+                <SlidingIndicatorTrack
+                  activeKey={pluginsSubTab}
+                  className="ade-pill-tabs"
+                  role="tablist"
+                  ariaLabel={pick("插件视图切换", "Plugin view tabs")}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={pluginsSubTab === "installed"}
+                    data-testid="plugins-subtab-installed"
+                    className={`ade-pill-tab ${pluginsSubTab === "installed" ? "active" : ""}`}
+                    onClick={() => setPluginsSubTab("installed")}
+                  >
+                    <span>
+                      {pick("已安装", "Installed")} ({effectivePlugins.length})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={pluginsSubTab === "marketplace"}
+                    data-testid="plugins-subtab-marketplace"
+                    className={`ade-pill-tab ${pluginsSubTab === "marketplace" ? "active" : ""}`}
+                    onClick={() => {
+                      setPluginsSubTab("marketplace");
+                      if (marketplaceItems.length === 0) {
+                        void loadMarketplace(false);
+                      }
+                    }}
+                  >
+                    <span>
+                      {pick("插件市场", "Marketplace")}
+                      {marketplaceItems.length > 0 ? ` (${marketplaceItems.length})` : ""}
+                    </span>
+                  </button>
+                </SlidingIndicatorTrack>
+
                 <button
                   type="button"
                   className="btn btn-sm btn-secondary"
-                  data-testid="plugin-import-btn"
-                  onClick={() => {
-                    setEditingPlugin(null);
-                    setPluginModalTab("import");
-                    setShowPluginModal(true);
-                  }}
+                  disabled={checkingPluginUpdates}
+                  data-testid="plugin-check-updates-btn"
+                  onClick={() => void handleCheckPluginUpdates()}
                 >
-                  <Upload size={13} />
-                  <span>导入插件</span>
+                  {checkingPluginUpdates ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
+                  <span>{pick("检查更新", "Check Updates")}</span>
                 </button>
                 <button
                   type="button"
                   className="btn btn-sm btn-secondary"
-                  data-testid="plugin-add-btn"
+                  data-testid="plugin-scaffold-open-btn"
+                  onClick={() => setShowScaffoldModal(true)}
+                >
+                  <Wand2 size={13} />
+                  <span>{pick("创建模板", "Create Template")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-secondary"
+                  data-testid="plugin-import-btn"
                   onClick={() => {
                     setEditingPlugin(null);
                     setPluginModalTab("form");
@@ -1536,13 +1763,33 @@ export const PluginsView: React.FC = () => {
                   }}
                 >
                   <Plus size={13} />
-                  <span>添加插件</span>
+                  <span>{pick("手动配置", "Manual Setup")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  data-testid="plugin-install-open-btn"
+                  onClick={() => setShowInstallModal(true)}
+                >
+                  <Download size={13} />
+                  <span>{pick("安装插件包", "Install Package")}</span>
                 </button>
               </div>
             </div>
 
-            {filteredPlugins.length === 0 ? (
-              <div className="ade-dir-empty">没有匹配的外部插件</div>
+            {pluginsSubTab === "marketplace" ? (
+              <PluginMarketplaceSection
+                items={marketplaceItems}
+                loading={loadingMarketplace}
+                searchQuery={searchQuery}
+                installingId={installingMarketId}
+                onRefresh={() => void loadMarketplace(true)}
+                onOpenSourcesModal={() => setShowMarketSourcesModal(true)}
+                onOpenDirectInstall={() => setShowInstallModal(true)}
+                onInstallItem={(item) => void handleInstallFromMarket(item)}
+              />
+            ) : filteredPlugins.length === 0 ? (
+              <div className="ade-dir-empty">{pick("没有匹配的已安装插件", "No matching installed plugins")}</div>
             ) : (
               <div className="ade-engine-grid">
                 {filteredPlugins.map((p) => {
@@ -1551,9 +1798,20 @@ export const PluginsView: React.FC = () => {
                   const isEnabled = isCore || Boolean(p.enabled);
                   const st = String(p.live_status || p.status || "CONFIGURED").toUpperCase();
                   const ok = isEnabled && (st === "ONLINE" || st === "READY");
+                  const rawDetail = p.probe_detail || p.detail || p.description || "";
+                  const localizedRawDetail =
+                    rawDetail === "原生模块就绪"
+                      ? pick("原生模块就绪", "Native module ready")
+                      : rawDetail === "核心工作流运行时就绪"
+                        ? pick("核心工作流运行时就绪", "Core workflow runtime ready")
+                        : rawDetail === "未配置访问地址"
+                          ? pick("未配置访问地址", "Endpoint not configured")
+                          : rawDetail === "本地桥接脚本就绪"
+                            ? pick("本地桥接脚本就绪", "Local bridge script ready")
+                            : rawDetail;
                   const detailText = !isEnabled
-                    ? "已停用"
-                    : p.probe_detail || p.detail || p.description || "已注册插件";
+                    ? pick("已停用", "Disabled")
+                    : localizedRawDetail || pick("已注册插件", "Registered plugin");
                   const urlLabel = isCore
                     ? typeof window !== "undefined"
                       ? window.location.host
@@ -1561,12 +1819,18 @@ export const PluginsView: React.FC = () => {
                     : p.web_url
                       ? p.web_url.replace(/^https?:\/\//, "")
                       : "";
+                  const srcKind = p.install_meta?.source_kind || "";
+                  const srcRepo = p.install_meta?.repo || "";
                   const metaText = [
                     p.latency_ms != null && isEnabled && !detailText.includes(`${p.latency_ms}ms`) ? `${p.latency_ms}ms` : "",
-                    urlLabel,
+                    srcRepo || urlLabel,
                   ]
                     .filter(Boolean)
                     .join(" · ");
+                  const verText = (p.version || p.install_meta?.version || "").replace(/^v/, "");
+                  const bundledSkills = Array.isArray(p.bundled_skills) ? p.bundled_skills : [];
+                  const hasUpdate = Boolean(p.install_meta?.update_available && p.install_meta?.latest_version);
+                  const isLocalDev = srcKind === "scaffold" || srcKind === "local_dir";
                   const uiCapable = isPluginUiCapable(p);
                   const inDock = uiCapable ? resolveDockVisible(p, dockVisibleMap) : false;
                   const inHeader = !isCore && isEnabled ? resolveHeaderVisible(p, headerVisibleMap) : false;
@@ -1596,8 +1860,54 @@ export const PluginsView: React.FC = () => {
                                 className={`ade-dir-dot ${ok ? "online" : isEnabled ? "warn" : ""}`}
                                 title={isEnabled ? st : "DISABLED"}
                               />
-                              {p.has_mcp && <span className="ade-dir-tag mono">MCP</span>}
-                              {p.is_custom && <span className="ade-dir-tag">自定义</span>}
+                              {verText && (
+                                <span className="ade-dir-tag mono" style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}>
+                                  v{verText}
+                                </span>
+                              )}
+                              {p.has_mcp && (
+                                <span className="ade-dir-tag mono" style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}>
+                                  MCP
+                                </span>
+                              )}
+                              {srcKind === "github" && (
+                                <span className="ade-dir-tag cyan" style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}>
+                                  GitHub
+                                </span>
+                              )}
+                              {isLocalDev && (
+                                <span className="ade-dir-tag violet" style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}>
+                                  {pick("本地开发", "Local Dev")}
+                                </span>
+                              )}
+                              {bundledSkills.length > 0 && (
+                                <button
+                                  type="button"
+                                  className="ade-dir-tag emerald"
+                                  style={{
+                                    whiteSpace: "nowrap",
+                                    flexShrink: 0,
+                                    lineHeight: 1,
+                                    cursor: "pointer",
+                                    border: "none",
+                                  }}
+                                  title={pick(
+                                    `已挂载随包 Skill：${bundledSkills.join(", ")}（点击查看）`,
+                                    `Bundled Skill(s): ${bundledSkills.join(", ")} (click to inspect)`
+                                  )}
+                                  onClick={() => {
+                                    setSearchQuery(bundledSkills[0]);
+                                    switchSection("skills");
+                                  }}
+                                >
+                                  Skill · {bundledSkills.length}
+                                </button>
+                              )}
+                              {p.is_custom && !srcKind && (
+                                <span className="ade-dir-tag" style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}>
+                                  {pick("自定义", "Custom")}
+                                </span>
+                              )}
                             </div>
                             <div className="ade-dir-desc" title={p.description || detailText}>
                               {detailText}
@@ -1605,11 +1915,13 @@ export const PluginsView: React.FC = () => {
                           </div>
                           <div style={{ flexShrink: 0, display: "flex", alignItems: "center" }}>
                             {isCore ? (
-                              <span className="ade-dir-tag accent">核心内置</span>
+                              <span className="ade-dir-tag accent" style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}>
+                                {pick("核心内置", "Core Built-in")}
+                              </span>
                             ) : (
                               <label
                                 className="ade-switch"
-                                title={isEnabled ? "已启用，点击停用" : "已停用，点击启用"}
+                                title={isEnabled ? pick("已启用，点击停用", "Enabled — click to disable") : pick("已停用，点击启用", "Disabled — click to enable")}
                               >
                                 <input
                                   type="checkbox"
@@ -1631,7 +1943,7 @@ export const PluginsView: React.FC = () => {
                               </span>
                             ) : (
                               <span className="ade-engine-cmd mono">
-                                {p.has_bridge ? "本地桥接" : pid}
+                                {p.has_bridge ? pick("本地桥接", "Local Bridge") : pid}
                               </span>
                             )}
                           </div>
@@ -1640,45 +1952,60 @@ export const PluginsView: React.FC = () => {
                               <div
                                 className="ade-surface-toggle-group"
                                 role="group"
-                                aria-label="插件承载表面多选开关"
+                                aria-label={pick("插件承载表面多选开关", "Plugin UI surface toggles")}
                               >
                                 {canToggleWorkbench && (
                                   <button
                                     type="button"
                                     className={`ade-dir-ghost-toggle ${inWorkbench ? "active" : ""}`}
+                                    style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}
                                     aria-pressed={inWorkbench}
                                     data-testid={`plugin-workbench-toggle-${pid}`}
                                     disabled={togglingWorkbenchId === pid}
-                                    title={inWorkbench ? "已挂载为左侧一级工作台，点击取消" : "挂载为左侧一级工作台"}
+                                    title={
+                                      inWorkbench
+                                        ? pick("已挂载为左侧一级工作台，点击取消", "Mounted in left sidebar — click to hide")
+                                        : pick("挂载为左侧一级工作台", "Mount in left sidebar")
+                                    }
                                     onClick={() => void handleTogglePluginWorkbench(p)}
                                   >
-                                    工作台
+                                    {pick("工作台", "Workbench")}
                                   </button>
                                 )}
                                 {canToggleHeader && (
                                   <button
                                     type="button"
                                     className={`ade-dir-ghost-toggle ${inHeader ? "active" : ""}`}
+                                    style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}
                                     aria-pressed={inHeader}
                                     data-testid={`plugin-header-toggle-${pid}`}
                                     disabled={togglingSurfaceKey === `header:${pid}`}
-                                    title={inHeader ? "已显示在对话顶栏，点击隐藏" : "显示在对话顶栏"}
+                                    title={
+                                      inHeader
+                                        ? pick("已显示在对话顶栏，点击隐藏", "Shown in chat header — click to hide")
+                                        : pick("显示在对话顶栏", "Show in chat header")
+                                    }
                                     onClick={() => void handleTogglePluginHeader(p)}
                                   >
-                                    顶栏
+                                    {pick("顶栏", "Header")}
                                   </button>
                                 )}
                                 {canToggleSplit && (
                                   <button
                                     type="button"
                                     className={`ade-dir-ghost-toggle ${inSplitPane ? "active" : ""}`}
+                                    style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}
                                     aria-pressed={inSplitPane}
                                     data-testid={`plugin-split-toggle-${pid}`}
                                     disabled={togglingSurfaceKey === `split:${pid}`}
-                                    title={inSplitPane ? "已开启右侧分栏打开能力，点击关闭" : "开启右侧分栏打开能力"}
+                                    title={
+                                      inSplitPane
+                                        ? pick("已开启右侧分栏打开能力，点击关闭", "Right split-pane enabled — click to disable")
+                                        : pick("开启右侧分栏打开能力", "Enable right split-pane")
+                                    }
                                     onClick={() => void handleTogglePluginSplitPane(p)}
                                   >
-                                    分栏
+                                    {pick("分栏", "Split")}
                                   </button>
                                 )}
                                 {uiCapable && isEnabled && (
@@ -1686,46 +2013,98 @@ export const PluginsView: React.FC = () => {
                                     <button
                                       type="button"
                                       className={`ade-dir-ghost-toggle ${inDock ? "active" : ""}`}
+                                      style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}
                                       aria-pressed={inDock}
-                                      title={inDock ? "已显示在对话底栏，点击隐藏" : "显示在对话底栏"}
+                                      title={
+                                        inDock
+                                          ? pick("已显示在对话底栏，点击隐藏", "Shown in bottom dock — click to hide")
+                                          : pick("显示在对话底栏", "Show in bottom dock")
+                                      }
                                       onClick={() => {
                                         setDockVisible(pid, !inDock);
                                         showToast(
                                           !inDock
-                                            ? `已将「${p.label || pid}」加入对话底栏`
-                                            : `已从对话底栏隐藏「${p.label || pid}」`,
+                                            ? pick(`已将「${p.label || pid}」加入对话底栏`, `Added "${p.label || pid}" to bottom dock`)
+                                            : pick(`已从对话底栏隐藏「${p.label || pid}」`, `Hidden "${p.label || pid}" from bottom dock`),
                                           "info"
                                         );
                                       }}
                                     >
-                                      底栏
+                                      {pick("底栏", "Dock")}
                                     </button>
                                     <button
                                       type="button"
                                       className={`ade-dir-ghost-toggle ${inBubble ? "active" : ""}`}
+                                      style={{ whiteSpace: "nowrap", flexShrink: 0, lineHeight: 1 }}
                                       aria-pressed={inBubble}
-                                      title={inBubble ? "已开启桌面悬浮球，点击关闭" : "开启三态悬浮球"}
+                                      title={
+                                        inBubble
+                                          ? pick("已开启桌面悬浮球，点击关闭", "Floating orb enabled — click to disable")
+                                          : pick("开启三态悬浮球", "Enable floating orb")
+                                      }
                                       onClick={() => {
                                         setBubbleEnabled(pid, !inBubble);
                                         showToast(
                                           !inBubble
-                                            ? `已开启「${p.label || pid}」悬浮球`
-                                            : `已关闭「${p.label || pid}」悬浮球`,
+                                            ? pick(`已开启「${p.label || pid}」悬浮球`, `Enabled "${p.label || pid}" floating orb`)
+                                            : pick(`已关闭「${p.label || pid}」悬浮球`, `Disabled "${p.label || pid}" floating orb`),
                                           "info"
                                         );
                                       }}
                                     >
-                                      浮球
+                                      {pick("浮球", "Orb")}
                                     </button>
                                   </>
                                 )}
                               </div>
                             )}
+                            {hasUpdate && !isCore && (
+                              <button
+                                type="button"
+                                className="ade-dir-btn primary"
+                                disabled={updatingPluginId === pid}
+                                data-testid={`plugin-upgrade-${pid}`}
+                                onClick={() => void handleUpgradeInstalledPlugin(p)}
+                              >
+                                {updatingPluginId === pid ? <Loader2 size={12} className="spin" /> : <ArrowUpCircle size={12} />}
+                                <span>
+                                  {pick(
+                                    `升级 v${String(p.install_meta?.latest_version || "").replace(/^v/, "")}`,
+                                    `Update v${String(p.install_meta?.latest_version || "").replace(/^v/, "")}`
+                                  )}
+                                </span>
+                              </button>
+                            )}
+                            {isLocalDev && !isCore && p.install_meta?.install_dir && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="ade-dir-btn"
+                                  disabled={packingPluginId === pid}
+                                  data-testid={`plugin-pack-${pid}`}
+                                  title={pick("打包为可发布的 .zip 压缩包并生成 SHA-256", "Pack into distributable .zip with SHA-256")}
+                                  onClick={() => void handlePackInstalledPlugin(p)}
+                                >
+                                  {packingPluginId === pid ? <Loader2 size={12} className="spin" /> : <Package size={12} />}
+                                  <span>{pick("打包", "Pack")}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="ade-dir-btn"
+                                  data-testid={`plugin-dev-chat-${pid}`}
+                                  title={pick("在对话中打开该插件工程让 AI 继续开发", "Open plugin project in Chat to iterate with AI")}
+                                  onClick={() => void handleDevelopPluginInChat(pid, null, Boolean(p.has_client_bundle))}
+                                >
+                                  <MessageSquare size={12} />
+                                  <span>{pick("AI 开发", "AI Dev")}</span>
+                                </button>
+                              </>
+                            )}
                             {!isCore && (
                               <button
                                 type="button"
                                 className="ade-dir-icon-btn"
-                                title="配置插件参数"
+                                title={pick("配置插件参数", "Configure plugin")}
                                 data-testid={`plugin-edit-${pid}`}
                                 onClick={() => {
                                   setEditingPlugin(p);
@@ -1740,7 +2119,7 @@ export const PluginsView: React.FC = () => {
                               <button
                                 type="button"
                                 className="ade-dir-icon-btn danger"
-                                title="删除自定义插件"
+                                title={pick("卸载插件", "Uninstall plugin")}
                                 data-testid={`plugin-delete-${pid}`}
                                 onClick={() => void handleDeletePlugin(p)}
                               >
@@ -1755,7 +2134,7 @@ export const PluginsView: React.FC = () => {
                                 onClick={() => void handleStartSerialkit()}
                               >
                                 <Play size={12} />
-                                <span>{startingSk ? "启动中" : "启动"}</span>
+                                <span>{startingSk ? pick("启动中", "Starting…") : pick("启动", "Start")}</span>
                               </button>
                             )}
                             {!isCore && isEnabled && inWorkbench && (
@@ -1764,22 +2143,25 @@ export const PluginsView: React.FC = () => {
                                 className="ade-dir-btn primary"
                                 data-testid={`plugin-open-workbench-${pid}`}
                                 style={{ whiteSpace: "nowrap", flexShrink: 0 }}
-                                title={`进入「${p.ui?.nav_label || p.label || pid}」全屏工作台`}
+                                title={pick(
+                                  `进入「${p.ui?.nav_label || p.label || pid}」全屏工作台`,
+                                  `Open "${p.ui?.nav_label || p.label || pid}" full workbench`
+                                )}
                                 onClick={() => setActiveTab(makePluginWorkbenchTab(pid))}
                               >
                                 <LayoutGrid size={12} />
-                                <span>进入工作台</span>
+                                <span>{pick("进入工作台", "Workbench")}</span>
                               </button>
                             )}
                             {!isCore && (uiCapable || p.web_url) && isEnabled && (
                               <button
                                 type="button"
                                 className="ade-dir-btn"
-                                title={`在悬浮窗打开 ${p.label || pid}`}
+                                title={pick(`在悬浮窗打开 ${p.label || pid}`, `Open ${p.label || pid} in floating window`)}
                                 onClick={() => openPluginFloatingWindow(p)}
                               >
                                 <Globe size={12} />
-                                <span>{p.has_client_bundle ? "编辑器" : "打开"}</span>
+                                <span>{p.has_client_bundle ? pick("编辑器", "Panel") : pick("打开", "Open")}</span>
                               </button>
                             )}
                             {!isCore && p.web_url && (
@@ -1788,7 +2170,7 @@ export const PluginsView: React.FC = () => {
                                 target="_blank"
                                 rel="noreferrer"
                                 className="ade-dir-icon-btn"
-                                title="在外部浏览器打开"
+                                title={pick("在外部浏览器打开", "Open in external browser")}
                               >
                                 <ExternalLink size={13} />
                               </a>
@@ -1817,6 +2199,56 @@ export const PluginsView: React.FC = () => {
                 void refreshOverview();
                 showToast(toastMsg, "ok");
                 void load(true);
+                void loadMarketplace(false);
+              }}
+            />
+
+            <PluginInstallModal
+              open={showInstallModal}
+              onClose={() => setShowInstallModal(false)}
+              onInstalled={(nextPlugins, toastMsg) => {
+                if (Array.isArray(nextPlugins) && nextPlugins.length > 0) {
+                  setPlugins(nextPlugins);
+                }
+                setPluginsSubTab("installed");
+                void refreshOverview();
+                showToast(toastMsg, "ok");
+                void load(true);
+                void loadMarketplace(false);
+              }}
+            />
+
+            <PluginScaffoldModal
+              open={showScaffoldModal}
+              onClose={() => setShowScaffoldModal(false)}
+              onScaffolded={({ pluginId, label: pLabel, targetDir, projectId, plugins: nextPlugins, openInChat }) => {
+                if (Array.isArray(nextPlugins) && nextPlugins.length > 0) {
+                  setPlugins(nextPlugins);
+                }
+                setPluginsSubTab("installed");
+                showToast(
+                  pick(
+                    `已生成插件工程「${pLabel}」(${targetDir})`,
+                    `Created plugin project "${pLabel}" (${targetDir})`
+                  ),
+                  "ok"
+                );
+                void load(true);
+                if (openInChat) {
+                  void handleDevelopPluginInChat(pluginId, projectId, true);
+                } else {
+                  void refreshOverview();
+                }
+              }}
+            />
+
+            <PluginMarketplaceSourcesModal
+              open={showMarketSourcesModal}
+              sources={marketplaceSources}
+              onClose={() => setShowMarketSourcesModal(false)}
+              onSaved={({ items, sources }) => {
+                setMarketplaceItems(items);
+                setMarketplaceSources(sources);
               }}
             />
           </section>
@@ -1826,11 +2258,16 @@ export const PluginsView: React.FC = () => {
         {sectionFilter === "plugins" && (
           <section className="ade-dir-section">
             <div className="ade-dir-section-head">
-              <h3>最近工具调用</h3>
-              <p>记录最近通过插件与工具总线执行的调用明细（共 {recentCalls.length} 条）。</p>
+              <h3>{pick("最近工具调用", "Recent Tool Calls")}</h3>
+              <p>
+                {pick(
+                  `记录最近通过插件与工具总线执行的调用明细（共 ${recentCalls.length} 条）。`,
+                  `Recent tool invocations executed across plugins and the tool bus (${recentCalls.length} total).`
+                )}
+              </p>
             </div>
             {recentCalls.length === 0 ? (
-              <div className="ade-dir-empty">暂无工具调用记录</div>
+              <div className="ade-dir-empty">{pick("暂无工具调用记录", "No recent tool calls")}</div>
             ) : (
               <div className="ade-dir-calls-list">
                 {recentCalls.slice(0, 20).map((c, idx) => (
@@ -1843,7 +2280,7 @@ export const PluginsView: React.FC = () => {
                         {c.run_id} / {c.step_id}
                       </span>
                       <span className={`ade-dir-tag ${c.status === "OK" || c.status === "SUCCEEDED" ? "emerald" : "danger"}`}>
-                        {c.status === "SUCCEEDED" ? "成功" : c.status}
+                        {c.status === "SUCCEEDED" ? pick("成功", "OK") : c.status}
                       </span>
                       <span className="mono" style={{ color: "var(--text-subtle)", fontSize: 11.5 }}>
                         {c.duration_ms}ms

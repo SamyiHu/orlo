@@ -1,12 +1,41 @@
 import React, { useId } from "react";
+import {
+  Bot,
+  Code2,
+  Cpu,
+  Rocket,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  Zap,
+} from "lucide-react";
+import { useRunStore } from "../stores/runStore";
 
 interface HarnessAvatarProps {
   providerId?: string | null;
+  icon?: string | null;
   size?: number;
   className?: string;
 }
 
-type HarnessKind = "agy" | "dsh" | "trae" | "codebuddy" | "opencode" | "claude" | "codex" | "mock" | "generic";
+type HarnessKind =
+  | "agy"
+  | "dsh"
+  | "trae"
+  | "codebuddy"
+  | "opencode"
+  | "claude"
+  | "codex"
+  | "mock"
+  | "sparkles"
+  | "bot"
+  | "cpu"
+  | "terminal"
+  | "zap"
+  | "rocket"
+  | "shield"
+  | "code"
+  | "generic";
 
 function detectHarnessKind(providerId?: string | null): HarnessKind {
   const s = (providerId || "").toLowerCase();
@@ -23,16 +52,89 @@ function detectHarnessKind(providerId?: string | null): HarnessKind {
 
 export const HarnessAvatar: React.FC<HarnessAvatarProps> = ({
   providerId,
+  icon,
   size = 18,
   className = "",
 }) => {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const configuredIcon = useRunStore((s) => {
+    if (icon !== undefined) return icon;
+    if (!providerId) return null;
+    const hit = s.overview?.acp_providers?.find(
+      (p) => (p.provider_id || p.id) === providerId
+    );
+    return hit?.icon ?? null;
+  });
+
+  const rawIcon = String((icon !== undefined ? icon : configuredIcon) || "").trim();
+
+  // 1. Custom uploaded raster Data URL
+  if (rawIcon.startsWith("data:image/")) {
+    return (
+      <img
+        src={rawIcon}
+        alt=""
+        width={size}
+        height={size}
+        className={className}
+        aria-hidden="true"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: Math.max(3, Math.round(size * 0.24)),
+          objectFit: "cover",
+          display: "block",
+          flexShrink: 0,
+        }}
+      />
+    );
+  }
+
+  // 2. Custom short monogram / emoji badge ("text:DS" or direct 1-2 char emoji/monogram)
+  if (rawIcon.startsWith("text:") || (rawIcon && !rawIcon.startsWith("preset:") && Array.from(rawIcon).length <= 2)) {
+    const badgeText = (rawIcon.startsWith("text:") ? rawIcon.slice(5) : rawIcon).trim().slice(0, 2);
+    if (badgeText) {
+      return (
+        <span
+          className={className}
+          aria-hidden="true"
+          style={{
+            width: size,
+            height: size,
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            fontSize: Math.max(9, Math.round(size * 0.68)),
+            fontWeight: 700,
+            lineHeight: 1,
+            color: "var(--accent)",
+            flexShrink: 0,
+            userSelect: "none",
+          }}
+        >
+          {badgeText}
+        </span>
+      );
+    }
+  }
+
+  const presetKey = rawIcon.startsWith("preset:") ? rawIcon.slice(7).trim().toLowerCase() : "";
+  const kind: HarnessKind = (presetKey as HarnessKind) || detectHarnessKind(providerId);
+
+  if (kind === "sparkles") return <Sparkles size={size} className={className} style={{ color: "var(--accent)", flexShrink: 0 }} aria-hidden="true" />;
+  if (kind === "bot") return <Bot size={size} className={className} style={{ color: "var(--accent)", flexShrink: 0 }} aria-hidden="true" />;
+  if (kind === "cpu") return <Cpu size={size} className={className} style={{ color: "var(--accent)", flexShrink: 0 }} aria-hidden="true" />;
+  if (kind === "terminal") return <Terminal size={size} className={className} style={{ color: "currentColor", flexShrink: 0 }} aria-hidden="true" />;
+  if (kind === "zap") return <Zap size={size} className={className} style={{ color: "var(--amber)", flexShrink: 0 }} aria-hidden="true" />;
+  if (kind === "rocket") return <Rocket size={size} className={className} style={{ color: "var(--accent)", flexShrink: 0 }} aria-hidden="true" />;
+  if (kind === "shield") return <ShieldCheck size={size} className={className} style={{ color: "var(--emerald)", flexShrink: 0 }} aria-hidden="true" />;
+  if (kind === "code") return <Code2 size={size} className={className} style={{ color: "var(--accent)", flexShrink: 0 }} aria-hidden="true" />;
+
   const agyGradId = `agy-star-grad-${uid}`;
   const dshGradId = `dsh-whale-grad-${uid}`;
-  const kind = detectHarnessKind(providerId);
 
   if (kind === "agy") {
-    // Antigravity / Gemini: signature 4-point star + orbital arc
+    // Crisp high-contrast Antigravity / Gemini 4-point star + accent spark (sharp at 13px–24px)
     return (
       <svg
         width={size}
@@ -40,35 +142,30 @@ export const HarnessAvatar: React.FC<HarnessAvatarProps> = ({
         viewBox="0 0 24 24"
         fill="none"
         className={className}
+        style={{ display: "block", flexShrink: 0 }}
         aria-hidden="true"
       >
         <defs>
           <linearGradient id={agyGradId} x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#4285F4" />
-            <stop offset="52%" stopColor="#5B7CFA" />
-            <stop offset="100%" stopColor="#22B8CF" />
+            <stop offset="0%" stopColor="#2563EB" />
+            <stop offset="55%" stopColor="#4F46E5" />
+            <stop offset="100%" stopColor="#0891B2" />
           </linearGradient>
         </defs>
-        <ellipse
-          cx="12"
-          cy="12"
-          rx="9.5"
-          ry="4.2"
-          transform="rotate(-28 12 12)"
-          stroke={`url(#${agyGradId})`}
-          strokeWidth="1.5"
-          strokeOpacity="0.65"
+        <path
+          d="M11.5 2.5C12.35 7.9 15.6 11.15 21 12C15.6 12.85 12.35 16.1 11.5 21.5C10.65 16.1 7.4 12.85 2 12C7.4 11.15 10.65 7.9 11.5 2.5Z"
+          fill={`url(#${agyGradId})`}
         />
         <path
-          d="M12 3.2C12.7 8.1 15.9 11.3 20.8 12C15.9 12.7 12.7 15.9 12 20.8C11.3 15.9 8.1 12.7 3.2 12C8.1 11.3 11.3 8.1 12 3.2Z"
-          fill={`url(#${agyGradId})`}
+          d="M18.5 3C18.82 4.8 19.7 5.68 21.5 6C19.7 6.32 18.82 7.2 18.5 9C18.18 7.2 17.3 6.32 15.5 6C17.3 5.68 18.18 4.8 18.5 3Z"
+          fill="#06B6D4"
         />
       </svg>
     );
   }
 
   if (kind === "dsh") {
-    // DeepSeek Harness: cobalt whale / sleek hydrodynamic fin emblem
+    // DeepSeek: crisp cobalt whale silhouette
     return (
       <svg
         width={size}
@@ -76,32 +173,31 @@ export const HarnessAvatar: React.FC<HarnessAvatarProps> = ({
         viewBox="0 0 24 24"
         fill="none"
         className={className}
+        style={{ display: "block", flexShrink: 0 }}
         aria-hidden="true"
       >
         <defs>
           <linearGradient id={dshGradId} x1="2" y1="5" x2="22" y2="20" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#4D6BFE" />
-            <stop offset="100%" stopColor="#3B54D9" />
+            <stop offset="0%" stopColor="#3B5BDB" />
+            <stop offset="100%" stopColor="#2B44B8" />
           </linearGradient>
         </defs>
         <path
-          d="M20.6 9.3c-.6-.3-1.4.1-2 .8-.7.8-1.5 1.3-2.4 1.3-.3 0-.6-.1-.8-.2-.7-2.6-2.9-4.5-5.8-4.7-2.7-.2-5.1 1.1-6.2 3.4-.9 1.9-.6 4.4.8 6.2 1.5 1.9 4 2.9 6.8 2.8 3.3-.1 6.1-1.9 7.6-4.7.8-1.5 1.6-2.9 2.3-3.7.4-.5.3-1-.3-1.2Z"
+          d="M20.8 9.2c-.6-.3-1.4.1-2 .8-.7.8-1.5 1.3-2.4 1.3-.3 0-.6-.1-.8-.2-.7-2.6-2.9-4.5-5.8-4.7-2.8-.2-5.2 1.1-6.3 3.4-.9 1.9-.6 4.4.8 6.2 1.5 1.9 4 2.9 6.8 2.8 3.3-.1 6.1-1.9 7.6-4.7.8-1.5 1.6-2.9 2.3-3.7.4-.5.3-1-.2-1.2Z"
           fill={`url(#${dshGradId})`}
         />
-        <circle cx="8.8" cy="11.8" r="1.15" fill="#FFFFFF" />
+        <circle cx="8.8" cy="11.8" r="1.25" fill="#FFFFFF" />
         <path
-          d="M11.6 14.4c1.2.6 2.8.4 3.9-.5"
+          d="M11.6 14.5c1.2.6 2.8.4 3.9-.5"
           stroke="#FFFFFF"
-          strokeWidth="1.35"
+          strokeWidth="1.45"
           strokeLinecap="round"
-          strokeOpacity="0.88"
         />
       </svg>
     );
   }
 
   if (kind === "trae") {
-    // Trae: crisp emerald/teal diamond-T emblem
     return (
       <svg
         width={size}
@@ -109,21 +205,16 @@ export const HarnessAvatar: React.FC<HarnessAvatarProps> = ({
         viewBox="0 0 24 24"
         fill="none"
         className={className}
+        style={{ display: "block", flexShrink: 0 }}
         aria-hidden="true"
       >
-        <rect x="3.5" y="3.5" width="17" height="17" rx="4.5" stroke="#10B981" strokeWidth="1.7" />
-        <path
-          d="M7.5 8.5H16.5M12 8.5V16.5"
-          stroke="#10B981"
-          strokeWidth="2.1"
-          strokeLinecap="round"
-        />
+        <rect x="3" y="3" width="18" height="18" rx="5" stroke="#059669" strokeWidth="2" />
+        <path d="M7.5 8.5H16.5M12 8.5V16.5" stroke="#059669" strokeWidth="2.2" strokeLinecap="round" />
       </svg>
     );
   }
 
   if (kind === "codebuddy") {
-    // CodeBuddy / WorkBuddy: crisp cyan twin-brackets + spark dot
     return (
       <svg
         width={size}
@@ -131,22 +222,22 @@ export const HarnessAvatar: React.FC<HarnessAvatarProps> = ({
         viewBox="0 0 24 24"
         fill="none"
         className={className}
+        style={{ display: "block", flexShrink: 0 }}
         aria-hidden="true"
       >
         <path
-          d="M9 6.5L4.5 12L9 17.5M15 6.5L19.5 12L15 17.5"
-          stroke="#06B6D4"
-          strokeWidth="1.9"
+          d="M8.8 6.2L4.2 12L8.8 17.8M15.2 6.2L19.8 12L15.2 17.8"
+          stroke="#0891B2"
+          strokeWidth="2.1"
           strokeLinecap="round"
           strokeLinejoin="round"
         />
-        <circle cx="12" cy="12" r="2.1" fill="#06B6D4" />
+        <circle cx="12" cy="12" r="2.2" fill="#0891B2" />
       </svg>
     );
   }
 
   if (kind === "opencode") {
-    // OpenCode: precision geometric terminal frame
     return (
       <svg
         width={size}
@@ -154,23 +245,23 @@ export const HarnessAvatar: React.FC<HarnessAvatarProps> = ({
         viewBox="0 0 24 24"
         fill="none"
         className={className}
+        style={{ display: "block", flexShrink: 0 }}
         aria-hidden="true"
       >
-        <rect x="3" y="4" width="18" height="16" rx="4" stroke="currentColor" strokeWidth="1.8" />
+        <rect x="3" y="4" width="18" height="16" rx="4" stroke="currentColor" strokeWidth="1.9" />
         <path
           d="M8 9.5L11 12L8 14.5"
           stroke="currentColor"
-          strokeWidth="1.8"
+          strokeWidth="1.9"
           strokeLinecap="round"
           strokeLinejoin="round"
         />
-        <path d="M13 14.5H16.2" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+        <path d="M13 14.5H16.5" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
       </svg>
     );
   }
 
   if (kind === "claude") {
-    // Claude: warm terracotta sunburst
     return (
       <svg
         width={size}
@@ -178,9 +269,10 @@ export const HarnessAvatar: React.FC<HarnessAvatarProps> = ({
         viewBox="0 0 24 24"
         fill="none"
         className={className}
+        style={{ display: "block", flexShrink: 0 }}
         aria-hidden="true"
       >
-        <g stroke="#D97757" strokeWidth="1.9" strokeLinecap="round">
+        <g stroke="#D97757" strokeWidth="2" strokeLinecap="round">
           <line x1="12" y1="3.5" x2="12" y2="20.5" />
           <line x1="3.5" y1="12" x2="20.5" y2="12" />
           <line x1="6" y1="6" x2="18" y2="18" />
@@ -192,7 +284,6 @@ export const HarnessAvatar: React.FC<HarnessAvatarProps> = ({
   }
 
   if (kind === "codex") {
-    // Codex / OpenAI: clean hexagonal ring
     return (
       <svg
         width={size}
@@ -200,21 +291,21 @@ export const HarnessAvatar: React.FC<HarnessAvatarProps> = ({
         viewBox="0 0 24 24"
         fill="none"
         className={className}
+        style={{ display: "block", flexShrink: 0 }}
         aria-hidden="true"
       >
         <polygon
           points="12,3 19.8,7.5 19.8,16.5 12,21 4.2,16.5 4.2,7.5"
           stroke="currentColor"
-          strokeWidth="1.7"
+          strokeWidth="1.9"
           strokeLinejoin="round"
         />
-        <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="1.7" />
+        <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="1.9" />
       </svg>
     );
   }
 
   if (kind === "mock") {
-    // Local Mock Stub: crisp test flask
     return (
       <svg
         width={size}
@@ -222,21 +313,21 @@ export const HarnessAvatar: React.FC<HarnessAvatarProps> = ({
         viewBox="0 0 24 24"
         fill="none"
         className={className}
+        style={{ display: "block", flexShrink: 0 }}
         aria-hidden="true"
       >
         <path
           d="M9.5 4.5H14.5M10.5 4.5V9.2L6.2 16.6C5.6 17.6 6.3 19 7.5 19H16.5C17.7 19 18.4 17.6 17.8 16.6L13.5 9.2V4.5"
           stroke="currentColor"
-          strokeWidth="1.7"
+          strokeWidth="1.85"
           strokeLinecap="round"
           strokeLinejoin="round"
         />
-        <path d="M8.4 14.5H15.6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeOpacity="0.65" />
+        <path d="M8.4 14.5H15.6" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
       </svg>
     );
   }
 
-  // Generic ACP fallback
   return (
     <svg
       width={size}
@@ -244,9 +335,10 @@ export const HarnessAvatar: React.FC<HarnessAvatarProps> = ({
       viewBox="0 0 24 24"
       fill="none"
       className={className}
+      style={{ display: "block", flexShrink: 0 }}
       aria-hidden="true"
     >
-      <rect x="4" y="4" width="16" height="16" rx="4.5" stroke="currentColor" strokeWidth="1.7" />
+      <rect x="4" y="4" width="16" height="16" rx="4.5" stroke="currentColor" strokeWidth="1.85" />
       <circle cx="12" cy="12" r="3" fill="currentColor" />
     </svg>
   );

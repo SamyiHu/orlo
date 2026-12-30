@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Activity,
+  BarChart3,
   Blocks,
   Bot,
   Brain,
@@ -284,6 +285,24 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         icon: <Keyboard size={14} />,
         onSelect: () => {
           setGuideOpen(true, "shortcuts");
+          onClose();
+        },
+      },
+      {
+        id: "act:usage-board",
+        group: "actions",
+        title: pick("打开 Token 用量与日额度看板（设置）", "Open Token Usage & Quota Board (Settings)"),
+        subtitle: pick("查看活跃热力图、消耗趋势折线、缓存节省与按 API 单价折算", "Inspect activity heatmap, consumption trends, cache savings, and API cost"),
+        keywords: "token usage quota heatmap cost price api claudedesk 用量 额度 热力图 折线 折算 价格 看板",
+        icon: <BarChart3 size={14} />,
+        onSelect: () => {
+          try {
+            window.sessionStorage.setItem("wf_settings_subtab", "usage");
+          } catch {
+            // ignore
+          }
+          setActiveTab("settings");
+          window.dispatchEvent(new CustomEvent("wf:open-settings-tab", { detail: "usage" }));
           onClose();
         },
       },

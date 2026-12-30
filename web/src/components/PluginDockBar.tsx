@@ -202,7 +202,17 @@ export const PluginDockBar: React.FC<{
     };
   }, [hasActivePopover, manageOpen, hasAnchorPos, openPopoverId]);
 
-  // Close popover / manager on Escape or outside click
+  // Close popover / manager on Escape, modal open, or outside click
+  useEffect(() => {
+    if (!openPopoverId && !manageOpen) return;
+    const onModalOpened = () => {
+      setOpenPopoverId(null);
+      setManageOpen(false);
+    };
+    window.addEventListener("wf:modal-opened", onModalOpened);
+    return () => window.removeEventListener("wf:modal-opened", onModalOpened);
+  }, [openPopoverId, manageOpen, setOpenPopoverId]);
+
   useEffect(() => {
     if (!openPopoverId && !manageOpen) return;
     const onKey = (e: KeyboardEvent) => {

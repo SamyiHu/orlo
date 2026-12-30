@@ -797,19 +797,39 @@
   z-index: 9999;
   border-radius: 10px;
   border: 1px solid var(--border-elevated);
-  background: var(--surface-popover);
+  background-color: var(--surface-popover, var(--bg-panel));
   color: var(--text);
   box-shadow: var(--inset-highlight), var(--shadow-lg);
   padding: 5px;
   outline: none;
   overflow: hidden;
 }
+@keyframes spMenuPopUp {
+  from {
+    opacity: 1;
+    transform: translateY(3px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes spMenuPopDown {
+  from {
+    opacity: 1;
+    transform: translateY(-3px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
 .sp-popover-up {
-  animation: adePopInUp 180ms var(--ease-swift, var(--ease-out-quint));
+  animation: spMenuPopUp 100ms var(--ease-swift, var(--ease-out-quint));
   transform-origin: bottom left;
 }
 .sp-popover-down {
-  animation: adePopInDown 180ms var(--ease-swift, var(--ease-out-quint));
+  animation: spMenuPopDown 100ms var(--ease-swift, var(--ease-out-quint));
   transform-origin: top left;
 }
 
@@ -865,8 +885,11 @@
   right: 0;
   top: 0;
   z-index: 0;
+  box-sizing: border-box;
   border-radius: 7px;
-  background: var(--bg-hover);
+  background: var(--sel-menu-bg, var(--bg-hover));
+  border: 1px solid var(--sel-menu-border, transparent);
+  box-shadow: var(--sel-menu-shadow, none);
   pointer-events: none;
   transition:
     transform 220ms var(--ease-swift, cubic-bezier(0.32, 0.72, 0, 1)),

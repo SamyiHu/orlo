@@ -22,6 +22,26 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
+/* Soft Theme-Adaptive Text Selection (Translucent Wash — Preserves Foreground & Syntax Colors) */
+::selection {
+  background-color: var(--selection-bg);
+}
+
+code::selection,
+pre::selection,
+pre *::selection,
+.md-inline-code::selection {
+  background-color: var(--selection-code-bg, var(--selection-bg));
+}
+
+.btn-primary::selection,
+.btn-primary *::selection,
+.wf-btn-primary::selection,
+.wf-btn-primary *::selection {
+  background-color: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
+}
+
 .mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -112,14 +132,12 @@ html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
   }
 }
 
-/* Houdini typed custom property enables silky fade-in/out on WebKit scrollbar thumbs.
+/* Zero-cascade auto-hide WebKit scrollbars.
+ * IMPORTANT: Style `::-webkit-scrollbar-thumb` pseudo-elements directly (`transparent` -> `var(--scrollbar-thumb)`).
+ * NEVER mutate or transition an inherited `@property` on scroll containers (`.ade-chat-scroll`, `.ade-tree-scroll`, `pre`),
+ * as inherited custom property mutations invalidate styles across thousands of descendant DOM nodes during scroll/drag.
  * Note: Do NOT set standard scrollbar-width/scrollbar-color on *, as Chromium 121+
  * disables ::-webkit-scrollbar and restores Windows ▲/▼ buttons when they are set. */
-@property --sb-thumb {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: transparent;
-}
 
 ::-webkit-scrollbar {
   width: 9px;
@@ -138,7 +156,7 @@ html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
 }
 
 ::-webkit-scrollbar-thumb {
-  background-color: var(--sb-thumb, transparent);
+  background-color: transparent;
   background-clip: padding-box;
   border: 2.5px solid transparent;
   border-radius: var(--radius-pill);
@@ -151,19 +169,9 @@ html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
   border-width: 2px;
 }
 
-[data-scrolling="1"],
-[data-sb-edge="1"],
-[data-sb-dragging="1"] {
-  --sb-thumb: var(--scrollbar-thumb);
-}
-
 [data-scrolling="1"]::-webkit-scrollbar-thumb,
 [data-sb-edge="1"]::-webkit-scrollbar-thumb {
   background-color: var(--scrollbar-thumb);
-}
-
-[data-sb-dragging="1"] {
-  --sb-thumb: var(--scrollbar-thumb-hover);
 }
 
 [data-sb-dragging="1"]::-webkit-scrollbar-thumb {
@@ -171,24 +179,12 @@ html[data-perf-mode="lite"] dialog.wf-modal-dialog::backdrop {
   border-width: 2px;
 }
 
-/* Hover-in-area reveal strictly for compact leaf scroll controls (never on root dialog/popover,
- * because --sb-thumb is an inherited @property whose 180ms transition would restyle every descendant). */
-pre,
-.textarea,
-.sp-list,
-.ade-turn-group-list {
-  --sb-thumb: transparent;
-  transition: --sb-thumb 180ms ease;
+html[data-sb-dragging-global="1"],
+html[data-sb-dragging-global="1"] * {
+  user-select: none;
 }
 
-pre:hover,
-.textarea:hover,
-.textarea:focus,
-.sp-list:hover,
-.ade-turn-group-list:hover {
-  --sb-thumb: var(--scrollbar-thumb);
-}
-
+/* Hover-in-area reveal strictly for compact leaf scroll controls via direct pseudo-element targeting. */
 pre:hover::-webkit-scrollbar-thumb,
 .textarea:hover::-webkit-scrollbar-thumb,
 .textarea:focus::-webkit-scrollbar-thumb,
@@ -541,13 +537,20 @@ html[data-perf-mode="lite"] .ade-chat-scroll {
 }
 
 .textarea::-webkit-scrollbar-thumb {
-  background-color: var(--sb-thumb, transparent);
+  background-color: transparent;
   background-clip: padding-box;
   border: 2px solid transparent;
   border-radius: 999px;
 }
 
-.textarea::-webkit-scrollbar-thumb:hover {
+.textarea[data-scrolling="1"]::-webkit-scrollbar-thumb,
+.textarea[data-sb-edge="1"]::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+}
+
+.textarea[data-sb-dragging="1"]::-webkit-scrollbar-thumb,
+.textarea::-webkit-scrollbar-thumb:hover,
+.textarea::-webkit-scrollbar-thumb:active {
   background-color: var(--scrollbar-thumb-hover);
   border-width: 1.5px;
 }

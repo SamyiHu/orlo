@@ -159,6 +159,20 @@ pub struct PromptAttachment {
     pub size_bytes: u64,
 }
 
+pub struct GraphNodeTaskOpts<'a> {
+    pub provider_id: Option<&'a str>,
+    pub node_title: Option<&'a str>,
+    pub tool_packs: &'a [String],
+    pub writable_workspace: bool,
+    pub reuse_pool: bool,
+    pub timeout_sec: u64,
+    pub inject_memory: bool,
+    pub project_id: Option<&'a str>,
+    pub supervision_mode_override: Option<&'a str>,
+    pub permission_policy_override: Option<&'a str>,
+    pub config_overrides: HashMap<String, String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CreateThreadOpts {
     #[serde(default)]
@@ -6407,10 +6421,43 @@ impl SupervisorManager {
         writable_workspace: bool,
         reuse_pool: bool,
     ) -> Result<(Value, String), SupervisorError> {
+        self.run_graph_node_task_v2(
+            run_id,
+            workflow_id,
+            step_id,
+            prompt,
+            output_dir,
+            GraphNodeTaskOpts {
+                provider_id,
+                node_title: None,
+                tool_packs,
+                writable_workspace,
+                reuse_pool,
+                timeout_sec: 180,
+                inject_memory: false,
+                project_id: None,
+                supervision_mode_override: None,
+                permission_policy_override: None,
+                config_overrides: HashMap::new(),
+            },
+        )
+        .await
+    }
+
+    pub async fn run_graph_node_task_v2(
+        &self,
+        run_id: &str,
+        workflow_id: &str,
+        step_id: &str,
+        prompt: &str,
+        output_dir: &Path,
+        opts: GraphNodeTaskOpts<'_>,
+    ) -> Result<(Value, String), SupervisorError> {
         let _ = fs::create_dir_all(output_dir);
-        if !reuse_pool {
+        let timeout_sec = opts.timeout_sec.clamp(30, 1800);
+        if !opts.reuse_pool {
             let reply = self
-                .run_one_shot_acp_prompt(provider_id, prompt, output_dir, 180)
+                .run_one_shot_acp_prompt(opts.provider_id, prompt, output_dir, timeout_sec)
                 .await?;
             let outputs = Self::extract_fenced_json_tag(&reply, "wf_node_outputs")
                 .unwrap_or_else(|| json!({ "summary": reply.chars().take(200).collect::<String>() }));
@@ -6418,34 +6465,47 @@ impl SupervisorManager {
         }
 
         let eff_pid = self
-            .resolve_default_provider(provider_id)
+            .resolve_default_provider(opts.provider_id)
             .unwrap_or_else(|_| "mock-acp".to_string());
-        let sup_mode = if writable_workspace { "dev" } else { "triage" };
-        let perm_policy = if writable_workspace {
-            "auto_workspace_edit"
+        let sup_mode = if !opts.writable_workspace {
+            "triage"
+        } else {
+            opts.supervision_mode_override.unwrap_or("dev")
+        };
+        let perm_policy = if opts.writable_workspace {
+            match opts.permission_policy_override {
+                Some(p @ ("ask_all" | "auto_wf_read" | "auto_safe_all" | "auto_workspace_edit" | "auto_all")) => p,
+                _ => "auto_workspace_edit",
+            }
         } else {
             "auto_safe_all"
         };
+        let display_title = opts
+            .node_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("[Node:{}/{}] {}", workflow_id, run_id, step_id));
         let created = self
             .create_thread_session(CreateThreadOpts {
                 session_id: None,
-                provider_id: Some(eff_pid),
-                title: Some(format!("[Node:{}/{}] {}", workflow_id, run_id, step_id)),
-                project_id: None,
+                provider_id: Some(eff_pid.clone()),
+                title: Some(display_title),
+                project_id: opts.project_id.map(String::from),
                 cwd: Some(norm_slash(output_dir)),
                 worktree_path: None,
                 permission_policy: Some(perm_policy.to_string()),
                 supervision_mode: Some(sup_mode.to_string()),
                 scope_kind: Some("bot".to_string()),
                 initial_prompt: None,
-                inject_memory: Some(false),
+                inject_memory: Some(opts.inject_memory),
                 extra_preamble: None,
                 disabled_mcp_servers: None,
                 attachments: Vec::new(),
                 auto_title: Some(false),
-                tool_packs: tool_packs.to_vec(),
+                tool_packs: opts.tool_packs.to_vec(),
                 allowed_tools: Vec::new(),
-                config_overrides: HashMap::new(),
+                config_overrides: opts.config_overrides,
             })
             .await;
 
@@ -6457,7 +6517,7 @@ impl SupervisorManager {
             Err(_) => {
                 // Graceful fallback to one-shot runner if provider lacks pooled session support
                 let reply = self
-                    .run_one_shot_acp_prompt(provider_id, prompt, output_dir, 180)
+                    .run_one_shot_acp_prompt(opts.provider_id, prompt, output_dir, timeout_sec)
                     .await?;
                 let outputs = Self::extract_fenced_json_tag(&reply, "wf_node_outputs")
                     .unwrap_or_else(|| json!({ "summary": reply.chars().take(200).collect::<String>() }));
@@ -6465,13 +6525,39 @@ impl SupervisorManager {
             }
         };
 
+        // Persist `(run_id, step_id)` directly on `supervisor_sessions` so `list_sessions_for_run`
+        // and `StudioSubSessionStage` always resolve the exact node subagent session.
+        if !sid.is_empty() {
+            if let Ok(Some(mut row)) = store::get_supervisor_session(&self.data_dir, &sid) {
+                row.run_id = Some(run_id.to_string());
+                row.step_id = Some(step_id.to_string());
+                let _ = store::save_supervisor_session(&self.data_dir, &mut row);
+            }
+            if let Some(live) = self.live.lock().await.get(&sid).cloned() {
+                let mut st = live.state.lock().await;
+                st.record.run_id = Some(run_id.to_string());
+                st.record.step_id = Some(step_id.to_string());
+            }
+        }
+
+        // Immediately broadcast `(run_id, step_id) -> session_id` so Workflow Studio binds
+        // live SubSessionView & canvas node telemetry at t = 0ms instead of acting as a black box.
+        let _ = self.global_events_tx.send(json!({
+            "type": "node_acp_session",
+            "run_id": run_id,
+            "step_id": step_id,
+            "session_id": sid,
+            "provider_id": eff_pid,
+            "source": "rust-native",
+        }));
+
         let send_res = self.send_prompt(&sid, prompt, Some(step_id), false).await;
         if let Err(e) = send_res {
             let _ = self.close_session(&sid).await;
             return Err(e);
         }
-        let wait_res = self.wait_for_turn(&sid, Duration::from_secs(180)).await;
-        let events = store::list_supervisor_events(&self.data_dir, &sid, 0, 200).unwrap_or_default();
+        let wait_res = self.wait_for_turn(&sid, Duration::from_secs(timeout_sec)).await;
+        let events = store::list_supervisor_events(&self.data_dir, &sid, 0, 5000).unwrap_or_default();
         let _ = self.close_session(&sid).await;
         wait_res?;
 
@@ -6481,8 +6567,12 @@ impl SupervisorManager {
             .filter_map(|e| e.payload.get("text").and_then(|v| v.as_str()).map(String::from))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let outputs = Self::extract_fenced_json_tag(&reply, "wf_node_outputs")
+        let mut outputs = Self::extract_fenced_json_tag(&reply, "wf_node_outputs")
             .unwrap_or_else(|| json!({ "summary": reply.chars().take(200).collect::<String>() }));
+        if let Some(m) = outputs.as_object_mut() {
+            m.entry("__node_session_id".to_string())
+                .or_insert_with(|| json!(sid));
+        }
         Ok((outputs, reply))
     }
 

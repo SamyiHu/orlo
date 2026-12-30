@@ -39,6 +39,19 @@ Workflow ADE Studio 采用 **单一真理源令牌层（`tokens.css`）+ 语义�
 | 层级 Z-Index | `--z-base(1)`, `--z-sticky(20)`, `--z-topbar(30)`, `--z-dropdown(60)`, `--z-modal(100)`, `--z-toast(140)` | Portal 下拉浮层（`.sp-popover`）固定 `z-index: 9999`，确保高于一切 Modal |
 | 壁纸令牌 | `--wf-wallpaper-image`, `--wf-wallpaper-opacity`, `--wf-wallpaper-blur`, `--wf-wallpaper-scrim`, `--wf-wallpaper-size`, `--wf-wallpaper-repeat` | 挂载于 `:root` 并配合 `data-has-wallpaper="all\|chat"` 精准控制渲染范围 |
 
+### 2.1 四组语义选中材质与嵌套表单对比规范（全主题自适应）
+
+严禁在业务 CSS 中为选中/悬停状态随意硬编码蓝框或深灰线框。所有组件按交互语义统一消费 `tokens.css` / `theme-presets.css` 提供的 **4 组选中材质** 与 **2 级表单底色**：
+
+| 组别 | 核心令牌 | 适用场景 | 主题适配机制 |
+| :--- | :--- | :--- | :--- |
+| **组 1 · 轨道浮起滑块（Keycap）** | `--sel-track-bg` / `--sel-track-on-rail-bg` + `--sel-seg-bg` / `--sel-seg-border` / `--sel-seg-shadow` / `--sel-seg-text` | 分段开关（`ag-seg-pill` / `seg-control`）、Tab 胶囊、快捷数值组（`16/32/64/128`）、图标选择条（`模式图标`） | Apple/Soft 为浅色白瓷浮块/深色抬升键帽；Google M3 自动切换为 Tonal 容器填充；Graphite 为零阴影锐利边框 |
+| **组 2 · 浮层柔光高亮（Gliding Menu）** | `--sel-menu-bg` / `--sel-menu-border` / `--sel-menu-shadow` / `--sel-menu-text` | 右键上下文菜单（`.ade-file-ctx-menu` / `.ade-nav-ctx-menu` / `.ade-thread-menu`）、下拉选择（`.sp-hover-pill`）、`@` / `/` 命令浮层 | 浅色模式严格无硬边框（轻雾柔光，避免灰线框割裂感）；深色模式带 1px 极细高光微边与顶沿反光；Google M3 染入主题色柔底 |
+| **组 3 · 导航静默驻留（Rail Tint）** | `--sel-nav-bg` / `--sel-nav-border` / `--sel-nav-text` | 左侧栏导航项、历史会话行、设置页侧栏 Tab、画布左侧列表 | 持久态零阴影克制平铺，不与主工作区及主按钮抢夺视觉重心 |
+| **组 4 · 语义微沁芯片（Tinted Chip）** | `--sel-chip-bg` / `--sel-chip-border` / `--sel-chip-shadow` / `--sel-chip-text` | 可开关筛选胶囊、预设快选芯片、双栏切换态、聚焦高亮行 | 主题色低饱和半透明微沁底 + 轻描边，明确表达「开启/过滤生效」语义 |
+| **嵌套表单对比规则** | `--field-bg` / `--field-border`（常规卡片内）vs `--field-on-rail-bg` / `--field-on-rail-border`（`--surface-rail` 凹槽卡片内） | 模态框内同行 `.input` 与 `SelectPopover`（同高 `34px`、同底色）；嵌套在 `--surface-rail` 卡片内的输入框与分段轨道 | 杜绝浅色模式「灰底套灰框」零对比度问题：位于 `--surface-rail` 子卡内的输入框自动翻转到纯净 `--field-on-rail-bg`，分段轨道自动加深至 `--sel-track-on-rail-bg` |
+| **划词文本选区（`::selection`）** | `--selection-bg`（正文） / `--selection-code-bg`（行内代码与代码块） | 对话正文、Markdown、代码预览、输入框与终端划词选中 | 严禁回落到系统默认不透明亮蓝反白；采用 `14%–16%`（浅色）/ `25%`（深色）低饱和半透明 `--accent` 柔底，完整保留原文与语法高亮前景色 |
+
 ---
 
 ## 3. 表单与交互控件规范（强制）

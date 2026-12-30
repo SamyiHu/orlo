@@ -908,6 +908,7 @@ impl OrchestratorManager {
                 json!({
                     "provider_id": pid,
                     "label": p.get("label").and_then(|v| v.as_str()).unwrap_or(pid),
+                    "icon": p.get("icon").cloned().unwrap_or(Value::Null),
                     "available": p.get("available").and_then(|v| v.as_bool()).unwrap_or(true),
                     "is_default": p.get("is_default").and_then(|v| v.as_bool()).unwrap_or(false),
                     "default_model": default_model,

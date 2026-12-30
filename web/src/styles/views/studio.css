@@ -1076,9 +1076,22 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 13px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-elevated);
+  gap: 12px;
+  padding: 12px 18px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+  background: var(--bg-panel);
+}
+
+.modal-header h2,
+.modal-header h3,
+.modal-header h4 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+  text-wrap: balance;
 }
 
 .modal-title {
@@ -3285,6 +3298,120 @@
   gap: 5px;
   padding-top: 2px;
 }
+
+/* ---- Workflow Node Live Subagent Telemetry & Embedded SubSession Stage ---- */
+.wf-node-live-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  margin-top: 2px;
+  border-radius: min(var(--radius-control, 8px), 8px);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-panel));
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.wf-node-live-strip.is-perm-wait {
+  border-color: color-mix(in srgb, var(--amber) 44%, var(--border));
+  background: color-mix(in srgb, var(--amber) 11%, var(--bg-panel));
+  color: var(--text);
+}
+
+.wf-node-live-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+  animation: wfNodePulse 1.4s ease-in-out infinite;
+}
+
+.wf-node-live-dot.amber {
+  background: var(--amber);
+}
+
+html[data-perf-mode="lite"] .wf-node-live-dot {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wf-node-live-dot {
+    animation: none;
+  }
+}
+
+@keyframes wfNodePulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.86);
+  }
+}
+
+.wf-node-live-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-node-live-count {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 10.5px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.ade-studio-subsession-host {
+  position: relative;
+  z-index: 25;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+}
+
+.ade-studio-subsession-empty {
+  position: relative;
+  z-index: 25;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+}
+
+.ade-studio-subsession-empty-head {
+  height: 48px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.ade-studio-subsession-empty-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 32px;
+  text-align: center;
+}
+
 
 
 

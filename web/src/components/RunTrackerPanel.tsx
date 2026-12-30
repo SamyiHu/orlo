@@ -408,10 +408,7 @@ export const RunTrackerPanel: React.FC = () => {
     }
     if (act.action === "open_node_terminal" && act.step_id) {
       const n = activeGraph?.nodes.find((x) => x.id === act.step_id);
-      openWindow({
-        id: `acp:${activeRun.run_id}:${act.step_id}`,
-        kind: "acp",
-        title: `ACP 监督 · ${n?.name || act.step_id}`,
+      useGraphStore.getState().openStudioSubSession({
         runId: activeRun.run_id,
         stepId: act.step_id,
         providerId: n?.config?.provider_id || currentPid,

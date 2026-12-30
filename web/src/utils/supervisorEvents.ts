@@ -270,6 +270,26 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
       meta: payload,
     };
   }
+  if (kind === "plan_update") {
+    const entries = Array.isArray(payload.entries) ? payload.entries : [];
+    const focus = typeof payload.focus === "string" ? payload.focus.trim() : "";
+    if (entries.length === 0 && !focus) return null;
+    return {
+      id: ev.seq,
+      role: "tool",
+      kind: "tool_call",
+      content: "plan_update",
+      created_at: ev.created_at,
+      meta: payload,
+      toolCall: {
+        tool_call_id: `plan_${ev.seq}`,
+        title: "plan_update",
+        kind: "plan",
+        status: "completed",
+        raw_input: payload,
+      },
+    };
+  }
   if (kind === "delegation_event") {
     const dlgId = String(payload.delegation_id || ev.seq || "dlg");
     const role = String(payload.role || "specialist");

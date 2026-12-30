@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { AutoGrowTextarea } from "./AutoGrowTextarea";
-import { createPortal } from "react-dom";
 import { FolderOpen, Play, SlidersHorizontal, X } from "lucide-react";
+import { ModalDialog } from "./ModalDialog";
 import { SelectPopover } from "./SelectPopover";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
@@ -100,9 +100,13 @@ export const LaunchRunModal: React.FC = () => {
     }
   };
 
-  return createPortal(
-    <div className="modal-backdrop" onClick={() => openLaunchModal(null)}>
-      <div className="modal-card" role="dialog" aria-modal="true" aria-label={`运行配置 · ${wf.name}`} onClick={(e) => e.stopPropagation()}>
+  return (
+    <ModalDialog
+      open={Boolean(launchWorkflowId && wf)}
+      onClose={() => openLaunchModal(null)}
+      ariaLabel={`运行配置 · ${wf.name}`}
+    >
+      <div className="modal-card">
         <div className="modal-header">
           <div className="modal-title">
             <SlidersHorizontal size={16} style={{ color: "var(--emerald)" }} />
@@ -241,7 +245,6 @@ export const LaunchRunModal: React.FC = () => {
           </button>
         </div>
       </div>
-    </div>,
-    document.body
+    </ModalDialog>
   );
 };

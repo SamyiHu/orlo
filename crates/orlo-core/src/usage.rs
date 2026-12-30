@@ -3,12 +3,15 @@
 //! 100% parity with `runtime/usage_providers.py` and `runtime/routes/usage.py`.
 
 use crate::git::truncate_head_chars;
+use crate::store::{extract_active_model_id, extract_cumulative_usage_counters};
 use futures_util::future::join_all;
 use regex::Regex;
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1110,6 +1113,1050 @@ impl UsageQuotaRegistry {
     }
 }
 
+// ============================================================================
+// Token / Daily Quota & API-Equivalent Cost Analytics
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomModelRate {
+    #[serde(default)]
+    pub pattern: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub input_per_m: f64,
+    #[serde(default)]
+    pub cache_read_per_m: f64,
+    #[serde(default)]
+    pub cache_write_per_m: f64,
+    #[serde(default)]
+    pub output_per_m: f64,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
+fn default_currency() -> String {
+    "USD".to_string()
+}
+fn default_usd_to_cny() -> f64 {
+    7.25
+}
+fn default_daily_token_budget() -> u64 {
+    5_000_000
+}
+fn default_daily_cost_budget_usd() -> f64 {
+    10.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsagePricingConfig {
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    #[serde(default = "default_usd_to_cny")]
+    pub usd_to_cny: f64,
+    #[serde(default = "default_daily_token_budget")]
+    pub daily_token_budget: u64,
+    #[serde(default = "default_daily_cost_budget_usd")]
+    pub daily_cost_budget_usd: f64,
+    #[serde(default)]
+    pub custom_rates: Vec<CustomModelRate>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for UsagePricingConfig {
+    fn default() -> Self {
+        Self {
+            currency: default_currency(),
+            usd_to_cny: default_usd_to_cny(),
+            daily_token_budget: default_daily_token_budget(),
+            daily_cost_budget_usd: default_daily_cost_budget_usd(),
+            custom_rates: Vec::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PricingTier {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub input_per_m: f64,
+    pub cache_read_per_m: f64,
+    pub cache_write_per_m: f64,
+    pub output_per_m: f64,
+}
+
+const BUILTIN_PRICING_TIERS: &[PricingTier] = &[
+    PricingTier {
+        id: "claude-opus",
+        label: "Claude Opus",
+        input_per_m: 15.0,
+        cache_read_per_m: 1.5,
+        cache_write_per_m: 18.75,
+        output_per_m: 75.0,
+    },
+    PricingTier {
+        id: "claude-sonnet",
+        label: "Claude Sonnet",
+        input_per_m: 3.0,
+        cache_read_per_m: 0.3,
+        cache_write_per_m: 3.75,
+        output_per_m: 15.0,
+    },
+    PricingTier {
+        id: "claude-haiku",
+        label: "Claude Haiku",
+        input_per_m: 0.8,
+        cache_read_per_m: 0.08,
+        cache_write_per_m: 1.0,
+        output_per_m: 4.0,
+    },
+    PricingTier {
+        id: "gemini-pro",
+        label: "Gemini Pro / Carbon",
+        input_per_m: 1.25,
+        cache_read_per_m: 0.31,
+        cache_write_per_m: 1.25,
+        output_per_m: 10.0,
+    },
+    PricingTier {
+        id: "gemini-flash",
+        label: "Gemini Flash / Neon",
+        input_per_m: 0.3,
+        cache_read_per_m: 0.075,
+        cache_write_per_m: 0.3,
+        output_per_m: 2.5,
+    },
+    PricingTier {
+        id: "gemini-lite",
+        label: "Gemini Flash-Lite / Helium",
+        input_per_m: 0.1,
+        cache_read_per_m: 0.025,
+        cache_write_per_m: 0.1,
+        output_per_m: 0.4,
+    },
+    PricingTier {
+        id: "deepseek-reasoner",
+        label: "DeepSeek Reasoner / R1",
+        input_per_m: 0.55,
+        cache_read_per_m: 0.14,
+        cache_write_per_m: 0.55,
+        output_per_m: 2.19,
+    },
+    PricingTier {
+        id: "deepseek-chat",
+        label: "DeepSeek V3 / Chat",
+        input_per_m: 0.27,
+        cache_read_per_m: 0.07,
+        cache_write_per_m: 0.27,
+        output_per_m: 1.1,
+    },
+    PricingTier {
+        id: "openai-codex",
+        label: "OpenAI GPT / Codex",
+        input_per_m: 2.0,
+        cache_read_per_m: 0.5,
+        cache_write_per_m: 2.0,
+        output_per_m: 8.0,
+    },
+    PricingTier {
+        id: "default",
+        label: "Generic API Rate",
+        input_per_m: 0.6,
+        cache_read_per_m: 0.15,
+        cache_write_per_m: 0.6,
+        output_per_m: 2.4,
+    },
+];
+
+#[derive(Debug, Clone)]
+pub struct ResolvedModelRate {
+    pub tier_id: String,
+    pub label: String,
+    pub input_per_m: f64,
+    pub cache_read_per_m: f64,
+    pub cache_write_per_m: f64,
+    pub output_per_m: f64,
+}
+
+fn find_builtin_tier(id: &str) -> ResolvedModelRate {
+    let t = BUILTIN_PRICING_TIERS
+        .iter()
+        .find(|t| t.id == id)
+        .unwrap_or(&BUILTIN_PRICING_TIERS[BUILTIN_PRICING_TIERS.len() - 1]);
+    ResolvedModelRate {
+        tier_id: t.id.to_string(),
+        label: t.label.to_string(),
+        input_per_m: t.input_per_m,
+        cache_read_per_m: t.cache_read_per_m,
+        cache_write_per_m: t.cache_write_per_m,
+        output_per_m: t.output_per_m,
+    }
+}
+
+pub fn resolve_model_rate(
+    provider_id: &str,
+    model_id: &str,
+    cfg: &UsagePricingConfig,
+) -> ResolvedModelRate {
+    let model_l = model_id.trim().to_ascii_lowercase();
+    let prov_l = provider_id.trim().to_ascii_lowercase();
+
+    for r in &cfg.custom_rates {
+        let pat = r.pattern.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if (!model_l.is_empty() && model_l.contains(&pat))
+            || (model_l.is_empty() && prov_l.contains(&pat))
+            || prov_l == pat
+        {
+            return ResolvedModelRate {
+                tier_id: format!("custom:{}", pat),
+                label: if r.label.trim().is_empty() {
+                    r.pattern.trim().to_string()
+                } else {
+                    r.label.trim().to_string()
+                },
+                input_per_m: r.input_per_m.max(0.0),
+                cache_read_per_m: r.cache_read_per_m.max(0.0),
+                cache_write_per_m: r.cache_write_per_m.max(0.0),
+                output_per_m: r.output_per_m.max(0.0),
+            };
+        }
+    }
+
+    if model_l.contains("opus") {
+        return find_builtin_tier("claude-opus");
+    }
+    if model_l.contains("sonnet") {
+        return find_builtin_tier("claude-sonnet");
+    }
+    if model_l.contains("haiku") {
+        return find_builtin_tier("claude-haiku");
+    }
+    if model_l.contains("helium") || model_l.contains("flash-lite") || model_l.contains("lite") {
+        return find_builtin_tier("gemini-lite");
+    }
+    if model_l.contains("carbon")
+        || model_l.contains("orchestrator")
+        || model_l.contains("gemini-pro")
+        || model_l.contains("gemini-2.5-pro")
+        || model_l.contains("gemini-3-pro")
+    {
+        return find_builtin_tier("gemini-pro");
+    }
+    if model_l.contains("neon") || model_l.contains("hydrogen") || model_l.contains("flash") {
+        return find_builtin_tier("gemini-flash");
+    }
+    if model_l.contains("reasoner") || model_l.contains("deepseek-r1") || model_l.ends_with("-r1") {
+        return find_builtin_tier("deepseek-reasoner");
+    }
+    if model_l.contains("deepseek") || prov_l.contains("dsh") || prov_l.contains("deepseek") {
+        return find_builtin_tier("deepseek-chat");
+    }
+    if model_l.contains("gpt-5")
+        || model_l.contains("gpt-4")
+        || model_l.contains("codex")
+        || model_l.starts_with("o3")
+        || model_l.starts_with("o4")
+        || prov_l.contains("codex")
+    {
+        return find_builtin_tier("openai-codex");
+    }
+    if prov_l.contains("agy") {
+        return find_builtin_tier("gemini-flash");
+    }
+    find_builtin_tier("default")
+}
+
+pub fn compute_token_cost_usd(
+    uncached_in: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    rate: &ResolvedModelRate,
+) -> (f64, f64) {
+    let cost_usd = ((uncached_in as f64) * rate.input_per_m
+        + (cache_read as f64) * rate.cache_read_per_m
+        + (cache_write as f64) * rate.cache_write_per_m
+        + (output as f64) * rate.output_per_m)
+        / 1_000_000.0;
+    let cache_savings_usd =
+        (((rate.input_per_m - rate.cache_read_per_m).max(0.0)) * (cache_read as f64))
+            / 1_000_000.0;
+    (cost_usd, cache_savings_usd)
+}
+
+fn usage_pricing_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("registry").join("usage_pricing.local.json")
+}
+
+pub fn load_usage_pricing(data_dir: &Path) -> UsagePricingConfig {
+    let path = usage_pricing_path(data_dir);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return UsagePricingConfig::default();
+    };
+    let mut cfg: UsagePricingConfig = serde_json::from_str(&raw).unwrap_or_default();
+    if cfg.currency != "USD" && cfg.currency != "CNY" {
+        cfg.currency = default_currency();
+    }
+    if !cfg.usd_to_cny.is_finite() || cfg.usd_to_cny <= 0.1 || cfg.usd_to_cny > 100.0 {
+        cfg.usd_to_cny = default_usd_to_cny();
+    }
+    if !cfg.daily_cost_budget_usd.is_finite() || cfg.daily_cost_budget_usd < 0.0 {
+        cfg.daily_cost_budget_usd = default_daily_cost_budget_usd();
+    }
+    cfg
+}
+
+pub fn save_usage_pricing(
+    data_dir: &Path,
+    payload: &Value,
+) -> Result<UsagePricingConfig, String> {
+    if !payload.is_object() {
+        return Err("pricing payload must be a JSON object".to_string());
+    }
+    let mut existing = load_usage_pricing(data_dir);
+    if let Some(c) = payload.get("currency").and_then(|v| v.as_str()) {
+        let up = c.trim().to_ascii_uppercase();
+        if up == "USD" || up == "CNY" {
+            existing.currency = up;
+        }
+    }
+    if let Some(fx) = payload.get("usd_to_cny").and_then(as_f64) {
+        if fx.is_finite() && fx > 0.1 && fx <= 100.0 {
+            existing.usd_to_cny = (fx * 1000.0).round() / 1000.0;
+        }
+    }
+    if let Some(tok) = payload
+        .get("daily_token_budget")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)))
+    {
+        existing.daily_token_budget = tok;
+    }
+    if let Some(budget) = payload.get("daily_cost_budget_usd").and_then(as_f64) {
+        if budget.is_finite() && budget >= 0.0 {
+            existing.daily_cost_budget_usd = (budget * 100.0).round() / 100.0;
+        }
+    }
+    if let Some(arr) = payload.get("custom_rates").and_then(|v| v.as_array()) {
+        let mut next_rates = Vec::new();
+        for item in arr.iter().take(64) {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let pattern = obj
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if pattern.is_empty() {
+                continue;
+            }
+            let label = obj
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let input_per_m = obj
+                .get("input_per_m")
+                .and_then(as_f64)
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .unwrap_or(0.0);
+            let cache_read_per_m = obj
+                .get("cache_read_per_m")
+                .and_then(as_f64)
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .unwrap_or(0.0);
+            let cache_write_per_m = obj
+                .get("cache_write_per_m")
+                .and_then(as_f64)
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .unwrap_or(input_per_m);
+            let output_per_m = obj
+                .get("output_per_m")
+                .and_then(as_f64)
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .unwrap_or(0.0);
+            next_rates.push(CustomModelRate {
+                pattern,
+                label,
+                input_per_m,
+                cache_read_per_m,
+                cache_write_per_m,
+                output_per_m,
+                extra: BTreeMap::new(),
+            });
+        }
+        existing.custom_rates = next_rates;
+    }
+
+    let path = usage_pricing_path(data_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create registry dir failed: {}", e))?;
+    }
+    let body = serde_json::to_string_pretty(&existing)
+        .map_err(|e| format!("serialize pricing failed: {}", e))?;
+    fs::write(&path, body).map_err(|e| format!("write pricing failed: {}", e))?;
+    Ok(existing)
+}
+
+pub fn usage_pricing_json(cfg: &UsagePricingConfig) -> Value {
+    json!({
+        "currency": cfg.currency,
+        "usd_to_cny": cfg.usd_to_cny,
+        "daily_token_budget": cfg.daily_token_budget,
+        "daily_cost_budget_usd": cfg.daily_cost_budget_usd,
+        "custom_rates": cfg.custom_rates,
+        "builtin_tiers": BUILTIN_PRICING_TIERS,
+    })
+}
+
+/// Pure-Rust civil date from shifted local Unix seconds -> `("YYYY-MM-DD", weekday_0_mon_to_6_sun)`.
+fn unix_to_ymd_weekday(local_unix_secs: i64) -> (String, u8) {
+    let days_since_epoch = local_unix_secs.div_euclid(86_400);
+    let weekday = ((days_since_epoch + 3).rem_euclid(7)) as u8;
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (format!("{:04}-{:02}-{:02}", year, m, d), weekday)
+}
+
+fn iso_utc_to_local_day(iso: &str, tz_offset_secs: i64) -> Option<(i64, String)> {
+    let ts = parse_iso_utc_unix(iso)?;
+    let shifted = ts.saturating_add(tz_offset_secs);
+    let day_idx = shifted.div_euclid(86_400);
+    let (ymd, _) = unix_to_ymd_weekday(shifted);
+    Some((day_idx, ymd))
+}
+
+#[derive(Default, Clone)]
+struct DayModelSlice {
+    total_tokens: u64,
+    billable_tokens: u64,
+    cost_usd: f64,
+}
+
+#[derive(Default, Clone)]
+struct DayBucket {
+    uncached_input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    output_tokens: u64,
+    thought_tokens: u64,
+    cost_usd: f64,
+    cache_savings_usd: f64,
+    turns: u64,
+    ledger_steps: u64,
+    sessions: HashSet<String>,
+    by_model: std::collections::BTreeMap<String, DayModelSlice>,
+}
+
+#[derive(Default, Clone)]
+struct ModelBucket {
+    uncached_input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    output_tokens: u64,
+    thought_tokens: u64,
+    cost_usd: f64,
+    cache_savings_usd: f64,
+    sessions: HashSet<String>,
+}
+
+fn round_usd(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+fn display_model_name(provider_id: &str, model_id: &str) -> String {
+    let clean = model_id.trim();
+    if !clean.is_empty() {
+        return clean.to_string();
+    }
+    let p = provider_id.trim().to_ascii_lowercase();
+    if p.contains("dsh") {
+        "deepseek-chat".to_string()
+    } else if p.contains("agy") {
+        "gemini-default".to_string()
+    } else if p.contains("mock") {
+        "mock-model".to_string()
+    } else {
+        provider_id.trim().to_string()
+    }
+}
+
+fn serialize_model_buckets(
+    map: &HashMap<(String, String), ModelBucket>,
+    cfg: &UsagePricingConfig,
+) -> Vec<Value> {
+    let total_cost: f64 = map.values().map(|b| b.cost_usd).sum();
+    let total_tokens_all: u64 = map
+        .values()
+        .map(|b| {
+            b.uncached_input_tokens
+                .saturating_add(b.cache_read_tokens)
+                .saturating_add(b.cache_write_tokens)
+                .saturating_add(b.output_tokens)
+        })
+        .sum();
+    let mut rows: Vec<((String, String), ModelBucket)> = map
+        .iter()
+        .filter(|(_, b)| {
+            b.uncached_input_tokens
+                .saturating_add(b.cache_read_tokens)
+                .saturating_add(b.cache_write_tokens)
+                .saturating_add(b.output_tokens)
+                > 0
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    rows.sort_by(|a, b| {
+        b.1.cost_usd
+            .partial_cmp(&a.1.cost_usd)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                let ta = a.1.uncached_input_tokens + a.1.cache_read_tokens + a.1.output_tokens;
+                let tb = b.1.uncached_input_tokens + b.1.cache_read_tokens + b.1.output_tokens;
+                tb.cmp(&ta)
+            })
+    });
+
+    rows.into_iter()
+        .map(|((provider_id, model_id), b)| {
+            let rate = resolve_model_rate(&provider_id, &model_id, cfg);
+            let total_tokens = b
+                .uncached_input_tokens
+                .saturating_add(b.cache_read_tokens)
+                .saturating_add(b.cache_write_tokens)
+                .saturating_add(b.output_tokens);
+            let total_in = b
+                .uncached_input_tokens
+                .saturating_add(b.cache_read_tokens)
+                .saturating_add(b.cache_write_tokens);
+            let cache_hit_pct = if total_in > 0 {
+                (((b.cache_read_tokens as f64) / (total_in as f64)) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let share_pct = if total_cost > 0.0 {
+                ((b.cost_usd / total_cost) * 1000.0).round() / 10.0
+            } else if total_tokens_all > 0 {
+                (((total_tokens as f64) / (total_tokens_all as f64)) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            json!({
+                "provider_id": provider_id,
+                "model_id": model_id,
+                "display_model": display_model_name(&provider_id, &model_id),
+                "pricing_tier_id": rate.tier_id,
+                "pricing_tier_label": rate.label,
+                "input_per_m": rate.input_per_m,
+                "cache_read_per_m": rate.cache_read_per_m,
+                "cache_write_per_m": rate.cache_write_per_m,
+                "output_per_m": rate.output_per_m,
+                "uncached_input_tokens": b.uncached_input_tokens,
+                "cache_read_tokens": b.cache_read_tokens,
+                "cache_write_tokens": b.cache_write_tokens,
+                "output_tokens": b.output_tokens,
+                "thought_tokens": b.thought_tokens,
+                "total_tokens": total_tokens,
+                "cache_hit_pct": cache_hit_pct,
+                "cost_usd": round_usd(b.cost_usd),
+                "cache_savings_usd": round_usd(b.cache_savings_usd),
+                "sessions": b.sessions.len(),
+                "share_pct": share_pct,
+            })
+        })
+        .collect()
+}
+
+fn summarize_window(daily: &[Value], last_n: usize) -> Value {
+    let start = daily.len().saturating_sub(last_n);
+    let slice = &daily[start..];
+    let mut uncached_in: u64 = 0;
+    let mut cache_read: u64 = 0;
+    let mut cache_write: u64 = 0;
+    let mut output: u64 = 0;
+    let mut thought: u64 = 0;
+    let mut total_tokens: u64 = 0;
+    let mut cost_usd: f64 = 0.0;
+    let mut cache_savings_usd: f64 = 0.0;
+    let mut turns: u64 = 0;
+    let mut sessions_sum: u64 = 0;
+    let mut active_days: u64 = 0;
+    let mut peak_day_date = String::new();
+    let mut peak_day_tokens: u64 = 0;
+    let mut peak_day_cost_usd: f64 = 0.0;
+
+    for row in slice {
+        let ui = row["uncached_input_tokens"].as_u64().unwrap_or(0);
+        let cr = row["cache_read_tokens"].as_u64().unwrap_or(0);
+        let cw = row["cache_write_tokens"].as_u64().unwrap_or(0);
+        let out = row["output_tokens"].as_u64().unwrap_or(0);
+        let th = row["thought_tokens"].as_u64().unwrap_or(0);
+        let tot = row["total_tokens"].as_u64().unwrap_or(0);
+        let c = row["cost_usd"].as_f64().unwrap_or(0.0);
+        let cs = row["cache_savings_usd"].as_f64().unwrap_or(0.0);
+        let t = row["turns"].as_u64().unwrap_or(0);
+        let s = row["sessions"].as_u64().unwrap_or(0);
+
+        uncached_in = uncached_in.saturating_add(ui);
+        cache_read = cache_read.saturating_add(cr);
+        cache_write = cache_write.saturating_add(cw);
+        output = output.saturating_add(out);
+        thought = thought.saturating_add(th);
+        total_tokens = total_tokens.saturating_add(tot);
+        cost_usd += c;
+        cache_savings_usd += cs;
+        turns = turns.saturating_add(t);
+        sessions_sum = sessions_sum.saturating_add(s);
+        if tot > 0 || t > 0 {
+            active_days += 1;
+        }
+        if tot > peak_day_tokens {
+            peak_day_tokens = tot;
+            peak_day_cost_usd = c;
+            peak_day_date = row["date"].as_str().unwrap_or("").to_string();
+        }
+    }
+
+    // Current active streak ending today (or yesterday if today hasn't started yet)
+    let mut streak: u64 = 0;
+    if let Some(last) = slice.last() {
+        let mut idx = slice.len() as isize - 1;
+        if last["total_tokens"].as_u64().unwrap_or(0) == 0 && idx > 0 {
+            idx -= 1;
+        }
+        while idx >= 0 {
+            if slice[idx as usize]["total_tokens"].as_u64().unwrap_or(0) > 0 {
+                streak += 1;
+                idx -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let total_in = uncached_in
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    let cache_hit_pct = if total_in > 0 {
+        (((cache_read as f64) / (total_in as f64)) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    json!({
+        "days": slice.len(),
+        "uncached_input_tokens": uncached_in,
+        "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write,
+        "output_tokens": output,
+        "thought_tokens": thought,
+        "total_tokens": total_tokens,
+        "cost_usd": round_usd(cost_usd),
+        "cache_savings_usd": round_usd(cache_savings_usd),
+        "cache_hit_pct": cache_hit_pct,
+        "turns": turns,
+        "sessions": sessions_sum,
+        "active_days": active_days,
+        "current_streak_days": streak,
+        "peak_day_date": peak_day_date,
+        "peak_day_tokens": peak_day_tokens,
+        "peak_day_cost_usd": round_usd(peak_day_cost_usd),
+    })
+}
+
+/// Aggregates historical `supervisor_sessions` + per-turn `usage_ledger` deltas into
+/// continuous daily time-series, heatmap intensity, and per-model API cost equivalents
+/// with zero double-counting.
+pub fn query_usage_analytics(
+    data_dir: &Path,
+    days: usize,
+    tz_offset_min: i32,
+) -> Result<Value, String> {
+    let window_days = days.clamp(7, 365);
+    let tz_clamped = tz_offset_min.clamp(-840, 840);
+    let tz_offset_secs = (tz_clamped as i64) * 60;
+    let pricing_cfg = load_usage_pricing(data_dir);
+
+    let now_local_secs = (unix_now() as i64).saturating_add(tz_offset_secs);
+    let today_day_idx = now_local_secs.div_euclid(86_400);
+    let start_day_idx = today_day_idx - (window_days as i64) + 1;
+    let start_7d_idx = today_day_idx - 6;
+    let start_30d_idx = today_day_idx - 29;
+    let start_90d_idx = today_day_idx - 89;
+
+    let mut daily_map: HashMap<i64, DayBucket> = HashMap::new();
+    let mut model_7d: HashMap<(String, String), ModelBucket> = HashMap::new();
+    let mut model_30d: HashMap<(String, String), ModelBucket> = HashMap::new();
+    let mut model_90d: HashMap<(String, String), ModelBucket> = HashMap::new();
+    let mut model_all: HashMap<(String, String), ModelBucket> = HashMap::new();
+
+    let mut add_usage = |day_idx: i64,
+                         session_id: &str,
+                         provider_id: &str,
+                         model_id: &str,
+                         uncached_in: u64,
+                         cache_read: u64,
+                         cache_write: u64,
+                         output: u64,
+                         thought: u64,
+                         steps: u64| {
+        let rate = resolve_model_rate(provider_id, model_id, &pricing_cfg);
+        let (cost_usd, savings_usd) =
+            compute_token_cost_usd(uncached_in, cache_read, cache_write, output, &rate);
+
+        if day_idx >= start_day_idx && day_idx <= today_day_idx {
+            let db = daily_map.entry(day_idx).or_default();
+            db.uncached_input_tokens = db.uncached_input_tokens.saturating_add(uncached_in);
+            db.cache_read_tokens = db.cache_read_tokens.saturating_add(cache_read);
+            db.cache_write_tokens = db.cache_write_tokens.saturating_add(cache_write);
+            db.output_tokens = db.output_tokens.saturating_add(output);
+            db.thought_tokens = db.thought_tokens.saturating_add(thought);
+            db.cost_usd += cost_usd;
+            db.cache_savings_usd += savings_usd;
+            db.ledger_steps = db.ledger_steps.saturating_add(steps);
+            db.sessions.insert(session_id.to_string());
+            let tot = uncached_in
+                .saturating_add(cache_read)
+                .saturating_add(cache_write)
+                .saturating_add(output);
+            if tot > 0 {
+                let bil = uncached_in
+                    .saturating_add(cache_write)
+                    .saturating_add(output);
+                let dm = db
+                    .by_model
+                    .entry(format!("{}::{}", provider_id, model_id))
+                    .or_default();
+                dm.total_tokens = dm.total_tokens.saturating_add(tot);
+                dm.billable_tokens = dm.billable_tokens.saturating_add(bil);
+                dm.cost_usd += cost_usd;
+            }
+        }
+
+        let key = (provider_id.to_string(), model_id.to_string());
+        for (min_idx, target) in [
+            (start_7d_idx, &mut model_7d),
+            (start_30d_idx, &mut model_30d),
+            (start_90d_idx, &mut model_90d),
+            (start_day_idx, &mut model_all),
+        ] {
+            if day_idx >= min_idx && day_idx <= today_day_idx {
+                let mb = target.entry(key.clone()).or_default();
+                mb.uncached_input_tokens = mb.uncached_input_tokens.saturating_add(uncached_in);
+                mb.cache_read_tokens = mb.cache_read_tokens.saturating_add(cache_read);
+                mb.cache_write_tokens = mb.cache_write_tokens.saturating_add(cache_write);
+                mb.output_tokens = mb.output_tokens.saturating_add(output);
+                mb.thought_tokens = mb.thought_tokens.saturating_add(thought);
+                mb.cost_usd += cost_usd;
+                mb.cache_savings_usd += savings_usd;
+                mb.sessions.insert(session_id.to_string());
+            }
+        }
+    };
+
+    let db_path = data_dir.join("runs").join("runtime.db");
+    if db_path.is_file() {
+        if let Ok(conn) = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = conn.busy_timeout(Duration::from_millis(3000));
+
+            // 1. Read exact per-turn usage_ledger entries (if table exists)
+            #[derive(Default)]
+            struct SessionLedgerAgg {
+                uncached_in: u64,
+                cache_read: u64,
+                cache_write: u64,
+                output: u64,
+                thought: u64,
+                earliest_ts: Option<i64>,
+            }
+            let mut ledger_by_session: HashMap<String, SessionLedgerAgg> = HashMap::new();
+
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT session_id, provider_id, model_id,
+                        uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+                        output_tokens, thought_tokens, step_delta, recorded_at
+                 FROM usage_ledger",
+            ) {
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3).unwrap_or(0).max(0) as u64,
+                        r.get::<_, i64>(4).unwrap_or(0).max(0) as u64,
+                        r.get::<_, i64>(5).unwrap_or(0).max(0) as u64,
+                        r.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
+                        r.get::<_, i64>(7).unwrap_or(0).max(0) as u64,
+                        r.get::<_, i64>(8).unwrap_or(0).max(0) as u64,
+                        r.get::<_, String>(9)?,
+                    ))
+                });
+                if let Ok(iter) = rows {
+                    for (sid, pid, mid, ui, cr, cw, out, th, steps, rec_at) in iter.flatten() {
+                        let ts_utc = parse_iso_utc_unix(&rec_at);
+                        let agg = ledger_by_session.entry(sid.clone()).or_default();
+                        agg.uncached_in = agg.uncached_in.saturating_add(ui);
+                        agg.cache_read = agg.cache_read.saturating_add(cr);
+                        agg.cache_write = agg.cache_write.saturating_add(cw);
+                        agg.output = agg.output.saturating_add(out);
+                        agg.thought = agg.thought.saturating_add(th);
+                        if let Some(ts) = ts_utc {
+                            agg.earliest_ts = Some(match agg.earliest_ts {
+                                Some(cur) => cur.min(ts),
+                                None => ts,
+                            });
+                            let day_idx = ts.saturating_add(tz_offset_secs).div_euclid(86_400);
+                            add_usage(day_idx, &sid, &pid, &mid, ui, cr, cw, out, th, steps);
+                        }
+                    }
+                }
+            }
+
+            // 2. Collect turn_end timestamps per session for turn counts & historical attribution
+            let mut turn_ends_by_session: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+            let mut turn_day_entries: Vec<(i64, String)> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT session_id, created_at FROM supervisor_events WHERE kind = 'turn_end'",
+            ) {
+                if let Ok(iter) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (sid, created_at) in iter.flatten() {
+                        if let Some(ts_utc) = parse_iso_utc_unix(&created_at) {
+                            let day_idx = ts_utc.saturating_add(tz_offset_secs).div_euclid(86_400);
+                            if day_idx >= start_day_idx && day_idx <= today_day_idx {
+                                turn_day_entries.push((day_idx, sid.clone()));
+                            }
+                            turn_ends_by_session
+                                .entry(sid)
+                                .or_default()
+                                .push((ts_utc, day_idx));
+                        }
+                    }
+                }
+            }
+
+            // 3. Attribute pre-ledger historical session usage without double-counting
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT session_id, provider_id, config_options_json, usage_json, created_at, updated_at
+                 FROM supervisor_sessions",
+            ) {
+                if let Ok(iter) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                }) {
+                    for (sid, pid, cfg_json, usage_json, created_at, updated_at) in iter.flatten() {
+                        let usage_val: Value =
+                            serde_json::from_str(&usage_json).unwrap_or_else(|_| json!({}));
+                        let cfg_val: Value =
+                            serde_json::from_str(&cfg_json).unwrap_or_else(|_| json!([]));
+                        let (c_ui, c_cr, c_cw, c_out, c_th, c_steps) =
+                            extract_cumulative_usage_counters(&usage_val);
+                        let l_agg = ledger_by_session.get(&sid);
+                        let rem_ui = c_ui.saturating_sub(l_agg.map(|a| a.uncached_in).unwrap_or(0));
+                        let rem_cr = c_cr.saturating_sub(l_agg.map(|a| a.cache_read).unwrap_or(0));
+                        let rem_cw = c_cw.saturating_sub(l_agg.map(|a| a.cache_write).unwrap_or(0));
+                        let rem_out = c_out.saturating_sub(l_agg.map(|a| a.output).unwrap_or(0));
+                        let rem_th = c_th.saturating_sub(l_agg.map(|a| a.thought).unwrap_or(0));
+
+                        if rem_ui
+                            .saturating_add(rem_cr)
+                            .saturating_add(rem_cw)
+                            .saturating_add(rem_out)
+                            == 0
+                        {
+                            continue;
+                        }
+
+                        let model_id = extract_active_model_id(&cfg_val, &usage_val);
+                        let cutoff = l_agg.and_then(|a| a.earliest_ts);
+                        let mut weight_by_day: BTreeMap<i64, u64> = BTreeMap::new();
+                        if let Some(turns_vec) = turn_ends_by_session.get(&sid) {
+                            for &(ts_utc, d_idx) in turns_vec {
+                                if cutoff.map(|c| ts_utc <= c).unwrap_or(true) {
+                                    *weight_by_day.entry(d_idx).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                        if weight_by_day.is_empty() {
+                            if let Some((d_idx, _)) = iso_utc_to_local_day(&updated_at, tz_offset_secs)
+                                .or_else(|| iso_utc_to_local_day(&created_at, tz_offset_secs))
+                            {
+                                weight_by_day.insert(d_idx, 1);
+                            }
+                        }
+                        let total_w: u64 = weight_by_day.values().sum();
+                        if total_w == 0 {
+                            continue;
+                        }
+                        let days_vec: Vec<(i64, u64)> = weight_by_day.into_iter().collect();
+                        let last_i = days_vec.len() - 1;
+                        let (mut a_ui, mut a_cr, mut a_cw, mut a_out, mut a_th) =
+                            (0u64, 0u64, 0u64, 0u64, 0u64);
+                        for (idx, (d_idx, w)) in days_vec.into_iter().enumerate() {
+                            let (p_ui, p_cr, p_cw, p_out, p_th) = if idx == last_i {
+                                (
+                                    rem_ui.saturating_sub(a_ui),
+                                    rem_cr.saturating_sub(a_cr),
+                                    rem_cw.saturating_sub(a_cw),
+                                    rem_out.saturating_sub(a_out),
+                                    rem_th.saturating_sub(a_th),
+                                )
+                            } else {
+                                let part = |rem: u64| ((rem as u128 * w as u128) / (total_w as u128)) as u64;
+                                let q = (part(rem_ui), part(rem_cr), part(rem_cw), part(rem_out), part(rem_th));
+                                a_ui = a_ui.saturating_add(q.0);
+                                a_cr = a_cr.saturating_add(q.1);
+                                a_cw = a_cw.saturating_add(q.2);
+                                a_out = a_out.saturating_add(q.3);
+                                a_th = a_th.saturating_add(q.4);
+                                q
+                            };
+                            add_usage(
+                                d_idx,
+                                &sid,
+                                &pid,
+                                &model_id,
+                                p_ui,
+                                p_cr,
+                                p_cw,
+                                p_out,
+                                p_th,
+                                if idx == last_i { c_steps } else { 0 },
+                            );
+                        }
+                    }
+                }
+            }
+
+            drop(add_usage);
+            for (day_idx, sid) in turn_day_entries {
+                let db = daily_map.entry(day_idx).or_default();
+                db.turns = db.turns.saturating_add(1);
+                db.sessions.insert(sid);
+            }
+        }
+    }
+
+    let mut daily_rows = Vec::with_capacity(window_days);
+    for day_idx in start_day_idx..=today_day_idx {
+        let (date_str, weekday) = unix_to_ymd_weekday(day_idx.saturating_mul(86_400));
+        let b = daily_map.get(&day_idx);
+        let ui = b.map(|x| x.uncached_input_tokens).unwrap_or(0);
+        let cr = b.map(|x| x.cache_read_tokens).unwrap_or(0);
+        let cw = b.map(|x| x.cache_write_tokens).unwrap_or(0);
+        let out = b.map(|x| x.output_tokens).unwrap_or(0);
+        let th = b.map(|x| x.thought_tokens).unwrap_or(0);
+        let tot = ui.saturating_add(cr).saturating_add(cw).saturating_add(out);
+        let cost = b.map(|x| round_usd(x.cost_usd)).unwrap_or(0.0);
+        let savings = b.map(|x| round_usd(x.cache_savings_usd)).unwrap_or(0.0);
+        let turns = b
+            .map(|x| {
+                if x.turns > 0 {
+                    x.turns
+                } else if tot > 0 {
+                    x.ledger_steps.max(1)
+                } else {
+                    0
+                }
+            })
+            .unwrap_or(0);
+        let sessions = b.map(|x| x.sessions.len() as u64).unwrap_or(0);
+        let mut by_model_obj = serde_json::Map::new();
+        if let Some(bucket) = b {
+            for (mkey, slice) in &bucket.by_model {
+                if slice.total_tokens == 0 {
+                    continue;
+                }
+                by_model_obj.insert(
+                    mkey.clone(),
+                    json!({
+                        "total_tokens": slice.total_tokens,
+                        "billable_tokens": slice.billable_tokens,
+                        "cost_usd": round_usd(slice.cost_usd),
+                    }),
+                );
+            }
+        }
+        daily_rows.push(json!({
+            "date": date_str,
+            "weekday": weekday,
+            "uncached_input_tokens": ui,
+            "cache_read_tokens": cr,
+            "cache_write_tokens": cw,
+            "output_tokens": out,
+            "thought_tokens": th,
+            "total_tokens": tot,
+            "cost_usd": cost,
+            "cache_savings_usd": savings,
+            "turns": turns,
+            "sessions": sessions,
+            "by_model": Value::Object(by_model_obj),
+        }));
+    }
+
+    let today_row = daily_rows.last().cloned().unwrap_or_else(|| json!({}));
+    let summary_7d = summarize_window(&daily_rows, 7);
+    let summary_30d = summarize_window(&daily_rows, 30);
+    let summary_90d = summarize_window(&daily_rows, 90);
+    let summary_window = summarize_window(&daily_rows, window_days);
+
+    Ok(json!({
+        "generated_at": unix_now(),
+        "window_days": window_days,
+        "tz_offset_min": tz_clamped,
+        "today": {
+            "date": today_row["date"],
+            "uncached_input_tokens": today_row["uncached_input_tokens"],
+            "cache_read_tokens": today_row["cache_read_tokens"],
+            "cache_write_tokens": today_row["cache_write_tokens"],
+            "output_tokens": today_row["output_tokens"],
+            "thought_tokens": today_row["thought_tokens"],
+            "total_tokens": today_row["total_tokens"],
+            "cost_usd": today_row["cost_usd"],
+            "cache_savings_usd": today_row["cache_savings_usd"],
+            "turns": today_row["turns"],
+            "sessions": today_row["sessions"],
+            "daily_token_budget": pricing_cfg.daily_token_budget,
+            "daily_cost_budget_usd": pricing_cfg.daily_cost_budget_usd,
+        },
+        "summary_7d": summary_7d,
+        "summary_30d": summary_30d,
+        "summary_90d": summary_90d,
+        "summary_window": summary_window,
+        "daily": daily_rows,
+        "by_model_7d": serialize_model_buckets(&model_7d, &pricing_cfg),
+        "by_model_30d": serialize_model_buckets(&model_30d, &pricing_cfg),
+        "by_model_90d": serialize_model_buckets(&model_90d, &pricing_cfg),
+        "by_model_window": serialize_model_buckets(&model_all, &pricing_cfg),
+        "pricing_config": usage_pricing_json(&pricing_cfg),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,6 +2380,214 @@ mod tests {
             .unwrap()
             .iter()
             .any(|g| g["provider_id"] == "slow-swr" && g["buckets"][0]["left_percent"] == 88.0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_ledger_records_deltas_and_skips_zero_delta_saves() {
+        use crate::store::{ensure_runtime_tables, save_supervisor_session, SupervisorSessionRow};
+
+        let dir = std::env::temp_dir().join(format!("ade_usage_ledger_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("runs")).unwrap();
+        let conn = ensure_runtime_tables(&dir).unwrap();
+        drop(conn);
+
+        let mut row = SupervisorSessionRow {
+            session_id: "thr_ledger_test".to_string(),
+            run_id: None,
+            step_id: None,
+            scope_kind: "daily_chat".to_string(),
+            title: "Test".to_string(),
+            project_id: None,
+            cwd: None,
+            worktree_path: None,
+            provider_id: "agy-acp".to_string(),
+            acp_session_id: None,
+            status: "IDLE".to_string(),
+            permission_policy: "auto_safe_all".to_string(),
+            supervision_mode: "triage".to_string(),
+            agent_info: json!({}),
+            config_options: json!([{"id": "model", "category": "model", "currentValue": "gemini-4-neon"}]),
+            usage: json!({
+                "cum_input_tokens": 100_000,
+                "cum_cache_read_tokens": 80_000,
+                "cum_uncached_input_tokens": 20_000,
+                "cum_output_tokens": 5_000,
+                "usage_step_count": 1
+            }),
+            error: None,
+            created_at: "2026-12-30T08:00:00Z".to_string(),
+            updated_at: "2026-12-30T08:00:00Z".to_string(),
+            closed_at: None,
+        };
+        save_supervisor_session(&dir, &mut row).unwrap();
+
+        // Re-save with unchanged usage (e.g. title rename): must NOT insert a duplicate ledger row
+        row.title = "Renamed".to_string();
+        save_supervisor_session(&dir, &mut row).unwrap();
+
+        // Advance cumulative tokens on Turn 2
+        row.usage = json!({
+            "cum_input_tokens": 250_000,
+            "cum_cache_read_tokens": 200_000,
+            "cum_uncached_input_tokens": 50_000,
+            "cum_output_tokens": 12_000,
+            "usage_step_count": 3
+        });
+        save_supervisor_session(&dir, &mut row).unwrap();
+
+        let conn = ensure_runtime_tables(&dir).unwrap();
+        let (count, sum_ui, sum_cr, sum_out): (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(uncached_input_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0)
+                 FROM usage_ledger WHERE session_id = 'thr_ledger_test'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(sum_ui, 50_000);
+        assert_eq!(sum_cr, 200_000);
+        assert_eq!(sum_out, 12_000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_usage_analytics_hybrid_historical_and_ledger_zero_double_count() {
+        use crate::store::{ensure_runtime_tables, save_supervisor_session, SupervisorSessionRow};
+
+        let dir = std::env::temp_dir().join(format!("ade_usage_hybrid_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("runs")).unwrap();
+        let now_iso = crate::settings::utc_now_iso();
+        {
+            // Seed a pre-ledger legacy session directly into supervisor_sessions (0 ledger rows)
+            let conn = ensure_runtime_tables(&dir).unwrap();
+            conn.execute(
+                "INSERT INTO supervisor_sessions (
+                    session_id, scope_kind, title, provider_id, status,
+                    config_options_json, usage_json, created_at, updated_at
+                 ) VALUES (?1, 'daily_chat', 'Legacy', 'agy-acp', 'IDLE', ?2, ?3, ?4, ?4)",
+                rusqlite::params![
+                    "thr_legacy_1",
+                    serde_json::to_string(&json!([{"id": "model", "currentValue": "claude-sonnet-5-5"}])).unwrap(),
+                    serde_json::to_string(&json!({
+                        "cum_input_tokens": 1_000_000,
+                        "cum_cache_read_tokens": 800_000,
+                        "cum_uncached_input_tokens": 200_000,
+                        "cum_output_tokens": 20_000,
+                        "usage_step_count": 4
+                    })).unwrap(),
+                    &now_iso,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO supervisor_events (session_id, seq, kind, payload_json, created_at)
+                 VALUES ('thr_legacy_1', 1, 'turn_end', '{}', ?1)",
+                rusqlite::params![&now_iso],
+            )
+            .unwrap();
+        }
+
+        let before = query_usage_analytics(&dir, 30, 480).unwrap();
+        assert_eq!(before["today"]["uncached_input_tokens"], json!(200_000));
+        assert_eq!(before["today"]["cache_read_tokens"], json!(800_000));
+        assert_eq!(before["today"]["output_tokens"], json!(20_000));
+        // Claude Sonnet: 0.2M * $3 ($0.60) + 0.8M * $0.30 ($0.24) + 0.02M * $15 ($0.30) = $1.14
+        let cost_before = before["today"]["cost_usd"].as_f64().unwrap();
+        assert!((cost_before - 1.14).abs() < 0.001, "cost_before={}", cost_before);
+        // Cache savings: 0.8M * ($3.00 - $0.30) = $2.16
+        let saved_before = before["today"]["cache_savings_usd"].as_f64().unwrap();
+        assert!((saved_before - 2.16).abs() < 0.001, "saved_before={}", saved_before);
+
+        // Now resume the legacy session and add a new turn (+200k uncached, +5k output) -> writes 1 usage_ledger row
+        let mut resumed = SupervisorSessionRow {
+            session_id: "thr_legacy_1".to_string(),
+            run_id: None,
+            step_id: None,
+            scope_kind: "daily_chat".to_string(),
+            title: "Legacy".to_string(),
+            project_id: None,
+            cwd: None,
+            worktree_path: None,
+            provider_id: "agy-acp".to_string(),
+            acp_session_id: None,
+            status: "IDLE".to_string(),
+            permission_policy: "auto_safe_all".to_string(),
+            supervision_mode: "triage".to_string(),
+            agent_info: json!({}),
+            config_options: json!([{"id": "model", "currentValue": "claude-sonnet-5-5"}]),
+            usage: json!({
+                "cum_input_tokens": 1_200_000,
+                "cum_cache_read_tokens": 800_000,
+                "cum_uncached_input_tokens": 400_000,
+                "cum_output_tokens": 25_000,
+                "usage_step_count": 5
+            }),
+            error: None,
+            created_at: now_iso.clone(),
+            updated_at: now_iso.clone(),
+            closed_at: None,
+        };
+        save_supervisor_session(&dir, &mut resumed).unwrap();
+
+        let after = query_usage_analytics(&dir, 30, 480).unwrap();
+        assert_eq!(after["today"]["uncached_input_tokens"], json!(400_000));
+        assert_eq!(after["today"]["cache_read_tokens"], json!(800_000));
+        assert_eq!(after["today"]["output_tokens"], json!(25_000));
+        assert_eq!(after["today"]["total_tokens"], json!(1_225_000));
+        let last_day = after["daily"].as_array().unwrap().last().unwrap();
+        let slice = &last_day["by_model"]["agy-acp::claude-sonnet-5-5"];
+        assert_eq!(slice["total_tokens"], json!(1_225_000));
+        assert_eq!(slice["billable_tokens"], json!(425_000));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pricing_matcher_applies_cache_discount_and_custom_overrides() {
+        let dir = std::env::temp_dir().join(format!("ade_usage_pricing_{}", uuid::Uuid::new_v4()));
+        let default_cfg = load_usage_pricing(&dir);
+        let sonnet = resolve_model_rate("agy-acp", "claude-sonnet-5-5", &default_cfg);
+        assert_eq!(sonnet.tier_id, "claude-sonnet");
+        assert_eq!(sonnet.input_per_m, 3.0);
+        assert_eq!(sonnet.cache_read_per_m, 0.3);
+
+        let dsh = resolve_model_rate("dsh-acp", "", &default_cfg);
+        assert_eq!(dsh.tier_id, "deepseek-chat");
+
+        let saved = save_usage_pricing(
+            &dir,
+            &json!({
+                "currency": "CNY",
+                "usd_to_cny": 7.3,
+                "daily_token_budget": 8_000_000,
+                "daily_cost_budget_usd": 15.0,
+                "custom_rates": [
+                    {
+                        "pattern": "gemini-4-neon",
+                        "label": "My Neon Rate",
+                        "input_per_m": 0.5,
+                        "cache_read_per_m": 0.1,
+                        "output_per_m": 3.0
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved.currency, "CNY");
+        assert_eq!(saved.daily_token_budget, 8_000_000);
+        let custom = resolve_model_rate("agy-acp", "gemini-4-neon", &saved);
+        assert_eq!(custom.tier_id, "custom:gemini-4-neon");
+        assert_eq!(custom.input_per_m, 0.5);
+        assert_eq!(custom.output_per_m, 3.0);
+
+        let (cost, savings) = compute_token_cost_usd(500_000, 1_000_000, 0, 200_000, &custom);
+        // 0.5M*0.5 ($0.25) + 1.0M*0.1 ($0.10) + 0.2M*3.0 ($0.60) = $0.95; savings = 1.0M*(0.5-0.1) = $0.40
+        assert!((cost - 0.95).abs() < 0.0001);
+        assert!((savings - 0.40).abs() < 0.0001);
 
         let _ = fs::remove_dir_all(&dir);
     }

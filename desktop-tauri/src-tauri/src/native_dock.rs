@@ -2060,6 +2060,13 @@ pub fn sync_bounds(
 
 /// UI-thread-safe resync: schedules [`resync_current_bounds`] on the serialized blocking pool.
 pub fn resync_current_bounds_async(app: &AppHandle) {
+    let has_active_dock = app
+        .try_state::<NativeDockState>()
+        .and_then(|s| s.inner.try_lock().ok().map(|g| g.hwnd.is_some()))
+        .unwrap_or(true);
+    if !has_active_dock {
+        return;
+    }
     let app = app.clone();
     spawn_serialized(move || resync_current_bounds(&app));
 }

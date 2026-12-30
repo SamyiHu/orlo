@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { createPortal } from "react-dom";
 import {
   Archive,
   Bot,
@@ -20,6 +19,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { useI18n } from "../i18n";
+import { ModalDialog } from "./ModalDialog";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
 import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
 import { MorphActionButton, type MorphButtonStatus } from "./MorphActionButton";
@@ -962,9 +962,12 @@ export const MemoryView: React.FC = () => {
       </div>
 
       {/* Create / Edit Memory Modal */}
-      {modalOpen && createPortal(
-        <div className="modal-backdrop" onClick={() => setModalOpen(false)}>
-          <div className="modal-card" role="dialog" aria-modal="true" aria-label={editing ? "编辑记忆" : "新建持久化记忆"} style={{ width: 540, maxWidth: "92vw" }} onClick={(e) => e.stopPropagation()}>
+      <ModalDialog
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        ariaLabel={editing ? "编辑记忆" : "新建持久化记忆"}
+      >
+        <div className="modal-card" style={{ width: 540, maxWidth: "92vw" }}>
             <div className="modal-header">
               <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
                 <Brain size={16} style={{ color: "var(--violet)" }} />
@@ -1062,20 +1065,17 @@ export const MemoryView: React.FC = () => {
               </button>
             </div>
           </div>
-        </div>,
-        document.body
-      )}
+      </ModalDialog>
 
       {/* R4: Active Agent Intelligent Memory Extraction Modal */}
-      {agentModalOpen && createPortal(
-        <div className="modal-backdrop" onClick={() => setAgentModalOpen(false)}>
+      <ModalDialog
+        open={agentModalOpen}
+        onClose={() => setAgentModalOpen(false)}
+        ariaLabel="Agent 智能记忆提取"
+      >
           <div
             className="modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Agent 智能记忆提取"
             style={{ width: 560, maxWidth: "92vw" }}
-            onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-header">
               <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
@@ -1198,9 +1198,7 @@ export const MemoryView: React.FC = () => {
               />
             </div>
           </div>
-        </div>,
-        document.body
-      )}
+      </ModalDialog>
     </div>
   );
 };

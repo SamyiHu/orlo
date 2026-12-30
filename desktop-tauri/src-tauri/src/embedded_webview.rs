@@ -1766,6 +1766,9 @@ impl EmbeddedWebviewManager {
     }
 
     pub fn resync_current_bounds(&self) {
+        if self.lock_inner().tabs.is_empty() {
+            return;
+        }
         self.apply_visibility_and_bounds();
     }
 

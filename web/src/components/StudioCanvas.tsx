@@ -28,6 +28,7 @@ import {
   Undo2,
   Waypoints,
 } from "lucide-react";
+import { api, appendAuthToken } from "../api/client";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
@@ -37,7 +38,7 @@ import { useI18n } from "../i18n";
 import { isRecordingShortcut, matchesShortcut } from "../utils/shortcuts";
 import { loadUiPrefs, saveUiPrefs, subscribeUiPrefs, type CanvasEdgeStyle } from "../utils/uiPrefs";
 import { StudioCopilotFloat } from "./StudioCopilotFloat";
-import { WorkflowNodeCard, type WorkflowFlowNodeData } from "./WorkflowNodeCard";
+import { WorkflowNodeCard, type LiveNodeActivity, type WorkflowFlowNodeData } from "./WorkflowNodeCard";
 import { SmartWorkflowEdge, type SmartWorkflowEdgeData } from "./SmartWorkflowEdge";
 import { computeSmartEdgeRoutes, type NodeBox } from "../utils/smartEdgeRouter";
 
@@ -119,6 +120,7 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
   const recentlyPatchedNodeIds = useGraphStore((s) => s.recentlyPatchedNodeIds);
   const commandBarOpen = useGraphStore((s) => s.commandBarOpen);
   const setCommandBarOpen = useGraphStore((s) => s.setCommandBarOpen);
+  const openStudioSubSession = useGraphStore((s) => s.openStudioSubSession);
 
   const overview = useRunStore((s) => s.overview);
   const activeRun = useRunStore((s) => s.activeRun);
@@ -127,6 +129,170 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
   const openWindow = useWindowStore((s) => s.openWindow);
 
   const runMatchesGraph = Boolean(activeRun && activeGraph && activeRun.workflow_id === activeGraph.id);
+  const [liveNodeActivity, setLiveNodeActivity] = useState<Record<string, LiveNodeActivity>>({});
+
+  // Auto-discover node subagent sessions for CLI-started or active runs
+  useEffect(() => {
+    if (mode !== "run" || !runMatchesGraph || !activeRun?.run_id) return;
+    let cancelled = false;
+    const syncRunSessions = () => {
+      void api
+        .listRunSessions(activeRun.run_id)
+        .then((res) => {
+          if (cancelled || !Array.isArray(res?.sessions)) return;
+          const patch: Record<string, string> = {};
+          let changed = false;
+          const cur = useRunStore.getState().liveNodeSessions;
+          for (const s of res.sessions) {
+            if (s.step_id && s.step_id !== "__run_tracker__" && s.session_id) {
+              const key = `${activeRun.run_id}:${s.step_id}`;
+              if (cur[key] !== s.session_id) {
+                patch[key] = s.session_id;
+                changed = true;
+              }
+            }
+          }
+          if (changed) {
+            useRunStore.setState((st) => ({
+              liveNodeSessions: { ...st.liveNodeSessions, ...patch },
+            }));
+          }
+        })
+        .catch(() => {});
+    };
+    syncRunSessions();
+    if (activeRun.status !== "RUNNING") {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setInterval(syncRunSessions, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeRun?.run_id, activeRun?.status, mode, runMatchesGraph]);
+
+  // Subscribe lightweight live SSE progress for currently RUNNING AI node(s) so canvas cards never act as black boxes
+  const runningSessionEntriesKey = useMemo(() => {
+    if (mode !== "run" || !runMatchesGraph || !activeRun) return "";
+    return activeRun.steps
+      .filter((st) => st.status === "RUNNING")
+      .map((st) => {
+        const sid = liveNodeSessions[`${activeRun.run_id}:${st.step_id}`] || st.output?.session_id || "";
+        return sid ? `${st.step_id}=${sid}` : "";
+      })
+      .filter(Boolean)
+      .join("|");
+  }, [activeRun, liveNodeSessions, mode, runMatchesGraph]);
+
+  useEffect(() => {
+    if (!runningSessionEntriesKey) {
+      setLiveNodeActivity({});
+      return;
+    }
+    const pairs = runningSessionEntriesKey
+      .split("|")
+      .map((item) => item.split("="))
+      .filter((p): p is [string, string] => Boolean(p[0] && p[1]));
+    const sources: EventSource[] = [];
+
+    const summarizeToolTitle = (rawTitle: string | undefined, kind: string | undefined): string => {
+      const clean = String(rawTitle || kind || "tool")
+        .replace(/^File\s+/i, "读取 ")
+        .replace(/^Run\s+/i, "执行 ")
+        .trim();
+      if (clean.length <= 34) return clean;
+      const slashIdx = clean.lastIndexOf("/");
+      if (slashIdx > 0 && clean.length - slashIdx <= 28) {
+        return `读取 …${clean.slice(slashIdx)}`;
+      }
+      return `${clean.slice(0, 32)}…`;
+    };
+
+    for (const [stepId, sid] of pairs) {
+      const es = new EventSource(
+        appendAuthToken(`/api/supervisor/sessions/${encodeURIComponent(sid)}/stream`)
+      );
+      let toolCount = 0;
+      let permMap = new Map<string, string>();
+      let resolvedProvider = "";
+
+      const commitActivity = (statusText: string) => {
+        const pendingPerms = permMap.size;
+        const firstPerm = permMap.values().next().value;
+        const effText =
+          pendingPerms > 0
+            ? `待权限确认：${firstPerm || "越界或命令操作"}`
+            : statusText;
+        setLiveNodeActivity((prev) => ({
+          ...prev,
+          [stepId]: {
+            statusText: effText,
+            toolCount,
+            pendingPerms,
+            resolvedProvider: resolvedProvider || prev[stepId]?.resolvedProvider,
+          },
+        }));
+      };
+
+      es.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "snapshot") {
+            const s = msg.session || msg;
+            resolvedProvider = String(s.provider_id || "");
+            const evs: any[] = Array.isArray(msg.events) ? msg.events : [];
+            toolCount = evs.filter((e) => e.kind === "tool_call").length;
+            permMap = new Map();
+            for (const p of s.pending_permissions || msg.pending_permissions || []) {
+              if (p?.request_id) {
+                permMap.set(String(p.request_id), String(p.action_category || p.tool_title || "权限审批"));
+              }
+            }
+            const lastTool = [...evs].reverse().find((e) => e.kind === "tool_call" || e.kind === "tool_call_update");
+            commitActivity(
+              lastTool
+                ? summarizeToolTitle(lastTool.payload?.title, lastTool.payload?.kind)
+                : "正在思考与扫描上下文…"
+            );
+            return;
+          }
+          if (msg.type === "delta" && msg.text) {
+            commitActivity(msg.channel === "thought" ? "正在思考分析…" : "正在生成方案报告…");
+            return;
+          }
+          if (msg.type === "permission_request" && msg.permission?.request_id) {
+            permMap.set(
+              String(msg.permission.request_id),
+              String(msg.permission.action_category || msg.permission.tool_title || "权限审批")
+            );
+            commitActivity("待权限确认");
+            return;
+          }
+          if (msg.type === "event" && msg.event) {
+            const k = String(msg.event.kind || "");
+            if (k === "tool_call") {
+              toolCount += 1;
+              commitActivity(summarizeToolTitle(msg.event.payload?.title, msg.event.payload?.kind));
+            } else if (k === "tool_call_update" && msg.event.payload?.title) {
+              commitActivity(summarizeToolTitle(msg.event.payload?.title, msg.event.payload?.kind));
+            } else if (k === "permission_decision" && msg.event.payload?.request_id) {
+              permMap.delete(String(msg.event.payload.request_id));
+              commitActivity("已处理权限，继续执行…");
+            }
+          }
+        } catch {
+          // ignore malformed SSE chunk
+        }
+      };
+      sources.push(es);
+    }
+
+    return () => {
+      for (const s of sources) s.close();
+    };
+  }, [runningSessionEntriesKey]);
 
   const stepMap = useMemo(() => {
     const map = new Map<string, StepRecord>();
@@ -147,20 +313,17 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
   }, [validation]);
 
   const handleOpenAcp = useCallback(
-    (nodeId: string, providerId: string, sessionId?: string, titleOverride?: string) => {
+    (nodeId: string, providerId: string, sessionId?: string) => {
       if (!activeRun) return;
-      const nodeName = activeGraph?.nodes.find((n) => n.id === nodeId)?.name || nodeId;
-      openWindow({
-        id: `acp:${activeRun.run_id}:${sessionId || nodeId}`,
-        kind: "acp",
-        title: titleOverride || `ACP 监督 · ${nodeName}`,
+      selectNode(nodeId);
+      openStudioSubSession({
         runId: activeRun.run_id,
         stepId: nodeId,
+        sessionId: sessionId || undefined,
         providerId,
-        sessionId,
       });
     },
-    [activeGraph, activeRun, openWindow]
+    [activeRun, openStudioSubSession, selectNode]
   );
 
   const handleOpenGate = useCallback(
@@ -226,6 +389,8 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
           step,
           errorCount: errorCountByNode.get(node.id) || 0,
           liveSessionId: liveSid,
+          liveActivity: liveNodeActivity[node.id],
+          runParams: activeRun?.params,
           isRunMode: mode === "run" && runMatchesGraph,
           recentlyPatched: recentlyPatchedNodeIds.includes(node.id),
           onOpenAcp: handleOpenAcp,
@@ -240,6 +405,7 @@ const CanvasInner: React.FC<StudioCanvasProps> = ({ onAutoCollapsePalette }) => 
     errorCountByNode,
     handleOpenAcp,
     handleOpenGate,
+    liveNodeActivity,
     liveNodeSessions,
     mode,
     nodeDims,

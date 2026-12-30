@@ -795,3 +795,200 @@ export function resolveDisplayedQuotaBucket(
 
   return null;
 }
+
+/**
+ * Formats a concise quota label for compact surfaces (such as the blank Home telemetry strip),
+ * removing redundant provider prefixes and trailing generic "模型 / Model(s)" suffixes.
+ */
+export function formatCompactQuotaLabel(groupLabel: string, bucketLabel: string): string {
+  const rawGroup = (groupLabel || "").trim();
+  const rawBucket = (bucketLabel || "").trim();
+  const parts = rawGroup
+    .split(/\s*[·•]\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const tailGroup = (parts.length > 0 ? parts[parts.length - 1] : rawGroup)
+    .replace(/\s*(?:模型|Models?)\s*$/i, "")
+    .trim();
+  const cleanBucket = rawBucket
+    .replace(/^5\s*小时额度$/i, "5h 额度")
+    .replace(/^5[- ]hour\s+quota$/i, "5h Quota")
+    .trim();
+  if (!tailGroup) return cleanBucket;
+  if (!cleanBucket) return tailGroup;
+  const gLow = tailGroup.toLowerCase();
+  const bLow = cleanBucket.toLowerCase();
+  if (gLow === bLow || gLow.includes(bLow)) return tailGroup;
+  if (bLow.includes(gLow)) return cleanBucket;
+  const strippedGroup = tailGroup.replace(/\s*API\s*余额\s*$/i, "").trim();
+  if (strippedGroup && strippedGroup !== tailGroup && /API\s*余额/i.test(cleanBucket)) {
+    return `${strippedGroup} · ${cleanBucket.replace(/\s*\([^)]*\)\s*$/, "").trim()}`;
+  }
+  return `${tailGroup} · ${cleanBucket}`;
+}
+
+export type QuotaPaceTrend = "fast" | "on_track" | "slow";
+
+export interface QuotaPaceInfo {
+  /** Expected remaining percent if quota were consumed linearly over the window (0..100). */
+  expectedPct: number;
+  /** Actual reported remaining percent (0..100). */
+  actualPct: number;
+  /** Signed difference `actualPct - expectedPct` (negative = faster than linear pace). */
+  deltaPct: number;
+  trend: QuotaPaceTrend;
+  spanMs: number;
+  remainingMs: number;
+}
+
+function inferQuotaWindowSpanMs(id: string, label: string): number | null {
+  const hay = `${id || ""} ${label || ""}`.toLowerCase();
+  if (/weekly|week|7d|周额度|周/.test(hay)) return 7 * 86_400_000;
+  if (/5h|five|5\s*小时|5-hour|5\s*hour/.test(hay)) return 5 * 3_600_000;
+  if (/daily|24h|日额度|每日/.test(hay)) return 86_400_000;
+  return null;
+}
+
+function parseHumanResetDurationMs(text?: string | null): number | null {
+  const raw = (text || "").trim();
+  if (!raw) return null;
+  let totalMs = 0;
+  let matched = false;
+  const re = /(\d+(?:\.\d+)?)\s*(天|日|d\b|days?|小时|时|h\b|hrs?|hours?|分钟|分|m\b|mins?|minutes?)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    const val = Number(m[1]);
+    if (!Number.isFinite(val) || val < 0) continue;
+    const unit = m[2].toLowerCase();
+    if (unit === "天" || unit === "日" || unit.startsWith("d")) {
+      totalMs += val * 86_400_000;
+    } else if (unit === "小时" || unit === "时" || unit.startsWith("h")) {
+      totalMs += val * 3_600_000;
+    } else {
+      totalMs += val * 60_000;
+    }
+    matched = true;
+  }
+  return matched && totalMs > 0 ? Math.round(totalMs) : null;
+}
+
+/**
+ * Computes linear time-based pace expectations for periodic subscription quota buckets
+ * (5h, daily, weekly) so progress bars can render an expected-remaining marker tick.
+ */
+export function computeQuotaPaceInfo(
+  bucket: QuotaBucketLike,
+  nowMs: number = Date.now()
+): QuotaPaceInfo | null {
+  if (!bucket || typeof bucket.left_percent !== "number" || !Number.isFinite(bucket.left_percent)) {
+    return null;
+  }
+  const spanMs = inferQuotaWindowSpanMs(bucket.id, bucket.label);
+  if (!spanMs) return null;
+
+  let remainingMs: number | null = null;
+  if (bucket.reset_at) {
+    const parsed = Date.parse(bucket.reset_at);
+    if (Number.isFinite(parsed)) {
+      remainingMs = parsed - nowMs;
+    }
+  }
+  if (remainingMs === null || remainingMs <= 0) {
+    remainingMs = parseHumanResetDurationMs(bucket.reset_in);
+  }
+  if (remainingMs === null || remainingMs <= 0 || remainingMs >= spanMs) {
+    return null;
+  }
+
+  const actualPct = Math.max(0, Math.min(100, Math.round(bucket.left_percent)));
+  const expectedPct = Math.max(0, Math.min(100, Math.round((remainingMs / spanMs) * 100)));
+  if (actualPct >= 99 && expectedPct >= 97) {
+    return null;
+  }
+  const deltaPct = actualPct - expectedPct;
+  const tol = spanMs >= 3 * 86_400_000 ? 10 : 6;
+  const trend: QuotaPaceTrend =
+    (actualPct <= 1 && expectedPct >= 3) || deltaPct <= -tol || (actualPct <= 15 && deltaPct < -3)
+      ? "fast"
+      : deltaPct >= tol
+        ? "slow"
+        : "on_track";
+
+  return { expectedPct, actualPct, deltaPct, trend, spanMs, remainingMs };
+}
+
+const BOOK_SCALE_REFS: ReadonlyArray<{ tokens: number; zh: string; en: string }> = [
+  { tokens: 7_600, zh: "《道德经》", en: "Tao Te Ching" },
+  { tokens: 24_000, zh: "《小王子》", en: "The Little Prince" },
+  { tokens: 39_000, zh: "《动物农场》", en: "Animal Farm" },
+  { tokens: 153_000, zh: "《瓦尔登湖》", en: "Walden" },
+  { tokens: 202_000, zh: "《三体》", en: "The Three-Body Problem" },
+  { tokens: 904_000, zh: "《红楼梦》", en: "Dream of the Red Chamber" },
+  { tokens: 1_650_000, zh: "《追忆似水年华》", en: "In Search of Lost Time" },
+];
+
+/**
+ * Formats a concise human-relatable book-length equivalent for cumulative token totals.
+ */
+export function formatBookEquivalent(
+  tokens: number,
+  isEn = false,
+  isBillable = false
+): string {
+  const n = Number(tokens) || 0;
+  if (n < 3_000) return "";
+  let chosen = BOOK_SCALE_REFS[0];
+  for (const ref of BOOK_SCALE_REFS) {
+    if (n >= ref.tokens) chosen = ref;
+  }
+  // Keep readable multipliers for large totals (prefer Three-Body up to ~15M, then Dream / Lost Time)
+  if (n >= 202_000 && n < 15_000_000) {
+    chosen = BOOK_SCALE_REFS[4];
+  } else if (n >= 15_000_000 && n < 60_000_000) {
+    chosen = BOOK_SCALE_REFS[5];
+  }
+  const ratio = n / chosen.tokens;
+  const mult = ratio >= 10 ? String(Math.round(ratio)) : ratio.toFixed(1).replace(/\.0$/, "");
+  if (isEn) {
+    return `≈ ${mult}× ${chosen.en}${isBillable ? " (billable)" : ""}`;
+  }
+  return `≈ ${mult} 本${chosen.zh}`;
+}
+
+/**
+ * Formats raw machine model IDs (e.g. "gemini-4-neon", "claude-sonnet-5-5",
+ * "gemini-pro-orchestrator") into crisp human-readable display names for UI cards.
+ */
+export function prettifyModelDisplayName(raw: string): string {
+  const s = (raw || "").trim();
+  if (!s) return "—";
+  if (/[A-Z]/.test(s) && s.includes(" ")) return s;
+  const low = s.toLowerCase();
+  if (/^(?:gemini-pro-)?orchestrator(?:-([a-z0-9]+))?$/.test(low)) {
+    const m = low.match(/orchestrator(?:-([a-z0-9]+))?$/);
+    const sub = m?.[1] ? m[1][0].toUpperCase() + m[1].slice(1) : "";
+    return sub ? `Orchestrator (${sub})` : "Orchestrator";
+  }
+  const gem4 = low.match(/^gemini-(?:4(?:\.\d+)?-)?(neon|carbon|helium|hydrogen|flash|pro)(?:-(.+))?$/);
+  if (gem4) {
+    const tier = gem4[1][0].toUpperCase() + gem4[1].slice(1);
+    const extra = gem4[2]
+      ? gem4[2]
+          .split(/[-_]+/)
+          .filter((p) => p && !/^\d{3,}$/.test(p))
+          .map((p) => p[0].toUpperCase() + p.slice(1))
+          .join(" ")
+      : "";
+    return extra ? `Gemini ${tier} ${extra}` : `Gemini ${tier}`;
+  }
+  const claude = low.match(/^claude-(sonnet|opus|haiku)-(\d+)[.-](\d+)(?:-(.+))?$/);
+  if (claude) {
+    const fam = claude[1][0].toUpperCase() + claude[1].slice(1);
+    return `Claude ${fam} ${claude[2]}.${claude[3]}`;
+  }
+  if (low === "deepseek-chat") return "DeepSeek Chat";
+  if (low === "deepseek-reasoner") return "DeepSeek R1";
+  const ds = low.match(/^deepseek-([a-z0-9.]+)$/);
+  if (ds) return `DeepSeek ${ds[1].toUpperCase()}`;
+  return s;
+}

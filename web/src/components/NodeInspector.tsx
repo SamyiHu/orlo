@@ -271,24 +271,25 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
                 <span>打开审核门</span>
               </button>
             )}
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              onClick={() =>
-                openWindow({
-                  id: `acp:${activeRun.run_id}:${selectedNode.id}`,
-                  kind: "acp",
-                  title: `ACP 监督 · ${selectedNode.name}`,
-                  runId: activeRun.run_id,
-                  stepId: selectedNode.id,
-                  providerId,
-                  sessionId,
-                })
-              }
-            >
-              <SquareTerminal size={13} />
-              <span>打开监督终端</span>
-            </button>
+            {(selectedNode.kind === "agent_skill" ||
+              selectedNode.kind === "agent_router" ||
+              Boolean(sessionId)) && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() =>
+                  useGraphStore.getState().openStudioSubSession({
+                    runId: activeRun.run_id,
+                    stepId: selectedNode.id,
+                    sessionId: sessionId || undefined,
+                    providerId,
+                  })
+                }
+              >
+                <SquareTerminal size={13} />
+                <span>进入子代理视图</span>
+              </button>
+            )}
             {activeRun.status !== "RUNNING" && (
               <button
                 type="button"
@@ -319,27 +320,27 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
                     key={k}
                     style={{
                       display: "flex",
-                      alignItems: "flex-start",
-                      justifyContent: "space-between",
-                      gap: 8,
+                      flexDirection: "column",
+                      gap: 3,
                       fontSize: 11.5,
-                      padding: "4px 6px",
-                      borderRadius: "var(--radius-control)",
-                      background: "var(--bg-input)",
+                      padding: "7px 9px",
+                      borderRadius: "min(var(--radius-card, 12px), 9px)",
+                      border: "1px solid var(--border-subtle, var(--border))",
+                      background: "var(--surface-rail, var(--bg-input))",
                     }}
                   >
-                    <span className="mono" style={{ color: "var(--text-muted)", flexShrink: 0 }}>
+                    <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
                       {k}
                     </span>
                     <span
                       style={{
-                        textAlign: "right",
-                        wordBreak: "break-word",
+                        overflowWrap: "anywhere",
+                        lineHeight: 1.42,
                         color: "var(--text)",
                         fontWeight: 500,
                       }}
                     >
-                      {v.length > 120 ? `${v.slice(0, 120)}…` : v}
+                      {v.length > 140 ? `${v.slice(0, 140)}…` : v}
                     </span>
                   </div>
                 ))}
@@ -411,9 +412,10 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
                     alignItems: "center",
                     justifyContent: "space-between",
                     gap: 6,
-                    padding: "5px 7px",
-                    borderRadius: "var(--radius-control)",
-                    background: "var(--bg-input)",
+                    padding: "6px 9px",
+                    borderRadius: "min(var(--radius-card, 12px), 9px)",
+                    border: "1px solid var(--border-subtle, var(--border))",
+                    background: "var(--surface-rail, var(--bg-input))",
                   }}
                 >
                   <div style={{ minWidth: 0 }}>
@@ -426,19 +428,15 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
                     type="button"
                     className="btn btn-xs btn-primary"
                     onClick={() =>
-                      openWindow({
-                        id: `acp:${activeRun.run_id}:${sub.session_id}`,
-                        kind: "acp",
-                        title: `Swarm · ${sub.label}`,
+                      useGraphStore.getState().openStudioSubSession({
                         runId: activeRun.run_id,
                         stepId: sub.step_id || selectedNode.id,
-                        providerId: sub.provider_id || providerId,
                         sessionId: sub.session_id,
                       })
                     }
                   >
                     <SquareTerminal size={11} />
-                    <span>终端</span>
+                    <span>子代理</span>
                   </button>
                 </div>
               ))}
@@ -476,9 +474,9 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
                     alignItems: "center",
                     justifyContent: "space-between",
                     fontSize: 11.5,
-                    padding: "4px 6px",
-                    borderRadius: "var(--radius-control)",
-                    background: "var(--bg-input)",
+                    padding: "5px 8px",
+                    borderRadius: "min(var(--radius-card, 12px), 8px)",
+                    background: "var(--surface-rail, var(--bg-input))",
                   }}
                 >
                   <span className="mono">
@@ -738,15 +736,27 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
                 <button
                   key={`${iss.code}-${idx}`}
                   type="button"
-                  className="btn btn-sm"
                   style={{
-                    height: "auto",
-                    padding: "7px 8px",
+                    display: "flex",
+                    gap: 8,
+                    width: "100%",
+                    padding: "8px 10px",
+                    borderRadius: "min(var(--radius-card, 12px), 10px)",
+                    border: `1px solid ${
+                      iss.severity === "error"
+                        ? "color-mix(in srgb, var(--danger) 42%, var(--border))"
+                        : "color-mix(in srgb, var(--amber) 42%, var(--border))"
+                    }`,
+                    background:
+                      iss.severity === "error"
+                        ? "color-mix(in srgb, var(--danger) 7%, var(--bg-panel))"
+                        : "color-mix(in srgb, var(--amber) 8%, var(--bg-panel))",
+                    color: "var(--text)",
                     whiteSpace: "normal",
                     textAlign: "left",
                     justifyContent: "flex-start",
                     alignItems: "flex-start",
-                    borderColor: iss.severity === "error" ? "var(--danger)" : "var(--amber)",
+                    cursor: iss.node_id ? "pointer" : "default",
                   }}
                   onClick={() => iss.node_id && selectNode(iss.node_id)}
                 >
@@ -755,7 +765,7 @@ export const NodeInspector: React.FC<{ embedded?: boolean; onCollapse?: () => vo
                   ) : (
                     <AlertTriangle size={13} style={{ color: "var(--amber)", flexShrink: 0, marginTop: 2 }} />
                   )}
-                  <span style={{ fontSize: 12 }}>{iss.message}</span>
+                  <span style={{ fontSize: 12, lineHeight: 1.42, overflowWrap: "anywhere" }}>{iss.message}</span>
                 </button>
               ))
             )}

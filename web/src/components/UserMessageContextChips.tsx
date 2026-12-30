@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import type { ParsedUserContextItem } from "../utils/userMessageContext";
 import { setFileRefDragData } from "../utils/droppedFileRefs";
+import { openFileRefContextMenu } from "./FileRefContextMenuHost";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import { useI18n } from "../i18n";
 
@@ -177,6 +178,15 @@ export const UserMessageContextChips: React.FC<UserMessageContextChipsProps> = (
                   path: dragPath,
                   label: displayName,
                   lineTag: item.lineRange,
+                });
+              }}
+              onContextMenu={(e) => {
+                if (!dragPath) return;
+                openFileRefContextMenu(e, {
+                  path: dragPath,
+                  label: displayName,
+                  lineTag: item.lineRange,
+                  isDir: Boolean(item.isDir),
                 });
               }}
               title={

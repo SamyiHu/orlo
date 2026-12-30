@@ -21,7 +21,19 @@ import { SmoothCollapse } from "./SmoothCollapse";
 import { useSmoothStreamText } from "../utils/useSmoothStreamText";
 import type { SupervisorMessage } from "../types";
 import { computeTraceGroupBodyState, type TraceSegment } from "../utils/messageGrouping";
+import {
+  extractAgentPlanFromMessages,
+  isPlanOrFocusToolMessage,
+  type ExtractedAgentPlan,
+} from "../utils/agentPlanExtractor";
 import { buildActionSummary, describeToolCall } from "../utils/toolCallDescribe";
+import { resolveProviderDisplayName } from "../utils/providerIdentity";
+import { useRunStore } from "../stores/runStore";
+import {
+  AgentStepsCard,
+  AgentStepsInlineBadge,
+  usePlanDisplayMode,
+} from "./AgentStepsCard";
 import { useI18n } from "../i18n";
 export {
   groupMessagesForRender,
@@ -454,6 +466,7 @@ export interface TurnTraceGroupProps {
   segments?: TraceSegment[];
   hasFinalReply?: boolean;
   wasCancelled?: boolean;
+  turnPlan?: ExtractedAgentPlan | null;
   liveThought?: string;
   elapsedSec?: number;
   providerLabel?: string;
@@ -470,11 +483,19 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
   segments,
   hasFinalReply,
   wasCancelled = false,
+  turnPlan,
   liveThought = "",
   elapsedSec,
   providerLabel,
 }) => {
   const { isEn, pick } = useI18n();
+  const acpProviders = useRunStore((s) => s.overview?.acp_providers);
+  const friendlyProvider = useMemo(
+    () => (providerLabel ? resolveProviderDisplayName(providerLabel, acpProviders, isEn) : ""),
+    [acpProviders, isEn, providerLabel]
+  );
+  const [planDisplayMode, setPlanDisplayMode] = usePlanDisplayMode();
+  const [stepsUserToggled, setStepsUserToggled] = useState<boolean | null>(null);
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
   const hasProseSegments = Boolean(segments?.some((s) => s.kind === "prose"));
   // In unified mode, keep tool steps expanded while running or interrupted/cancelled,
@@ -506,9 +527,18 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
     lastLiveProgressRef.current = { text, revealedLen };
   }, []);
 
-  const toolCount = useMemo(
-    () => items.filter((m) => m.role === "tool" || m.kind === "tool_call").length,
+  const visibleTraceItems = useMemo(
+    () => items.filter((m) => !isPlanOrFocusToolMessage(m)),
     [items]
+  );
+  const resolvedPlan = useMemo(
+    () => turnPlan ?? (isLive ? extractAgentPlanFromMessages(items) : null),
+    [isLive, items, turnPlan]
+  );
+
+  const toolCount = useMemo(
+    () => visibleTraceItems.filter((m) => m.role === "tool" || m.kind === "tool_call").length,
+    [visibleTraceItems]
   );
 
   const durationText = useMemo(() => {
@@ -519,11 +549,14 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
     return formatDurationCn(sec);
   }, [isLive, elapsedSec, startTs, endTs]);
 
-  const summaryPhrase = useMemo(() => buildActionSummary(items, isEn), [items, isEn]);
+  const summaryPhrase = useMemo(
+    () => buildActionSummary(visibleTraceItems, isEn),
+    [visibleTraceItems, isEn]
+  );
   const effectiveTurnActive = Boolean(isLive || turnActive);
   const collapsedEntries = useMemo(
-    () => buildCollapsedTraceEntries(items, effectiveTurnActive),
-    [items, effectiveTurnActive]
+    () => buildCollapsedTraceEntries(visibleTraceItems, effectiveTurnActive),
+    [visibleTraceItems, effectiveTurnActive]
   );
 
   const useTimelineLayout = Boolean(
@@ -547,12 +580,23 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
   }, [segments]);
   const lastSegIsStep = Boolean(segments && segments.length > 0 && segments[segments.length - 1].kind === "step");
 
+  const defaultStepsOpen = Boolean(
+    resolvedPlan && planDisplayMode === "inline" && (effectiveTurnActive || !resolvedPlan.allDone)
+  );
+  const stepsOpen =
+    Boolean(resolvedPlan) &&
+    (planDisplayMode === "inline"
+      ? stepsUserToggled !== null
+        ? stepsUserToggled
+        : defaultStepsOpen
+      : Boolean(stepsUserToggled));
+
   const headerTitle = isLive
     ? hasLiveThought
-      ? pick(`${providerLabel || "Agent"} 思考中…`, `${providerLabel || "Agent"} thinking…`)
+      ? pick(`${friendlyProvider || "Agent"} 思考中…`, `${friendlyProvider || "Agent"} thinking…`)
       : toolCount > 0
       ? pick("正在执行工具…", "Running tools…")
-      : pick(`${providerLabel || "Agent"} 正在处理…`, `${providerLabel || "Agent"} working…`)
+      : pick(`${friendlyProvider || "Agent"} 正在处理…`, `${friendlyProvider || "Agent"} working…`)
     : unified
     ? wasCancelled
       ? durationText
@@ -570,38 +614,68 @@ export const TurnTraceGroup: React.FC<TurnTraceGroupProps> = React.memo(({
   return (
     <div
       data-testid={unified ? "unified-trace-group" : undefined}
-      data-has-body={hasTraceBody ? "1" : "0"}
+      data-has-body={hasTraceBody || Boolean(resolvedPlan) ? "1" : "0"}
       className={`trace-group ${effectiveExpanded ? "expanded" : "collapsed"} ${isLive ? "live" : ""} ${
         unified ? "is-unified" : ""
-      } ${!hasTraceBody ? "is-empty" : ""} ${useTimelineLayout && hasProseSegments ? "has-visible-prose" : ""} ${
-        isContinuation ? "is-continuation" : ""
-      }`}
+      } ${!hasTraceBody && !resolvedPlan ? "is-empty" : ""} ${
+        useTimelineLayout && hasProseSegments ? "has-visible-prose" : ""
+      } ${isContinuation ? "is-continuation" : ""}`}
     >
-      <button
-        type="button"
-        className="trace-group-header"
-        disabled={!hasTraceBody}
-        aria-expanded={hasTraceBody ? effectiveExpanded : undefined}
-        onClick={() => {
-          if (!hasTraceBody) return;
-          setUserToggled(!expanded);
-        }}
-      >
-        {isLive && <Loader2 size={13} className="spin" style={{ color: "var(--accent)", flexShrink: 0 }} />}
-        <span className="trace-group-title">{headerTitle}</span>
-        {isLive ? (
-          typeof elapsedSec === "number" ? (
-            <span className="trace-group-elapsed mono">{durationText}</span>
-          ) : (
-            <LiveElapsedBadge active={isLive} className="trace-group-elapsed mono" />
-          )
-        ) : null}
-        {hasTraceBody && (
-          <span className={`trace-group-caret ${effectiveExpanded ? "is-open" : ""}`}>
-            <ChevronRight size={13} />
-          </span>
+      <div className="trace-group-header-bar">
+        <button
+          type="button"
+          className="trace-group-header"
+          disabled={!hasTraceBody}
+          aria-expanded={hasTraceBody ? effectiveExpanded : undefined}
+          onClick={() => {
+            if (!hasTraceBody) return;
+            setUserToggled(!expanded);
+          }}
+        >
+          {isLive && <Loader2 size={13} className="spin" style={{ color: "var(--accent)", flexShrink: 0 }} />}
+          <span className="trace-group-title">{headerTitle}</span>
+          {isLive ? (
+            typeof elapsedSec === "number" ? (
+              <span className="trace-group-elapsed mono">{durationText}</span>
+            ) : (
+              <LiveElapsedBadge active={isLive} className="trace-group-elapsed mono" />
+            )
+          ) : null}
+          {hasTraceBody && (
+            <span className={`trace-group-caret ${effectiveExpanded ? "is-open" : ""}`}>
+              <ChevronRight size={13} />
+            </span>
+          )}
+        </button>
+
+        {resolvedPlan && (
+          <AgentStepsInlineBadge
+            plan={resolvedPlan}
+            open={stepsOpen}
+            onToggle={() => {
+              if (planDisplayMode === "top_right") {
+                setStepsUserToggled((prev) => !prev);
+              } else {
+                setStepsUserToggled(!stepsOpen);
+              }
+            }}
+          />
         )}
-      </button>
+      </div>
+
+      {resolvedPlan && (
+        <SmoothCollapse open={stepsOpen}>
+          <AgentStepsCard
+            plan={resolvedPlan}
+            turnActive={effectiveTurnActive}
+            variant="inline"
+            onSwitchPlacement={() => {
+              setStepsUserToggled(null);
+              setPlanDisplayMode("top_right");
+            }}
+          />
+        </SmoothCollapse>
+      )}
 
       {hasTraceBody && useTimelineLayout && segments ? (
         <div className="trace-unified-timeline" data-testid="trace-unified-timeline">

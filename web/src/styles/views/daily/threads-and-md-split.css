@@ -136,8 +136,8 @@
 }
 
 .ade-thread-menu-item:hover {
-  background: var(--bg-hover);
-  color: var(--text);
+  background: var(--sel-menu-bg, var(--bg-hover));
+  color: var(--sel-menu-text, var(--text));
 }
 
 .ade-thread-menu-item.danger {

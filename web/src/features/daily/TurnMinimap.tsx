@@ -327,7 +327,7 @@ interface TurnMinimapProps {
   onJumpToTurn: (key: string) => void;
 }
 
-export const TurnMinimap: React.FC<TurnMinimapProps> = ({
+export const TurnMinimap: React.FC<TurnMinimapProps> = React.memo(({
   turns,
   activeTurnKey,
   threadTitle,
@@ -598,4 +598,4 @@ export const TurnMinimap: React.FC<TurnMinimapProps> = ({
       )}
     </nav>
   );
-};
+});

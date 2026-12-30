@@ -139,6 +139,8 @@ export const zhCN = {
   "settings.tab.notifications.sub": "桌面原生弹窗与飞书/企微 Webhook 推送",
   "settings.tab.agent": "会话与 Agent",
   "settings.tab.agent.sub": "新建会话的默认引擎、工具权限、Worktree 与多 Agent 审批",
+  "settings.tab.usage": "用量看板",
+  "settings.tab.usage.sub": "Token 活跃热力图、消耗趋势折线、日额度目标与 API 价格折算",
   "settings.tab.security": "隐私保护",
   "settings.tab.security.sub": "敏感信息自动脱敏规则、即时测试与拦截审计记录",
   "settings.tab.env": "环境与存储",

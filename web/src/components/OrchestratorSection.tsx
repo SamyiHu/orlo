@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AutoGrowTextarea } from "./AutoGrowTextarea";
 import {
   Check,
   Gauge,
+  ImagePlus,
   Layers,
   Pencil,
   Plus,
@@ -20,6 +21,10 @@ import { HarnessAvatar } from "./HarnessAvatar";
 import { ModalDialog } from "./ModalDialog";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
 import { localizeOrchestratorProfile, useI18n } from "../i18n";
+import {
+  fileToProviderIconDataUrl,
+  resolveProviderDisplayName,
+} from "../utils/providerIdentity";
 import {
   ORCHESTRATOR_ICON_OPTIONS,
   OrchestratorProfileIcon,
@@ -156,7 +161,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
   onClearSearch,
   onMatchCountChange,
 }) => {
-  const { locale, pick } = useI18n();
+  const { locale, isEn, pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const overviewProviders = useRunStore((s) => s.overview?.acp_providers || []);
   const defaultOverviewPid = useRunStore((s) => s.overview?.default_provider_id || "");
@@ -325,28 +330,31 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
     (currentPid: string): SelectOption[] => {
       const list: SelectOption[] = [];
       if (currentPid && !providers.some((p) => p.provider_id === currentPid)) {
+        const fallbackFriendly = resolveProviderDisplayName(currentPid, overviewProviders, isEn);
         list.push({
           value: currentPid,
-          label: currentPid,
-          shortLabel: currentPid,
-          subtitle: "自定义/未登记引擎",
+          label: fallbackFriendly,
+          shortLabel: fallbackFriendly,
+          subtitle: `${currentPid} · 自定义/未登记引擎`,
+          icon: <HarnessAvatar providerId={currentPid} size={13.5} />,
           statusDot: "none",
         });
       }
       for (const p of providers) {
-        const display = p.label && p.label !== p.provider_id ? p.label : p.provider_id;
+        const display = resolveProviderDisplayName(p.provider_id, providers, isEn);
         list.push({
           value: p.provider_id,
           label: display,
-          shortLabel: p.provider_id,
+          shortLabel: display,
           subtitle: p.provider_id,
+          icon: <HarnessAvatar providerId={p.provider_id} icon={p.icon} size={13.5} />,
           badge: p.available === false ? "未就绪" : undefined,
           statusDot: "none",
         });
       }
       return list;
     },
-    [providers]
+    [isEn, overviewProviders, providers]
   );
 
   const openNew = () => {
@@ -749,6 +757,20 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
     return defHit || filteredProfiles[0];
   }, [filteredProfiles, selectedProfileId, catalog?.default_profile]);
 
+  const orchIconUploadRef = useRef<HTMLInputElement | null>(null);
+
+  const handleUploadOrchIcon = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !editing) return;
+    try {
+      const dataUrl = await fileToProviderIconDataUrl(file);
+      setEditing({ ...editing, icon: dataUrl });
+    } catch (err: any) {
+      showToast(err?.message || pick("上传图标失败", "Failed to upload icon"), "error");
+    }
+  };
+
   const renderRoleEditorRow = (
     rname: string,
     cfg: OrchestratorRoleBinding,
@@ -759,15 +781,83 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
     const effMeta = formatEffortMeta(effValue, getProviderEffortConfig(cfg.provider_id));
     const displayLabel = ROLE_LABELS[rname] || cfg.label || rname;
     return (
-      <div key={rname} className="orch-editor-row is-enabled" data-testid={`orch-editor-role-${rname}`}>
-        <div className="orch-editor-row-head">
-          <div className="orch-editor-role-ident">
-            <span className={`orch-route-role ${rmeta.tone}`}>
-              {cfg.label || rmeta.short}
-            </span>
+      <div key={rname} className="orch-flat-row" data-testid={`orch-editor-role-${rname}`}>
+        <div className="orch-flat-role-cell" title={`${displayLabel} (@${rname})`}>
+          <span className={`orch-route-role ${rmeta.tone}`}>
+            {cfg.label || rmeta.short}
+          </span>
+          <div className="orch-flat-role-copy">
             <span className="orch-editor-role-label">{displayLabel}</span>
             <code className="orch-editor-role-id mono">@{rname}</code>
           </div>
+        </div>
+
+        <SelectPopover
+          size="sm"
+          testId={`orch-role-provider-${rname}`}
+          value={cfg.provider_id}
+          options={buildProviderOptions(cfg.provider_id)}
+          minMenuWidth={220}
+          maxMenuWidth={320}
+          leadingIcon={<HarnessAvatar providerId={cfg.provider_id} size={13} />}
+          ariaLabel={`${rname} 目标执行引擎`}
+          onChange={(val) => updateRoleField(rname, "provider_id", val)}
+        />
+
+        <div className="orch-model-picker-wrap">
+          <SelectPopover
+            size="sm"
+            testId={`orch-role-model-${rname}`}
+            value={cfg.model || ""}
+            options={buildModelOptions(cfg.provider_id, cfg.model || "", rname)}
+            minMenuWidth={240}
+            maxMenuWidth={360}
+            placeholder="引擎默认"
+            ariaLabel={`${rname} 目标模型`}
+            onChange={(val) => updateRoleField(rname, "model", val)}
+          />
+          <button
+            type="button"
+            className="orch-model-refresh-btn"
+            data-testid={`orch-role-model-refresh-${rname}`}
+            title="探测该引擎最新可用模型与思考强度"
+            aria-label={`刷新 ${cfg.provider_id} 模型与思考强度列表`}
+            disabled={Boolean(probingProviders[cfg.provider_id])}
+            onClick={() => void probeProviderModels(cfg.provider_id, false)}
+          >
+            <RefreshCw
+              size={11.5}
+              className={probingProviders[cfg.provider_id] ? "spin" : ""}
+            />
+          </button>
+        </div>
+
+        <SelectPopover
+          size="sm"
+          testId={`orch-role-effort-${rname}`}
+          value={effValue}
+          options={buildEffortOptionsForProvider(cfg.provider_id, effValue, rname)}
+          minMenuWidth={210}
+          maxMenuWidth={300}
+          leadingIcon={<EffortBars level={effMeta.level} />}
+          placeholder="引擎默认"
+          title={`思考强度：${effMeta.label}`}
+          ariaLabel={`${rname} 思考强度`}
+          onChange={(val) => updateRoleField(rname, "effort", val)}
+        />
+
+        <SelectPopover
+          size="sm"
+          testId={`orch-role-mode-${rname}`}
+          value={cfg.supervision_mode || "triage"}
+          options={supervisionSelectOptions}
+          minMenuWidth={180}
+          maxMenuWidth={240}
+          ariaLabel={`${rname} 权限模式`}
+          onChange={(val) => updateRoleField(rname, "supervision_mode", val)}
+        />
+
+        <div className="orch-flat-act-cell">
           {opts?.allowRemove !== false && (
             <button
               type="button"
@@ -779,69 +869,6 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
               <X size={12.5} />
             </button>
           )}
-        </div>
-        <div className="orch-editor-fields">
-          <SelectPopover
-            size="sm"
-            testId={`orch-role-provider-${rname}`}
-            value={cfg.provider_id}
-            options={buildProviderOptions(cfg.provider_id)}
-            minMenuWidth={220}
-            maxMenuWidth={320}
-            leadingIcon={<HarnessAvatar providerId={cfg.provider_id} size={13} />}
-            ariaLabel={`${rname} 目标 ACP 引擎`}
-            onChange={(val) => updateRoleField(rname, "provider_id", val)}
-          />
-          <div className="orch-model-picker-wrap">
-            <SelectPopover
-              size="sm"
-              testId={`orch-role-model-${rname}`}
-              value={cfg.model || ""}
-              options={buildModelOptions(cfg.provider_id, cfg.model || "", rname)}
-              minMenuWidth={240}
-              maxMenuWidth={360}
-              placeholder="引擎默认"
-              ariaLabel={`${rname} 目标模型`}
-              onChange={(val) => updateRoleField(rname, "model", val)}
-            />
-            <button
-              type="button"
-              className="btn btn-xs btn-ghost orch-model-refresh-btn"
-              data-testid={`orch-role-model-refresh-${rname}`}
-              title="探测该引擎最新可用模型与思考强度"
-              aria-label={`刷新 ${cfg.provider_id} 模型与思考强度列表`}
-              disabled={Boolean(probingProviders[cfg.provider_id])}
-              onClick={() => void probeProviderModels(cfg.provider_id, false)}
-            >
-              <RefreshCw
-                size={12}
-                className={probingProviders[cfg.provider_id] ? "spin" : ""}
-              />
-            </button>
-          </div>
-          <SelectPopover
-            size="sm"
-            testId={`orch-role-effort-${rname}`}
-            value={effValue}
-            options={buildEffortOptionsForProvider(cfg.provider_id, effValue, rname)}
-            minMenuWidth={210}
-            maxMenuWidth={300}
-            leadingIcon={<EffortBars level={effMeta.level} />}
-            placeholder="引擎默认"
-            title={`思考强度：${effMeta.label}`}
-            ariaLabel={`${rname} 思考强度`}
-            onChange={(val) => updateRoleField(rname, "effort", val)}
-          />
-          <SelectPopover
-            size="sm"
-            testId={`orch-role-mode-${rname}`}
-            value={cfg.supervision_mode || "triage"}
-            options={supervisionSelectOptions}
-            minMenuWidth={180}
-            maxMenuWidth={240}
-            ariaLabel={`${rname} 权限模式`}
-            onChange={(val) => updateRoleField(rname, "supervision_mode", val)}
-          />
         </div>
       </div>
     );
@@ -1086,9 +1113,9 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                       {uniqueProviders.length > 0 ? (
                         <span className="orch-tele-providers">
                           {uniqueProviders.map((pid) => (
-                            <span key={pid} className="orch-tele-prov-pill" title={getProviderLabel(pid)}>
+                            <span key={pid} className="orch-tele-prov-pill" title={`${getProviderLabel(pid)} (${pid})`}>
                               <HarnessAvatar providerId={pid} size={12} />
-                              <span className="mono">{pid}</span>
+                              <span>{resolveProviderDisplayName(pid, providers, isEn)}</span>
                             </span>
                           ))}
                         </span>
@@ -1188,14 +1215,16 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                                     </span>
                                   </div>
                                 </td>
-                                <td data-label="ACP 引擎">
+                                <td data-label="执行引擎">
                                   <div className="orch-cell-provider" title={`${pLabel} (${rcfg.provider_id})`}>
                                     <HarnessAvatar
                                       providerId={rcfg.provider_id}
                                       size={14}
                                       className="orch-route-avatar"
                                     />
-                                    <span className="orch-route-provider">{rcfg.provider_id}</span>
+                                    <span className="orch-route-provider">
+                                      {resolveProviderDisplayName(rcfg.provider_id, providers, isEn)}
+                                    </span>
                                   </div>
                                 </td>
                                 <td data-label="模型">
@@ -1290,10 +1319,12 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                                     <span className="orch-cell-role-id mono">@{grp.id}</span>
                                   </div>
                                 </td>
-                                <td data-label="ACP 引擎">
-                                  <div className="orch-cell-provider">
+                                <td data-label="执行引擎">
+                                  <div className="orch-cell-provider" title={grp.provider_id}>
                                     <HarnessAvatar providerId={grp.provider_id} size={14} className="orch-route-avatar" />
-                                    <span className="orch-route-provider">{grp.provider_id}</span>
+                                    <span className="orch-route-provider">
+                                      {resolveProviderDisplayName(grp.provider_id, providers, isEn)}
+                                    </span>
                                   </div>
                                 </td>
                                 <td data-label="模型">
@@ -1397,21 +1428,39 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                   </div>
                 </div>
 
-                {/* Configurable Mode / Profile Icon Picker */}
+                {/* Configurable Mode / Profile Icon Picker (Zero Empty Ghost Track + Custom Image Upload) */}
                 <div className="ade-orch-icon-picker-wrap">
                   <div className="ade-orch-icon-picker-head">
                     <label className="field-label" style={{ margin: 0 }}>
-                      模式图标（可为每套编排预设自定义独立图标）
+                      模式图标（可为每套编排预设选择矢量图标或上传自定义图标）
                     </label>
-                    {editing.icon && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <input
+                        ref={orchIconUploadRef}
+                        type="file"
+                        accept="image/png,image/webp,image/jpeg,image/gif,image/x-icon"
+                        style={{ display: "none" }}
+                        onChange={(e) => void handleUploadOrchIcon(e)}
+                      />
                       <button
                         type="button"
-                        className="btn btn-xs btn-ghost"
-                        onClick={() => setEditing({ ...editing, icon: undefined })}
+                        className="btn btn-xs btn-secondary"
+                        data-testid="orch-icon-upload-btn"
+                        onClick={() => orchIconUploadRef.current?.click()}
                       >
-                        恢复模式默认
+                        <ImagePlus size={11.5} />
+                        <span>上传图标</span>
                       </button>
-                    )}
+                      {editing.icon && (
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-ghost"
+                          onClick={() => setEditing({ ...editing, icon: undefined })}
+                        >
+                          恢复默认
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div
                     className="ade-orch-icon-picker"
@@ -1419,9 +1468,21 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                     aria-label="选择编排预设图标"
                     data-testid="orch-icon-picker"
                   >
+                    {editing.icon?.startsWith("data:image/") && (
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={true}
+                        className="ade-orch-icon-opt active"
+                        title="当前自定义上传图标"
+                      >
+                        <OrchestratorProfileIcon icon={editing.icon} mode={editing.mode} size={16} />
+                      </button>
+                    )}
                     {ORCHESTRATOR_ICON_OPTIONS.map((opt) => {
+                      const isCustomImg = Boolean(editing.icon?.startsWith("data:image/"));
                       const activeKey = resolveOrchestratorIconKey(editing.icon, editing.mode);
-                      const isSelected = activeKey === opt.id;
+                      const isSelected = !isCustomImg && activeKey === opt.id;
                       const IconC = opt.Icon;
                       return (
                         <button
@@ -1606,12 +1667,14 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                         </label>
                       </div>
                       {cfg ? (
-                        <div className="orch-role-editor-shell">
-                          <div className="orch-role-col-head" aria-hidden="true">
-                            <span>ACP 引擎</span>
+                        <div className="orch-flat-table">
+                          <div className="orch-flat-head" aria-hidden="true">
+                            <span>子代理角色</span>
+                            <span>执行引擎</span>
                             <span>模型</span>
                             <span>思考强度</span>
                             <span>权限</span>
+                            <span />
                           </div>
                           {renderRoleEditorRow("browser", cfg, { allowRemove: true })}
                         </div>
@@ -1635,16 +1698,15 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                 {editing.mode !== "single" && (
                   <>
                     {/* Global Queue Cap / Concurrency Window / Warm Pool */}
-                    <div className="ade-orch-scale-bar" data-testid="orch-scale-bar">
-                      <label className="ade-orch-scale-field">
-                        <span>单轮任务上限（支持 1–256）</span>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <div className="ade-orch-scale-card" data-testid="orch-scale-bar">
+                      <div className="ade-orch-scale-item">
+                        <span className="ade-orch-scale-label">单轮任务上限</span>
+                        <div className="ade-orch-scale-controls">
                           <input
                             type="number"
                             min={1}
                             max={256}
-                            className="input mono"
-                            style={{ width: 82 }}
+                            className="input mono ade-orch-num-input"
                             data-testid="orch-max-tasks-input"
                             value={editing.max_tasks_per_turn ?? 32}
                             onChange={(e) =>
@@ -1654,59 +1716,66 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                               })
                             }
                           />
-                          {[16, 64, 128].map((preset) => (
-                            <button
-                              key={preset}
-                              type="button"
-                              className={`btn btn-xs ${(editing.max_tasks_per_turn ?? 32) === preset ? "btn-primary" : "btn-secondary"}`}
-                              onClick={() => setEditing({ ...editing, max_tasks_per_turn: preset })}
-                            >
-                              {preset}
-                            </button>
-                          ))}
+                          <div className="ade-orch-quick-seg" role="group" aria-label="快捷任务上限">
+                            {[16, 32, 64, 128].map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                className={`ade-orch-quick-btn mono ${(editing.max_tasks_per_turn ?? 32) === preset ? "active" : ""}`}
+                                onClick={() => setEditing({ ...editing, max_tasks_per_turn: preset })}
+                              >
+                                {preset}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="ade-orch-scale-divider" aria-hidden="true" />
+
+                      <label className="ade-orch-scale-item">
+                        <span className="ade-orch-scale-label">全局并发窗口 (1–32)</span>
+                        <div className="ade-orch-scale-controls">
+                          <input
+                            type="number"
+                            min={1}
+                            max={32}
+                            className="input mono ade-orch-num-input"
+                            data-testid="orch-max-conc-input"
+                            value={editing.max_concurrency ?? 4}
+                            onChange={(e) =>
+                              setEditing({
+                                ...editing,
+                                max_concurrency: Math.max(1, Math.min(32, Number(e.target.value) || 4)),
+                              })
+                            }
+                          />
+                          <span className="ade-orch-scale-unit">路并发</span>
                         </div>
                       </label>
-                      <label className="ade-orch-scale-field">
-                        <span>全局并发窗口（1–32）</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={32}
-                          className="input mono"
-                          style={{ width: 76 }}
-                          data-testid="orch-max-conc-input"
-                          value={editing.max_concurrency ?? 4}
-                          onChange={(e) =>
-                            setEditing({
-                              ...editing,
-                              max_concurrency: Math.max(1, Math.min(32, Number(e.target.value) || 4)),
-                            })
-                          }
-                        />
-                      </label>
+
+                      <div className="ade-orch-scale-divider" aria-hidden="true" />
+
                       <label
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 7,
-                          fontSize: 12,
-                          cursor: "pointer",
-                          alignSelf: "flex-end",
-                          paddingBottom: 6,
-                        }}
+                        className="ade-orch-scale-switch"
                         title="开启后同配置子 Agent 在批处理/Swarm 队列间复用常驻 ACP 进程，减少冷启动开销"
                       >
-                        <input
-                          type="checkbox"
-                          data-testid="orch-warm-pool-checkbox"
-                          checked={editing.warm_pool !== false}
-                          onChange={(e) => setEditing({ ...editing, warm_pool: e.target.checked })}
-                        />
-                        <span>Warm 进程池复用</span>
+                        <div className="ade-orch-scale-switch-copy">
+                          <span className="ade-orch-scale-label">常驻热池复用</span>
+                          <span className="ade-orch-scale-sub">降低子代理冷启动延迟</span>
+                        </div>
+                        <span className="ade-switch">
+                          <input
+                            type="checkbox"
+                            data-testid="orch-warm-pool-checkbox"
+                            checked={editing.warm_pool !== false}
+                            onChange={(e) => setEditing({ ...editing, warm_pool: e.target.checked })}
+                          />
+                        </span>
                       </label>
                     </div>
 
-                    {/* Roles (Enabled Roles with 4-col Engine/Model/Effort/Permission + Quick-Add Tray) */}
+                    {/* Roles (Unified Flat Routing Table + Quick-Add Tray) */}
                     <div className="orch-editor-section">
                       <div className="orch-editor-section-head">
                         <label className="field-label" style={{ margin: 0 }}>
@@ -1714,19 +1783,21 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                         </label>
                         <span className="orch-editor-hint">
                           <Gauge size={11.5} aria-hidden="true" />
-                          <span>支持按子代理独立指定思考强度</span>
+                          <span>按角色独立分配引擎、模型、思考强度与读写边界</span>
                         </span>
                       </div>
 
                       {enabledRoleEntries.length > 0 ? (
-                        <div className="orch-role-editor-shell">
-                          <div className="orch-role-col-head" aria-hidden="true">
-                            <span>ACP 引擎</span>
+                        <div className="orch-flat-table">
+                          <div className="orch-flat-head" aria-hidden="true">
+                            <span>子代理角色</span>
+                            <span>执行引擎</span>
                             <span>模型</span>
                             <span>思考强度</span>
                             <span>权限</span>
+                            <span />
                           </div>
-                          <div className="orch-editor-list">
+                          <div className="orch-flat-body">
                             {enabledRoleEntries.map(([rname, cfg]) => renderRoleEditorRow(rname, cfg))}
                           </div>
                         </div>

@@ -74,6 +74,7 @@ export const SlidingIndicatorTrack: React.FC<SlidingIndicatorTrackProps> = ({
   const thumbRef = useRef<HTMLSpanElement>(null);
   const tokenRef = useRef<object>({});
   const mountedRef = useRef(false);
+  const lastKeySwitchTsRef = useRef<number>(0);
   const lastTrackSizeRef = useRef<{ w: number; h: number }>({ w: -1, h: -1 });
   const lastAppliedRef = useRef<string>("");
 
@@ -131,6 +132,9 @@ export const SlidingIndicatorTrack: React.FC<SlidingIndicatorTrackProps> = ({
   useLayoutEffect(() => {
     const first = !mountedRef.current;
     mountedRef.current = true;
+    if (!first) {
+      lastKeySwitchTsRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
+    }
     const token = tokenRef.current;
     scheduleTrackMeasure(token, {
       read: readTrackBox,
@@ -159,10 +163,14 @@ export const SlidingIndicatorTrack: React.FC<SlidingIndicatorTrackProps> = ({
       ) {
         return;
       }
+      // If the track resized right after a user selection switch (e.g. switching uiStyle or
+      // uiDensity alters pill padding/font-size), keep the smooth transition alive instead of snapping!
+      const nowTs = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const inFlightSlide = nowTs - lastKeySwitchTsRef.current < 320;
       scheduleTrackMeasure(token, {
         read: readTrackBox,
         write: applyThumbStyle,
-        instant: true,
+        instant: !inFlightSlide,
       });
     });
     ro.observe(track);

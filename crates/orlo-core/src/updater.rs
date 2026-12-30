@@ -546,7 +546,7 @@ fn updates_root_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("runs").join("updates")
 }
 
-fn load_custom_token(data_dir: &Path) -> Option<String> {
+pub(crate) fn load_custom_token(data_dir: &Path) -> Option<String> {
     let text = fs::read_to_string(auth_file_path(data_dir)).ok()?;
     let parsed: UpdateAuthFile = serde_json::from_str(&text).ok()?;
     let tok = parsed.github_token.trim().to_string();
@@ -657,7 +657,7 @@ fn save_persisted_state(data_dir: &Path, snapshot: &UpdateStatusSnapshot) {
     }
 }
 
-async fn probe_gh_cli_token() -> Option<String> {
+pub(crate) async fn probe_gh_cli_token() -> Option<String> {
     let mut cmd = tokio::process::Command::new("gh");
     cmd.args(["auth", "token"])
         .stdin(std::process::Stdio::null())

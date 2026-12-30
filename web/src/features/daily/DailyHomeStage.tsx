@@ -1,4 +1,4 @@
-import React, { useId, useMemo, useRef } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -29,6 +29,7 @@ import { PluginWidgetCard } from "../../components/PluginMiniWidget";
 import { HolidayComposerDecor } from "../../components/HolidaySnowLayer";
 import { ProjectPickerPopover } from "../../components/ProjectPickerPopover";
 import { SelectPopover } from "../../components/SelectPopover";
+import { UsageAnalyticsBoard } from "../../components/UsageAnalyticsBoard";
 import { OrchestratorProfileIcon } from "../../utils/orchestratorIcons";
 import type { StudioTab } from "../../stores/graphStore";
 import { resolveBubbleEnabled } from "../../stores/pluginUiStore";
@@ -42,7 +43,14 @@ import type {
   SupervisorSessionSummary,
   WorkflowMeta,
 } from "../../types";
-import type { HolidayThemeId, HomeLayoutPreset, SendShortcutMode } from "../../utils/uiPrefs";
+import {
+  loadUiPrefs,
+  saveUiPrefs,
+  subscribeUiPrefs,
+  type HolidayThemeId,
+  type HomeLayoutPreset,
+  type SendShortcutMode,
+} from "../../utils/uiPrefs";
 import { measureRelativeBox } from "../../utils/measureOffset";
 import { formatRelativeTimeI18n, localizeOrchestratorProfile, useI18n } from "../../i18n";
 import { getHeroStarters, type HeroStarterItem } from "./constants";
@@ -244,6 +252,42 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
 
   const sendHintLabel = sendShortcut === "ctrl_enter" ? t("daily.sendHintCtrlEnter") : t("daily.sendHintEnter");
   const mcpListRef = useRef<HTMLDivElement | null>(null);
+  const [homePrefs, setHomePrefs] = useState(() => loadUiPrefs());
+
+  useEffect(() => subscribeUiPrefs((next) => setHomePrefs(next)), []);
+
+  const showHomeUsageBoard = homePrefs.showHomeUsageBoard;
+  const activeModelHint = useMemo(() => {
+    const modelOpt = configOptions.find(
+      (opt) => opt.id === "model" || opt.category === "model"
+    );
+    return modelOpt?.currentValue || "";
+  }, [configOptions]);
+
+  const handleHideHomeUsageBoard = () => {
+    saveUiPrefs({ showHomeUsageBoard: false });
+    showToast(
+      pick(
+        "已隐藏主页用量入口，可在「设置 → 用量看板」随时重新开启",
+        "Hidden on Home. Re-enable anytime in Settings → Usage & Cost."
+      ),
+      "info"
+    );
+  };
+
+  const renderHomeUsageBoard = () => {
+    if (!showHomeUsageBoard) return null;
+    return (
+      <UsageAnalyticsBoard
+        variant="home"
+        homeLayout={homeLayout}
+        providerId={defaultPid}
+        modelName={activeModelHint}
+        pinnedQuotaKey={homePrefs.pinnedQuotaKey}
+        onHideFromHome={handleHideHomeUsageBoard}
+      />
+    );
+  };
 
   const renderScopeControls = (mode: "centered" | "inline" | "docked" = "centered") => {
     const popoverDir = mode === "docked" ? "up" : "down";
@@ -610,9 +654,14 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
         {holidayTheme && <HolidayComposerDecor theme={holidayTheme} />}
         <div className="ade-home-console-bar">
           {renderScopeControls(scopeMode)}
-          {uiPlugins.length > 0 && (
-            <div className="ade-home-console-plugins">
-              <PluginDockBar threadKey={threadKey} triggerOnly onShowToast={showToast} />
+          {(showHomeUsageBoard || uiPlugins.length > 0) && (
+            <div className="ade-home-console-actions">
+              {renderHomeUsageBoard()}
+              {uiPlugins.length > 0 && (
+                <div className="ade-home-console-plugins">
+                  <PluginDockBar threadKey={threadKey} triggerOnly onShowToast={showToast} />
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -705,7 +754,10 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
           <div className="ade-composer-dock-inner is-antigravity">
             {renderPinnedWidgets(false)}
 
-            <div className="ade-ag-prompts" aria-label={pick("快捷指令", "Quick Starters")}>
+            <div
+              className="ade-ag-prompts"
+              aria-label={pick("快捷指令", "Quick Starters")}
+            >
               {heroStarters.map((card) => (
                 <button
                   key={card.id}

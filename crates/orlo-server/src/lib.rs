@@ -195,11 +195,21 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/internal/notify", post(api_internal_notify))
         .route("/api/plugins", get(api_list_plugins).post(api_upsert_plugin))
         .route("/api/plugins/import", post(api_import_plugins))
+        .route("/api/plugins/marketplace", get(api_plugin_marketplace))
+        .route(
+            "/api/plugins/marketplace/sources",
+            put(api_save_plugin_marketplace_sources),
+        )
+        .route("/api/plugins/install", post(api_install_plugin))
+        .route("/api/plugins/check-updates", post(api_check_plugin_updates))
+        .route("/api/plugins/scaffold", post(api_scaffold_plugin))
+        .route("/api/plugins/pack", post(api_pack_plugin))
         .route("/api/plugins/serialkit/start", post(api_start_serialkit))
         .route(
             "/api/plugins/{tool_id}",
             patch(api_patch_plugin).delete(api_delete_plugin),
         )
+        .route("/api/plugins/{tool_id}/update", post(api_update_plugin))
         .route("/api/plugins/{tool_id}/proxy", any(api_plugin_proxy_root))
         .route("/api/plugins/{tool_id}/proxy/", any(api_plugin_proxy_root))
         .route("/api/plugins/{tool_id}/proxy/{*subpath}", any(api_plugin_proxy))
@@ -236,6 +246,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tool-packs/resolve", post(api_resolve_tool_packs))
         // Usage & Quota Providers (Batch 6)
         .route("/api/usage/quotas", get(api_get_usage_quotas))
+        .route("/api/usage/analytics", get(api_get_usage_analytics))
+        .route(
+            "/api/usage/pricing",
+            get(api_get_usage_pricing).post(api_save_usage_pricing),
+        )
         .route(
             "/api/usage/providers",
             get(api_list_usage_providers).post(api_upsert_usage_provider),
@@ -568,6 +583,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/fs/write", post(api_fs_write))
         .route("/api/fs/reveal", post(api_fs_reveal))
+        .route("/api/fs/open", post(api_fs_open))
         .route("/api/logs", get(api_get_logs).delete(api_clear_logs))
         // Managed & ACP Background Tasks
         .route("/api/bg-tasks", get(api_list_bg_tasks).post(api_spawn_bg_task))

@@ -147,6 +147,28 @@ export const OrchestratorProfileIcon: React.FC<{
   className?: string;
   style?: React.CSSProperties;
 }> = ({ icon, mode, size = 14, className, style }) => {
+  const raw = String(icon || "").trim();
+  if (raw.startsWith("data:image/")) {
+    return (
+      <img
+        src={raw}
+        alt=""
+        width={size}
+        height={size}
+        className={className}
+        aria-hidden="true"
+        style={{
+          width: size,
+          height: size,
+          borderRadius: Math.max(3, Math.round(size * 0.24)),
+          objectFit: "cover",
+          display: "block",
+          flexShrink: 0,
+          ...style,
+        }}
+      />
+    );
+  }
   const key = resolveOrchestratorIconKey(icon, mode);
   const IconComp = ICON_MAP.get(key) || GitFork;
   return <IconComp size={size} className={className} style={style} aria-hidden="true" />;

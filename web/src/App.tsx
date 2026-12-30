@@ -18,6 +18,7 @@ import { AppSidebar } from "./components/AppSidebar";
 import { DailyWorkbench } from "./components/DailyWorkbench";
 import { LeftRail } from "./components/LeftRail";
 import { RightDock } from "./components/RightDock";
+import { StudioSubSessionStage } from "./components/StudioSubSessionStage";
 import { WorkflowSwitcher } from "./components/WorkflowSwitcher";
 import { FloatingWindowHost } from "./components/FloatingWindowHost";
 import { ImageLightbox } from "./components/ImageLightbox";
@@ -30,6 +31,7 @@ import { QuickGuideModal } from "./components/QuickGuideModal";
 import { SectionGuideFloat } from "./components/SectionGuideFloat";
 import { QuickSearchModal } from "./components/QuickSearchModal";
 import { UpdateModal } from "./components/UpdateModal";
+import { FileRefContextMenuHost } from "./components/FileRefContextMenuHost";
 import { ToastHost } from "./components/ToastHost";
 import { api, isMobileInboxPath } from "./api/client";
 import { resolveLocale, syncBackendLocale, useI18n } from "./i18n";
@@ -130,6 +132,7 @@ const DesktopApp: React.FC = () => {
   const settingsModalOpen = useGraphStore((s) => s.settingsModalOpen);
   const closeSettingsModal = useGraphStore((s) => s.closeSettingsModal);
   const mode = useGraphStore((s) => s.mode);
+  const studioSubSession = useGraphStore((s) => s.studioSubSession);
   const activeThreadId = useWorkbenchStore((s) => s.activeThreadId);
   const selectThread = useWorkbenchStore((s) => s.selectThread);
   const startNewThreadDraft = useWorkbenchStore((s) => s.startNewThreadDraft);
@@ -795,6 +798,7 @@ const DesktopApp: React.FC = () => {
         <Suspense fallback={<ViewFallback />}>
           {activeTab === "studio" && (
             <div className="ade-studio-stage" data-studio-tier={studioTier}>
+              {!(mode === "run" && studioSubSession) && (
               <div className="ade-studio-subbar">
                 <div className="ade-studio-subbar-left">
                   <button
@@ -906,32 +910,37 @@ const DesktopApp: React.FC = () => {
                     className="btn btn-xs btn-ghost"
                     style={rightDockOpen ? { background: "var(--bg-elevated)", color: "var(--text)" } : undefined}
                     title={rightDockOpen
-                      ? pick("收起属性面板", "Hide Inspector")
-                      : (mode === "run" ? pick("展开运行监工与检视", "Show Run Supervisor") : pick("展开属性面板", "Show Inspector"))}
+                      ? pick("收起检视面板", "Hide Inspector")
+                      : (mode === "run" ? pick("展开运行检视面板", "Show Run Inspector") : pick("展开属性面板", "Show Inspector"))}
                     onClick={handleToggleRightDock}
                   >
                     {rightDockOpen ? <PanelRightClose size={13} /> : <SlidersHorizontal size={13} />}
-                    <span>{mode === "run" ? pick("监工", "Supervisor") : pick("属性", "Inspector")}</span>
+                    <span>{mode === "run" ? pick("检视", "Inspect") : pick("属性", "Inspector")}</span>
                   </button>
                 </div>
               </div>
+              )}
 
-              <main
-                ref={setStudioBodyEl}
-                className="studio-body"
-                data-studio-tier={studioTier}
-              >
-                {(mode === "build" ? paletteOpen : runRailOpen) && (
-                  <LeftRail
-                    autoCollapseOnAdd={studioTier !== "wide"}
-                    onCollapse={() => (mode === "build" ? setPaletteOpen(false) : setRunRailOpen(false))}
+              {mode === "run" && studioSubSession ? (
+                <StudioSubSessionStage />
+              ) : (
+                <main
+                  ref={setStudioBodyEl}
+                  className="studio-body"
+                  data-studio-tier={studioTier}
+                >
+                  {(mode === "build" ? paletteOpen : runRailOpen) && (
+                    <LeftRail
+                      autoCollapseOnAdd={studioTier !== "wide"}
+                      onCollapse={() => (mode === "build" ? setPaletteOpen(false) : setRunRailOpen(false))}
+                    />
+                  )}
+                  <StudioCanvas
+                    onAutoCollapsePalette={studioTier !== "wide" ? () => setPaletteOpen(false) : undefined}
                   />
-                )}
-                <StudioCanvas
-                  onAutoCollapsePalette={studioTier !== "wide" ? () => setPaletteOpen(false) : undefined}
-                />
-                {rightDockOpen && <RightDock onCollapse={() => setRightDockOpen(false)} />}
-              </main>
+                  {rightDockOpen && <RightDock onCollapse={() => setRightDockOpen(false)} />}
+                </main>
+              )}
             </div>
           )}
 
@@ -974,6 +983,7 @@ const DesktopApp: React.FC = () => {
         onToggleTheme={handleToggleTheme}
       />
 
+      <FileRefContextMenuHost />
       <ToastHost />
       </div>
     </div>

@@ -109,7 +109,7 @@ function shortOrchLabel(name: string): string {
   return clean || name;
 }
 
-export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
+export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = React.memo(({
   framelessTitlebar = false,
   activeThreadId,
   detail,
@@ -654,4 +654,4 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
       </div>
     </header>
   );
-};
+});

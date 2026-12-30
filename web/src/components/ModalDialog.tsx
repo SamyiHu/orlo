@@ -58,6 +58,23 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
     const el = dialogRef.current;
     if (!el) return;
     if (open) {
+      try {
+        window.dispatchEvent(new CustomEvent("wf:modal-opened"));
+        const stalePopovers = document.querySelectorAll<HTMLElement>(
+          "[popover]:not(.sp-popover):not(.model-picker-popover):not(.wf-toast-stack):not(.float-win):not(.window-dock)"
+        );
+        stalePopovers.forEach((pop) => {
+          try {
+            if (pop.matches(":popover-open")) {
+              (pop as HTMLElement & { hidePopover?: () => void }).hidePopover?.();
+            }
+          } catch {
+            // ignore
+          }
+        });
+      } catch {
+        // ignore
+      }
       if (!el.open) {
         try {
           el.showModal();

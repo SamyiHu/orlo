@@ -90,6 +90,48 @@ fn load_theme_pref(app: &AppHandle) -> String {
     "light".to_string()
 }
 
+fn theme_backdrop_color(theme: &str) -> tauri::window::Color {
+    if theme.eq_ignore_ascii_case("light") {
+        tauri::window::Color(247, 248, 250, 255)
+    } else {
+        tauri::window::Color(12, 14, 19, 255)
+    }
+}
+
+fn apply_window_backdrop_theme(app: &AppHandle, theme: &str) {
+    let color = theme_backdrop_color(theme);
+    if let Some(win) = app.get_window("main") {
+        let _ = win.set_background_color(Some(color));
+    }
+    if let Some(wv) = app.get_webview("main") {
+        let _ = wv.set_background_color(Some(color));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn configure_webview2_fast_restore_env() {
+    const REQUIRED_FLAGS: &[&str] = &[
+        "--disable-features=CalculateNativeWinOcclusion,CalculateBrowserWinOcclusion",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+    ];
+    let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+    let mut parts: Vec<String> = if existing.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![existing.trim().to_string()]
+    };
+    for flag in REQUIRED_FLAGS {
+        if !existing.contains(flag) {
+            parts.push((*flag).to_string());
+        }
+    }
+    let merged = parts.join(" ");
+    if merged != existing {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
+    }
+}
+
 fn apply_splash_theme(app: &AppHandle, theme: &str) {
     let target = app
         .get_webview("splash")
@@ -269,6 +311,7 @@ fn save_theme_pref(app: AppHandle, theme: String) -> bool {
     if clean != "light" && clean != "dark" {
         return false;
     }
+    apply_window_backdrop_theme(&app, &clean);
     if let Some(p) = theme_pref_path(&app) {
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -292,9 +335,6 @@ fn window_minimize(app: AppHandle) {
     if let Some(win) = app.get_window("main") {
         let _ = win.minimize();
     }
-    std::thread::spawn(move || {
-        let _ = services::trim_all_processes(None);
-    });
 }
 
 #[tauri::command]
@@ -647,9 +687,6 @@ fn window_close(app: AppHandle) {
     if let Some(win) = app.get_window("main") {
         let _ = win.hide();
     }
-    std::thread::spawn(move || {
-        let _ = services::trim_all_processes(None);
-    });
 }
 
 #[tauri::command]
@@ -1132,16 +1169,6 @@ fn is_frameless_window(app: AppHandle) -> bool {
 fn app_ready(app: AppHandle) {
     inject_backend_endpoint(&app);
     reveal_main_and_close_splash(&app);
-    // Once startup warm-up & first-frame asset loading settle, trim cold OS startup pages
-    // so steady-state resident working set stays lean (~35–60 MB instead of ~130 MB).
-    static POST_BOOT_TRIMMED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    if !POST_BOOT_TRIMMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_secs(10));
-            let _ = services::trim_all_processes(None);
-        });
-    }
 }
 
 fn dispatch_drag_drop_to_main_webview(wv: &tauri::Webview<tauri::Wry>, ev: &DragDropEvent) {
@@ -1193,6 +1220,8 @@ fn dispatch_drag_drop_to_main_webview(wv: &tauri::Webview<tauri::Wry>, ev: &Drag
 
 pub fn run() {
     orlo_core::process_guard::init_process_guard();
+    #[cfg(target_os = "windows")]
+    configure_webview2_fast_restore_env();
     let acp_mgr = Arc::new(NativeAcpManager::new());
 
     let app = tauri::Builder::default()
@@ -1337,6 +1366,7 @@ pub fn run() {
             native_dock::register_main_owner_hwnd(app.handle());
             let initial_theme = load_theme_pref(app.handle());
             apply_splash_theme(app.handle(), &initial_theme);
+            apply_window_backdrop_theme(app.handle(), &initial_theme);
 
             // Synchronously bind the in-process pure-Rust Axum server before webview readiness
             // so `get_backend_endpoint` never races with the first frame.

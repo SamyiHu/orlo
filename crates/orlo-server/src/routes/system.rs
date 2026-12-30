@@ -24,6 +24,8 @@ use orlo_core::mcp::{
     McpServerPatchInput, McpServerUpsertInput, PluginProbeManager,
 };
 #[allow(unused_imports)]
+use orlo_core::plugin_hub::{self, PluginInstallRequest, PluginScaffoldRequest};
+#[allow(unused_imports)]
 use orlo_core::memory::{
     self, AgentExtractRequest, MemoryCreateInput, MemorySearchInput, MemoryUpdateInput,
 };
@@ -571,6 +573,163 @@ pub(crate) async fn api_start_serialkit(State(state): State<AppState>) -> Respon
     }
 }
 
+#[derive(Deserialize, Default)]
+pub(crate) struct PluginMarketplaceQuery {
+    refresh: Option<bool>,
+}
+
+pub(crate) async fn api_plugin_marketplace(
+    State(state): State<AppState>,
+    Query(q): Query<PluginMarketplaceQuery>,
+) -> Response {
+    let val = plugin_hub::fetch_marketplace_catalog(&state.data_dir, q.refresh.unwrap_or(false)).await;
+    Json(val).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct PluginMarketplaceSourcesBody {
+    #[serde(default)]
+    sources: Vec<String>,
+}
+
+pub(crate) async fn api_save_plugin_marketplace_sources(
+    State(state): State<AppState>,
+    Json(body): Json<PluginMarketplaceSourcesBody>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || plugin_hub::save_marketplace_sources(&dir, body.sources)).await;
+    match res {
+        Ok(Ok(_saved)) => {
+            let val = plugin_hub::fetch_marketplace_catalog(&state.data_dir, true).await;
+            Json(val).into_response()
+        }
+        Ok(Err(e)) => mcp_err_resp(e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+pub(crate) async fn api_install_plugin(
+    State(state): State<AppState>,
+    Json(body): Json<PluginInstallRequest>,
+) -> Response {
+    match plugin_hub::install_plugin(&state.data_dir, body).await {
+        Ok(mut val) => {
+            state.plugin_probes.invalidate_cache().await;
+            let plugins = state
+                .plugin_probes
+                .probe_plugins(&state.data_dir, false, false)
+                .await;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("plugins".to_string(), json!(plugins));
+            }
+            let _ = state.events_tx.send(json!({
+                "type": "run_updated",
+                "source": "plugin_installed",
+                "installed_ids": val.get("installed_ids").cloned().unwrap_or(Value::Null),
+            }));
+            Json(val).into_response()
+        }
+        Err(e) => mcp_err_resp(e),
+    }
+}
+
+pub(crate) async fn api_check_plugin_updates(State(state): State<AppState>) -> Response {
+    let mut val = plugin_hub::check_installed_plugin_updates(&state.data_dir).await;
+    state.plugin_probes.invalidate_cache().await;
+    let plugins = state
+        .plugin_probes
+        .probe_plugins(&state.data_dir, false, false)
+        .await;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("plugins".to_string(), json!(plugins));
+    }
+    Json(val).into_response()
+}
+
+pub(crate) async fn api_update_plugin(
+    State(state): State<AppState>,
+    AxumPath(tool_id): AxumPath<String>,
+) -> Response {
+    match plugin_hub::update_installed_plugin(&state.data_dir, &tool_id).await {
+        Ok(mut val) => {
+            state.plugin_probes.invalidate_cache().await;
+            let plugins = state
+                .plugin_probes
+                .probe_plugins(&state.data_dir, false, false)
+                .await;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("plugins".to_string(), json!(plugins));
+            }
+            let _ = state.events_tx.send(json!({
+                "type": "run_updated",
+                "source": "plugin_updated",
+                "tool_id": tool_id,
+            }));
+            Json(val).into_response()
+        }
+        Err(e) => mcp_err_resp(e),
+    }
+}
+
+pub(crate) async fn api_scaffold_plugin(
+    State(state): State<AppState>,
+    Json(body): Json<PluginScaffoldRequest>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || plugin_hub::scaffold_plugin_template(&dir, body)).await;
+    match res {
+        Ok(Ok(mut val)) => {
+            state.plugin_probes.invalidate_cache().await;
+            let plugins = state
+                .plugin_probes
+                .probe_plugins(&state.data_dir, false, false)
+                .await;
+            let dir_proj = state.data_dir.clone();
+            let projects = tokio::task::spawn_blocking(move || git::load_projects_registry(&dir_proj))
+                .await
+                .unwrap_or_default();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("plugins".to_string(), json!(plugins));
+                obj.insert("projects".to_string(), json!(projects));
+            }
+            let _ = state.events_tx.send(json!({
+                "type": "run_updated",
+                "source": "plugin_scaffolded",
+                "plugin_id": val.get("plugin_id").cloned().unwrap_or(Value::Null),
+            }));
+            Json(val).into_response()
+        }
+        Ok(Err(e)) => mcp_err_resp(e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct PluginPackBody {
+    path: String,
+    #[serde(default)]
+    out_zip: Option<String>,
+}
+
+pub(crate) async fn api_pack_plugin(Json(body): Json<PluginPackBody>) -> Response {
+    let res = tokio::task::spawn_blocking(move || {
+        let p = PathBuf::from(body.path.trim());
+        let out = body
+            .out_zip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        plugin_hub::pack_plugin_dir_to_zip(&p, out.as_deref())
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => mcp_err_resp(e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
 pub(crate) async fn proxy_plugin_request(state: &AppState, tool_id: String, subpath: String, req: Request) -> Response {
     let dir = state.data_dir.clone();
     let tid = tool_id.clone();
@@ -1016,6 +1175,61 @@ pub(crate) async fn api_test_usage_provider(
     };
     let groups = state.usage_registry.fetch_provider(&prov, true).await;
     Json(json!({ "ok": true, "groups": groups })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct UsageAnalyticsQuery {
+    days: Option<usize>,
+    tz_offset_min: Option<i32>,
+}
+
+pub(crate) async fn api_get_usage_analytics(
+    State(state): State<AppState>,
+    Query(q): Query<UsageAnalyticsQuery>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    let days = q.days.unwrap_or(140);
+    let tz_offset_min = q.tz_offset_min.unwrap_or(480);
+    match tokio::task::spawn_blocking(move || {
+        orlo_core::usage::query_usage_analytics(&dir, days, tz_offset_min)
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "analytics_error", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+pub(crate) async fn api_get_usage_pricing(State(state): State<AppState>) -> Response {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        let cfg = orlo_core::usage::load_usage_pricing(&dir);
+        orlo_core::usage::usage_pricing_json(&cfg)
+    })
+    .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+pub(crate) async fn api_save_usage_pricing(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || orlo_core::usage::save_usage_pricing(&dir, &payload))
+        .await
+    {
+        Ok(Ok(cfg)) => Json(json!({
+            "ok": true,
+            "pricing_config": orlo_core::usage::usage_pricing_json(&cfg),
+        }))
+        .into_response(),
+        Ok(Err(e)) => structured_error(StatusCode::BAD_REQUEST, "bad_request", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
 }
 
 pub(crate) async fn api_push_usage_quotas(
@@ -1516,6 +1730,24 @@ pub(crate) async fn api_fs_reveal(
     {
         Ok(Ok(res)) => Json(res).into_response(),
         Ok(Err(e)) => structured_error(StatusCode::BAD_REQUEST, "fs_reveal_error", e),
+        Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
+    }
+}
+
+pub(crate) async fn api_fs_open(
+    State(state): State<AppState>,
+    Json(body): Json<FsRevealBody>,
+) -> Response {
+    let dry_run = auth::is_test_mode(&state.data_dir);
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || {
+        let cwd_path = body.cwd.as_deref().map(Path::new);
+        services::open_local_path_with_cwd(Some(&data_dir), cwd_path, &body.path, dry_run)
+    })
+    .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err(e)) => structured_error(StatusCode::BAD_REQUEST, "fs_open_error", e),
         Err(e) => structured_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e.to_string()),
     }
 }

@@ -29,6 +29,12 @@ fn skills_cache() -> &'static Mutex<HashMap<PathBuf, CachedSkillsEntry>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub fn invalidate_skills_cache() {
+    if let Ok(mut guard) = skills_cache().lock() {
+        guard.clear();
+    }
+}
+
 fn skills_roots_fingerprint(roots: &[PathBuf]) -> String {
     let mut parts = Vec::with_capacity(roots.len());
     for root in roots {
@@ -170,6 +176,72 @@ pub fn estimate_text_tokens(text: &str) -> usize {
     est.max(usize::from(!text.trim().is_empty()))
 }
 
+fn scan_single_skill_entry(
+    source_tag: &str,
+    scope: &str,
+    entry: &Path,
+    found: &mut HashMap<String, Value>,
+) {
+    if !entry.is_dir() {
+        return;
+    }
+    let mut skill_file = entry.join("SKILL.md");
+    if !skill_file.is_file() {
+        skill_file = entry.join("skill.md");
+    }
+    if !skill_file.is_file() {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(&skill_file) else {
+        return;
+    };
+    let (fm_name, fm_desc) = parse_frontmatter(&text);
+    let dir_name = entry
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let skill_name = if fm_name.is_empty() {
+        dir_name.clone()
+    } else {
+        fm_name
+    };
+    if found.contains_key(&skill_name) {
+        return;
+    }
+    let refs_dir = entry.join("references");
+    let refs = if refs_dir.is_dir() {
+        scan_subfiles(&refs_dir, entry, 25, 3)
+    } else {
+        Vec::new()
+    };
+    let scripts_dir = entry.join("scripts");
+    let scripts = if scripts_dir.is_dir() {
+        scan_subfiles(&scripts_dir, entry, 25, 3)
+    } else {
+        Vec::new()
+    };
+    let abs_file = fs::canonicalize(&skill_file).unwrap_or(skill_file);
+    let abs_dir = fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
+    let catalog_line = format!("{}: {}", skill_name, fm_desc);
+    let est_tokens = estimate_text_tokens(&catalog_line).max(24);
+    found.insert(
+        skill_name.clone(),
+        json!({
+            "name": skill_name,
+            "dir_name": dir_name,
+            "description": fm_desc,
+            "source": source_tag,
+            "scope": scope,
+            "skill_file": norm_slash(&abs_file),
+            "skill_dir": norm_slash(&abs_dir),
+            "references": refs,
+            "scripts": scripts,
+            "estimated_tokens": est_tokens,
+        }),
+    );
+}
+
 fn scan_skills_root(
     source_tag: &str,
     scope: &str,
@@ -185,76 +257,24 @@ fn scan_skills_root(
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
     for entry in entries {
-        if !entry.is_dir() {
-            continue;
-        }
-        let mut skill_file = entry.join("SKILL.md");
-        if !skill_file.is_file() {
-            skill_file = entry.join("skill.md");
-        }
-        if !skill_file.is_file() {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&skill_file) else {
-            continue;
-        };
-        let (fm_name, fm_desc) = parse_frontmatter(&text);
-        let dir_name = entry
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        let skill_name = if fm_name.is_empty() {
-            dir_name.clone()
-        } else {
-            fm_name
-        };
-        if found.contains_key(&skill_name) {
-            continue;
-        }
-        let refs_dir = entry.join("references");
-        let refs = if refs_dir.is_dir() {
-            scan_subfiles(&refs_dir, &entry, 25, 3)
-        } else {
-            Vec::new()
-        };
-        let scripts_dir = entry.join("scripts");
-        let scripts = if scripts_dir.is_dir() {
-            scan_subfiles(&scripts_dir, &entry, 25, 3)
-        } else {
-            Vec::new()
-        };
-        let abs_file = fs::canonicalize(&skill_file).unwrap_or(skill_file);
-        let abs_dir = fs::canonicalize(&entry).unwrap_or(entry);
-        let catalog_line = format!("{}: {}", skill_name, fm_desc);
-        let est_tokens = estimate_text_tokens(&catalog_line).max(24);
-        found.insert(
-            skill_name.clone(),
-            json!({
-                "name": skill_name,
-                "dir_name": dir_name,
-                "description": fm_desc,
-                "source": source_tag,
-                "scope": scope,
-                "skill_file": norm_slash(&abs_file),
-                "skill_dir": norm_slash(&abs_dir),
-                "references": refs,
-                "scripts": scripts,
-                "estimated_tokens": est_tokens,
-            }),
-        );
+        scan_single_skill_entry(source_tag, scope, &entry, found);
     }
 }
 
 pub fn discover_skills(data_dir: &Path) -> Vec<Value> {
     let home = PathBuf::from(user_home_dir());
-    let root_paths = [
+    let mut root_paths = vec![
         data_dir.join("knowledge").join("skills"),
         data_dir.join(".agents").join("skills"),
+        data_dir.join("registry").join("local.overrides.json"),
         home.join(".agents").join("skills"),
         home.join(".gemini").join("config").join("skills"),
         home.join(".dsh").join("skills"),
     ];
+    for (_pid, sk_dir) in crate::plugin_hub::enabled_plugin_skill_dirs(data_dir) {
+        root_paths.push(sk_dir.join("SKILL.md"));
+        root_paths.push(sk_dir);
+    }
     let key = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let fp = skills_roots_fingerprint(&root_paths);
     if let Ok(guard) = skills_cache().lock() {
@@ -295,9 +315,24 @@ pub fn discover_skills_for_workspace(data_dir: &Path, project_dirs: &[PathBuf]) 
         }
     }
 
-    let roots = [
-        ("repo:knowledge", "global", data_dir.join("knowledge").join("skills")),
-        ("repo:agents", "global", data_dir.join(".agents").join("skills")),
+    scan_skills_root(
+        "repo:knowledge",
+        "global",
+        &data_dir.join("knowledge").join("skills"),
+        &mut found,
+    );
+    scan_skills_root(
+        "repo:agents",
+        "global",
+        &data_dir.join(".agents").join("skills"),
+        &mut found,
+    );
+
+    for (pid, sk_dir) in crate::plugin_hub::enabled_plugin_skill_dirs(data_dir) {
+        scan_single_skill_entry(&format!("plugin:{}", pid), "global", &sk_dir, &mut found);
+    }
+
+    let user_roots = [
         ("user:agents", "global", home.join(".agents").join("skills")),
         (
             "user:agy",
@@ -307,7 +342,7 @@ pub fn discover_skills_for_workspace(data_dir: &Path, project_dirs: &[PathBuf]) 
         ("user:dsh", "global", home.join(".dsh").join("skills")),
     ];
 
-    for (source_tag, scope, base) in roots {
+    for (source_tag, scope, base) in user_roots {
         scan_skills_root(source_tag, scope, &base, &mut found);
     }
 
@@ -319,15 +354,19 @@ pub fn discover_skills_for_workspace(data_dir: &Path, project_dirs: &[PathBuf]) 
             0
         } else if sa.starts_with("repo:") {
             1
-        } else {
+        } else if sa.starts_with("plugin:") {
             2
+        } else {
+            3
         };
         let pb = if sb.starts_with("project:") {
             0
         } else if sb.starts_with("repo:") {
             1
-        } else {
+        } else if sb.starts_with("plugin:") {
             2
+        } else {
+            3
         };
         let na = a
             .get("name")

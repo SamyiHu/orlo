@@ -388,6 +388,84 @@ fn row_to_supervisor_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Superv
     })
 }
 
+/// Extracts normalized cumulative token counters `(uncached_input, cache_read, cache_write, output, thought, steps)`
+/// from a session `usage_json` payload.
+pub fn extract_cumulative_usage_counters(usage: &Value) -> (u64, u64, u64, u64, u64, u64) {
+    let total_in = usage
+        .get("cum_input_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.get("input_tokens").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cum_cache_read_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.get("cache_read_tokens").and_then(|v| v.as_u64()))
+        .or_else(|| usage.get("cached_tokens").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let cache_write = usage
+        .get("cum_cache_write_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.get("cache_write_tokens").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let uncached_in = usage
+        .get("cum_uncached_input_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.get("uncached_input_tokens").and_then(|v| v.as_u64()))
+        .unwrap_or_else(|| total_in.saturating_sub(cache_read.saturating_add(cache_write)));
+    let output = usage
+        .get("cum_output_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.get("output_tokens").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let thought = usage
+        .get("cum_thought_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| usage.get("thought_tokens").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let steps = usage
+        .get("usage_step_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    (uncached_in, cache_read, cache_write, output, thought, steps)
+}
+
+/// Extracts the active model identifier from a session's `config_options` or `usage` JSON.
+pub fn extract_active_model_id(config_options: &Value, usage: &Value) -> String {
+    if let Some(arr) = config_options.as_array() {
+        for item in arr {
+            let is_model = item
+                .get("category")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("model"))
+                .unwrap_or(false)
+                || item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("model"))
+                    .unwrap_or(false);
+            if is_model {
+                if let Some(cur) = item
+                    .get("currentValue")
+                    .or_else(|| item.get("current_value"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return cur.to_string();
+                }
+            }
+        }
+    }
+    usage
+        .get("model")
+        .or_else(|| usage.get("model_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
 pub fn save_supervisor_session(
     data_dir: &Path,
     rec: &mut SupervisorSessionRow,
@@ -399,6 +477,24 @@ pub fn save_supervisor_session(
     let config_json =
         serde_json::to_string(&rec.config_options).unwrap_or_else(|_| "[]".to_string());
     let usage_json = serde_json::to_string(&rec.usage).unwrap_or_else(|_| "{}".to_string());
+
+    let prev_counters = conn
+        .query_row(
+            "SELECT usage_json FROM supervisor_sessions WHERE session_id = ?1",
+            rusqlite::params![&rec.session_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(|v| extract_cumulative_usage_counters(&v))
+        .unwrap_or((0, 0, 0, 0, 0, 0));
+    let new_counters = extract_cumulative_usage_counters(&rec.usage);
+    let d_uncached = new_counters.0.saturating_sub(prev_counters.0);
+    let d_cache_read = new_counters.1.saturating_sub(prev_counters.1);
+    let d_cache_write = new_counters.2.saturating_sub(prev_counters.2);
+    let d_output = new_counters.3.saturating_sub(prev_counters.3);
+    let d_thought = new_counters.4.saturating_sub(prev_counters.4);
+    let d_steps = new_counters.5.saturating_sub(prev_counters.5);
 
     conn.execute(
         "INSERT INTO supervisor_sessions (
@@ -449,6 +545,30 @@ pub fn save_supervisor_session(
         ],
     )
     .map_err(|e| format!("save supervisor_session failed: {}", e))?;
+
+    // SSD hygiene: append to usage_ledger ONLY when cumulative token counters strictly advance.
+    if d_uncached.saturating_add(d_cache_read).saturating_add(d_cache_write).saturating_add(d_output) > 0 {
+        let model_id = extract_active_model_id(&rec.config_options, &rec.usage);
+        let _ = conn.execute(
+            "INSERT INTO usage_ledger (
+                session_id, provider_id, model_id,
+                uncached_input_tokens, cache_read_tokens, cache_write_tokens,
+                output_tokens, thought_tokens, step_delta, recorded_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            rusqlite::params![
+                &rec.session_id,
+                &rec.provider_id,
+                &model_id,
+                d_uncached as i64,
+                d_cache_read as i64,
+                d_cache_write as i64,
+                d_output as i64,
+                d_thought as i64,
+                d_steps as i64,
+                &rec.updated_at,
+            ],
+        );
+    }
     Ok(())
 }
 

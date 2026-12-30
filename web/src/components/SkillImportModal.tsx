@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { createPortal } from "react-dom";
 import { Search, Sparkles, Upload, X } from "lucide-react";
+import { ModalDialog } from "./ModalDialog";
 import { SelectPopover } from "./SelectPopover";
 import { api } from "../api/client";
 import { useGraphStore } from "../stores/graphStore";
@@ -72,9 +72,13 @@ export const SkillImportModal: React.FC = () => {
     }
   };
 
-  return createPortal(
-    <div className="modal-backdrop" onClick={() => setOpen(false)}>
-      <div className="modal-card" role="dialog" aria-modal="true" aria-label="从本地 Skill 导入为可视化工作流" style={{ width: "min(700px, 94vw)" }} onClick={(e) => e.stopPropagation()}>
+  return (
+    <ModalDialog
+      open={open}
+      onClose={() => setOpen(false)}
+      ariaLabel="从本地 Skill 导入为可视化工作流"
+    >
+      <div className="modal-card" style={{ width: "min(700px, 94vw)" }}>
         <div className="modal-header">
           <div className="modal-title">
             <Sparkles size={16} style={{ color: "var(--violet)" }} />
@@ -213,7 +217,6 @@ export const SkillImportModal: React.FC = () => {
           </button>
         </div>
       </div>
-    </div>,
-    document.body
+    </ModalDialog>
   );
 };

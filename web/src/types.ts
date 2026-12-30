@@ -455,6 +455,20 @@ export interface SplitPluginBadge {
   tone?: SplitPluginBadgeTone;
 }
 
+export interface PluginInstallMeta {
+  managed?: boolean;
+  install_dir?: string;
+  version?: string;
+  latest_version?: string | null;
+  update_available?: boolean;
+  source_kind?: "github" | "url" | "archive" | "local_dir" | "scaffold" | string;
+  repo?: string | null;
+  asset_name?: string | null;
+  download_url?: string | null;
+  sha256?: string | null;
+  installed_at?: string | null;
+}
+
 export interface PluginInfo {
   tool_id: string;
   id?: string;
@@ -479,6 +493,76 @@ export interface PluginInfo {
   ui?: PluginUiConfig | null;
   has_mcp?: boolean;
   description?: string;
+  version?: string | null;
+  author?: string | null;
+  homepage?: string | null;
+  tags?: string[];
+  bundled_skills?: string[];
+  install_meta?: PluginInstallMeta | null;
+}
+
+export interface MarketplaceCatalogItem {
+  id: string;
+  name: string;
+  name_en?: string;
+  description: string;
+  description_en?: string;
+  author?: string;
+  version: string;
+  repo?: string;
+  download_url?: string;
+  sha256?: string;
+  homepage?: string;
+  license?: string;
+  tags?: string[];
+  capabilities?: string[];
+  asset_pattern?: string;
+  companion_asset_pattern?: string;
+  plugin_overlay?: Record<string, unknown> | null;
+  index_source?: string;
+  installed?: boolean;
+  enabled?: boolean;
+  installed_version?: string | null;
+  update_available?: boolean;
+}
+
+export interface PluginMarketplaceResponse {
+  ok: boolean;
+  plugins: MarketplaceCatalogItem[];
+  sources: string[];
+  source_statuses?: Array<{ source: string; ok: boolean; count?: number; error?: string }>;
+}
+
+export interface PluginInstallPayload {
+  source: string;
+  version?: string;
+  sha256?: string;
+  asset_pattern?: string;
+  companion_asset_pattern?: string;
+  plugin_overlay?: Record<string, unknown> | null;
+  expected_id?: string;
+  enable?: boolean;
+}
+
+export interface PluginScaffoldPayload {
+  plugin_id: string;
+  label?: string;
+  description?: string;
+  template?: "fullstack_ui_mcp" | "client_ui" | "stdio_mcp" | "python_bridge";
+  target_dir?: string;
+  register_now?: boolean;
+  add_as_project?: boolean;
+}
+
+export interface PluginPackResponse {
+  ok: boolean;
+  plugin_id: string;
+  version: string;
+  zip_path: string;
+  size_bytes: number;
+  file_count: number;
+  sha256: string;
+  index_entry: Record<string, unknown>;
 }
 
 export interface ExternalPluginUpsertPayload {
@@ -508,6 +592,7 @@ export interface AcpProviderInfo {
   provider_id: string;
   id?: string;
   label?: string;
+  icon?: string | null;
   name?: string;
   description?: string;
   transport?: "acp" | "cli";
@@ -539,6 +624,7 @@ export interface AcpProviderInfo {
 export interface AcpProviderUpsertPayload {
   provider_id: string;
   label?: string;
+  icon?: string | null;
   description?: string;
   enabled?: boolean;
   transport: "acp" | "cli";
@@ -1547,6 +1633,7 @@ export interface OrchestratorCatalog {
   providers: Array<{
     provider_id: string;
     label: string;
+    icon?: string | null;
     available: boolean;
     is_default: boolean;
     default_model?: string | null;
@@ -1624,7 +1711,7 @@ export interface DelegationItem {
   role: string;
   provider_id: string;
   model?: string | null;
-  status: "running" | "completed" | "failed" | "stopped";
+  status: "running" | "completed" | "failed" | "stopped" | "pending";
   prompt_preview: string;
   current_activity?: string | null;
   result_preview?: string | null;

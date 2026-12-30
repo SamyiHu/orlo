@@ -27,6 +27,7 @@ export type ChatWidthPreset = "narrow" | "standard" | "wide";
 export type HomeLayoutPreset = "classic" | "antigravity" | "codex" | "docked";
 export type UserBubbleStyle = "soft_cloud" | "accent_frost" | "porcelain";
 export type TraceDisplayMode = "segmented" | "unified";
+export type PlanDisplayMode = "inline" | "top_right";
 export type CanvasEdgeStyle = "ortho" | "bezier";
 export type SidebarMode = "focus" | "full";
 export type SidebarItemPlacement = "top" | "more" | "hidden";
@@ -265,6 +266,7 @@ export interface UiPrefs {
   homeLayout: HomeLayoutPreset;
   userBubbleStyle: UserBubbleStyle;
   traceDisplayMode: TraceDisplayMode;
+  planDisplayMode: PlanDisplayMode;
   reduceMotion: boolean;
   chatEffects: boolean;
   holidayEffects: HolidayEffectsMode;
@@ -283,6 +285,10 @@ export interface UiPrefs {
   sidebarItemPlacement: Record<string, SidebarItemPlacement>;
   /** Whether to show the Pinned workflows/automations section in the left sidebar. */
   showPinnedSection: boolean;
+  /** Whether to show the Token / Daily Quota analytics widget on the blank Home stage. */
+  showHomeUsageBoard: boolean;
+  /** Whether the Home usage widget is collapsed into a 1-line summary bar. */
+  homeUsageBoardCollapsed: boolean;
   sendShortcut: SendShortcutMode;
   busySendMode: BusySendMode;
   slowApiThresholdMs: number;
@@ -313,6 +319,7 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   homeLayout: "classic",
   userBubbleStyle: "soft_cloud",
   traceDisplayMode: "segmented",
+  planDisplayMode: "inline",
   reduceMotion: false,
   chatEffects: true,
   holidayEffects: "auto",
@@ -327,6 +334,8 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   sidebarFoldedTabs: [...DEFAULT_SIDEBAR_FOLDED_TABS],
   sidebarItemPlacement: {},
   showPinnedSection: true,
+  showHomeUsageBoard: true,
+  homeUsageBoardCollapsed: false,
   sendShortcut: "enter",
   busySendMode: "queue",
   slowApiThresholdMs: 200,
@@ -354,6 +363,7 @@ const VALID_CHAT_WIDTHS = new Set<ChatWidthPreset>(["narrow", "standard", "wide"
 const VALID_HOME_LAYOUTS = new Set<HomeLayoutPreset>(["classic", "antigravity", "codex", "docked"]);
 const VALID_USER_BUBBLE_STYLES = new Set<UserBubbleStyle>(["soft_cloud", "accent_frost", "porcelain"]);
 const VALID_TRACE_DISPLAY_MODES = new Set<TraceDisplayMode>(["segmented", "unified"]);
+const VALID_PLAN_DISPLAY_MODES = new Set<PlanDisplayMode>(["inline", "top_right"]);
 const VALID_EDGE_STYLES = new Set<CanvasEdgeStyle>(["ortho", "bezier"]);
 const VALID_SIDEBAR_MODES = new Set<SidebarMode>(["focus", "full"]);
 const VALID_SIDEBAR_PLACEMENTS = new Set<SidebarItemPlacement>(["top", "more", "hidden"]);
@@ -443,6 +453,9 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
     traceDisplayMode: VALID_TRACE_DISPLAY_MODES.has(parsed.traceDisplayMode)
       ? parsed.traceDisplayMode
       : DEFAULT_UI_PREFS.traceDisplayMode,
+    planDisplayMode: VALID_PLAN_DISPLAY_MODES.has(parsed.planDisplayMode)
+      ? parsed.planDisplayMode
+      : DEFAULT_UI_PREFS.planDisplayMode,
     canvasEdgeStyle: VALID_EDGE_STYLES.has(parsed.canvasEdgeStyle)
       ? parsed.canvasEdgeStyle
       : DEFAULT_UI_PREFS.canvasEdgeStyle,
@@ -504,6 +517,14 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
       typeof parsed?.showPinnedSection === "boolean"
         ? parsed.showPinnedSection
         : DEFAULT_UI_PREFS.showPinnedSection,
+    showHomeUsageBoard:
+      typeof parsed?.showHomeUsageBoard === "boolean"
+        ? parsed.showHomeUsageBoard
+        : DEFAULT_UI_PREFS.showHomeUsageBoard,
+    homeUsageBoardCollapsed:
+      typeof parsed?.homeUsageBoardCollapsed === "boolean"
+        ? parsed.homeUsageBoardCollapsed
+        : DEFAULT_UI_PREFS.homeUsageBoardCollapsed,
     sendShortcut: VALID_SEND_SHORTCUTS.has(parsed.sendShortcut)
       ? parsed.sendShortcut
       : DEFAULT_UI_PREFS.sendShortcut,
@@ -706,8 +727,6 @@ export function withInstantThemeSwitch(apply: () => void): void {
   }
   root.setAttribute("data-theme-switching", "1");
   apply();
-  // Force synchronous style flush so all elements commit the new palette in one frame.
-  void window.getComputedStyle(root).color;
   themeSwitchRaf1 = window.requestAnimationFrame(() => {
     themeSwitchRaf1 = null;
     themeSwitchRaf2 = window.requestAnimationFrame(() => {

@@ -13,6 +13,7 @@ use orlo_core::paths::{
     clear_workspace_pointer, norm_slash, resolve_initial_data_dir_with_info,
     write_workspace_pointer,
 };
+use orlo_core::plugin_hub::{self, PluginInstallRequest, PluginScaffoldRequest};
 use orlo_core::process_guard::init_process_guard;
 use orlo_core::program::{self, ConveneBoardInput, DispatchProgramOpts, ProgramCreateInput};
 use orlo_core::settings::NotifierManager;
@@ -1946,10 +1947,198 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        "plugin" | "plugins" => {
+            let action = sub.first().map(String::as_str).unwrap_or("list");
+            let rest = if sub.len() > 1 { &sub[1..] } else { &[] };
+            match action {
+                "list" | "ls" => {
+                    let probe_mgr = mcp::PluginProbeManager::new();
+                    let items = probe_mgr.probe_plugins(&data_dir, false, false).await;
+                    println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "plugins": items })).unwrap_or_default());
+                }
+                "market" | "marketplace" | "catalog" => {
+                    let refresh = rest.iter().any(|a| a == "--refresh" || a == "-r");
+                    let cat = plugin_hub::fetch_marketplace_catalog(&data_dir, refresh).await;
+                    println!("{}", serde_json::to_string_pretty(&cat).unwrap_or_default());
+                }
+                "install" | "add" => {
+                    let Some(source) = rest.first().filter(|s| !s.starts_with("--")).cloned() else {
+                        eprintln!("Usage: orlo plugin install <owner/repo | https://.../.zip | local_path> [--version <tag>] [--sha256 <hex>] [--id <plugin_id>] [--no-enable]");
+                        std::process::exit(2);
+                    };
+                    let mut version = None;
+                    let mut sha256 = None;
+                    let mut expected_id = None;
+                    let mut enable = true;
+                    let mut i = 1;
+                    while i < rest.len() {
+                        match rest[i].as_str() {
+                            "--version" | "-v" => version = Some(next_flag_val(rest, &mut i, "--version")),
+                            "--sha256" => sha256 = Some(next_flag_val(rest, &mut i, "--sha256")),
+                            "--id" => expected_id = Some(next_flag_val(rest, &mut i, "--id")),
+                            "--no-enable" => enable = false,
+                            other => {
+                                eprintln!("Unknown flag: {}", other);
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 1;
+                    }
+                    match plugin_hub::install_plugin(
+                        &data_dir,
+                        PluginInstallRequest {
+                            source,
+                            version,
+                            sha256,
+                            expected_id,
+                            enable,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    {
+                        Ok(res) => println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default()),
+                        Err(e) => {
+                            eprintln!("Error: {}", e.message);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "check-updates" => {
+                    let res = plugin_hub::check_installed_plugin_updates(&data_dir).await;
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
+                "update" | "upgrade" => {
+                    let all_mode = rest.is_empty() || rest.iter().any(|a| a == "--all");
+                    if all_mode {
+                        let chk = plugin_hub::check_installed_plugin_updates(&data_dir).await;
+                        let mut upgraded = Vec::new();
+                        if let Some(arr) = chk.get("items").and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if item.get("update_available").and_then(|b| b.as_bool()) == Some(true) {
+                                    if let Some(tid) = item.get("tool_id").and_then(|v| v.as_str()) {
+                                        if let Ok(u) = plugin_hub::update_installed_plugin(&data_dir, tid).await {
+                                            upgraded.push(u);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "checked": chk.get("checked").cloned().unwrap_or(json!(0)),
+                                "upgraded": upgraded,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        let tid = &rest[0];
+                        match plugin_hub::update_installed_plugin(&data_dir, tid).await {
+                            Ok(res) => println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default()),
+                            Err(e) => {
+                                eprintln!("Error: {}", e.message);
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
+                "remove" | "uninstall" | "rm" => {
+                    let Some(tid) = rest.first() else {
+                        eprintln!("Usage: orlo plugin remove <plugin_id>");
+                        std::process::exit(2);
+                    };
+                    match plugin_hub::uninstall_plugin(&data_dir, tid) {
+                        Ok(res) => println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default()),
+                        Err(e) => {
+                            eprintln!("Error: {}", e.message);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "init" | "scaffold" | "create" => {
+                    let Some(pid) = rest.first().filter(|s| !s.starts_with("--")).cloned() else {
+                        eprintln!("Usage: orlo plugin init <plugin_id> [--name <label>] [--description <desc>] [--template fullstack_ui_mcp|client_ui|stdio_mcp|python_bridge] [--dir <target_dir>] [--no-register] [--no-project]");
+                        std::process::exit(2);
+                    };
+                    let mut label = String::new();
+                    let mut description = String::new();
+                    let mut template = "fullstack_ui_mcp".to_string();
+                    let mut target_dir = None;
+                    let mut register_now = true;
+                    let mut add_as_project = true;
+                    let mut i = 1;
+                    while i < rest.len() {
+                        match rest[i].as_str() {
+                            "--name" | "--label" => label = next_flag_val(rest, &mut i, "--name"),
+                            "--description" | "--desc" => description = next_flag_val(rest, &mut i, "--description"),
+                            "--template" | "-t" => template = next_flag_val(rest, &mut i, "--template"),
+                            "--dir" => target_dir = Some(next_flag_val(rest, &mut i, "--dir")),
+                            "--no-register" => register_now = false,
+                            "--no-project" => add_as_project = false,
+                            other => {
+                                eprintln!("Unknown flag: {}", other);
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 1;
+                    }
+                    match plugin_hub::scaffold_plugin_template(
+                        &data_dir,
+                        PluginScaffoldRequest {
+                            plugin_id: pid,
+                            label,
+                            description,
+                            template,
+                            target_dir,
+                            register_now,
+                            add_as_project,
+                        },
+                    ) {
+                        Ok(res) => println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default()),
+                        Err(e) => {
+                            eprintln!("Error: {}", e.message);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "pack" => {
+                    let dir_arg = rest
+                        .first()
+                        .filter(|s| !s.starts_with("--"))
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+                    let mut out_zip: Option<PathBuf> = None;
+                    let mut i = if rest.first().is_some_and(|s| !s.starts_with("--")) { 1 } else { 0 };
+                    while i < rest.len() {
+                        match rest[i].as_str() {
+                            "--out" | "-o" => out_zip = Some(PathBuf::from(next_flag_val(rest, &mut i, "--out"))),
+                            other => {
+                                eprintln!("Unknown flag: {}", other);
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 1;
+                    }
+                    match plugin_hub::pack_plugin_dir_to_zip(&dir_arg, out_zip.as_deref()) {
+                        Ok(res) => println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default()),
+                        Err(e) => {
+                            eprintln!("Error: {}", e.message);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("Usage: orlo plugin <list | market [--refresh] | install <src> | check-updates | update [<id>|--all] | remove <id> | init <id> | pack [dir]>");
+                    std::process::exit(2);
+                }
+            }
+        }
         _ => {
             println!("Orlo Pure-Rust CLI (wf)");
             println!("Usage: wf [--root <dir>] <command> [args]");
-            println!("Commands: health | workspace | list | new | run | runs | inspect | evolve | eval | program | browser | desktop | approve | retry | locks | proposals | proposal-review | bots | doctor | sync | serve | mcp | mock-acp");
+            println!("Commands: health | workspace | plugin | list | new | run | runs | inspect | evolve | eval | program | browser | desktop | approve | retry | locks | proposals | proposal-review | bots | doctor | sync | serve | mcp | mock-acp");
         }
     }
 }

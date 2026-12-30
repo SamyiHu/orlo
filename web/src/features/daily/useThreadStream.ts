@@ -227,7 +227,7 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
             speedMeter.pauseBurst();
           } else {
             speedMeter.onChunk(deltaText, nowPerf);
-            if (nowPerf - lastSpeedEmitAt >= 180) {
+            if (nowPerf - lastSpeedEmitAt >= 400) {
               const liveTps = speedMeter.getTps();
               if (liveTps !== null) {
                 lastSpeedEmitAt = nowPerf;
@@ -241,7 +241,7 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
             streamPendingRef.current += deltaText;
           }
           if (streamRafRef.current === null) {
-            streamRafRef.current = requestAnimationFrame(flushPendingDeltas);
+            streamRafRef.current = window.setTimeout(flushPendingDeltas, 36);
           }
           return;
         }
@@ -254,10 +254,18 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
           }
           if (msg.event.kind === "assistant_message") {
             streamPendingRef.current = "";
+            if (!thoughtPendingRef.current && streamRafRef.current !== null) {
+              window.clearTimeout(streamRafRef.current);
+              streamRafRef.current = null;
+            }
             setStreamBuf("");
           }
           if (msg.event.kind === "assistant_thought") {
             thoughtPendingRef.current = "";
+            if (!streamPendingRef.current && streamRafRef.current !== null) {
+              window.clearTimeout(streamRafRef.current);
+              streamRafRef.current = null;
+            }
             setThoughtBuf("");
           }
           if (
@@ -668,6 +676,10 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
     };
     return () => {
       disposed = true;
+      if (streamRafRef.current !== null) {
+        window.clearTimeout(streamRafRef.current);
+        streamRafRef.current = null;
+      }
       es.close();
     };
   }, [activeThreadId, streamNonce]);

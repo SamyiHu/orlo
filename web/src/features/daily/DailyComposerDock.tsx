@@ -87,7 +87,7 @@ export interface DailyComposerDockProps {
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
 
-export const DailyComposerDock: React.FC<DailyComposerDockProps> = ({
+export const DailyComposerDock: React.FC<DailyComposerDockProps> = React.memo(({
   activeThreadId,
   threadKey,
   detail,
@@ -467,4 +467,4 @@ export const DailyComposerDock: React.FC<DailyComposerDockProps> = ({
       </div>
     </div>
   );
-};
+});

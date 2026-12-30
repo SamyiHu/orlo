@@ -1,4 +1,5 @@
 import type { SupervisorMessage } from "../types";
+import { extractAgentPlanFromMessages, type ExtractedAgentPlan } from "./agentPlanExtractor";
 
 export type TraceDisplayMode = "segmented" | "unified";
 
@@ -19,6 +20,7 @@ export interface TraceGroupBlock {
   segments?: TraceSegment[];
   hasFinalReply?: boolean;
   wasCancelled?: boolean;
+  turnPlan?: ExtractedAgentPlan | null;
 }
 
 export interface SwitchGroupBlock {
@@ -335,6 +337,8 @@ export function groupMessagesForRender(
           ? finalCreatedAt
           : latestTs(prefixEnds);
 
+      const turnPlan = extractAgentPlanFromMessages(allItems);
+
       finalBlocks.push({
         type: "trace",
         id: `unified-${firstTraceId || (trailingFinal?.msg.id ?? trailingFinal?.origIdx ?? 0)}`,
@@ -348,6 +352,7 @@ export function groupMessagesForRender(
         segments,
         hasFinalReply: Boolean(trailingFinal),
         wasCancelled,
+        turnPlan,
       });
 
       if (trailingFinal) {
@@ -362,12 +367,20 @@ export function groupMessagesForRender(
     }
 
     let lastAssistantPos = -1;
+    let lastTracePos = -1;
+    const allTurnTraceItems: SupervisorMessage[] = [];
     let hasSeenVisible = false;
     for (let k = 0; k < turnBlocks.length; k++) {
-      if (turnBlocks[k].type === "assistant") {
+      const tb = turnBlocks[k];
+      if (tb.type === "assistant") {
         lastAssistantPos = k;
+      } else if (tb.type === "trace") {
+        lastTracePos = k;
+        allTurnTraceItems.push(...tb.items);
       }
     }
+    const turnPlan =
+      allTurnTraceItems.length > 0 ? extractAgentPlanFromMessages(allTurnTraceItems) : null;
     for (let k = 0; k < turnBlocks.length; k++) {
       const blk = turnBlocks[k];
       if (blk.type === "trace") {
@@ -377,7 +390,13 @@ export function groupMessagesForRender(
         } else {
           blk.isTurnContinuation = true;
         }
-        if (wasCancelled) blk.wasCancelled = true;
+        // Only the final trace segment in the turn was interrupted; earlier segments already completed!
+        if (wasCancelled && k === lastTracePos) {
+          blk.wasCancelled = true;
+        }
+        if (turnPlan && k === lastTracePos) {
+          blk.turnPlan = turnPlan;
+        }
       } else if (blk.type === "assistant") {
         if (hasSeenVisible) {
           blk.isTurnContinuation = true;

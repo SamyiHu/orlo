@@ -1269,7 +1269,7 @@
   align-items: center;
   justify-content: center;
   padding: 8px;
-  border-radius: var(--radius-control, 8px);
+  border-radius: min(var(--radius-control, 8px), 12px);
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle, var(--border));
 }
@@ -1479,37 +1479,45 @@
 }
 
 .ade-orch-icon-picker {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(34px, 1fr));
-  gap: 6px;
-  padding: 8px;
-  border-radius: var(--radius-control, 8px);
-  border: 1px solid var(--border);
-  background: var(--surface-rail, var(--bg-elevated));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: min(var(--radius-card, 12px), 10px);
+  border: 1px solid var(--sel-track-border, var(--border));
+  background: var(--sel-track-bg, var(--surface-rail));
 }
 
 .ade-orch-icon-opt {
   width: 34px;
   height: 32px;
   border: 1px solid transparent;
-  border-radius: var(--radius-xs, 6px);
+  border-radius: var(--radius-seg-item, 6px);
   background: transparent;
   color: var(--text-muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background-color var(--dur-fast, 110ms) ease, border-color var(--dur-fast, 110ms) ease, color var(--dur-fast, 110ms) ease;
+  transition:
+    background-color var(--dur-fast, 110ms) ease,
+    border-color var(--dur-fast, 110ms) ease,
+    color var(--dur-fast, 110ms) ease,
+    box-shadow var(--dur-fast, 110ms) ease;
 }
 
 .ade-orch-icon-opt:hover {
-  background: var(--bg-hover);
+  background: var(--sel-menu-bg, var(--bg-hover));
   color: var(--text);
 }
 
 .ade-orch-icon-opt.active {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  background: var(--sel-seg-bg, var(--surface-card));
+  border-color: var(--sel-seg-border, var(--border));
+  box-shadow: var(--sel-seg-shadow, none);
   color: var(--accent);
 }
 
@@ -1997,7 +2005,7 @@
 .ade-sb-code-block {
   margin: 2px 0;
   padding: 9px 11px;
-  border-radius: var(--radius-control, 8px);
+  border-radius: min(var(--radius-control, 8px), 10px);
   border: 1px solid var(--border);
   background: var(--bg-code, var(--bg-input));
   color: var(--text-secondary);

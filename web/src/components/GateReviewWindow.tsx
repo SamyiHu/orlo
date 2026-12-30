@@ -243,8 +243,8 @@ export const GateReviewWindow: React.FC<GateReviewWindowProps> = ({ windowId, ru
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "repeat(auto-fill, minmax(210px, 1fr))",
-                gap: 6,
+                gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
+                gap: 8,
               }}
             >
               {summaryEntries.map(([k, v]) => {
@@ -253,17 +253,18 @@ export const GateReviewWindow: React.FC<GateReviewWindowProps> = ({ windowId, ru
                   <div
                     key={k}
                     style={{
-                      padding: "6px 8px",
-                      borderRadius: "var(--radius-control)",
-                      background: "var(--bg-input)",
+                      padding: "9px 11px",
+                      borderRadius: "min(var(--radius-card, 12px), 10px)",
+                      border: "1px solid var(--border-subtle, var(--border))",
+                      background: "var(--surface-rail, var(--bg-input))",
                       display: "flex",
                       flexDirection: "column",
-                      gap: 3,
+                      gap: 4,
                       minWidth: 0,
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                      <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                      <span className="mono" style={{ fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)" }}>
                         {k}
                       </span>
                       {isPrompt && (
@@ -281,12 +282,13 @@ export const GateReviewWindow: React.FC<GateReviewWindowProps> = ({ windowId, ru
                     <span
                       style={{
                         fontSize: 12,
+                        lineHeight: 1.45,
                         fontWeight: 500,
                         color: "var(--text)",
-                        wordBreak: "break-word",
+                        overflowWrap: "anywhere",
                       }}
                     >
-                      {v.length > 140 ? `${v.slice(0, 140)}…` : v}
+                      {v.length > 160 ? `${v.slice(0, 160)}…` : v}
                     </span>
                   </div>
                 );
@@ -419,8 +421,9 @@ export const GateReviewWindow: React.FC<GateReviewWindowProps> = ({ windowId, ru
                       display: "flex",
                       alignItems: "flex-start",
                       gap: 7,
-                      padding: "5px 8px",
-                      borderRadius: "var(--radius-control)",
+                      padding: "7px 10px",
+                      borderRadius: "min(var(--radius-card, 12px), 10px)",
+                      border: "1px solid var(--border-subtle, var(--border))",
                       background: "var(--bg-panel)",
                       fontSize: 12,
                     }}

@@ -746,12 +746,11 @@ pub fn reveal_local_path_in(
 /// Same as `reveal_local_path_in`, preferring `cwd` (active thread/project/worktree root)
 /// when resolving relative paths before falling back to `base_dir`, `base_dir/runs`, and
 /// registered project roots.
-pub fn reveal_local_path_with_cwd(
+fn resolve_local_path_candidate(
     base_dir: Option<&Path>,
     cwd: Option<&Path>,
     raw_path: &str,
-    dry_run: bool,
-) -> Result<Value, String> {
+) -> Result<(PathBuf, String), String> {
     let decoded = normalize_local_input_path(raw_path)?;
     let norm_cwd = cwd
         .and_then(|c| c.to_str())
@@ -824,6 +823,16 @@ pub fn reveal_local_path_with_cwd(
     } else {
         raw_candidate
     };
+    Ok((candidate, decoded))
+}
+
+pub fn reveal_local_path_with_cwd(
+    base_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    raw_path: &str,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let (candidate, decoded) = resolve_local_path_candidate(base_dir, cwd, raw_path)?;
     let (target, kind, fallback_parent) = if let Ok(meta) = fs::metadata(&candidate) {
         let canon = fs::canonicalize(&candidate).unwrap_or(candidate);
         (canon, if meta.is_dir() { "dir" } else { "file" }, false)
@@ -881,6 +890,117 @@ pub fn reveal_local_path_with_cwd(
         "path": display,
         "kind": kind,
         "fallback_parent": fallback_parent,
+    }))
+}
+
+const BLOCKED_OPEN_EXECUTABLE_EXTS: &[&str] = &[
+    "exe", "msi", "msp", "mst", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf",
+    "wsh", "scr", "com", "pif", "reg", "hta", "cpl", "msc", "jar", "dll", "sys", "drv", "ocx",
+    "lnk", "url", "scf", "inf", "sh", "bash", "zsh", "command", "app", "dmg", "pkg", "run", "bin",
+    "appimage", "deb", "rpm",
+];
+
+#[cfg(target_os = "windows")]
+fn windows_open_with_default_app(target: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let clean_win_path = windows_clean_explorer_path(target);
+    let op_wide: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file_wide: Vec<u16> = std::ffi::OsStr::new(&clean_win_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let ret = unsafe {
+        ShellExecuteW(
+            0,
+            op_wide.as_ptr(),
+            file_wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if ret > 32 {
+        Ok(())
+    } else {
+        Err(format!("无法使用系统默认程序打开文件（ShellExecuteW 返回 {}）", ret))
+    }
+}
+
+/// Safely opens an existing local non-executable file (or directory) with the OS default
+/// application. Blocks executable/script extensions to prevent accidental code execution.
+pub fn open_local_path_with_cwd(
+    base_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    raw_path: &str,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let (candidate, decoded) = resolve_local_path_candidate(base_dir, cwd, raw_path)?;
+    let meta = fs::metadata(&candidate).map_err(|_| format!("文件不存在：{}", decoded))?;
+    let target = fs::canonicalize(&candidate).unwrap_or(candidate);
+    let kind = if meta.is_dir() { "dir" } else { "file" };
+
+    if kind == "file" {
+        if let Some(ext) = target.extension().and_then(|e| e.to_str()) {
+            let low = ext.to_ascii_lowercase();
+            if BLOCKED_OPEN_EXECUTABLE_EXTS.contains(&low.as_str()) {
+                return Err(
+                    "出于安全限制，不允许直接运行可执行文件或脚本，请使用「在文件夹中显示」"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let display = norm_slash(&target);
+    if dry_run {
+        return Ok(json!({
+            "ok": true,
+            "path": display,
+            "kind": kind,
+            "simulated": true,
+        }));
+    }
+
+    #[cfg(target_os = "windows")]
+    windows_open_with_default_app(&target)?;
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let bin = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(bin)
+            .arg(&target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("无法使用系统默认程序打开文件：{}", e))?;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "path": display,
+        "kind": kind,
     }))
 }
 
@@ -1048,5 +1168,52 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_local_path_opens_safe_files_and_blocks_executables() {
+        let dir = std::env::temp_dir().join(format!("ade_open_{}", uuid::Uuid::new_v4().simple()));
+        let sub = dir.join("文档 目录");
+        fs::create_dir_all(&sub).unwrap();
+
+        let json_file = sub.join("03.json");
+        let md_file = sub.join("说明.md");
+        let webp_file = sub.join("03-optics-vial-slider.webp");
+        fs::write(&json_file, r#"{"ok":true}"#).unwrap();
+        fs::write(&md_file, "# title\n").unwrap();
+        fs::write(&webp_file, b"RIFF0000WEBP").unwrap();
+
+        // 1. Safe file:/// URI with spaces, CJK, and line anchor succeeds in dry_run
+        let uri = format!("file:///{}#L12-L20", norm_slash(&md_file).replace(' ', "%20"));
+        let res_md = open_local_path_with_cwd(None, None, &uri, true).unwrap();
+        assert_eq!(res_md["ok"], json!(true));
+        assert_eq!(res_md["kind"], json!("file"));
+        assert_eq!(res_md["simulated"], json!(true));
+        assert!(res_md["path"].as_str().unwrap().ends_with("说明.md"));
+
+        // 2. Relative path against explicit cwd succeeds for .json and .webp
+        let res_json = open_local_path_with_cwd(None, Some(&sub), "03.json", true).unwrap();
+        assert_eq!(res_json["ok"], json!(true));
+        let res_webp =
+            open_local_path_with_cwd(None, Some(&sub), "03-optics-vial-slider.webp", true).unwrap();
+        assert_eq!(res_webp["ok"], json!(true));
+
+        // 3. Missing file returns error (no fallback_parent)
+        assert!(open_local_path_with_cwd(None, Some(&sub), "missing.json", true).is_err());
+
+        // 4. Executable & script extensions are strictly blocked
+        for name in ["tool.exe", "run.bat", "script.ps1", "launch.cmd", "patch.reg", "build.sh"] {
+            let fp = sub.join(name);
+            fs::write(&fp, "echo hi").unwrap();
+            let err = open_local_path_with_cwd(None, Some(&sub), name, true).unwrap_err();
+            assert!(
+                err.contains("安全限制"),
+                "expected security block for {}, got: {}",
+                name,
+                err
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -407,4 +407,54 @@ describe("computeTraceGroupBodyState (empty live trace suppression)", () => {
       effectiveExpanded: true,
     });
   });
+
+  it("marks ONLY the final interrupted trace segment as wasCancelled in segmented multi-step turns", () => {
+    const msgs: SupervisorMessage[] = [
+      { id: 1, role: "user", kind: "text", content: "修改并编译" },
+      { id: 2, role: "tool", kind: "tool_call", content: "read_file", created_at: "2026-12-30T10:00:01Z" },
+      { id: 3, role: "assistant", kind: "text", content: "已完成第 1 步勘察。", created_at: "2026-12-30T10:00:03Z" },
+      { id: 4, role: "tool", kind: "tool_call", content: "edit_file", created_at: "2026-12-30T10:00:04Z" },
+      { id: 5, role: "assistant", kind: "text", content: "已完成第 2 步修改，开始编译。", created_at: "2026-12-30T10:00:06Z" },
+      { id: 6, role: "tool", kind: "tool_call", content: "cargo build", created_at: "2026-12-30T10:00:07Z" },
+      { id: 7, role: "system", kind: "turn_cancelled", content: "", created_at: "2026-12-30T10:00:10Z" },
+    ];
+    const blocks = groupMessagesForRender(msgs, "agy-acp", "segmented");
+    const traces = blocks.filter((b) => b.type === "trace");
+    assert.equal(traces.length, 3);
+    assert.equal(traces[0].type === "trace" && traces[0].wasCancelled, undefined);
+    assert.equal(traces[1].type === "trace" && traces[1].wasCancelled, undefined);
+    assert.equal(traces[2].type === "trace" && traces[2].wasCancelled, true);
+  });
+
+  it("extracts turnPlan from todo_write / plan_update tool messages onto the turn's final trace block", () => {
+    const msgs: SupervisorMessage[] = [
+      { id: 1, role: "user", kind: "text", content: "按步骤执行" },
+      {
+        id: 2,
+        role: "tool",
+        kind: "tool_call",
+        content: "todo_write",
+        toolCall: {
+          tool_call_id: "tc_todo_1",
+          title: "todo_write",
+          kind: "other",
+          status: "completed",
+          raw_input: {
+            todos: [
+              { content: "步骤一", status: "completed" },
+              { content: "步骤二", status: "in_progress" },
+              { content: "步骤三", status: "pending" },
+            ],
+          },
+        },
+      },
+      { id: 3, role: "assistant", kind: "text", content: "正在推进步骤二。" },
+    ];
+    const blocks = groupMessagesForRender(msgs, "dsh-acp", "segmented");
+    const trace = blocks.find((b) => b.type === "trace");
+    assert.ok(trace && trace.type === "trace" && trace.turnPlan);
+    assert.equal(trace.turnPlan?.doneCount, 1);
+    assert.equal(trace.turnPlan?.totalCount, 3);
+    assert.equal(trace.turnPlan?.steps[1].status, "in_progress");
+  });
 });

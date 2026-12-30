@@ -33,6 +33,7 @@ function buildXtermTheme(mode: "dark" | "light") {
   const bg = readCssVar("--bg-code", isLight ? "#f8fafc" : "#111317");
   const fg = readCssVar("--text", isLight ? "#1e293b" : "#e5e7eb");
   const accent = readCssVar("--accent", isLight ? "#2563eb" : "#60a5fa");
+  const accentRgb = readCssVar("--accent-rgb", isLight ? "37, 99, 235" : "96, 165, 250");
   const emerald = readCssVar("--emerald", isLight ? "#047857" : "#34d399");
   const amber = readCssVar("--amber", isLight ? "#b45309" : "#fbbf24");
   const danger = readCssVar("--danger", isLight ? "#dc2626" : "#f87171");
@@ -45,9 +46,7 @@ function buildXtermTheme(mode: "dark" | "light") {
     foreground: fg,
     cursor: accent,
     cursorAccent: bg,
-    selectionBackground: isLight
-      ? "rgba(37, 99, 235, 0.22)"
-      : "rgba(96, 165, 250, 0.28)",
+    selectionBackground: `rgba(${accentRgb}, ${isLight ? 0.17 : 0.26})`,
     black: isLight ? "#1e293b" : "#1f2937",
     red: danger,
     green: isLight ? "#047857" : emerald,

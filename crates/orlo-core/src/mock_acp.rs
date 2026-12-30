@@ -399,6 +399,34 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
         return;
     }
 
+    if !is_structured_internal && (lower_user.contains("[demo:plan]") || lower_user.contains("[chaos:plan]")) {
+        let all_done = lower_user.contains("[demo:plan_done]");
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "拆解执行步骤并同步实时任务清单..." }
+            }),
+        )
+        .await;
+        send_update(
+            &writer,
+            &sid,
+            json!({
+                "sessionUpdate": "plan",
+                "focus": "Upgrading SubSession queue tray and verifying M3 layout",
+                "entries": [
+                    { "content": "升级引擎图标自定义与动态校验规则", "status": "completed", "priority": "high" },
+                    { "content": "重构引擎名称显示与高清自定义图标库", "status": "completed", "priority": "high" },
+                    { "content": "同步子代理排队机制并重设计两大配置弹窗", "status": if all_done { "completed" } else { "in_progress" }, "priority": "medium" },
+                    { "content": "执行 --test-mode 全景浏览器视觉验收", "status": if all_done { "completed" } else { "pending" }, "priority": "medium" }
+                ]
+            }),
+        )
+        .await;
+    }
+
     if !is_structured_internal && lower_user.contains("[chaos:marathon]") {
         send_update(
             &writer,

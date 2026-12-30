@@ -8,6 +8,7 @@ export type SettingsSubTab =
   | "shortcuts"
   | "notifications"
   | "agent"
+  | "usage"
   | "security"
   | "env"
   | "remote"

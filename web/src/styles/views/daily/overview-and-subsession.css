@@ -552,7 +552,7 @@
   flex-direction: column;
   gap: 4px;
   padding: 8px 10px;
-  border-radius: var(--radius-control, 8px);
+  border-radius: min(var(--radius-control, 8px), 12px);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text);
@@ -591,6 +591,19 @@
   color: var(--text-subtle);
   opacity: 0.72;
   flex-shrink: 0;
+}
+
+.ade-subsession-rail-pending-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  border: 1.5px solid var(--border-strong);
+  flex-shrink: 0;
+}
+
+.ade-subsession-rail-item.is-pending {
+  opacity: 0.58;
+  cursor: default;
 }
 
 .ade-subsession-rail-role {
@@ -1084,7 +1097,7 @@
   width: 100%;
   margin: 0;
   padding: 8px 10px;
-  border-radius: var(--radius-control);
+  border-radius: min(var(--radius-control, 8px), 10px);
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-muted);

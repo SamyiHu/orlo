@@ -514,7 +514,7 @@
 .ade-inbox-diff-pre {
   margin: 0;
   padding: 10px 12px;
-  border-radius: var(--radius-control, 8px);
+  border-radius: min(var(--radius-control, 8px), 10px);
   border: 1px solid var(--border-subtle, var(--border));
   background: var(--bg-code);
   font-size: 11.5px;
@@ -589,7 +589,7 @@
 
 .ade-proposal-readable {
   padding: 12px 14px;
-  border-radius: var(--radius-control, 8px);
+  border-radius: min(var(--radius-control, 8px), 12px);
   border: 1px solid var(--border);
   background: var(--bg-input);
   color: var(--text);

@@ -515,12 +515,20 @@
   color: var(--text);
 }
 
+.ade-home-console-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  min-width: 0;
+  margin-left: auto;
+}
+
 .ade-home-console-plugins {
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
   min-width: 0;
-  margin-left: auto;
 }
 
 .ade-home-console-bar .ade-opt-chip.is-project-chip {

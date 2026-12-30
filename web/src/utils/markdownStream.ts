@@ -50,6 +50,118 @@ export function splitMarkdownFences(content: string): MarkdownSegment[] {
   return out;
 }
 
+/**
+ * Splits a plain-text (non-fenced) Markdown segment on blank lines while keeping
+ * multi-line `$$...$$` and `\[...\]` display math blocks intact.
+ * Because lists, GFM pipe tables, headings, blockquotes, and paragraphs in AgentMarkdown
+ * never span across blank lines, every returned block is an exact, lossless top-level unit.
+ */
+export function splitTextSegmentIntoBlocks(text: string): string[] {
+  if (!text) return [];
+  const lines = text.split("\n");
+  const blocks: string[] = [];
+  let buf: string[] = [];
+  let openMathCloseTok: "$$" | "\\]" | null = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (openMathCloseTok) {
+      buf.push(raw);
+      if (trimmed.indexOf(openMathCloseTok) >= 0) {
+        openMathCloseTok = null;
+      }
+      continue;
+    }
+
+    if (!trimmed) {
+      if (buf.length > 0) {
+        blocks.push(buf.join("\n"));
+        buf = [];
+      }
+      continue;
+    }
+
+    if (trimmed.startsWith("$$")) {
+      if (trimmed.slice(2).indexOf("$$") < 0) {
+        openMathCloseTok = "$$";
+      }
+    } else if (trimmed.startsWith("\\[")) {
+      if (trimmed.slice(2).indexOf("\\]") < 0) {
+        openMathCloseTok = "\\]";
+      }
+    }
+    buf.push(raw);
+  }
+
+  if (buf.length > 0) {
+    blocks.push(buf.join("\n"));
+  }
+  return blocks;
+}
+
+/**
+ * Splits a full Markdown document into discrete, prefix-stable top-level segments
+ * (closed/open code fences + blank-line-separated text blocks) so completed blocks
+ * above the active streaming tail stay 100% memoized without re-parsing or DOM diffing.
+ */
+export function splitMarkdownStableBlocks(content: string): MarkdownSegment[] {
+  const rawSegments = splitMarkdownFences(content);
+  const out: MarkdownSegment[] = [];
+  for (const seg of rawSegments) {
+    if (seg.type === "code") {
+      out.push(seg);
+    } else {
+      for (const blk of splitTextSegmentIntoBlocks(seg.text)) {
+        out.push({ type: "text", text: blk });
+      }
+    }
+  }
+  return out;
+}
+
+export interface IncompleteTrailingLinkMatch {
+  label: string;
+  endIdx: number;
+}
+
+/**
+ * Recognizes an unclosed trailing Markdown link `[label](partial_url_or_file_uri` at the end
+ * of an actively streaming line so partial `file:///E:/...` or `https://...` targets never
+ * leak into bare-URI chip matchers (avoiding `[CLK_Read](📁 E:` icon/width flicker mid-token).
+ */
+export function matchIncompleteTrailingLink(
+  text: string,
+  openBracketIdx: number
+): IncompleteTrailingLinkMatch | null {
+  if (!text || text[openBracketIdx] !== "[") return null;
+  const closeBracket = text.indexOf("]", openBracketIdx + 1);
+  if (closeBracket <= openBracketIdx + 1) return null;
+  const rawLabel = text.slice(openBracketIdx + 1, closeBracket);
+  if (rawLabel.includes("\n") || rawLabel.includes("[")) return null;
+  if (text[closeBracket + 1] !== "(") return null;
+
+  const partialTarget = text.slice(closeBracket + 2);
+  if (partialTarget.includes("\n") || /\s/.test(partialTarget)) return null;
+
+  // Verify there isn't already a balanced closing `)`
+  let depth = 1;
+  for (let k = closeBracket + 2; k < text.length; k++) {
+    const ch = text[k];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return null;
+    }
+  }
+
+  return {
+    label: rawLabel,
+    endIdx: text.length,
+  };
+}
+
 export interface LiveProgressSnapshot {
   text: string;
   revealedLen: number;

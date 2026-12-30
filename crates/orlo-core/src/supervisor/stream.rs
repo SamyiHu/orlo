@@ -2014,7 +2014,7 @@ impl SupervisorManager {
                     }
                     return;
                 }
-                "agent_thought_chunk" | "tool_call" | "tool_call_update" => {
+                "agent_thought_chunk" | "tool_call" | "tool_call_update" | "plan" => {
                     st.last_activity = Instant::now();
                     return;
                 }
@@ -2034,7 +2034,7 @@ impl SupervisorManager {
         if suppress_autonomous
             && matches!(
                 utype,
-                "agent_thought_chunk" | "agent_message_chunk" | "tool_call" | "tool_call_update"
+                "agent_thought_chunk" | "agent_message_chunk" | "tool_call" | "tool_call_update" | "plan"
             )
         {
             return;
@@ -2407,6 +2407,68 @@ impl SupervisorManager {
                                 "source": "detected_drop",
                                 "before_tokens": before_val,
                                 "after_tokens": after_val,
+                            }),
+                        );
+                    }
+                }
+            }
+            "plan" => {
+                let raw_list = update
+                    .get("entries")
+                    .or_else(|| update.get("steps"))
+                    .or_else(|| update.get("todos"))
+                    .and_then(|v| v.as_array());
+                let focus = update
+                    .get("focus")
+                    .or_else(|| update.get("currentTask"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(arr) = raw_list {
+                    let mut norm_entries: Vec<Value> = Vec::with_capacity(arr.len());
+                    for item in arr.iter().take(24) {
+                        let title = item
+                            .get("content")
+                            .or_else(|| item.get("title"))
+                            .or_else(|| item.get("step"))
+                            .or_else(|| item.get("text"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if title.is_empty() {
+                            continue;
+                        }
+                        let raw_st = item
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("pending")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let status = match raw_st.as_str() {
+                            "completed" | "done" | "succeeded" => "completed",
+                            "in_progress" | "running" | "active" | "working" => "in_progress",
+                            "failed" | "error" => "failed",
+                            "skipped" | "cancelled" | "canceled" => "skipped",
+                            _ => "pending",
+                        };
+                        norm_entries.push(json!({
+                            "content": title,
+                            "status": status,
+                            "priority": item.get("priority").and_then(|v| v.as_str()).unwrap_or("medium"),
+                        }));
+                    }
+                    if !norm_entries.is_empty() || focus.is_some() {
+                        st.last_activity = Instant::now();
+                        if !st.thought_buf.is_empty() {
+                            self.flush_thought_buf(&live, &mut st);
+                        }
+                        self.persist_and_emit(
+                            &live,
+                            &st.record,
+                            "plan_update",
+                            json!({
+                                "entries": norm_entries,
+                                "focus": focus,
                             }),
                         );
                     }

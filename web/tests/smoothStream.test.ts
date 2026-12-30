@@ -6,7 +6,9 @@ import {
 } from "../src/utils/useSmoothStreamText";
 import {
   computeLiveHandoffSeed,
+  matchIncompleteTrailingLink,
   splitMarkdownFences,
+  splitMarkdownStableBlocks,
 } from "../src/utils/markdownStream";
 
 test("computeRevealStep scales smoothly with backlog and never exceeds backlog", () => {
@@ -68,4 +70,53 @@ test("computeLiveHandoffSeed seamlessly preserves revealed progress and rejects 
     revealedLen: 8,
   });
   assert.deepEqual(unrelated, { seedLen: 0, fromLive: false });
+});
+
+test("matchIncompleteTrailingLink suppresses premature bare file/url chips mid-stream", () => {
+  const streamingLine = "时钟采样带有双采三决 ([CLK_Read](file:///E:/Desktop_Projects/C/comm.c#L4";
+  const openIdx = streamingLine.indexOf("[CLK_Read]");
+  const hit = matchIncompleteTrailingLink(streamingLine, openIdx);
+  assert.deepEqual(hit, {
+    label: "CLK_Read",
+    endIdx: streamingLine.length,
+  });
+
+  // Once closing `)` arrives, it is no longer an incomplete trailing link
+  const completedLine = "时钟采样带有双采三决 ([CLK_Read](file:///E:/Desktop_Projects/C/comm.c#L45))";
+  assert.equal(matchIncompleteTrailingLink(completedLine, completedLine.indexOf("[CLK_Read]")), null);
+
+  // Regular C array / file bracket notes without `(` are untouched
+  const bracketNote = "Timer0_ISR [C/timer.c:43]";
+  assert.equal(matchIncompleteTrailingLink(bracketNote, bracketNote.indexOf("[")), null);
+});
+
+test("splitMarkdownStableBlocks freezes completed paragraphs, lists, fences, and math blocks", () => {
+  const doc = [
+    "### 一、总览",
+    "",
+    "- 条目 A",
+    "- 条目 B",
+    "",
+    "```text",
+    "+---+   +---+",
+    "| A |-->| B |",
+    "+---+   +---+",
+    "```",
+    "",
+    "$$",
+    "a = 1",
+    "",
+    "b = 2",
+    "$$",
+    "",
+    "正在流式输出的尾部段落...",
+  ].join("\n");
+
+  const blocks = splitMarkdownStableBlocks(doc);
+  assert.equal(blocks.length, 5);
+  assert.equal(blocks[0].type, "text");
+  assert.equal(blocks[1].type, "text");
+  assert.equal(blocks[2].type, "code");
+  assert.equal(blocks[3].type, "text"); // multi-line $$ math with inner blank line stays intact
+  assert.equal(blocks[4].type, "text");
 });

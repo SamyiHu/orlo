@@ -529,7 +529,7 @@
 .ade-diff-comment-box {
   margin: 6px 10px;
   padding: 9px 11px;
-  border-radius: var(--radius-control);
+  border-radius: min(var(--radius-control, 8px), 12px);
   border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
   background: var(--surface-elevated);
   box-shadow: var(--shadow-sm);
@@ -693,7 +693,7 @@
   flex-direction: column;
   gap: 6px;
   padding: 8px;
-  border-radius: var(--radius-control);
+  border-radius: min(var(--radius-control, 8px), 12px);
   border: 1px solid var(--border);
   background: var(--surface-card);
 }
@@ -851,7 +851,7 @@
 
 .ade-wt-kpi {
   padding: 8px 10px;
-  border-radius: var(--radius-control);
+  border-radius: min(var(--radius-control, 8px), 12px);
   border: 1px solid var(--border);
   background: var(--surface-card);
   display: flex;
@@ -909,7 +909,7 @@
 }
 
 .ade-wt-merge-files {
-  border-radius: var(--radius-control);
+  border-radius: min(var(--radius-control, 8px), 12px);
   border: 1px solid var(--border);
   background: var(--surface-card);
   overflow: hidden;
@@ -951,7 +951,7 @@
   align-items: flex-start;
   gap: 8px;
   padding: 9px 11px;
-  border-radius: var(--radius-control);
+  border-radius: min(var(--radius-control, 8px), 12px);
   border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border));
   background: var(--danger-soft);
   color: var(--danger);

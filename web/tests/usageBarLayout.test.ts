@@ -4,13 +4,17 @@ import {
   classifyBalanceTone,
   classifyCacheHitTone,
   classifyQuotaTone,
+  computeQuotaPaceInfo,
   computeSubagentUsageRollup,
   estimateStreamTokens,
   extractCacheBreakdown,
+  formatBookEquivalent,
+  formatCompactQuotaLabel,
   formatTokPerSec,
   isColdStartWarmup,
   makeQuotaBucketKey,
   pickUsageBarTier,
+  prettifyModelDisplayName,
   resolveCacheHitPct,
   resolveCacheWarmupKind,
   resolveDisplayedQuotaBucket,
@@ -318,5 +322,89 @@ assert.equal(pinnedDs.kind, "balance");
 assert.equal(pinnedDs.valueText, "¥-1.13");
 assert.equal(pinnedDs.tone, "danger");
 assert.equal(pinnedDs.isPinned, true);
+
+// 10. Compact quota label formatting for streamlined Home strip
+assert.equal(
+  formatCompactQuotaLabel("Antigravity · Gemini 模型", "周额度"),
+  "Gemini · 周额度"
+);
+assert.equal(
+  formatCompactQuotaLabel("Antigravity · Claude / GPT", "5 小时额度"),
+  "Claude / GPT · 5h 额度"
+);
+assert.equal(
+  formatCompactQuotaLabel("Antigravity · Gemini Models", "5-hour Quota"),
+  "Gemini · 5h Quota"
+);
+assert.equal(
+  formatCompactQuotaLabel("DeepSeek API 余额", "API 余额 (CNY)"),
+  "DeepSeek · API 余额"
+);
+assert.equal(formatCompactQuotaLabel("OpenAI", "OpenAI"), "OpenAI");
+assert.equal(formatCompactQuotaLabel("", "周额度"), "周额度");
+
+// 11. Linear time-based quota pace tick calculation (ISO reset_at & localized reset_in)
+const nowBase = Date.parse("2026-12-30T12:00:00Z");
+const paceFast = computeQuotaPaceInfo(
+  {
+    id: "weekly",
+    label: "周额度",
+    left_percent: 31,
+    reset_in: "3天 23小时",
+  },
+  nowBase
+);
+assert.ok(paceFast);
+assert.equal(paceFast.actualPct, 31);
+assert.equal(paceFast.expectedPct, 57); // (3*24 + 23) / 168 = 95/168 = 56.5% -> 57%
+assert.equal(paceFast.trend, "fast");
+assert.equal(paceFast.deltaPct, -26);
+
+const paceOnTrack = computeQuotaPaceInfo(
+  {
+    id: "weekly",
+    label: "周额度",
+    left_percent: 79,
+    reset_at: "2027-01-05T09:00:00Z", // 5d 21h = 141h / 168h = 84%
+  },
+  nowBase
+);
+assert.ok(paceOnTrack);
+assert.equal(paceOnTrack.expectedPct, 84);
+assert.equal(paceOnTrack.trend, "on_track");
+
+const paceSlow5h = computeQuotaPaceInfo(
+  {
+    id: "5h",
+    label: "5 小时额度",
+    left_percent: 98,
+    reset_in: "3小时 59分", // ~80%
+  },
+  nowBase
+);
+assert.ok(paceSlow5h);
+assert.equal(paceSlow5h.expectedPct, 80);
+assert.equal(paceSlow5h.trend, "slow");
+
+// Non-window API balance bucket returns null
+assert.equal(
+  computeQuotaPaceInfo({ id: "cny", label: "API 余额 (CNY)", value_text: "¥12.50" }, nowBase),
+  null
+);
+
+// 12. Book-equivalent formatting
+assert.equal(formatBookEquivalent(0), "");
+assert.equal(formatBookEquivalent(1_420_000, false), "≈ 7 本《三体》");
+assert.equal(formatBookEquivalent(102_840_000, false), "≈ 62 本《追忆似水年华》");
+assert.equal(formatBookEquivalent(102_840_000, true, true), "≈ 62× In Search of Lost Time (billable)");
+
+// 13. Pretty model display names for UI cards
+assert.equal(prettifyModelDisplayName("gemini-4-neon"), "Gemini Neon");
+assert.equal(prettifyModelDisplayName("gemini-pro-orchestrator"), "Orchestrator");
+assert.equal(prettifyModelDisplayName("claude-sonnet-5-5"), "Claude Sonnet 5.5");
+assert.equal(prettifyModelDisplayName("claude-opus-4-6"), "Claude Opus 4.6");
+assert.equal(prettifyModelDisplayName("deepseek-chat"), "DeepSeek Chat");
+assert.equal(prettifyModelDisplayName("deepseek-reasoner"), "DeepSeek R1");
+assert.equal(prettifyModelDisplayName("Gemini Neon"), "Gemini Neon");
 
 console.log("PASS usageBarLayout.test.ts (all assertions ok)");

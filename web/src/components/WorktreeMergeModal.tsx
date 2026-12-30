@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -11,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api/client";
+import { ModalDialog } from "./ModalDialog";
 import { SelectPopover } from "./SelectPopover";
 
 export type MergeStrategy = "merge" | "squash" | "ff-only";
@@ -145,21 +145,19 @@ export const WorktreeMergeModal: React.FC<WorktreeMergeModalProps> = ({
   const conflictFiles = probe?.conflict_files || [];
   const changedFiles = probe?.changed_files || [];
 
-  return createPortal(
-    <div
-      className="modal-backdrop"
-      role="presentation"
-      onMouseDown={() => {
+  return (
+    <ModalDialog
+      open={open}
+      onClose={() => {
         if (!merging) onClose();
       }}
+      closeOnBackdrop={!merging}
+      closeOnEsc={!merging}
+      ariaLabel="Worktree 安全合入确认"
+      testId="worktree-merge-modal"
     >
       <div
         className="modal-card ade-wt-merge-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Worktree 安全合入确认"
-        data-testid="worktree-merge-modal"
-        onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
           <div className="modal-title">
@@ -338,7 +336,6 @@ export const WorktreeMergeModal: React.FC<WorktreeMergeModalProps> = ({
           </div>
         </div>
       </div>
-    </div>,
-    document.body
+    </ModalDialog>
   );
 };

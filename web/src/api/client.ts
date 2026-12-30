@@ -1006,6 +1006,14 @@ export const api = {
         body: JSON.stringify(cwd ? { path, cwd } : { path }),
       }
     ),
+  openLocalPath: (path: string, cwd?: string) =>
+    apiFetch<{ ok: boolean; path: string; kind: "file" | "dir"; simulated?: boolean }>(
+      "/api/fs/open",
+      {
+        method: "POST",
+        body: JSON.stringify(cwd ? { path, cwd } : { path }),
+      }
+    ),
   previewLocalFile: (path: string, cwd?: string) =>
     apiFetch<{
       ok: boolean;
@@ -1450,6 +1458,75 @@ export const api = {
         method: "DELETE",
       }
     ),
+  getPluginMarketplace: (refresh = false) =>
+    apiFetch<import("../types").PluginMarketplaceResponse>(
+      `/api/plugins/marketplace?refresh=${refresh ? "true" : "false"}`
+    ),
+  savePluginMarketplaceSources: (sources: string[]) =>
+    apiFetch<import("../types").PluginMarketplaceResponse>("/api/plugins/marketplace/sources", {
+      method: "PUT",
+      body: JSON.stringify({ sources }),
+    }),
+  installPlugin: (payload: import("../types").PluginInstallPayload) =>
+    apiFetch<{
+      ok: boolean;
+      installed_ids: string[];
+      source_kind: string;
+      repo?: string | null;
+      version?: string | null;
+      sha256?: string;
+      install_dir: string;
+      plugins: PluginInfo[];
+    }>("/api/plugins/install", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  checkPluginUpdates: () =>
+    apiFetch<{
+      ok: boolean;
+      checked: number;
+      updates_available: number;
+      items: Array<{
+        tool_id: string;
+        repo: string;
+        installed_version: string;
+        latest_version: string;
+        update_available: boolean;
+      }>;
+      plugins: PluginInfo[];
+    }>("/api/plugins/check-updates", {
+      method: "POST",
+    }),
+  updatePlugin: (toolId: string) =>
+    apiFetch<{
+      ok: boolean;
+      installed_ids: string[];
+      version?: string | null;
+      plugins: PluginInfo[];
+    }>(`/api/plugins/${encodeURIComponent(toolId)}/update`, {
+      method: "POST",
+    }),
+  scaffoldPlugin: (payload: import("../types").PluginScaffoldPayload) =>
+    apiFetch<{
+      ok: boolean;
+      plugin_id: string;
+      label: string;
+      template: string;
+      target_dir: string;
+      created_files: string[];
+      registered_ids: string[];
+      project_id?: string | null;
+      plugins: PluginInfo[];
+      projects?: import("../types").ProjectInfo[];
+    }>("/api/plugins/scaffold", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  packPlugin: (path: string, outZip?: string) =>
+    apiFetch<import("../types").PluginPackResponse>("/api/plugins/pack", {
+      method: "POST",
+      body: JSON.stringify({ path, out_zip: outZip || undefined }),
+    }),
   startSerialkit: () => apiFetch<{ ok: boolean; web_url: string }>("/api/plugins/serialkit/start", { method: "POST" }),
   listProposals: async () => {
     const nativeRes = await invokeRustListProposals<ProposalRecord[]>();
@@ -1632,6 +1709,18 @@ export const api = {
     apiFetch<{ groups: UsageQuotaGroup[]; updated_at?: number }>(
       `/api/usage/quotas${refresh ? "?refresh=true" : ""}`
     ),
+  getUsageAnalytics: (days = 140) => {
+    const tzOffsetMin = -new Date().getTimezoneOffset();
+    return apiFetch<UsageAnalyticsResponse>(
+      `/api/usage/analytics?days=${encodeURIComponent(String(days))}&tz_offset_min=${encodeURIComponent(String(tzOffsetMin))}`
+    );
+  },
+  getUsagePricing: () => apiFetch<UsagePricingConfig>("/api/usage/pricing"),
+  saveUsagePricing: (payload: Partial<UsagePricingConfig>) =>
+    apiFetch<{ ok: boolean; pricing_config: UsagePricingConfig }>("/api/usage/pricing", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   listUsageProviders: () =>
     apiFetch<{
       providers: UsageQuotaProviderConfig[];
@@ -2415,4 +2504,115 @@ export interface LogsResponse {
   log_dir: string;
   log_file: string;
   logging: AppSettingsPayload["logging"];
+}
+
+export interface UsageDailyPoint {
+  date: string;
+  weekday: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  thought_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  cache_savings_usd: number;
+  turns: number;
+  sessions: number;
+  by_model?: Record<
+    string,
+    {
+      total_tokens: number;
+      billable_tokens: number;
+      cost_usd: number;
+    }
+  >;
+}
+
+export interface UsageModelBreakdown {
+  provider_id: string;
+  model_id: string;
+  display_model: string;
+  pricing_tier_id: string;
+  pricing_tier_label: string;
+  input_per_m: number;
+  cache_read_per_m: number;
+  cache_write_per_m: number;
+  output_per_m: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  thought_tokens: number;
+  total_tokens: number;
+  cache_hit_pct: number;
+  cost_usd: number;
+  cache_savings_usd: number;
+  sessions: number;
+  share_pct: number;
+}
+
+export interface UsageWindowSummary {
+  days: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  thought_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+  cache_savings_usd: number;
+  cache_hit_pct: number;
+  turns: number;
+  sessions: number;
+  active_days: number;
+  current_streak_days: number;
+  peak_day_date: string;
+  peak_day_tokens: number;
+  peak_day_cost_usd: number;
+}
+
+export interface CustomModelRate {
+  pattern: string;
+  label: string;
+  input_per_m: number;
+  cache_read_per_m: number;
+  cache_write_per_m?: number;
+  output_per_m: number;
+}
+
+export interface UsagePricingConfig {
+  currency: "USD" | "CNY";
+  usd_to_cny: number;
+  daily_token_budget: number;
+  daily_cost_budget_usd: number;
+  custom_rates: CustomModelRate[];
+  builtin_tiers?: Array<{
+    id: string;
+    label: string;
+    input_per_m: number;
+    cache_read_per_m: number;
+    cache_write_per_m: number;
+    output_per_m: number;
+  }>;
+}
+
+export interface UsageAnalyticsResponse {
+  generated_at: number;
+  window_days: number;
+  tz_offset_min: number;
+  today: UsageDailyPoint & {
+    daily_token_budget: number;
+    daily_cost_budget_usd: number;
+  };
+  summary_7d: UsageWindowSummary;
+  summary_30d: UsageWindowSummary;
+  summary_90d: UsageWindowSummary;
+  summary_window: UsageWindowSummary;
+  daily: UsageDailyPoint[];
+  by_model_7d: UsageModelBreakdown[];
+  by_model_30d: UsageModelBreakdown[];
+  by_model_90d: UsageModelBreakdown[];
+  by_model_window: UsageModelBreakdown[];
+  pricing_config: UsagePricingConfig;
 }

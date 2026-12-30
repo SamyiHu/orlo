@@ -1890,11 +1890,16 @@ pub fn validate_graph(
             }
         }
 
+        let is_dynamic_provider_ref = |raw: &str| -> bool {
+            let clean = raw.trim();
+            matches!(clean, "role" | "auto") || (clean.contains("{{") && clean.contains("}}"))
+        };
+
         match n.kind {
             NodeKind::AgentSkill => {
                 let pid = n.config.get("provider_id").and_then(|v| v.as_str()).unwrap_or("");
                 if let Some(provs) = available_providers {
-                    if !pid.is_empty() && !provs.contains(pid) {
+                    if !pid.is_empty() && !is_dynamic_provider_ref(pid) && !provs.contains(pid) {
                         issues.push(issue(
                             "warning",
                             "UNKNOWN_PROVIDER",
@@ -1949,7 +1954,7 @@ pub fn validate_graph(
             NodeKind::AgentRouter => {
                 let pid = n.config.get("provider_id").and_then(|v| v.as_str()).unwrap_or("");
                 if let Some(provs) = available_providers {
-                    if !pid.is_empty() && !provs.contains(pid) {
+                    if !pid.is_empty() && !is_dynamic_provider_ref(pid) && !provs.contains(pid) {
                         issues.push(issue(
                             "warning",
                             "UNKNOWN_PROVIDER",
@@ -2029,7 +2034,7 @@ pub fn validate_graph(
                 {
                     if let Some(provs) = available_providers {
                         let pid = n.config.get("provider_id").and_then(|v| v.as_str()).unwrap_or("");
-                        if !pid.is_empty() && !provs.contains(pid) {
+                        if !pid.is_empty() && !is_dynamic_provider_ref(pid) && !provs.contains(pid) {
                             issues.push(issue(
                                 "warning",
                                 "UNKNOWN_PROVIDER",
@@ -2043,7 +2048,7 @@ pub fn validate_graph(
                         {
                             for pp in pool {
                                 if let Some(ps) = pp.as_str() {
-                                    if !provs.contains(ps) {
+                                    if !is_dynamic_provider_ref(ps) && !provs.contains(ps) {
                                         issues.push(issue(
                                             "warning",
                                             "UNKNOWN_PROVIDER",
@@ -3328,6 +3333,27 @@ mod tests {
         .unwrap();
         assert_eq!(diff["added_nodes"][0], "ai_chk");
         assert!(validate_graph(&patched, None, None, None, None).valid);
+
+        let prov_set: HashSet<String> = ["mock-acp".to_string()].into_iter().collect();
+        let (templated, _) = apply_graph_patch(
+            &patched,
+            &json!({
+                "ops": [
+                    {
+                        "op": "update_node",
+                        "node_id": "ai_chk",
+                        "patch": { "config": { "provider_id": "{{params.ai_provider}}", "prompt_template": "hi" } }
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        let v_tpl = validate_graph(&templated, None, Some(&prov_set), None, None);
+        assert!(
+            v_tpl.issues.iter().all(|i| i.code != "UNKNOWN_PROVIDER"),
+            "template provider_id must not trigger UNKNOWN_PROVIDER: {:?}",
+            v_tpl.issues
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

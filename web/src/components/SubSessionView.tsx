@@ -3,21 +3,31 @@ import { createPortal } from "react-dom";
 import {
   ArrowDown,
   ArrowLeft,
+  ArrowRight,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Copy,
-  CornerDownRight,
   FileText,
   GitBranch,
   Loader2,
   MessageSquare,
+  Pencil,
   Square,
+  Trash2,
   XCircle,
 } from "lucide-react";
 import { api, appendAuthToken } from "../api/client";
+import { useRunStore } from "../stores/runStore";
 import { EMPTY_THREAD_DRAFT, useWorkbenchStore } from "../stores/workbenchStore";
-import type { DelegationItem, SupervisorMessage, SupervisorSessionDetail } from "../types";
+import type {
+  AcpProviderInfo,
+  DelegationItem,
+  SupervisorMessage,
+  SupervisorPermission,
+  SupervisorSessionDetail,
+} from "../types";
 import { eventsToMessages, mergeSupervisorMessage, rawEventToMessage } from "../utils/supervisorEvents";
 import { groupMessagesForRender } from "../utils/messageGrouping";
 import {
@@ -28,13 +38,16 @@ import {
 import { parseUserMessageContent } from "../utils/userMessageContext";
 import type { TraceDisplayMode } from "../utils/uiPrefs";
 import { AgentComposer, type ContextChip } from "./AgentComposer";
+import { AgentStepsFloatingOverlay } from "./AgentStepsCard";
 import { AssistantMessageItem } from "./AssistantMessageItem";
 import { MiniRing } from "./ContextUsagePopover";
 import { HarnessAvatar } from "./HarnessAvatar";
 import { CacheIndicator } from "./MiniCacheMeter";
-import { SelectPopover } from "./SelectPopover";
+import { PermissionApprovalCard } from "./PermissionApprovalCard";
 import { TurnTraceGroup } from "./TurnTraceGroup";
 import { UserMessageContextChips } from "./UserMessageContextChips";
+import { ChatOverlayScrollbar } from "../features/daily/ChatOverlayScrollbar";
+import { resolveProviderDisplayName } from "../utils/providerIdentity";
 import { useI18n } from "../i18n";
 
 export interface SubSessionViewProps {
@@ -46,6 +59,8 @@ export interface SubSessionViewProps {
   traceDisplayMode: TraceDisplayMode;
   projectId?: string;
   worktreePath?: string;
+  backLabel?: string;
+  railTitle?: string;
   onBack: () => void;
   onSelectSibling: (subSessionId: string) => void;
   onStopDelegation: (dlg: DelegationItem) => Promise<void>;
@@ -66,6 +81,7 @@ function splitRoleInstruction(rawText: string): { instruction: string; task: str
 
 function formatStatusLabel(status: string, pick: (zh: string, en: string) => string): string {
   const s = String(status || "").toLowerCase();
+  if (s === "pending") return pick("待执行", "Pending");
   if (s === "running") return pick("运行中", "Running");
   if (s === "completed" || s === "ready" || s === "succeeded" || s === "done") return pick("已完成", "Done");
   if (s === "failed" || s === "error") return pick("已失败", "Failed");
@@ -121,15 +137,30 @@ function cleanRailPreview(raw: string): string {
     .trim();
 }
 
-function formatProviderAndModel(providerId: string, modelLabel: string): {
+function formatProviderAndModel(
+  providerId: string,
+  modelLabel: string,
+  providers?: ReadonlyArray<AcpProviderInfo> | null,
+  isEn = false
+): {
   acp: string;
   model: string;
   combined: string;
 } {
-  const acp = String(providerId || "subagent").trim() || "subagent";
+  const rawPid = String(providerId || "subagent").trim() || "subagent";
+  const acp =
+    rawPid === "subagent"
+      ? isEn
+        ? "Subagent"
+        : "子代理"
+      : resolveProviderDisplayName(rawPid, providers, isEn);
   const model = String(modelLabel || "").trim();
-  const acpShort = acp.replace(/-acp$/i, "").toLowerCase();
-  const sameAsAcp = !model || model.toLowerCase() === acp.toLowerCase() || model.toLowerCase() === acpShort;
+  const acpShort = rawPid.replace(/-acp$/i, "").toLowerCase();
+  const sameAsAcp =
+    !model ||
+    model.toLowerCase() === rawPid.toLowerCase() ||
+    model.toLowerCase() === acp.toLowerCase() ||
+    model.toLowerCase() === acpShort;
   return {
     acp,
     model: sameAsAcp ? "" : model,
@@ -157,14 +188,18 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
   traceDisplayMode,
   projectId,
   worktreePath,
+  backLabel,
+  railTitle,
   onBack,
   onSelectSibling,
   onStopDelegation,
   showToast,
 }) => {
   const { isEn, pick } = useI18n();
+  const acpProviders = useRunStore((s) => s.overview?.acp_providers);
   const [detail, setDetail] = useState<SupervisorSessionDetail | null>(null);
   const [messages, setMessages] = useState<SupervisorMessage[]>([]);
+  const [permissions, setPermissions] = useState<SupervisorPermission[]>([]);
   const [liveThought, setLiveThought] = useState("");
   const [liveMessage, setLiveMessage] = useState("");
   const [loading, setLoading] = useState(true);
@@ -175,6 +210,9 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
   const [autoFollow, setAutoFollow] = useState(true);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [copiedRaw, setCopiedRaw] = useState(false);
+  const [queueCollapsed, setQueueCollapsed] = useState(false);
+  const [steeringQueueId, setSteeringQueueId] = useState<string | null>(null);
+  const [removingQueueId, setRemovingQueueId] = useState<string | null>(null);
   const subDraftKey = `sub:${subSessionId}`;
   const subDraft =
     useWorkbenchStore((s) => s.composerDrafts[subDraftKey]) || EMPTY_THREAD_DRAFT;
@@ -191,7 +229,6 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
       setThreadDraftChips(subDraftKey, next),
     [subDraftKey, setThreadDraftChips]
   );
-  const [steerMode, setSteerMode] = useState<"steer" | "queue">("steer");
   const [sendingSteer, setSendingSteer] = useState(false);
   const [localSteerLive, setLocalSteerLive] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -204,7 +241,11 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
   const sessionObj = ((detail as any)?.session || detail) as Partial<SupervisorSessionDetail> | null;
   const isLive = Boolean((sessionObj as any)?.is_live ?? sessionObj?.live);
   const sessionStatus = String(sessionObj?.status || "").toUpperCase();
-  const isRunning = localSteerLive || delegation?.status === "running" || sessionStatus === "RUNNING";
+  const isRunning =
+    localSteerLive ||
+    delegation?.status === "running" ||
+    sessionStatus === "RUNNING" ||
+    sessionStatus === "WAITING_PERMISSION";
   const resolvedStatus = isRunning
     ? "running"
     : sessionStatus === "ERROR"
@@ -212,7 +253,10 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
       : delegation?.status || "completed";
   const providerId = String(delegation?.provider_id || sessionObj?.provider_id || "subagent").trim() || "subagent";
   const modelLabel = useMemo(() => extractModelFromDetail(detail, delegation), [detail, delegation]);
-  const identity = useMemo(() => formatProviderAndModel(providerId, modelLabel), [providerId, modelLabel]);
+  const identity = useMemo(
+    () => formatProviderAndModel(providerId, modelLabel, acpProviders, isEn),
+    [acpProviders, isEn, providerId, modelLabel]
+  );
   const roleLabel = delegation?.role || pick("子委派", "Subagent");
   const elapsed = formatElapsed(delegation, nowMs);
 
@@ -223,6 +267,8 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
     setLoadErr("");
     setDetail(null);
     setMessages([]);
+    setPermissions([]);
+    setQueueCollapsed(false);
     setLiveThought("");
     setLiveMessage("");
     setLocalSteerLive(false);
@@ -237,6 +283,12 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
         if (cancelled) return;
         const sess = (res as any)?.session || res;
         setDetail({ ...res, ...sess, live: Boolean(sess?.is_live ?? sess?.live) });
+        const initPerms = Array.isArray((res as any)?.pending_permissions)
+          ? (res as any).pending_permissions
+          : Array.isArray(sess?.pending_permissions)
+            ? sess.pending_permissions
+            : [];
+        setPermissions(initPerms.filter((p: any) => p && !p.auto_approved));
         const initialMsgs = Array.isArray(res?.events)
           ? eventsToMessages(res.events)
           : Array.isArray(res?.messages)
@@ -274,6 +326,14 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
         if (msg.type === "snapshot") {
           const s = msg.session || msg;
           setDetail((prev) => ({ ...(prev || {}), ...s, live: Boolean(s.is_live ?? s.live) }));
+          const snapPerms = Array.isArray(msg.pending_permissions)
+            ? msg.pending_permissions
+            : Array.isArray(s?.pending_permissions)
+              ? s.pending_permissions
+              : null;
+          if (snapPerms) {
+            setPermissions(snapPerms.filter((p: any) => p && !p.auto_approved));
+          }
           const initMsgs = Array.isArray(msg.events)
             ? eventsToMessages(msg.events)
             : Array.isArray(msg.messages)
@@ -307,10 +367,48 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
           setDetail((prev) => (prev ? { ...prev, usage: msg.usage } : prev));
           return;
         }
+        if (msg.type === "permission_request" && msg.permission && !msg.permission.auto_approved) {
+          const perm = msg.permission as SupervisorPermission;
+          setPermissions((prev) => [...prev.filter((p) => p.request_id !== perm.request_id), perm]);
+          return;
+        }
         if (msg.type === "event" && msg.event) {
+          const kind = String(msg.event.kind || "");
+          const payload = msg.event.payload || {};
+          if (kind === "permission_request" && payload.request_id && !payload.auto_approved) {
+            const perm = payload as SupervisorPermission;
+            setPermissions((prev) => [...prev.filter((p) => p.request_id !== perm.request_id), perm]);
+          }
+          if (kind === "permission_resolved" && payload.request_id) {
+            setPermissions((prev) => prev.filter((p) => p.request_id !== String(payload.request_id)));
+          }
+          if (
+            kind === "prompt_queued" ||
+            kind === "prompt_dequeued" ||
+            kind === "prompt_queue_removed" ||
+            (kind === "turn_end" && Array.isArray(payload.queued_prompts))
+          ) {
+            setDetail((prev) => {
+              if (!prev) return prev;
+              if (Array.isArray(payload.queued_prompts)) {
+                return {
+                  ...prev,
+                  queued_prompts: payload.queued_prompts,
+                  queued_count: payload.queued_prompts.length,
+                };
+              }
+              if ((kind === "prompt_dequeued" || kind === "prompt_queue_removed") && payload.queue_id) {
+                const filtered = (prev.queued_prompts || []).filter(
+                  (x) => x.id !== String(payload.queue_id)
+                );
+                return { ...prev, queued_prompts: filtered, queued_count: filtered.length };
+              }
+              return prev;
+            });
+          }
           const parsed = rawEventToMessage(msg.event);
-          if (msg.event.kind === "assistant_message") setLiveMessage("");
-          if (msg.event.kind === "thought") setLiveThought("");
+          if (kind === "assistant_message") setLiveMessage("");
+          if (kind === "thought") setLiveThought("");
           if (parsed && (parsed.kind === "turn_cancelled" || parsed.content || parsed.toolCall)) {
             setMessages((prev) => mergeSupervisorMessage(prev, parsed));
           }
@@ -430,19 +528,24 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
       const text = composedText.trim();
       if (!text || sendingSteer || !subSessionId) return;
       const originSubKey = `sub:${subSessionId}`;
+      const deliveryMode: "queue" | "steer" = isRunning ? "queue" : "steer";
       setSendingSteer(true);
-      setLocalSteerLive(true);
-      setAutoFollow(true);
+      if (!isRunning) {
+        setLocalSteerLive(true);
+        setAutoFollow(true);
+      }
       try {
-        const res = await api.steerSubagent(subSessionId, text, steerMode);
+        const res = await api.steerSubagent(subSessionId, text, deliveryMode);
         const nextSess = res?.session || null;
         setDetail((prev) => ({
           ...(prev || {}),
           ...(nextSess || {}),
-          status: "RUNNING",
+          ...(Array.isArray(res?.queued_prompts)
+            ? { queued_prompts: res.queued_prompts, queued_count: res.queued_prompts.length }
+            : {}),
+          status: deliveryMode === "steer" ? "RUNNING" : prev?.status || "RUNNING",
           live: true,
         }));
-        // Refresh snapshot once so the newly persisted user steer message appears immediately
         try {
           const snap = await api.getSession(subSessionId);
           const sess = (snap as any)?.session || snap;
@@ -463,13 +566,106 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
           if (rawText !== undefined && rawText) store.setThreadDraftText(originSubKey, rawText);
           if (sentChips && sentChips.length > 0) store.setThreadDraftChips(originSubKey, sentChips);
         }
-        setLocalSteerLive(false);
-        showToast(err?.message || "发送子会话修正指令失败", "error");
+        if (!isRunning) setLocalSteerLive(false);
+        showToast(err?.message || pick("发送子会话指令失败", "Failed to send message"), "error");
       } finally {
         setSendingSteer(false);
       }
     },
-    [sendingSteer, subSessionId, steerMode, showToast]
+    [isRunning, pick, sendingSteer, subSessionId, showToast]
+  );
+
+  const handleSteerQueued = useCallback(
+    async (queueId: string) => {
+      if (!subSessionId || steeringQueueId) return;
+      setSteeringQueueId(queueId);
+      setLocalSteerLive(true);
+      setAutoFollow(true);
+      try {
+        const res: any = await api.steerQueuedPrompt(subSessionId, queueId);
+        setDetail((prev) => {
+          if (!prev) return prev;
+          const nextList = Array.isArray(res?.queued_prompts)
+            ? res.queued_prompts
+            : (prev.queued_prompts || []).filter((q) => q.id !== queueId);
+          return { ...prev, queued_prompts: nextList, queued_count: nextList.length };
+        });
+      } catch (err: any) {
+        showToast(err?.message || pick("插队发送失败", "Failed to steer message"), "error");
+      } finally {
+        setSteeringQueueId(null);
+      }
+    },
+    [pick, showToast, steeringQueueId, subSessionId]
+  );
+
+  const handleRemoveQueued = useCallback(
+    async (queueId: string) => {
+      if (!subSessionId || removingQueueId === queueId) return;
+      setRemovingQueueId(queueId);
+      try {
+        const res: any = await api.removeQueuedPrompt(subSessionId, queueId);
+        setDetail((prev) => {
+          if (!prev) return prev;
+          const nextList = Array.isArray(res?.queued_prompts)
+            ? res.queued_prompts
+            : (prev.queued_prompts || []).filter((q) => q.id !== queueId);
+          return { ...prev, queued_prompts: nextList, queued_count: nextList.length };
+        });
+      } catch (err: any) {
+        showToast(err?.message || pick("移除排队消息失败", "Failed to remove queued message"), "error");
+      } finally {
+        setRemovingQueueId(null);
+      }
+    },
+    [pick, removingQueueId, showToast, subSessionId]
+  );
+
+  const handleEditQueued = useCallback(
+    async (item: { id: string; text: string }) => {
+      if (!subSessionId || removingQueueId === item.id || steeringQueueId === item.id) return;
+      setRemovingQueueId(item.id);
+      try {
+        const res: any = await api.removeQueuedPrompt(subSessionId, item.id);
+        setDetail((prev) => {
+          if (!prev) return prev;
+          const nextList = Array.isArray(res?.queued_prompts)
+            ? res.queued_prompts
+            : (prev.queued_prompts || []).filter((q) => q.id !== item.id);
+          return { ...prev, queued_prompts: nextList, queued_count: nextList.length };
+        });
+        setDraft((cur) => (cur.trim() ? `${cur.trim()}\n${item.text}` : item.text));
+      } catch (err: any) {
+        showToast(err?.message || pick("撤回编辑失败", "Failed to recall message"), "error");
+      } finally {
+        setRemovingQueueId(null);
+      }
+    },
+    [pick, removingQueueId, setDraft, showToast, steeringQueueId, subSessionId]
+  );
+
+  const handleResolvePermission = useCallback(
+    (perm: SupervisorPermission, optionId: string, guidance?: string) => {
+      if (!subSessionId) return;
+      const isReject = optionId === "__cancel__" || optionId.toLowerCase().includes("reject");
+      setPermissions((prev) => prev.filter((p) => p.request_id !== perm.request_id));
+      void api
+        .resolvePermission(
+          subSessionId,
+          perm.request_id,
+          optionId === "__cancel__" ? undefined : optionId,
+          optionId === "__cancel__"
+        )
+        .then(() => {
+          if (isReject && guidance?.trim()) {
+            void api.steerSubagent(subSessionId, guidance.trim(), "steer").catch(() => {});
+          }
+        })
+        .catch((err: any) => {
+          showToast(err?.message || pick("权限响应失败", "Permission action failed"), "error");
+        });
+    },
+    [pick, showToast, subSessionId]
   );
 
   const activeUsage = sessionObj?.usage ?? delegation?.usage ?? null;
@@ -493,17 +689,7 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
       ? pick("预热", "Warm")
       : `${Math.round(cacheBreakdown.pct)}%`
     : null;
-  const composerHintText = isRunning
-    ? localSteerLive
-      ? pick("执行中 · 正在处理修正指令…", "Running · Applying steering input…")
-      : cleanRailPreview(delegation?.current_activity || "") ||
-        (steerMode === "steer"
-          ? pick("执行中 · 发送将插入引导", "Running · Send to steer immediately")
-          : pick("执行中 · 发送将排队追加", "Running · Send to queue next"))
-    : pick(
-        `已回传主会话「${parentTitle || "主会话"}」`,
-        `Returned to "${parentTitle || "Main Thread"}"`
-      );
+  const queuedList = detail?.queued_prompts || [];
 
   useEffect(() => {
     setCachePopoverOpen(false);
@@ -577,7 +763,7 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
     () => siblings.filter((s) => Boolean(s.sub_session_id)),
     [siblings]
   );
-  const showSiblingRail = navigableSiblings.length > 1;
+  const showSiblingRail = siblings.length > 1;
   const activeSiblingIdx = useMemo(
     () => navigableSiblings.findIndex((s) => s.sub_session_id === subSessionId),
     [navigableSiblings, subSessionId]
@@ -586,33 +772,35 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
     let running = 0;
     let done = 0;
     let failed = 0;
-    for (const s of navigableSiblings) {
+    let pending = 0;
+    for (const s of siblings) {
       const st = String(s.status || "").toLowerCase();
-      if (st === "running") running += 1;
+      if (st === "pending" || !s.sub_session_id) pending += 1;
+      else if (st === "running") running += 1;
       else if (st === "failed" || st === "error" || st === "stopped" || st === "cancelled" || st === "canceled") failed += 1;
       else done += 1;
     }
-    return { running, done, failed, total: navigableSiblings.length };
-  }, [navigableSiblings]);
+    return { running, done, failed, pending, total: siblings.length };
+  }, [siblings]);
 
   // Promote first user delegation prompt (or delegation.prompt_preview fallback) into the top Mission Brief card
   const briefData = useMemo(() => {
+    const fallbackPrompt = String(delegation?.prompt_preview || "").trim();
+    const fallbackParsed = fallbackPrompt ? splitRoleInstruction(fallbackPrompt) : { instruction: "", task: "" };
     const firstBlock = groupedBlocks[0];
     if (firstBlock && firstBlock.type === "user") {
       const parsed = splitRoleInstruction(firstBlock.msg.content || "");
       return {
         promotedFirstUser: true,
-        instruction: parsed.instruction,
-        task: parsed.task || firstBlock.msg.content || delegation?.prompt_preview || "",
+        instruction: parsed.instruction || fallbackParsed.instruction,
+        task: parsed.task || firstBlock.msg.content || fallbackPrompt,
       };
     }
-    const fallbackPrompt = String(delegation?.prompt_preview || "").trim();
     if (fallbackPrompt) {
-      const parsed = splitRoleInstruction(fallbackPrompt);
       return {
         promotedFirstUser: false,
-        instruction: parsed.instruction,
-        task: parsed.task || fallbackPrompt,
+        instruction: fallbackParsed.instruction,
+        task: fallbackParsed.task || fallbackPrompt,
       };
     }
     return {
@@ -652,14 +840,18 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
             type="button"
             className="btn btn-xs btn-ghost ade-subsession-back"
             data-testid="subsession-back-btn"
-            title={pick(
-              `返回主会话「${parentTitle || parentSessionId || "主会话"}」(Esc)`,
-              `Back to "${parentTitle || parentSessionId || "Main Thread"}" (Esc)`
-            )}
+            title={
+              backLabel
+                ? `${backLabel}${parentTitle ? ` · ${parentTitle}` : ""} (Esc)`
+                : pick(
+                    `返回主会话「${parentTitle || parentSessionId || "主会话"}」(Esc)`,
+                    `Back to "${parentTitle || parentSessionId || "Main Thread"}" (Esc)`
+                  )
+            }
             onClick={onBack}
           >
             <ArrowLeft size={13.5} aria-hidden="true" />
-            <span>{pick("返回主会话", "Back to Thread")}</span>
+            <span>{backLabel || pick("返回主会话", "Back to Thread")}</span>
           </button>
           <span className="ade-subsession-slash" aria-hidden="true">/</span>
           <span className="ade-subsession-role" title={roleLabel}>{roleLabel}</span>
@@ -731,54 +923,59 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
             <div className="ade-subsession-rail-head">
               <span className="ade-subsession-rail-title">
                 <GitBranch size={12} aria-hidden="true" />
-                <span>{pick("同批委派", "Delegations")}</span>
+                <span>{railTitle || pick("同批委派", "Delegations")}</span>
                 <span className="ade-subsession-rail-count mono">{railSummary.total}</span>
               </span>
               <span className="ade-subsession-rail-summary mono">
                 {railSummary.running > 0
                   ? pick(`${railSummary.running} 运行`, `${railSummary.running} running`)
-                  : pick(`${railSummary.done} 完成`, `${railSummary.done} done`)}
+                  : pick(`${railSummary.done}/${railSummary.total} 完成`, `${railSummary.done}/${railSummary.total} done`)}
               </span>
             </div>
 
             <div className="ade-subsession-rail-list" role="listbox" aria-label={pick("切换同批子智能体", "Switch sibling subagent")}>
-              {navigableSiblings.map((sib) => {
-                const sid = sib.sub_session_id as string;
-                const isActive = sid === subSessionId;
+              {siblings.map((sib) => {
+                const sid = sib.sub_session_id;
+                const isActive = Boolean(sid && sid === subSessionId);
                 const sibStatus = String(sib.status || "").toLowerCase();
-                const sibRunning = sibStatus === "running";
+                const sibPending = !sid || sibStatus === "pending";
+                const sibRunning = !sibPending && sibStatus === "running";
                 const sibFailed =
-                  sibStatus === "failed" ||
-                  sibStatus === "error" ||
-                  sibStatus === "stopped" ||
-                  sibStatus === "cancelled" ||
-                  sibStatus === "canceled";
-                const sibIdInfo = formatProviderAndModel(sib.provider_id, sib.model || "");
-                const sibElapsed = formatElapsed(sib, nowMs);
-                const sibCache = extractCacheBreakdown(sib.usage);
+                  !sibPending &&
+                  (sibStatus === "failed" ||
+                    sibStatus === "error" ||
+                    sibStatus === "stopped" ||
+                    sibStatus === "cancelled" ||
+                    sibStatus === "canceled");
+                const sibIdInfo = formatProviderAndModel(sib.provider_id, sib.model || "", acpProviders, isEn);
+                const sibElapsed = sibPending ? pick("待执行", "Pending") : formatElapsed(sib, nowMs);
+                const sibCache = sibPending ? null : extractCacheBreakdown(sib.usage);
                 const sibPreview = cleanRailPreview(
                   (sibRunning ? sib.current_activity : sib.result_preview) ||
                     sib.current_activity ||
-                    sib.prompt_preview ||
+                    (sibPending ? "" : sib.prompt_preview) ||
                     ""
                 );
 
                 return (
                   <button
-                    key={sid}
+                    key={sid || sib.delegation_id}
                     type="button"
                     role="option"
                     aria-selected={isActive}
-                    className={`ade-subsession-rail-item${isActive ? " is-active" : ""}${sibRunning ? " is-running" : ""}`}
-                    data-testid={`subsession-rail-item-${sib.role || sid}`}
-                    title={`${sib.role || "specialist"} · ${sibIdInfo.combined} · ${formatStatusLabel(sib.status, pick)}`}
+                    disabled={sibPending}
+                    className={`ade-subsession-rail-item${isActive ? " is-active" : ""}${sibRunning ? " is-running" : ""}${sibPending ? " is-pending" : ""}`}
+                    data-testid={`subsession-rail-item-${sib.role || sid || sib.delegation_id}`}
+                    title={`${sib.role || "specialist"} · ${sibIdInfo.combined} · ${formatStatusLabel(sibPending ? "pending" : sib.status, pick)}`}
                     onClick={() => {
-                      if (!isActive) onSelectSibling(sid);
+                      if (sid && !isActive) onSelectSibling(sid);
                     }}
                   >
                     <div className="ade-subsession-rail-row1">
                       <span className="ade-subsession-rail-identity">
-                        {sibRunning ? (
+                        {sibPending ? (
+                          <span className="ade-subsession-rail-pending-dot" aria-hidden="true" />
+                        ) : sibRunning ? (
                           <Loader2 size={11} className="spin ade-dlg-ico-run" aria-hidden="true" />
                         ) : sibFailed ? (
                           <XCircle size={11} className="ade-dlg-ico-fail" aria-hidden="true" />
@@ -826,9 +1023,10 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
 
         <div className="ade-subsession-main">
           <div className="ade-chat-stage-wrap ade-subsession-stage">
+            <AgentStepsFloatingOverlay blocks={groupedBlocks} turnActive={isRunning} />
             <div
               ref={scrollRef}
-              className="ade-chat-scroll ade-subsession-scroll"
+              className="ade-chat-scroll has-overlay-sb ade-subsession-scroll"
               onScroll={(e) => {
                 const el = e.currentTarget;
                 const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -886,10 +1084,10 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
                                 className={instructionOpen ? "is-open" : ""}
                                 aria-hidden="true"
                               />
-                              <span>角色指令</span>
+                              <span>{pick("角色指令", "Role Instruction")}</span>
                             </button>
                             {instructionOpen && (
-                              <pre className="ade-subsession-inst-body mono" tabIndex={0} role="region" aria-label="角色指令">
+                              <pre className="ade-subsession-inst-body mono" tabIndex={0} role="region" aria-label={pick("角色指令", "Role Instruction")}>
                                 {briefData.instruction}
                               </pre>
                             )}
@@ -938,6 +1136,7 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
                     groupedBlocks.map((block, bIdx) => {
                       if (block.type === "user") {
                         const parsed = splitRoleInstruction(block.msg.content || "");
+                        const instText = parsed.instruction || (bIdx === 0 ? briefData.instruction : "");
                         const rawTask = parsed.task || block.msg.content || "";
                         const parsedUser = parseUserMessageContent(rawTask);
                         const userBody = parsedUser.body.trim();
@@ -947,7 +1146,7 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
                             className="ade-msg-row user ade-subsession-user-row"
                             data-testid={bIdx === 0 ? "subsession-brief-card" : undefined}
                           >
-                            {parsed.instruction && (
+                            {instText && (
                               <div className="ade-subsession-inst-wrap">
                                 <button
                                   type="button"
@@ -960,11 +1159,11 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
                                     className={instructionOpen ? "is-open" : ""}
                                     aria-hidden="true"
                                   />
-                                  <span>角色指令</span>
+                                  <span>{pick("角色指令", "Role Instruction")}</span>
                                 </button>
                                 {instructionOpen && (
-                                  <pre className="ade-subsession-inst-body mono" tabIndex={0} role="region" aria-label="角色指令">
-                                    {parsed.instruction}
+                                  <pre className="ade-subsession-inst-body mono" tabIndex={0} role="region" aria-label={pick("角色指令", "Role Instruction")}>
+                                    {instText}
                                   </pre>
                                 )}
                               </div>
@@ -1002,7 +1201,9 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
                                 <span className="ade-ai-avatar">
                                   <HarnessAvatar providerId={block.providerId || providerId} size={14} />
                                 </span>
-                                <span className="mono">{block.providerId || providerId}</span>
+                                <span className="ade-msg-ai-name">
+                                  {resolveProviderDisplayName(block.providerId || providerId, acpProviders, isEn)}
+                                </span>
                                 {identity.model && (
                                   <span className="ade-subsession-eyebrow-model">· {identity.model}</span>
                                 )}
@@ -1018,6 +1219,7 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
                               segments={block.segments}
                               hasFinalReply={block.hasFinalReply}
                               wasCancelled={block.wasCancelled}
+                              turnPlan={block.turnPlan}
                               liveThought={isTail ? liveThought : ""}
                               providerLabel={block.providerId || providerId}
                             />
@@ -1103,6 +1305,7 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
                 </div>
               )}
             </div>
+            <ChatOverlayScrollbar scrollRef={scrollRef} />
 
             {showJumpBottom && (
               <button
@@ -1121,9 +1324,111 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
             )}
           </div>
 
-          {/* Unified Main-Chat Concentric Composer Dock for Live Sub-Agent Steering / Manual Correction */}
+          {/* Unified Main-Chat Concentric Composer Dock with Modern Queued Messages & Permission Tray */}
           <div className="ade-composer-dock ade-subsession-composer-dock">
             <div className="ade-composer-dock-inner">
+              {permissions.length > 0 && (
+                <div className={`ade-perm-dock ${permissions.length > 1 ? "is-multi" : ""}`.trim()}>
+                  {permissions.map((perm, idx) => (
+                    <PermissionApprovalCard
+                      key={perm.request_id}
+                      perm={perm}
+                      enableHotkeys={idx === 0}
+                      onSelectPermOption={handleResolvePermission}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {queuedList.length > 0 && (
+                <div
+                  className={`ade-queue-dock${queueCollapsed ? " is-collapsed" : ""}`}
+                  data-testid="subsession-queue-dock"
+                  role="region"
+                  aria-label={pick("排队消息", "Queued Messages")}
+                >
+                  <div className="ade-queue-header">
+                    <div
+                      className="ade-queue-header-meta"
+                      onClick={() => setQueueCollapsed((v) => !v)}
+                    >
+                      <span className="ade-queue-title">{pick("排队消息", "Queued")}</span>
+                      <span className="ade-queue-count mono">{queuedList.length}</span>
+                      {isRunning && (
+                        <span className="ade-queue-status">
+                          {pick("正在等待当前轮执行完成（点右侧箭头可立即插队）", "Waiting for current turn (click arrow to steer now)")}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="ade-queue-collapse-btn"
+                      aria-expanded={!queueCollapsed}
+                      aria-label={queueCollapsed ? pick("展开排队消息", "Expand queued messages") : pick("收起排队消息", "Collapse queued messages")}
+                      onClick={() => setQueueCollapsed((v) => !v)}
+                    >
+                      <ChevronDown size={15} strokeWidth={1.9} />
+                    </button>
+                  </div>
+                  {!queueCollapsed && (
+                    <div className="ade-queue-list">
+                      {queuedList.map((q) => {
+                        const isSteering = steeringQueueId === q.id;
+                        const isRemoving = removingQueueId === q.id;
+                        const busyItem = isSteering || isRemoving;
+                        return (
+                          <div
+                            key={q.id}
+                            className="ade-queue-item"
+                            data-testid={`subsession-queued-row-${q.id}`}
+                          >
+                            <span className="ade-queue-text" title={q.text}>
+                              {q.preview || q.text}
+                            </span>
+                            <div className="ade-queue-actions">
+                              <button
+                                type="button"
+                                className="ade-queue-icon-btn is-steer"
+                                title={pick("立即发送（插队）", "Send now (steer)")}
+                                aria-label={pick("立即发送（插队）", "Send now (steer)")}
+                                disabled={busyItem}
+                                onClick={() => void handleSteerQueued(q.id)}
+                              >
+                                {isSteering ? (
+                                  <Loader2 size={14} className="spin" />
+                                ) : (
+                                  <ArrowRight size={15} strokeWidth={1.85} />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                className="ade-queue-icon-btn is-edit"
+                                title={pick("编辑（移回输入框）", "Edit (move back to composer)")}
+                                aria-label={pick("编辑（移回输入框）", "Edit (move back to composer)")}
+                                disabled={busyItem}
+                                onClick={() => void handleEditQueued(q)}
+                              >
+                                <Pencil size={14} strokeWidth={1.85} />
+                              </button>
+                              <button
+                                type="button"
+                                className="ade-queue-icon-btn is-remove"
+                                title={pick("删除排队消息", "Delete queued message")}
+                                aria-label={pick("删除排队消息", "Delete queued message")}
+                                disabled={busyItem}
+                                onClick={() => void handleRemoveQueued(q.id)}
+                              >
+                                <Trash2 size={14} strokeWidth={1.85} />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="ade-home-console is-active-chat">
                 <div className="ade-home-console-composer">
                   <AgentComposer
@@ -1140,6 +1445,7 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
                     disabled={sendingSteer}
                     stopping={stopping}
                     allowQueueWhileTurning
+                    queuedCount={queuedList.length}
                     draftKey={subDraftKey}
                     draftText={draft}
                     onDraftTextChange={setDraft}
@@ -1148,81 +1454,27 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
                     inputTestId="subsession-composer-input"
                     sendTestId="subsession-composer-send-btn"
                     stopTestId="subsession-composer-stop-btn"
-                    sendTitle={
-                      steerMode === "steer"
-                        ? pick("发送修正或继续指令到子智能体 (Enter)", "Send steering or follow-up prompt (Enter)")
-                        : pick("追加补充指令到子智能体队列 (Enter)", "Queue follow-up prompt (Enter)")
-                    }
-                    queueSendTitle={
-                      steerMode === "steer"
-                        ? pick("运行中立即插队引导子智能体 (Enter)", "Steer active subagent immediately (Enter)")
-                        : pick("加入排队，当前轮结束后继续执行 (Enter)", "Queue message for next turn (Enter)")
-                    }
+                    sendTitle={pick("发送补充指令到子智能体 (Enter)", "Send follow-up prompt (Enter)")}
+                    queueSendTitle={pick(
+                      "加入排队（本轮结束后自动执行；可在上方排队浮条点箭头立即插队）",
+                      "Queue message (runs when turn finishes; click arrow in queue tray to steer immediately)"
+                    )}
                     stopTitle={pick("停止当前子智能体任务", "Stop active subagent task")}
-                    placeholder={
-                      isRunning
-                        ? pick(
-                            `运行中，输入指令修正或引导 ${roleLabel}，@ 引用上下文…`,
-                            `Running — steer ${roleLabel}, or @ to mention context…`
-                          )
-                        : pick(
-                            `向 ${roleLabel} 发送修正指令或补充要求，@ 引用上下文…`,
-                            `Send follow-up instructions to ${roleLabel}, or @ to mention context…`
-                          )
-                    }
+                    placeholder=""
                     providerSlot={
                       <span
                         className="ade-subsession-engine-pill"
                         data-testid="subsession-composer-engine"
-                        title={pick(`子智能体引擎：${identity.combined}`, `Subagent Engine: ${identity.combined}`)}
+                        title={pick(`子智能体引擎：${identity.combined} (${providerId})`, `Subagent Engine: ${identity.combined} (${providerId})`)}
                       >
                         <HarnessAvatar providerId={providerId} size={13.5} />
-                        <span className="ade-subsession-engine-acp mono">{identity.acp}</span>
+                        <span className="ade-subsession-engine-acp">{identity.acp}</span>
                         {identity.model && (
                           <>
                             <span className="ade-subsession-meta-dot" aria-hidden="true">·</span>
                             <span className="ade-subsession-composer-model">{identity.model}</span>
                           </>
                         )}
-                      </span>
-                    }
-                    extraFooterLeft={
-                      <SelectPopover
-                        size="pill"
-                        preferDirection="up"
-                        minMenuWidth={206}
-                        className="ade-subsession-mode-pill"
-                        testId="subsession-steer-mode-select"
-                        ariaLabel={pick("子会话指令投递方式", "Sub-session delivery mode")}
-                        title={
-                          steerMode === "steer"
-                            ? pick("插队引导：运行中立即修正方向，空闲时直接继续", "Steer: redirect immediately while running, or continue when idle")
-                            : pick("排队追加：等待当前轮完成后按序继续执行", "Queue: wait for current turn to finish before running")
-                        }
-                        leadingIcon={<CornerDownRight size={12.5} aria-hidden="true" />}
-                        value={steerMode}
-                        options={[
-                          {
-                            value: "steer",
-                            label: pick("插队引导", "Steer"),
-                            subtitle: pick("运行中立即修正方向，空闲时直接继续", "Redirect immediately while running"),
-                          },
-                          {
-                            value: "queue",
-                            label: pick("排队追加", "Queue"),
-                            subtitle: pick("等待当前轮完成后按序执行补充任务", "Run after the current turn finishes"),
-                          },
-                        ]}
-                        onChange={(val) => setSteerMode(val === "queue" ? "queue" : "steer")}
-                      />
-                    }
-                    extraFooterRight={
-                      <span
-                        className="ade-subsession-composer-hint"
-                        data-footer-flexible="true"
-                        title={composerHintText}
-                      >
-                        {composerHintText}
                       </span>
                     }
                     onSend={(composed, raw, chips) => void handleSendSteer(composed, raw, chips)}

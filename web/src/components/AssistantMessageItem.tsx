@@ -19,6 +19,7 @@ import type {
 } from "../types";
 import { resolveLiveTurnStatus } from "../utils/toolCallDescribe";
 import { setFileRefDragData } from "../utils/droppedFileRefs";
+import { openFileRefContextMenu } from "./FileRefContextMenuHost";
 import { useSmoothStreamText } from "../utils/useSmoothStreamText";
 import { AgentMarkdown } from "./AgentMarkdown";
 import {
@@ -27,6 +28,7 @@ import {
   type ArtifactPayload,
 } from "./ArtifactPreviewPane";
 import { HarnessAvatar } from "./HarnessAvatar";
+import { useProviderDisplayName } from "../utils/providerIdentity";
 import { LiveElapsedBadge } from "./LiveElapsedBadge";
 import { SmoothCollapse } from "./SmoothCollapse";
 import { useI18n } from "../i18n";
@@ -112,6 +114,7 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
     isHighlighted = false,
   }) => {
     const { isEn, pick } = useI18n();
+    const providerDisplayName = useProviderDisplayName(providerId);
     const [diffExpanded, setDiffExpanded] = useState(false);
     const [bgMiniOpen, setBgMiniOpen] = useState(false);
     const [bgMiniBusyId, setBgMiniBusyId] = useState<string | null>(null);
@@ -290,16 +293,16 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
         data-testid={isLive ? "live-assistant-msg" : isIntermediate ? "assistant-intermediate-msg" : undefined}
       >
         {!suppressHeader && (
-          <div className="ade-msg-ai-head">
+          <div className="ade-msg-ai-head" title={providerId || undefined}>
             <span className="ade-ai-avatar">
               <HarnessAvatar providerId={providerId} size={14} />
             </span>
-            <span className="mono">{providerId}</span>
+            <span className="ade-msg-ai-name">{providerDisplayName}</span>
           </div>
         )}
 
         <div className="ade-msg-ai-body">
-          <AgentMarkdown content={displayText} />
+          <AgentMarkdown content={displayText} isStreaming={isActivelyStreaming} />
         </div>
 
         {inlineArtifacts.length > 0 && (
@@ -374,7 +377,13 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                             label: f.path,
                           });
                         }}
-                        title={`${f.path}\n${pick("点击查看差异 · 拖拽至输入框引用", "Click to view diff · Drag into composer to reference")}`}
+                        onContextMenu={(e) =>
+                          openFileRefContextMenu(e, {
+                            path: f.path,
+                            label: f.path,
+                          })
+                        }
+                        title={`${f.path}\n${pick("点击查看差异 · 右键文件菜单 · 拖拽至输入框引用", "Click to view diff · Right-click for file menu · Drag into composer")}`}
                         onClick={() => onSelectChangedFile?.(f.path)}
                       >
                         <span className={`ade-msg-diff-badge is-${st.toLowerCase()} mono`}>

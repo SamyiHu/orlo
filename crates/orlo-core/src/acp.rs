@@ -80,6 +80,7 @@ impl std::error::Error for AcpError {}
 pub struct ResolvedAcpProvider {
     pub provider_id: String,
     pub label: String,
+    pub icon: Option<String>,
     pub description: String,
     pub enabled: bool,
     pub transport: String, // "acp" | "cli"
@@ -158,6 +159,8 @@ pub struct AcpProviderUpsertInput {
     #[serde(default)]
     pub label: String,
     #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
     pub description: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -201,6 +204,8 @@ pub struct AcpProviderPatchInput {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -934,6 +939,42 @@ fn validate_provider_id(raw: &str) -> Result<String, AcpProviderError> {
     Ok(pid.to_string())
 }
 
+fn sanitize_provider_icon(raw: Option<&str>) -> Result<Option<String>, AcpProviderError> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let clean = val.trim();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    if clean.len() > 24_576 {
+        return Err(AcpProviderError::bad_request("自定义引擎图标体积不能超过 24KB"));
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        let allowed_raster = lower.starts_with("data:image/png;base64,")
+            || lower.starts_with("data:image/webp;base64,")
+            || lower.starts_with("data:image/jpeg;base64,")
+            || lower.starts_with("data:image/gif;base64,")
+            || lower.starts_with("data:image/x-icon;base64,");
+        if !allowed_raster {
+            return Err(AcpProviderError::bad_request(
+                "自定义图片图标仅支持本地 PNG / WebP / JPEG / GIF / ICO 光栅格式（禁止 SVG 与外部 URL）",
+            ));
+        }
+        return Ok(Some(clean.to_string()));
+    }
+    if lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("javascript:")
+        || lower.contains('<')
+        || lower.contains('>')
+    {
+        return Err(AcpProviderError::bad_request("引擎图标不支持外部 URL 或内联 HTML/SVG"));
+    }
+    Ok(Some(clean.to_string()))
+}
+
 fn input_to_provider_value(input: &AcpProviderUpsertInput) -> Result<Value, AcpProviderError> {
     let pid = validate_provider_id(&input.provider_id)?;
     let transport = match input.transport.trim().to_lowercase().as_str() {
@@ -996,10 +1037,16 @@ fn input_to_provider_value(input: &AcpProviderUpsertInput) -> Result<Value, AcpP
         .filter(|s| !s.is_empty())
         .map(String::from);
 
+    let icon = sanitize_provider_icon(input.icon.as_deref())?;
+
     let mut obj = Map::new();
     obj.insert("enabled".to_string(), json!(input.enabled));
     obj.insert("transport".to_string(), json!(transport));
     obj.insert("label".to_string(), json!(label));
+    obj.insert(
+        "icon".to_string(),
+        icon.map(Value::String).unwrap_or(Value::Null),
+    );
     obj.insert("description".to_string(), json!(input.description.trim()));
     obj.insert("command".to_string(), json!(command));
     if !input.fallback_commands.is_empty() {
@@ -1075,6 +1122,9 @@ pub fn patch_provider(
             m.insert("enabled".to_string(), json!(existing.enabled));
             m.insert("transport".to_string(), json!(existing.transport));
             m.insert("label".to_string(), json!(existing.label));
+            if let Some(ic) = &existing.icon {
+                m.insert("icon".to_string(), json!(ic));
+            }
             m.insert("description".to_string(), json!(existing.description));
             m.insert("command".to_string(), json!(existing.command));
             if !existing.fallback_commands.is_empty() {
@@ -1111,6 +1161,10 @@ pub fn patch_provider(
     }
     if let Some(lb) = patch.label {
         obj.insert("label".to_string(), json!(lb.trim()));
+    }
+    if let Some(raw_ic) = patch.icon {
+        let ic = sanitize_provider_icon(Some(&raw_ic))?;
+        obj.insert("icon".to_string(), ic.map(Value::String).unwrap_or(Value::Null));
     }
     if let Some(desc) = patch.description {
         obj.insert("description".to_string(), json!(desc.trim()));
@@ -1399,6 +1453,10 @@ pub fn load_providers(data_dir: &Path) -> Vec<ResolvedAcpProvider> {
             .and_then(|v| v.as_str())
             .unwrap_or(&pid)
             .to_string();
+        let icon = cfg
+            .get("icon")
+            .and_then(|v| v.as_str())
+            .and_then(|s| sanitize_provider_icon(Some(s)).ok().flatten());
         let description = cfg
             .get("description")
             .and_then(|v| v.as_str())
@@ -1562,6 +1620,7 @@ pub fn load_providers(data_dir: &Path) -> Vec<ResolvedAcpProvider> {
         out.push(ResolvedAcpProvider {
             provider_id: pid,
             label,
+            icon,
             description,
             enabled,
             transport,
@@ -1615,6 +1674,7 @@ pub fn list_providers_json(data_dir: &Path) -> Value {
                 "id": p.provider_id,
                 "provider_id": p.provider_id,
                 "label": p.label,
+                "icon": p.icon,
                 "description": p.description,
                 "enabled": p.enabled,
                 "available": available,
@@ -3047,6 +3107,7 @@ mod tests {
             AcpProviderUpsertInput {
                 provider_id: "my-cli-tool".to_string(),
                 label: "My CLI".to_string(),
+                icon: Some("preset:terminal".to_string()),
                 description: "Custom CLI".to_string(),
                 enabled: true,
                 transport: "cli".to_string(),
@@ -3072,6 +3133,7 @@ mod tests {
         let found = items.iter().find(|p| p["provider_id"] == "my-cli-tool").unwrap();
         assert_eq!(found["transport"], "cli");
         assert_eq!(found["source"], "custom");
+        assert_eq!(found["icon"], "preset:terminal");
         assert_eq!(found["models"][0], "fast");
 
         // 2. Patch toggle disabled
@@ -3155,6 +3217,7 @@ console.log(JSON.stringify({ type: 'text', text: `MODEL=${model}|ECHO=${prompt}`
             AcpProviderUpsertInput {
                 provider_id: "node-cli-echo".to_string(),
                 label: "Node Echo CLI".to_string(),
+                icon: None,
                 description: "Test direct CLI bridge".to_string(),
                 enabled: true,
                 transport: "cli".to_string(),

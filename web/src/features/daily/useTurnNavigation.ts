@@ -58,6 +58,10 @@ export function useTurnNavigation({
   const pendingJumpKeyRef = useRef<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const msgJumpTimerRef = useRef<number | null>(null);
+  const scrollTickRafRef = useRef<number | null>(null);
+  const scrollSyncRafRef = useRef<number | null>(null);
+  const lastTurnScanAtRef = useRef<number>(0);
+  const cachedDimsRef = useRef<{ scrollH: number; clientH: number }>({ scrollH: 0, clientH: 0 });
   const msgJumpMetaRef = useRef<{ nonce: number; hops: number; unfolded: boolean }>({
     nonce: 0,
     hops: 0,
@@ -91,6 +95,12 @@ export function useTurnNavigation({
       if (msgJumpTimerRef.current !== null) {
         window.clearTimeout(msgJumpTimerRef.current);
       }
+      if (scrollTickRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollTickRafRef.current);
+      }
+      if (scrollSyncRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollSyncRafRef.current);
+      }
     };
   }, []);
 
@@ -102,19 +112,27 @@ export function useTurnNavigation({
     stickyRef.current = true;
   }, []);
 
-  const handleLiveRevealScrollTick = useCallback(() => {
+  const syncBottomIfSticky = useCallback(() => {
+    scrollTickRafRef.current = null;
     const el = scrollRef.current;
-    if (el && stickyRef.current) {
-      el.scrollTop = el.scrollHeight;
+    if (!el || !stickyRef.current) return;
+    const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(targetTop - el.scrollTop) > 1) {
+      el.scrollTop = targetTop;
     }
   }, []);
 
+  const handleLiveRevealScrollTick = useCallback(() => {
+    if (!stickyRef.current || scrollTickRafRef.current !== null) return;
+    scrollTickRafRef.current = window.requestAnimationFrame(syncBottomIfSticky);
+  }, [syncBottomIfSticky]);
+
   useEffect(() => {
-    const el = scrollRef.current;
-    if (el && stickyRef.current) {
-      el.scrollTop = el.scrollHeight;
+    if (!stickyRef.current) return;
+    if (scrollTickRafRef.current === null) {
+      scrollTickRafRef.current = window.requestAnimationFrame(syncBottomIfSticky);
     }
-  }, [messages, streamBuf, thoughtBuf, permissions, turning]);
+  }, [messages, streamBuf, thoughtBuf, permissions, turning, syncBottomIfSticky]);
 
   // Keep latest assistant reply anchored in view when bottom terminal opens or grows
   useEffect(() => {
@@ -193,6 +211,11 @@ export function useTurnNavigation({
     flashTurn,
   ]);
 
+  // Only expose the first 160 chars of live `streamBuf` to `userTurns` so TurnMinimap
+  // stops recomputing on every token once the preview snippet is already populated.
+  const liveReplyPreviewSeed =
+    (turning || connecting) && streamBuf ? streamBuf.slice(0, 160) : "";
+
   const userTurns = useMemo<Array<TurnMinimapItem & { blockIndex: number }>>(() => {
     const list: Array<TurnMinimapItem & { blockIndex: number }> = [];
     for (let bIdx = 0; bIdx < groupedBlocks.length; bIdx++) {
@@ -243,8 +266,8 @@ export function useTurnNavigation({
       const isLastBlock =
         bIdx === groupedBlocks.length - 1 ||
         !groupedBlocks.slice(bIdx + 1).some((x) => x.type === "user");
-      if (!replyPreview && isLastBlock && streamBuf) {
-        replyPreview = stripMarkdownForPreview(streamBuf);
+      if (!replyPreview && isLastBlock && liveReplyPreviewSeed) {
+        replyPreview = stripMarkdownForPreview(liveReplyPreviewSeed);
       }
       if (!replyPreview && toolCount > 0) {
         replyPreview = `已执行 ${toolCount} 项工具调用`;
@@ -261,29 +284,65 @@ export function useTurnNavigation({
       });
     }
     return list;
-  }, [groupedBlocks, streamBuf, turning, connecting]);
+  }, [groupedBlocks, liveReplyPreviewSeed, turning, connecting]);
+
+  const userTurnsRef = useRef(userTurns);
+  userTurnsRef.current = userTurns;
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let contentEl: Element | null = el.firstElementChild;
+    const updateDims = () => {
+      cachedDimsRef.current = {
+        scrollH: el.scrollHeight,
+        clientH: el.clientHeight,
+      };
+    };
+    const ro = new ResizeObserver(updateDims);
+    ro.observe(el);
+    if (contentEl) ro.observe(contentEl);
+    updateDims();
+    return () => ro.disconnect();
+  }, [activeThreadId, groupedBlocks.length, visibleBlockCount]);
 
   const syncActiveTurnFromScroll = useCallback(() => {
-    const container = scrollRef.current;
-    if (!container || userTurns.length < 2) return;
-    if (container.scrollHeight - container.scrollTop - container.clientHeight < 24) {
-      const lastKey = userTurns[userTurns.length - 1]?.key ?? null;
-      if (lastKey) setActiveTurnKey((prev) => (prev === lastKey ? prev : lastKey));
-      return;
-    }
-    const scrollTop = container.scrollTop;
-    let currentKey = userTurns[0]?.key ?? null;
-    for (const t of userTurns) {
-      const node = turnElMapRef.current[t.key];
-      if (!node) continue;
-      if (node.offsetTop - 140 <= scrollTop) {
-        currentKey = t.key;
-      } else {
-        break;
+    if (scrollSyncRafRef.current !== null) return;
+    scrollSyncRafRef.current = window.requestAnimationFrame((now) => {
+      scrollSyncRafRef.current = null;
+      const container = scrollRef.current;
+      if (!container) return;
+      const dims = cachedDimsRef.current;
+      const scrollH = dims.scrollH > 0 ? dims.scrollH : container.scrollHeight;
+      const clientH = dims.clientH > 0 ? dims.clientH : container.clientHeight;
+      const scrollTop = container.scrollTop;
+      const distBottom = scrollH - scrollTop - clientH;
+      stickyRef.current = distBottom < 64;
+
+      const turns = userTurnsRef.current;
+      if (turns.length < 2) return;
+      if (distBottom < 24) {
+        const lastKey = turns[turns.length - 1]?.key ?? null;
+        if (lastKey) setActiveTurnKey((prev) => (prev === lastKey ? prev : lastKey));
+        return;
       }
-    }
-    setActiveTurnKey((prev) => (prev === currentKey ? prev : currentKey));
-  }, [userTurns]);
+      // Throttle offsetTop binary/linear scan to ~15Hz during fast scrollbar dragging
+      if (now - lastTurnScanAtRef.current < 64) return;
+      lastTurnScanAtRef.current = now;
+
+      let currentKey = turns[0]?.key ?? null;
+      for (const t of turns) {
+        const node = turnElMapRef.current[t.key];
+        if (!node) continue;
+        if (node.offsetTop - 140 <= scrollTop) {
+          currentKey = t.key;
+        } else {
+          break;
+        }
+      }
+      setActiveTurnKey((prev) => (prev === currentKey ? prev : currentKey));
+    });
+  }, []);
 
   useEffect(() => {
     if (userTurns.length === 0) return;

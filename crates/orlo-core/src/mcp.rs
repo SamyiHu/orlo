@@ -302,57 +302,6 @@ fn normalize_imported_tool_entry(
     Ok((tid, cleaned))
 }
 
-fn slugify_folder_id(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if (ch == '-' || ch == '_' || ch == ' ' || ch == '.') && !prev_dash && !out.is_empty()
-        {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "local-plugin".to_string()
-    } else if trimmed.len() > 48 {
-        trimmed[..48].trim_matches('-').to_string()
-    } else {
-        trimmed
-    }
-}
-
-fn discover_bridge_script_in_dir(dir: &Path) -> Option<PathBuf> {
-    let candidates = [
-        dir.join("bridge.py"),
-        dir.join("engine").join("bridge.py"),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
-        }
-    }
-    for sub in [dir.to_path_buf(), dir.join("engine")] {
-        if let Ok(rd) = fs::read_dir(&sub) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() {
-                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                        let lower = name.to_ascii_lowercase();
-                        if lower.ends_with("_bridge.py") || lower.ends_with("-bridge.py") {
-                            return Some(p);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 fn parse_plugins_json_entries(
     raw_json: &str,
     base_dir: Option<&Path>,
@@ -506,6 +455,7 @@ pub fn upsert_external_plugin(
     }
 
     write_local_overrides_doc(data_dir, &doc)?;
+    crate::skills::invalidate_skills_cache();
     Ok(tid)
 }
 
@@ -539,22 +489,7 @@ pub fn patch_external_plugin(
 }
 
 pub fn delete_external_plugin(data_dir: &Path, tool_id: &str) -> Result<(), McpError> {
-    let tid = validate_plugin_id(tool_id)?;
-    let builtin_ids = load_builtin_tool_ids(data_dir);
-    if builtin_ids.contains(&tid) {
-        return Err(McpError::bad_request("内置插件模板不可删除，可通过卡片开关停用"));
-    }
-    let mut doc = read_local_overrides_doc(data_dir)?;
-    let removed = doc
-        .get_mut("tools")
-        .and_then(|v| v.as_object_mut())
-        .and_then(|m| m.remove(&tid))
-        .is_some();
-    if !removed {
-        return Err(McpError::not_found(format!("未找到自定义插件: {}", tid)));
-    }
-    write_local_overrides_doc(data_dir, &doc)?;
-    Ok(())
+    crate::plugin_hub::uninstall_plugin(data_dir, tool_id).map(|_| ())
 }
 
 pub fn import_external_plugins(
@@ -574,68 +509,83 @@ pub fn import_external_plugins(
             return Err(McpError::not_found(format!("路径不存在: {}", raw_path)));
         }
         if p.is_file() {
-            let text = fs::read_to_string(&p)
-                .map_err(|e| McpError::bad_request(format!("读取配置文件失败: {}", e)))?;
-            entries = parse_plugins_json_entries(&text, p.parent())?;
-        } else if p.is_dir() {
-            let manifest_candidates = [
-                p.join("plugin.json"),
-                p.join("manifest.json"),
-                p.join("tools.json"),
-            ];
-            if let Some(mf) = manifest_candidates.into_iter().find(|c| c.is_file()) {
-                let text = fs::read_to_string(&mf)
-                    .map_err(|e| McpError::bad_request(format!("读取清单失败: {}", e)))?;
-                entries = parse_plugins_json_entries(&text, Some(&p))?;
+            let fname_lower = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if fname_lower.ends_with(".zip")
+                || fname_lower.ends_with(".tgz")
+                || fname_lower.ends_with(".tar.gz")
+            {
+                let bytes = fs::read(&p)
+                    .map_err(|e| McpError::bad_request(format!("读取插件压缩包失败: {}", e)))?;
+                let managed_root = crate::plugin_hub::managed_plugins_root(data_dir);
+                fs::create_dir_all(&managed_root)
+                    .map_err(|e| McpError::internal(format!("创建托管插件目录失败: {}", e)))?;
+                let staging_dir =
+                    managed_root.join(format!(".staging-import-{}", uuid::Uuid::new_v4().simple()));
+                crate::plugin_hub::extract_archive_bytes(&fname_lower, &bytes, &staging_dir)
+                    .map_err(McpError::bad_request)?;
+                let pre = match crate::plugin_hub::inspect_plugin_directory(&staging_dir, None) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&staging_dir);
+                        return Err(e);
+                    }
+                };
+                let primary_id = pre[0].0.clone();
+                let final_dir = managed_root.join(&primary_id);
+                if final_dir.exists() {
+                    let _ = fs::remove_dir_all(&final_dir);
+                }
+                fs::rename(&staging_dir, &final_dir)
+                    .map_err(|e| McpError::internal(format!("移动解压目录失败: {}", e)))?;
+                entries = crate::plugin_hub::inspect_plugin_directory(&final_dir, None)?;
+                let dir_slash = crate::paths::norm_slash(
+                    &fs::canonicalize(&final_dir).unwrap_or(final_dir),
+                );
+                for (_tid, obj) in entries.iter_mut() {
+                    let ver = obj
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("0.1.0")
+                        .to_string();
+                    obj.insert(
+                        "_install".to_string(),
+                        json!({
+                            "managed": true,
+                            "install_dir": dir_slash,
+                            "version": ver,
+                            "source_kind": "archive",
+                            "asset_name": p.file_name().and_then(|n| n.to_str()).unwrap_or("plugin.zip"),
+                        }),
+                    );
+                }
             } else {
-                // Auto-discover local plugin directory (client.js / *_bridge.py / package.json)
-                let client_js = p.join("client.js");
-                let bridge_py = discover_bridge_script_in_dir(&p);
-                if !client_js.is_file() && bridge_py.is_none() {
-                    return Err(McpError::bad_request(
-                        "该目录中未找到 plugin.json / tools.json / client.js / *_bridge.py",
-                    ));
-                }
-                let pkg_val = fs::read_to_string(p.join("package.json"))
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-                let folder_name = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("local-plugin");
-                let raw_name = pkg_val
-                    .as_ref()
-                    .and_then(|v| v.get("name").and_then(|s| s.as_str()))
-                    .unwrap_or(folder_name);
-                let tid = validate_plugin_id(&slugify_folder_id(raw_name))?;
-                let desc = pkg_val
-                    .as_ref()
-                    .and_then(|v| v.get("description").and_then(|s| s.as_str()))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("从本地目录导入的外部插件");
-                let mut obj = Map::new();
-                obj.insert("enabled".to_string(), json!(true));
-                obj.insert("label".to_string(), json!(folder_name));
-                obj.insert("description".to_string(), json!(desc));
-                if let Some(bp) = bridge_py {
-                    obj.insert("bridge_script".to_string(), json!(bp.to_string_lossy().to_string()));
-                }
-                if client_js.is_file() {
-                    obj.insert("client_script".to_string(), json!(client_js.to_string_lossy().to_string()));
-                }
+                let text = fs::read_to_string(&p)
+                    .map_err(|e| McpError::bad_request(format!("读取配置文件失败: {}", e)))?;
+                entries = parse_plugins_json_entries(&text, p.parent())?;
+            }
+        } else if p.is_dir() {
+            let canon_dir = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            entries = crate::plugin_hub::inspect_plugin_directory(&canon_dir, None)?;
+            let dir_slash = crate::paths::norm_slash(&canon_dir);
+            for (_tid, obj) in entries.iter_mut() {
+                let ver = obj
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0.1.0")
+                    .to_string();
                 obj.insert(
-                    "ui".to_string(),
+                    "_install".to_string(),
                     json!({
-                        "surface": ["dock", "floating", "inline"],
-                        "renderer": if client_js.is_file() { "client_js" } else { "iframe" },
-                        "dock_enabled": true,
-                        "bubble_enabled": false,
-                        "default_width": 980,
-                        "default_height": 640
+                        "managed": false,
+                        "install_dir": dir_slash,
+                        "version": ver,
+                        "source_kind": "local_dir",
                     }),
                 );
-                entries.push((tid, obj));
             }
         }
     } else if let Some(raw_json) = input
@@ -673,6 +623,7 @@ pub fn import_external_plugins(
     }
 
     write_local_overrides_doc(data_dir, &doc)?;
+    crate::skills::invalidate_skills_cache();
     Ok(imported_ids)
 }
 
@@ -1879,6 +1830,25 @@ impl PluginProbeManager {
                 .get(tid)
                 .cloned()
                 .unwrap_or((0, None));
+            let bundled_skills: Vec<String> =
+                crate::plugin_hub::resolve_plugin_root_dir(data_dir, cfg)
+                    .map(|pdir| {
+                        crate::plugin_hub::discover_bundled_skill_files(&pdir)
+                            .into_iter()
+                            .map(|(name, _)| name)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| {
+                        cfg.get("bundled_skills")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(String::from))
+                                    .collect()
+                            })
+                    })
+                    .unwrap_or_default();
             results.push(json!({
                 "tool_id": tid,
                 "id": tid,
@@ -1901,6 +1871,17 @@ impl PluginProbeManager {
                     .map(|o| o.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true))
                     .unwrap_or(false),
                 "ui": cfg.get("ui").cloned().unwrap_or(Value::Null),
+                "version": cfg
+                    .get("_install")
+                    .and_then(|m| m.get("version"))
+                    .or_else(|| cfg.get("version"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                "author": cfg.get("author").cloned().unwrap_or(Value::Null),
+                "homepage": cfg.get("homepage").cloned().unwrap_or(Value::Null),
+                "tags": cfg.get("tags").cloned().unwrap_or_else(|| json!([])),
+                "bundled_skills": bundled_skills,
+                "install_meta": cfg.get("_install").cloned().unwrap_or(Value::Null),
                 "status": outcome.status,
                 "latency_ms": outcome.latency_ms,
                 "probe_detail": outcome.detail,

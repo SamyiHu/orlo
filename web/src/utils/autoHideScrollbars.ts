@@ -80,6 +80,9 @@ function findEdgeStageScroller(target: EventTarget | null): HTMLElement | null {
         : null;
 
   for (let depth = 0; node && depth < 12; depth += 1) {
+    if (node.classList.contains("has-overlay-sb")) {
+      return null;
+    }
     if (node.clientWidth >= 380 && node.scrollHeight > node.clientHeight + 2) {
       const ov = getComputedStyle(node).overflowY;
       if (ov === "auto" || ov === "scroll" || ov === "overlay") {
@@ -89,7 +92,7 @@ function findEdgeStageScroller(target: EventTarget | null): HTMLElement | null {
     node = node.parentElement;
   }
 
-  const chat = document.querySelector(".ade-chat-scroll");
+  const chat = document.querySelector(".ade-chat-scroll:not(.has-overlay-sb)");
   if (
     chat instanceof HTMLElement &&
     chat.clientWidth >= 380 &&
@@ -106,6 +109,7 @@ export function installAutoHideScrollbars(scrollIdleMs = 720): () => void {
   }
 
   const timers = new WeakMap<HTMLElement, number>();
+  const lastScrollResetAt = new WeakMap<HTMLElement, number>();
   let activeEdgeEl: HTMLElement | null = null;
   let draggingEl: HTMLElement | null = null;
   let moveTimer = 0;
@@ -140,17 +144,30 @@ export function installAutoHideScrollbars(scrollIdleMs = 720): () => void {
   const onScroll = (e: Event) => {
     const rawTarget = e.target;
     if (!(rawTarget instanceof HTMLElement)) return;
-    setFlag(rawTarget, "data-scrolling", true);
-    const prev = timers.get(rawTarget);
-    if (prev !== undefined) window.clearTimeout(prev);
-    const id = window.setTimeout(() => {
-      setFlag(rawTarget, "data-scrolling", false);
-      timers.delete(rawTarget);
-    }, scrollIdleMs);
-    timers.set(rawTarget, id);
+    if (rawTarget.classList.contains("has-overlay-sb")) return;
+    const now = performance.now();
+    const prevAt = lastScrollResetAt.get(rawTarget) || 0;
+    const alreadyScrolling = rawTarget.getAttribute("data-scrolling") === "1";
 
-    if (rawTarget.classList.contains("ade-tree-scroll")) {
-      syncElementScrollFades(rawTarget);
+    if (!alreadyScrolling || now - prevAt >= 150) {
+      lastScrollResetAt.set(rawTarget, now);
+      if (!alreadyScrolling) {
+        setFlag(rawTarget, "data-scrolling", true);
+      }
+      const prev = timers.get(rawTarget);
+      if (prev !== undefined) window.clearTimeout(prev);
+      const id = window.setTimeout(() => {
+        setFlag(rawTarget, "data-scrolling", false);
+        timers.delete(rawTarget);
+        lastScrollResetAt.delete(rawTarget);
+        if (rawTarget.classList.contains("ade-tree-scroll")) {
+          syncElementScrollFades(rawTarget);
+        }
+      }, scrollIdleMs);
+      timers.set(rawTarget, id);
+      if (rawTarget.classList.contains("ade-tree-scroll")) {
+        syncElementScrollFades(rawTarget);
+      }
     }
   };
 
@@ -204,6 +221,8 @@ export function installAutoHideScrollbars(scrollIdleMs = 720): () => void {
   };
 
   const onPointerMove = (e: PointerEvent) => {
+    // Never probe layout or toggle `data-sb-edge` while the user is actively dragging a scrollbar thumb
+    if (draggingEl) return;
     lastX = e.clientX;
     lastY = e.clientY;
     lastTarget = e.target;

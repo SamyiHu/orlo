@@ -13,7 +13,10 @@ import {
 import { appendAuthToken } from "../../api/client";
 import type { ArtifactPayload } from "../../components/ArtifactPreviewPane";
 import { AssistantMessageItem } from "../../components/AssistantMessageItem";
+import { AgentStepsFloatingOverlay } from "../../components/AgentStepsCard";
 import { HarnessAvatar } from "../../components/HarnessAvatar";
+import { useRunStore } from "../../stores/runStore";
+import { resolveProviderDisplayName } from "../../utils/providerIdentity";
 import { TurnTraceGroup, type ChatRenderBlock } from "../../components/TurnTraceGroup";
 import { UserMessageContextChips } from "../../components/UserMessageContextChips";
 import type { StudioTab } from "../../stores/graphStore";
@@ -36,6 +39,7 @@ import { SelectionActionBar } from "./SelectionActionBar";
 import { formatCompactTokens } from "../../utils/contextWindow";
 import { useWorkbenchStore } from "../../stores/workbenchStore";
 import { TurnMinimap, type TurnMinimapItem } from "./TurnMinimap";
+import { ChatOverlayScrollbar } from "./ChatOverlayScrollbar";
 import type { DiffFileEntry } from "./useGitDiffContext";
 import { useI18n } from "../../i18n";
 
@@ -120,15 +124,25 @@ export interface DailyConversationStreamProps {
   onSelectChangedFile: (relPath: string) => void;
   onExpandArtifact: (art: ArtifactPayload, itemKey?: string) => void;
   onCompactSession?: (mode?: "auto" | "native" | "handoff" | "rebuild") => void | Promise<void>;
-  onForkFromHere?: (upToSeq: number) => void | Promise<void>;
+  onForkFromHere?: (upToSeq: number) => void;
   onQuoteSelectionToMain?: (selectedText: string) => void;
   onOpenSideQuestionWithSelection?: (selectedText: string, messageExcerpt?: string) => void;
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
 
-export const DailyConversationStream: React.FC<DailyConversationStreamProps> = ({
+type ConversationScrollBodyProps = Omit<
+  DailyConversationStreamProps,
+  "threadTitle" | "userTurns" | "activeTurnKey" | "onJumpToTurn"
+> & {
+  hasMinimap: boolean;
+};
+
+/**
+ * Memoized inner scroll viewport decoupled from `activeTurnKey` / `userTurns` so dragging
+ * the scrollbar across 20+ turns updates ONLY `<TurnMinimap>` (0 React re-renders of messages).
+ */
+const ConversationScrollBody: React.FC<ConversationScrollBodyProps> = React.memo(({
   activeThreadId,
-  threadTitle,
   currentProviderId,
   fallbackProviders,
   connectError,
@@ -147,12 +161,10 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
   thoughtBuf,
   traceDisplayMode,
   lastUserPrompt,
-  userTurns,
-  activeTurnKey,
+  hasMinimap,
   highlightedTurnKey,
   highlightedMsgSeq,
   scrollRef,
-  stickyRef,
   turnElMapRef,
   historicalAssistantKeysRef,
   lastLiveMsgProgressRef,
@@ -163,7 +175,6 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
   sessionBgTasks,
   isAuthErrorText,
   onSyncActiveTurnFromScroll,
-  onJumpToTurn,
   onResume,
   onSwitchProviderAndRetry,
   onQuickAuthLogin,
@@ -186,28 +197,15 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
   onExpandArtifact,
   onCompactSession,
   onForkFromHere,
-  onQuoteSelectionToMain,
-  onOpenSideQuestionWithSelection,
   showToast,
 }) => {
   const { isEn, pick } = useI18n();
+  const acpProviders = useRunStore((s) => s.overview?.acp_providers);
   return (
-    <div className="ade-chat-stage-wrap">
-      <TurnMinimap
-        turns={userTurns}
-        activeTurnKey={activeTurnKey}
-        threadTitle={threadTitle}
-        onJumpToTurn={onJumpToTurn}
-      />
       <div
         ref={scrollRef}
-        className={`ade-chat-scroll ${userTurns.length >= 2 ? "has-minimap" : ""}`}
-        onScroll={() => {
-          const el = scrollRef.current;
-          if (!el) return;
-          stickyRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
-          onSyncActiveTurnFromScroll();
-        }}
+        className={`ade-chat-scroll has-overlay-sb ${hasMinimap ? "has-minimap" : ""}`}
+        onScroll={onSyncActiveTurnFromScroll}
       >
         <div className="ade-chat-column">
           {connectError && (
@@ -450,7 +448,9 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
                             <span className="ade-ai-avatar">
                               <HarnessAvatar providerId={block.providerId || currentProviderId} size={14} />
                             </span>
-                            <span className="mono">{block.providerId || currentProviderId}</span>
+                            <span className="ade-msg-ai-name">
+                              {resolveProviderDisplayName(block.providerId || currentProviderId, acpProviders, isEn)}
+                            </span>
                           </div>
                         )}
                         <TurnTraceGroup
@@ -464,6 +464,7 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
                           segments={block.segments}
                           hasFinalReply={block.hasFinalReply}
                           wasCancelled={block.wasCancelled}
+                          turnPlan={block.turnPlan}
                           liveThought={isActiveTail ? thoughtBuf : ""}
                           providerLabel={block.providerId || currentProviderId}
                         />
@@ -761,7 +762,7 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
                       onRevealTick={onLiveRevealScrollTick}
                       onCopy={onCopyAssistantContent}
                       onOpenSplit={onOpenMarkdownInSplit}
-                      onForkFromHere={onForkFromHere ? (seq) => void onForkFromHere(seq) : undefined}
+                      onForkFromHere={onForkFromHere}
                       backgroundTasks={
                         !showLiveAssistant &&
                         bIdx === lastAssistantBlockIdx &&
@@ -801,7 +802,9 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
                         <span className="ade-ai-avatar">
                           <HarnessAvatar providerId={currentProviderId} size={14} />
                         </span>
-                        <span className="mono">{currentProviderId}</span>
+                        <span className="ade-msg-ai-name">
+                          {resolveProviderDisplayName(currentProviderId, acpProviders, isEn)}
+                        </span>
                       </div>
                     )}
                     <TurnTraceGroup
@@ -842,6 +845,38 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
           })()}
         </div>
       </div>
+  );
+});
+
+export const DailyConversationStream: React.FC<DailyConversationStreamProps> = React.memo((props) => {
+  const {
+    threadTitle,
+    userTurns,
+    activeTurnKey,
+    onJumpToTurn,
+    scrollRef,
+    onQuoteSelectionToMain,
+    onOpenSideQuestionWithSelection,
+    ...bodyProps
+  } = props;
+  return (
+    <div className="ade-chat-stage-wrap">
+      <TurnMinimap
+        turns={userTurns}
+        activeTurnKey={activeTurnKey}
+        threadTitle={threadTitle}
+        onJumpToTurn={onJumpToTurn}
+      />
+      <AgentStepsFloatingOverlay
+        blocks={bodyProps.groupedBlocks}
+        turnActive={Boolean(bodyProps.turning || bodyProps.connecting)}
+      />
+      <ConversationScrollBody
+        {...bodyProps}
+        scrollRef={scrollRef}
+        hasMinimap={userTurns.length >= 2}
+      />
+      <ChatOverlayScrollbar scrollRef={scrollRef} />
       <SelectionActionBar
         containerRef={scrollRef}
         onQuoteToMain={onQuoteSelectionToMain}
@@ -849,4 +884,4 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
       />
     </div>
   );
-};
+});

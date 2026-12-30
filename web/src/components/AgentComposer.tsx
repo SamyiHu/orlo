@@ -1,6 +1,8 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { HarnessAvatar } from "./HarnessAvatar";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
+import { resolveProviderDisplayName } from "../utils/providerIdentity";
 import {
   Activity,
   ArrowUp,
@@ -746,6 +748,48 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   attachDroppedPathsRef.current = async (rawPaths: string[]) => {
     await attachDroppedFileRefsRef.current(rawPaths.map((p) => ({ path: p })));
   };
+
+  const attachFileMentionRef = useRef<(ref: DroppedFileRef) => void>(() => {});
+  attachFileMentionRef.current = (ref: DroppedFileRef) => {
+    const rawPath = (ref.path || "").trim();
+    if (!rawPath) return;
+    const origin = makeOriginDraftUpdaters();
+    const norm = rawPath.replace(/\\/g, "/");
+    const baseLabel =
+      ref.label?.trim() || norm.replace(/\/+$/, "").split("/").filter(Boolean).pop() || norm;
+    const lineTag = ref.lineTag?.trim() || undefined;
+    const chipLabel =
+      lineTag && !baseLabel.includes(lineTag) ? `${baseLabel}:${lineTag}` : baseLabel;
+    const chipValue = lineTag ? `${norm}#${lineTag}` : norm;
+    origin.appendChip({
+      id: `file:${chipValue}`,
+      kind: "file",
+      label: chipLabel,
+      value: chipValue,
+    });
+    textareaRef.current?.focus();
+    showToast(
+      pick(`已填入 @ 引用：${chipLabel}`, `Inserted @ mention: ${chipLabel}`),
+      "ok"
+    );
+  };
+
+  useEffect(() => {
+    const onAttachMention = (e: Event) => {
+      if (e.defaultPrevented) return;
+      const cardEl = composerCardRef.current;
+      if (!cardEl) return;
+      const rect = cardEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      if (document.querySelector("dialog[open]") && !cardEl.closest("dialog[open]")) return;
+      const detail = (e as CustomEvent<DroppedFileRef>).detail;
+      if (!detail?.path) return;
+      e.preventDefault();
+      attachFileMentionRef.current(detail);
+    };
+    window.addEventListener("wf:attach-composer-file-ref", onAttachMention);
+    return () => window.removeEventListener("wf:attach-composer-file-ref", onAttachMention);
+  }, []);
 
   // Native Tauri v2 OS drag-and-drop bridge (WebView2 swallows HTML5 drop when dragDropEnabled=true;
   // under `unstable` multi-webview, drops arrive on WebviewEvent / `tauri://drag-*` instead of WindowEvent)
@@ -1992,6 +2036,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
           ref={textareaRef}
           className="composer-textarea"
           data-testid={inputTestId}
+          aria-label={placeholder || pick("输入消息或指令", "Type a message or instruction")}
           rows={1}
           placeholder={placeholder}
           value={text}
@@ -2236,23 +2281,30 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
             ) : (
               <SelectPopover
                 size="pill"
-                mono
                 preferDirection="up"
-                minMenuWidth={196}
+                minMenuWidth={208}
                 className="composer-provider-pill"
+                leadingIcon={<HarnessAvatar providerId={providerId} size={13.5} />}
                 title={
                   providerId
-                    ? pick(`会话引擎：${providerId}（切换自动保留界面历史）`, `Session Engine: ${providerId} (switching preserves visible history)`)
+                    ? pick(
+                        `会话引擎：${resolveProviderDisplayName(providerId, providers, isEn)} (${providerId})`,
+                        `Session Engine: ${resolveProviderDisplayName(providerId, providers, isEn)} (${providerId})`
+                      )
                     : pick("切换当前会话引擎（自动保留界面历史）", "Switch session engine (preserves visible history)")
                 }
                 value={providerId}
                 options={providers.map((p): SelectOption => {
                   const pid = p.provider_id || p.id || "";
+                  const friendly = resolveProviderDisplayName(pid, providers, isEn);
                   return {
                     value: pid,
-                    label: pid,
+                    label: friendly,
+                    shortLabel: friendly,
+                    icon: <HarnessAvatar providerId={pid} icon={p.icon} size={14} />,
                     badge: p.available ? pick("就绪", "Ready") : pick("未装", "Missing"),
                     disabled: !p.available,
+                    statusDot: "none",
                   };
                 })}
                 onChange={(val) => onChangeProvider(val)}
@@ -2406,17 +2458,21 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                 <span className="composer-overflow-label">{pick("会话引擎", "Session Engine")}</span>
                 <SelectPopover
                   size="sm"
-                  mono
                   preferDirection="up"
-                  minMenuWidth={184}
+                  minMenuWidth={196}
+                  leadingIcon={<HarnessAvatar providerId={providerId} size={13} />}
                   value={providerId}
                   options={providers.map((p): SelectOption => {
                     const pid = p.provider_id || p.id || "";
+                    const friendly = resolveProviderDisplayName(pid, providers, isEn);
                     return {
                       value: pid,
-                      label: pid,
+                      label: friendly,
+                      shortLabel: friendly,
+                      icon: <HarnessAvatar providerId={pid} icon={p.icon} size={13.5} />,
                       badge: p.available ? pick("就绪", "Ready") : pick("未装", "Missing"),
                       disabled: !p.available,
+                      statusDot: "none",
                     };
                   })}
                   onChange={(val) => onChangeProvider(val)}

@@ -22,6 +22,7 @@ pub mod memory;
 pub mod mock_acp;
 pub mod orchestrator;
 pub mod paths;
+pub mod plugin_hub;
 pub mod privacy;
 pub mod process_guard;
 pub mod program;

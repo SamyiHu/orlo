@@ -1,5 +1,26 @@
 import { useEffect, useRef, useState } from "react";
-import { loadUiPrefs } from "./uiPrefs";
+import { loadUiPrefs, subscribeUiPrefs } from "./uiPrefs";
+
+/** Minimum interval (ms) between React state commits while streaming (~28 FPS calm editorial cadence). */
+const MIN_STREAM_COMMIT_MS = 36;
+
+let cachedPrefsSkipMotion: boolean | null = null;
+let subscribedPrefsOnce = false;
+
+function getCachedPrefsSkipMotion(): boolean {
+  if (typeof window === "undefined") return true;
+  if (!subscribedPrefsOnce) {
+    subscribedPrefsOnce = true;
+    subscribeUiPrefs((next) => {
+      cachedPrefsSkipMotion = Boolean(next.reduceMotion || !next.chatEffects);
+    });
+  }
+  if (cachedPrefsSkipMotion === null) {
+    const prefs = loadUiPrefs();
+    cachedPrefsSkipMotion = Boolean(prefs.reduceMotion || !prefs.chatEffects);
+  }
+  return cachedPrefsSkipMotion;
+}
 
 /**
  * Compute how many UTF-16 code units to reveal on a single animation frame
@@ -45,9 +66,7 @@ function shouldSkipStreamAnimation(): boolean {
   if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
     return true;
   }
-  const prefs = loadUiPrefs();
-  if (prefs.reduceMotion || !prefs.chatEffects) return true;
-  return false;
+  return getCachedPrefsSkipMotion();
 }
 
 export interface SmoothStreamResult {
@@ -99,7 +118,7 @@ export function useSmoothStreamText(
     if (revealedRef.current >= targetText.length) return;
 
     let rafId = 0;
-    let lastTs = performance.now();
+    let lastCommitTs = performance.now();
 
     const tick = (now: number) => {
       const target = targetRef.current;
@@ -108,10 +127,17 @@ export function useSmoothStreamText(
       if (backlog <= 0) {
         return;
       }
-      const dt = Math.max(4, now - lastTs);
-      lastTs = now;
-      const step = computeRevealStep(backlog, dt);
-      const next = clampToCodepointBoundary(target, cur + step);
+      const elapsed = now - lastCommitTs;
+      const stepIfNow = computeRevealStep(backlog, Math.max(16.67, elapsed));
+      const finishesNow = cur + stepIfNow >= target.length;
+
+      if (!finishesNow && elapsed < MIN_STREAM_COMMIT_MS) {
+        rafId = window.requestAnimationFrame(tick);
+        return;
+      }
+
+      lastCommitTs = now;
+      const next = clampToCodepointBoundary(target, cur + stepIfNow);
       revealedRef.current = next;
       setRevealedLen(next);
       if (next < target.length) {

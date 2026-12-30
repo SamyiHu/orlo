@@ -17,11 +17,18 @@ import { api } from "../api/client";
 import { useRunStore } from "../stores/runStore";
 import { openUrlInBuiltinBrowser, openUrlInExternalBrowser } from "../utils/browserNav";
 import { setFileRefDragData } from "../utils/droppedFileRefs";
+import {
+  BINARY_PREVIEW_BLOCKED_EXTS,
+  parseInlineFileCodeCandidate,
+} from "../utils/fileRefPaths";
 import { parseWebAddressCandidate, splitInlineTextLinks } from "../utils/webLinks";
+import { openFileRefContextMenu } from "./FileRefContextMenuHost";
 import {
   matchDisplayMathBlock,
+  matchIncompleteTrailingLink,
   parseInlineMathSpan,
-  splitMarkdownFences,
+  splitMarkdownStableBlocks,
+  type MarkdownSegment,
 } from "../utils/markdownStream";
 import { isAsciiDiagram } from "../utils/asciiDiagram";
 import {
@@ -73,40 +80,83 @@ function parseFileHref(rawHref: string): ParsedFileHref {
 }
 
 function renderFileLinkIcon(ext: string, isDir: boolean): React.ReactNode {
-  if (isDir) return <FolderOpen size={13.5} className="md-file-icon" aria-hidden="true" />;
-  if (["xlsx", "xls", "csv", "tsv"].includes(ext)) {
-    return <FileSpreadsheet size={13.5} className="md-file-icon" aria-hidden="true" />;
+  if (isDir) return <FolderOpen size={13} className="md-file-icon is-dir" aria-hidden="true" />;
+  if (["md", "mdx", "markdown"].includes(ext)) {
+    return (
+      <svg
+        width="13"
+        height="13"
+        viewBox="0 0 16 16"
+        fill="none"
+        className="md-file-icon is-md"
+        aria-hidden="true"
+      >
+        <path
+          d="M1.8 11.4V4.6h1.45l2.05 2.75L7.35 4.6H8.8v6.8H7.35V7.15L5.3 9.75 3.25 7.15v4.25H1.8Z"
+          fill="currentColor"
+        />
+        <path
+          d="M12.35 4.6v5.15m0 0-1.65-1.7m1.65 1.7 1.65-1.7"
+          stroke="currentColor"
+          strokeWidth="1.45"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+  if (["json", "jsonl"].includes(ext)) {
+    return (
+      <svg
+        width="13"
+        height="13"
+        viewBox="0 0 16 16"
+        fill="none"
+        className="md-file-icon is-json"
+        aria-hidden="true"
+      >
+        <path
+          d="M6.1 3.3c-1.1 0-1.55.55-1.55 1.5v1.65c0 .75-.35 1.25-1.15 1.55.8.3 1.15.8 1.15 1.55v1.65c0 .95.45 1.5 1.55 1.5M9.9 3.3c1.1 0 1.55.55 1.55 1.5v1.65c0 .75.35 1.25 1.15 1.55-.8.3-1.15.8-1.15 1.55v1.65c0 .95-.45 1.5-1.55 1.5"
+          stroke="currentColor"
+          strokeWidth="1.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+  if (["xlsx", "xls", "csv", "tsv", "ods"].includes(ext)) {
+    return <FileSpreadsheet size={13} className="md-file-icon is-sheet" aria-hidden="true" />;
   }
   if (["zip", "tar", "gz", "tgz", "7z", "rar", "bz2", "xz"].includes(ext)) {
-    return <FileArchive size={13.5} className="md-file-icon" aria-hidden="true" />;
+    return <FileArchive size={13} className="md-file-icon is-archive" aria-hidden="true" />;
   }
   if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svg"].includes(ext)) {
-    return <FileImage size={13.5} className="md-file-icon" aria-hidden="true" />;
+    return <FileImage size={13} className="md-file-icon is-image" aria-hidden="true" />;
   }
   if (["mp4", "m4v", "webm", "mov", "mp3", "wav", "ogg"].includes(ext)) {
-    return <Film size={13.5} className="md-file-icon" aria-hidden="true" />;
+    return <Film size={13} className="md-file-icon is-media" aria-hidden="true" />;
   }
   if (["html", "htm"].includes(ext)) {
-    return <Globe size={13.5} className="md-file-icon" aria-hidden="true" />;
+    return <Globe size={13} className="md-file-icon is-code" aria-hidden="true" />;
   }
-  if (["json", "jsonl", "yaml", "yml", "toml", "xml", "svd"].includes(ext)) {
-    return <FileJson size={13.5} className="md-file-icon" aria-hidden="true" />;
+  if (["yaml", "yml", "toml", "xml", "svd"].includes(ext)) {
+    return <FileJson size={13} className="md-file-icon is-json" aria-hidden="true" />;
   }
   if (
-    ["rs", "ts", "tsx", "js", "jsx", "py", "c", "h", "cpp", "hpp", "css", "html", "sh", "ps1", "sql"].includes(ext)
+    ["rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "c", "h", "cpp", "hpp", "go", "java", "css", "scss", "vue", "svelte", "sh", "ps1", "sql"].includes(ext)
   ) {
-    return <FileCode2 size={13.5} className="md-file-icon" aria-hidden="true" />;
+    return <FileCode2 size={13} className="md-file-icon is-code" aria-hidden="true" />;
   }
-  if (["md", "txt", "log"].includes(ext)) {
-    return <FileText size={13.5} className="md-file-icon" aria-hidden="true" />;
+  if (["txt", "log", "pdf", "doc", "docx", "pptx"].includes(ext)) {
+    return <FileText size={13} className="md-file-icon is-doc" aria-hidden="true" />;
   }
-  return <File size={13.5} className="md-file-icon" aria-hidden="true" />;
+  return <File size={13} className="md-file-icon" aria-hidden="true" />;
 }
 
-const BINARY_EXECUTABLE_EXTS = new Set(["exe", "msi", "dll", "sys", "bin", "iso", "dmg", "app"]);
 const BARE_FILE_URI_RE = /(file:\/\/\/[^\s<>)"'`]+)/gi;
 
-const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }) => {
+const FileLinkChip: React.FC<{ label: string; href: string }> = React.memo(({ label, href }) => {
   const { pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const parsed = React.useMemo(() => parseFileHref(href), [href]);
@@ -114,6 +164,8 @@ const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }
 
   const handleClick = async (e: React.MouseEvent<HTMLButtonElement>) => {
     e.preventDefault();
+    const activeCwd = (window as unknown as { __WF_ACTIVE_WORKSPACE_CWD__?: string })
+      .__WF_ACTIVE_WORKSPACE_CWD__;
     if (e.shiftKey) {
       try {
         await navigator.clipboard?.writeText(parsed.displayPath);
@@ -123,16 +175,17 @@ const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }
       }
       return;
     }
-    const isBinaryExec = BINARY_EXECUTABLE_EXTS.has(parsed.ext);
+    const isBinaryExec = BINARY_PREVIEW_BLOCKED_EXTS.has(parsed.ext);
     if (!e.altKey && !parsed.isDir && !isBinaryExec) {
       const ev = new CustomEvent("wf:preview-local-file", {
         cancelable: true,
         detail: {
-          href,
+          href: /^file:\/\//i.test(href) ? href : undefined,
           path: parsed.localPath,
           displayPath: parsed.displayPath,
           label: cleanLabel,
           lineTag: parsed.lineTag,
+          cwd: activeCwd,
         },
       });
       const notHandled = window.dispatchEvent(ev);
@@ -141,9 +194,10 @@ const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }
       }
     }
     try {
-      const activeCwd = (window as unknown as { __WF_ACTIVE_WORKSPACE_CWD__?: string })
-        .__WF_ACTIVE_WORKSPACE_CWD__;
-      const res = await api.revealLocalPath(href, activeCwd);
+      const res = await api.revealLocalPath(
+        /^file:\/\//i.test(href) ? href : parsed.localPath,
+        activeCwd
+      );
       showToast(
         isBinaryExec
           ? pick(
@@ -169,6 +223,7 @@ const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }
     <button
       type="button"
       className="md-file-link"
+      data-testid="md-file-link"
       draggable
       onDragStart={(e) => {
         setFileRefDragData(
@@ -178,29 +233,28 @@ const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }
             label: cleanLabel,
             lineTag: parsed.lineTag || undefined,
           },
-          href
+          /^file:\/\//i.test(href) ? href : undefined
         );
       }}
+      onContextMenu={(e) =>
+        openFileRefContextMenu(e, {
+          path: parsed.localPath,
+          href: /^file:\/\//i.test(href) ? href : undefined,
+          label: cleanLabel,
+          lineTag: parsed.lineTag || undefined,
+          isDir: parsed.isDir,
+        })
+      }
       title={`${parsed.displayPath}${parsed.lineTag ? ` (${parsed.lineTag})` : ""}\n${
         parsed.isDir
           ? pick(
-              "点击在资源管理器中打开 · 拖拽至输入框引用 · Shift+点击复制路径",
-              "Click to open in File Explorer · Drag to composer · Shift+Click to copy path"
+              "点击打开目录 · 右键更多操作 · 拖拽至输入框引用",
+              "Click to reveal folder · Right-click for actions · Drag to composer"
             )
-          : ["md", "mdx", "markdown"].includes(parsed.ext)
-            ? pick(
-                "点击在右侧渲染预览与编辑 Markdown · 拖拽至输入框引用 · Alt+点击定位 · Shift+点击复制路径",
-                "Click to preview/edit Markdown · Drag to composer · Alt+Click to reveal · Shift+Click to copy path"
-              )
-            : ["html", "htm", "png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "pdf", "mp4", "webm", "mov", "mp3", "wav"].includes(parsed.ext)
-              ? pick(
-                  "点击在右侧直接内联预览 · 拖拽至输入框引用 · Alt+点击定位 · Shift+点击复制路径",
-                  "Click to preview inline · Drag to composer · Alt+Click to reveal · Shift+Click to copy path"
-                )
-              : pick(
-                  "点击在右侧内联预览代码 · 拖拽至输入框引用 · Alt+点击定位 · Shift+点击复制路径",
-                  "Click to preview code · Drag to composer · Alt+Click to reveal · Shift+Click to copy path"
-                )
+          : pick(
+              "点击在右侧检视台预览 · 右键打开文件菜单 · 拖拽至输入框引用",
+              "Click to preview in inspector · Right-click for file menu · Drag to composer"
+            )
       }`}
       onClick={(e) => void handleClick(e)}
     >
@@ -209,14 +263,14 @@ const FileLinkChip: React.FC<{ label: string; href: string }> = ({ label, href }
       {parsed.lineTag && <span className="md-file-line mono">{parsed.lineTag}</span>}
     </button>
   );
-};
+});
 
 const WebLinkInline: React.FC<{
   href: string;
   children: React.ReactNode;
   codeChip?: boolean;
   isBareUrl?: boolean;
-}> = ({ href, children, codeChip = false, isBareUrl = false }) => {
+}> = React.memo(({ href, children, codeChip = false, isBareUrl = false }) => {
   const { pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
 
@@ -266,7 +320,7 @@ const WebLinkInline: React.FC<{
       </button>
     </span>
   );
-};
+});
 
 function findClosingParen(text: string, openIdx: number): number {
   let depth = 0;
@@ -283,17 +337,19 @@ function findClosingParen(text: string, openIdx: number): number {
   return -1;
 }
 
-function renderInline(text: string, depth = 0): React.ReactNode[] {
+function renderInline(text: string, depth = 0, isStreamingLine = false): React.ReactNode[] {
   if (!text || depth > 4) return [text];
   const out: React.ReactNode[] = [];
   let i = 0;
   let plain = "";
   let keySeq = 0;
 
-  const flushPlain = () => {
+  const flushPlain = (atLineEnd = false) => {
     if (!plain) return;
     const segments = splitInlineTextLinks(plain);
-    for (const seg of segments) {
+    for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+      const seg = segments[sIdx];
+      const isLastSegAtCursor = isStreamingLine && atLineEnd && sIdx === segments.length - 1;
       if (seg.type === "text") {
         if (/file:\/\/\//i.test(seg.text)) {
           let lastIdx = 0;
@@ -306,6 +362,18 @@ function renderInline(text: string, depth = 0): React.ReactNode[] {
                   {seg.text.slice(lastIdx, m.index)}
                 </React.Fragment>
               );
+            }
+            const reachesCursorEnd = isLastSegAtCursor && m.index + m[1].length === seg.text.length;
+            if (reachesCursorEnd) {
+              // Hold bare file:/// token in calm monospace until a space/punctuation or stream end
+              // so basename & folder/file icons never flip on every streamed `/` character.
+              out.push(
+                <code key={`pbf-${depth}-${keySeq++}`} className="md-inline-code mono">
+                  {m[1]}
+                </code>
+              );
+              lastIdx = m.index + m[1].length;
+              continue;
             }
             const uri = m[1].replace(/[.,;!?]+$/, "");
             const trimmedLen = m[1].length - uri.length;
@@ -377,13 +445,39 @@ function renderInline(text: string, depth = 0): React.ReactNode[] {
             </WebLinkInline>
           );
         } else {
-          out.push(
-            <code key={`c-${depth}-${keySeq++}`} className="md-inline-code mono">
-              {codeContent}
-            </code>
-          );
+          const fileTarget = parseInlineFileCodeCandidate(codeContent);
+          if (fileTarget) {
+            out.push(
+              <FileLinkChip
+                key={`cfile-${depth}-${keySeq++}`}
+                label={fileTarget.label}
+                href={fileTarget.lineTag ? `${fileTarget.path}#${fileTarget.lineTag}` : fileTarget.path}
+              />
+            );
+          } else {
+            out.push(
+              <code key={`c-${depth}-${keySeq++}`} className="md-inline-code mono">
+                {codeContent}
+              </code>
+            );
+          }
         }
         i = end + 1;
+        continue;
+      } else if (
+        isStreamingLine &&
+        end < 0 &&
+        text[i + 1] !== "`" &&
+        text.length - i <= 160
+      ) {
+        // Render unclosed trailing `code token inside its pill from char 1 (no font/padding jump on close)
+        flushPlain();
+        out.push(
+          <code key={`cp-${depth}-${keySeq++}`} className="md-inline-code mono">
+            {text.slice(i + 1)}
+          </code>
+        );
+        i = text.length;
         continue;
       }
     }
@@ -433,6 +527,20 @@ function renderInline(text: string, depth = 0): React.ReactNode[] {
               </WebLinkInline>
             );
             i = closeParen + 1;
+            continue;
+          }
+        } else if (isStreamingLine) {
+          const pendingHit = matchIncompleteTrailingLink(text, i);
+          if (pendingHit) {
+            flushPlain();
+            const cleanPendingLabel =
+              pendingHit.label.replace(/^`(.+)`$/, "$1").trim() || pendingHit.label;
+            out.push(
+              <span key={`pl-${depth}-${keySeq++}`} className="md-pending-link">
+                {cleanPendingLabel}
+              </span>
+            );
+            i = pendingHit.endIdx;
             continue;
           }
         }
@@ -488,7 +596,7 @@ function renderInline(text: string, depth = 0): React.ReactNode[] {
     i += 1;
   }
 
-  flushPlain();
+  flushPlain(true);
   return out;
 }
 
@@ -596,174 +704,215 @@ const FencedCode: React.FC<{ lang: string; code: string; open?: boolean }> = Rea
   }
 );
 
-const AgentMarkdownInner: React.FC<{ content: string }> = ({ content }) => {
+const MemoMarkdownBlock: React.FC<{
+  segment: MarkdownSegment;
+  segIdx: number;
+  isStreamingTail: boolean;
+}> = React.memo(
+  ({ segment, segIdx, isStreamingTail }) => {
+    if (segment.type === "code") {
+      return (
+        <FencedCode
+          lang={segment.lang}
+          code={segment.code}
+          open={segment.open}
+        />
+      );
+    }
+
+    const lines = segment.text.split("\n");
+    const lastLineIdx = lines.length - 1;
+    const nodes: React.ReactNode[] = [];
+    let listItems: React.ReactNode[] = [];
+    let ordered = false;
+    let tableSkipUntil = -1;
+
+    const flushList = (keyPrefix: string) => {
+      if (!listItems.length) return;
+      nodes.push(
+        ordered ? (
+          <ol key={`${keyPrefix}-ol`} className="md-list">
+            {listItems}
+          </ol>
+        ) : (
+          <ul key={`${keyPrefix}-ul`} className="md-list">
+            {listItems}
+          </ul>
+        )
+      );
+      listItems = [];
+    };
+
+    lines.forEach((rawLine, lineIdx) => {
+      if (lineIdx <= tableSkipUntil) return;
+      const line = rawLine.trimEnd();
+      const trimmed = line.trim();
+      const key = `${segIdx}-${lineIdx}`;
+      const isTailLine = isStreamingTail && lineIdx === lastLineIdx;
+
+      if (!trimmed) {
+        flushList(key);
+        return;
+      }
+
+      // Horizontal rule: ---, ***, ___
+      if (/^([-*_])(?:\s*\1){2,}$/.test(trimmed)) {
+        flushList(key);
+        nodes.push(<div key={key} className="md-hr" role="separator" />);
+        return;
+      }
+
+      // Display math block: $$...$$ or \[...\]
+      if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
+        const mathBlock = matchDisplayMathBlock(lines, lineIdx);
+        if (mathBlock) {
+          flushList(key);
+          tableSkipUntil = mathBlock.endLineIdx;
+          nodes.push(<BlockMathFormula key={key} tex={mathBlock.tex} />);
+          return;
+        }
+      }
+
+      // GFM pipe table: header row + delimiter row (|---|---|) + body rows.
+      if (
+        trimmed.includes("|") &&
+        lineIdx + 1 < lines.length &&
+        isTableSeparator(lines[lineIdx + 1])
+      ) {
+        flushList(key);
+        const headerCells = splitTableRow(trimmed);
+        const aligns = splitTableRow(lines[lineIdx + 1]).map(tableAlign);
+        const bodyRows: string[][] = [];
+        let j = lineIdx + 2;
+        while (j < lines.length) {
+          const rowLine = lines[j].trim();
+          if (!rowLine || !rowLine.includes("|")) break;
+          bodyRows.push(splitTableRow(rowLine));
+          j += 1;
+        }
+        tableSkipUntil = j - 1;
+        const tableReachesTail = isStreamingTail && tableSkipUntil === lastLineIdx;
+        nodes.push(
+          <div key={key} className="md-table-wrap">
+            <table className="md-table">
+              <thead>
+                <tr>
+                  {headerCells.map((cell, ci) => (
+                    <th key={ci} style={{ textAlign: aligns[ci] }}>
+                      {renderInline(cell, 0, false)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              {bodyRows.length > 0 && (
+                <tbody>
+                  {bodyRows.map((row, ri) => {
+                    const isLastRow = tableReachesTail && ri === bodyRows.length - 1;
+                    return (
+                      <tr key={ri}>
+                        {headerCells.map((_, ci) => (
+                          <td key={ci} style={{ textAlign: aligns[ci] }}>
+                            {renderInline(row[ci] ?? "", 0, isLastRow)}
+                          </td>
+                        ))}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              )}
+            </table>
+          </div>
+        );
+        return;
+      }
+
+      const h = trimmed.match(/^(#{1,6})\s+(.+)$/);
+      if (h) {
+        flushList(key);
+        const lvl = h[1].length;
+        nodes.push(
+          <div key={key} className={`md-h md-h${lvl}`}>
+            {renderInline(h[2], 0, isTailLine)}
+          </div>
+        );
+        return;
+      }
+
+      const ul = trimmed.match(/^[-*•]\s+(.+)$/);
+      if (ul) {
+        if (ordered && listItems.length) flushList(key);
+        ordered = false;
+        listItems.push(<li key={key}>{renderInline(ul[1], 0, isTailLine)}</li>);
+        return;
+      }
+
+      const ol = trimmed.match(/^\d+\.\s+(.+)$/);
+      if (ol) {
+        if (!ordered && listItems.length) flushList(key);
+        ordered = true;
+        listItems.push(<li key={key}>{renderInline(ol[1], 0, isTailLine)}</li>);
+        return;
+      }
+
+      const bq = trimmed.match(/^>\s?(.*)$/);
+      if (bq) {
+        flushList(key);
+        nodes.push(
+          <blockquote key={key} className="md-quote">
+            {renderInline(bq[1], 0, isTailLine)}
+          </blockquote>
+        );
+        return;
+      }
+
+      flushList(key);
+      nodes.push(
+        <p key={key} className="md-p">
+          {renderInline(trimmed, 0, isTailLine)}
+        </p>
+      );
+    });
+
+    flushList(`${segIdx}-end`);
+    return <>{nodes}</>;
+  },
+  (prev, next) => {
+    if (prev.segIdx !== next.segIdx || prev.isStreamingTail !== next.isStreamingTail) {
+      return false;
+    }
+    if (prev.segment.type !== next.segment.type) return false;
+    if (prev.segment.type === "code" && next.segment.type === "code") {
+      return (
+        prev.segment.lang === next.segment.lang &&
+        prev.segment.code === next.segment.code &&
+        prev.segment.open === next.segment.open
+      );
+    }
+    if (prev.segment.type === "text" && next.segment.type === "text") {
+      return prev.segment.text === next.segment.text;
+    }
+    return false;
+  }
+);
+
+const AgentMarkdownInner: React.FC<{ content: string; isStreaming?: boolean }> = ({
+  content,
+  isStreaming = false,
+}) => {
   if (!content) return null;
-  const segments = splitMarkdownFences(content);
+  const blocks = splitMarkdownStableBlocks(content);
+  const lastIdx = blocks.length - 1;
 
   return (
     <div className="md-root">
-      {segments.map((segment, segIdx) => {
-        if (segment.type === "code") {
-          return (
-            <FencedCode
-              key={segIdx}
-              lang={segment.lang}
-              code={segment.code}
-              open={segment.open}
-            />
-          );
-        }
-
-        const lines = segment.text.split("\n");
-        const nodes: React.ReactNode[] = [];
-        let listItems: React.ReactNode[] = [];
-        let ordered = false;
-        let tableSkipUntil = -1;
-
-        const flushList = (keyPrefix: string) => {
-          if (!listItems.length) return;
-          nodes.push(
-            ordered ? (
-              <ol key={`${keyPrefix}-ol`} className="md-list">
-                {listItems}
-              </ol>
-            ) : (
-              <ul key={`${keyPrefix}-ul`} className="md-list">
-                {listItems}
-              </ul>
-            )
-          );
-          listItems = [];
-        };
-
-        lines.forEach((rawLine, lineIdx) => {
-          if (lineIdx <= tableSkipUntil) return;
-          const line = rawLine.trimEnd();
-          const trimmed = line.trim();
-          const key = `${segIdx}-${lineIdx}`;
-
-          if (!trimmed) {
-            flushList(key);
-            return;
-          }
-
-          // Horizontal rule: ---, ***, ___
-          if (/^([-*_])(?:\s*\1){2,}$/.test(trimmed)) {
-            flushList(key);
-            nodes.push(<div key={key} className="md-hr" role="separator" />);
-            return;
-          }
-
-          // Display math block: $$...$$ or \[...\]
-          if (trimmed.startsWith("$$") || trimmed.startsWith("\\[")) {
-            const mathBlock = matchDisplayMathBlock(lines, lineIdx);
-            if (mathBlock) {
-              flushList(key);
-              tableSkipUntil = mathBlock.endLineIdx;
-              nodes.push(<BlockMathFormula key={key} tex={mathBlock.tex} />);
-              return;
-            }
-          }
-
-          // GFM pipe table: header row + delimiter row (|---|---|) + body rows.
-          if (
-            trimmed.includes("|") &&
-            lineIdx + 1 < lines.length &&
-            isTableSeparator(lines[lineIdx + 1])
-          ) {
-            flushList(key);
-            const headerCells = splitTableRow(trimmed);
-            const aligns = splitTableRow(lines[lineIdx + 1]).map(tableAlign);
-            const bodyRows: string[][] = [];
-            let j = lineIdx + 2;
-            while (j < lines.length) {
-              const rowLine = lines[j].trim();
-              if (!rowLine || !rowLine.includes("|")) break;
-              bodyRows.push(splitTableRow(rowLine));
-              j += 1;
-            }
-            tableSkipUntil = j - 1;
-            nodes.push(
-              <div key={key} className="md-table-wrap">
-                <table className="md-table">
-                  <thead>
-                    <tr>
-                      {headerCells.map((cell, ci) => (
-                        <th key={ci} style={{ textAlign: aligns[ci] }}>
-                          {renderInline(cell)}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  {bodyRows.length > 0 && (
-                    <tbody>
-                      {bodyRows.map((row, ri) => (
-                        <tr key={ri}>
-                          {headerCells.map((_, ci) => (
-                            <td key={ci} style={{ textAlign: aligns[ci] }}>
-                              {renderInline(row[ci] ?? "")}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  )}
-                </table>
-              </div>
-            );
-            return;
-          }
-
-          const h = trimmed.match(/^(#{1,6})\s+(.+)$/);
-          if (h) {
-            flushList(key);
-            const lvl = h[1].length;
-            nodes.push(
-              <div key={key} className={`md-h md-h${lvl}`}>
-                {renderInline(h[2])}
-              </div>
-            );
-            return;
-          }
-
-          const ul = trimmed.match(/^[-*•]\s+(.+)$/);
-          if (ul) {
-            if (ordered && listItems.length) flushList(key);
-            ordered = false;
-            listItems.push(<li key={key}>{renderInline(ul[1])}</li>);
-            return;
-          }
-
-          const ol = trimmed.match(/^\d+\.\s+(.+)$/);
-          if (ol) {
-            if (!ordered && listItems.length) flushList(key);
-            ordered = true;
-            listItems.push(<li key={key}>{renderInline(ol[1])}</li>);
-            return;
-          }
-
-          const bq = trimmed.match(/^>\s?(.*)$/);
-          if (bq) {
-            flushList(key);
-            nodes.push(
-              <blockquote key={key} className="md-quote">
-                {renderInline(bq[1])}
-              </blockquote>
-            );
-            return;
-          }
-
-          flushList(key);
-          nodes.push(
-            <p key={key} className="md-p">
-              {renderInline(trimmed)}
-            </p>
-          );
-        });
-
-        flushList(`${segIdx}-end`);
-        return <React.Fragment key={segIdx}>{nodes}</React.Fragment>;
-      })}
+      {blocks.map((segment, segIdx) => (
+        <MemoMarkdownBlock
+          key={segIdx}
+          segment={segment}
+          segIdx={segIdx}
+          isStreamingTail={Boolean(isStreaming && segIdx === lastIdx)}
+        />
+      ))}
     </div>
   );
 };

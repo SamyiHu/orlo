@@ -45,6 +45,13 @@
 }
 
 :root[data-style="apple"][data-theme="light"] {
+  --sel-seg-bg: #ffffff;
+  --sel-seg-border: rgba(0, 0, 0, 0.075);
+  --sel-seg-shadow: 0 1px 3px rgba(0, 0, 0, 0.06), 0 1px 1px rgba(0, 0, 0, 0.03);
+  --sel-menu-bg: rgba(0, 0, 0, 0.055);
+  --sel-menu-border: transparent;
+  --sel-menu-shadow: none;
+  --selection-bg: color-mix(in srgb, var(--accent) 16%, transparent);
   --shell-rail-bg: #f5f5f7;
   --shell-card-bg: #ffffff;
   --shell-card-border: rgba(0, 0, 0, 0.065);
@@ -76,6 +83,12 @@
 }
 
 :root[data-style="apple"][data-theme="dark"] {
+  --sel-seg-bg: #2c2c31;
+  --sel-seg-border: rgba(255, 255, 255, 0.11);
+  --sel-seg-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 3px rgba(0, 0, 0, 0.30);
+  --sel-menu-bg: rgba(255, 255, 255, 0.08);
+  --sel-menu-border: rgba(255, 255, 255, 0.07);
+  --sel-menu-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
   --shell-rail-bg: #161618;
   --shell-card-bg: #1e1e22;
   --shell-card-border: rgba(255, 255, 255, 0.085);
@@ -120,7 +133,7 @@
   --radius-card: 16px;
   --radius-control: 999px;
   --radius-btn: 999px;
-  --radius-input: 14px;
+  --radius-input: 10px;
   --radius-chip: 8px;
   --radius-seg: 999px;
   --radius-seg-item: 999px;
@@ -165,6 +178,18 @@
   --tonal-active-text: #041e49;
   --tonal-active-border: transparent;
   --tonal-active-shadow: none;
+  --sel-seg-bg: #d3e3fd;
+  --sel-seg-text: #041e49;
+  --sel-seg-border: transparent;
+  --sel-seg-shadow: none;
+  --sel-menu-bg: rgba(11, 87, 208, 0.09);
+  --sel-menu-border: transparent;
+  --sel-menu-shadow: none;
+  --sel-nav-bg: rgba(11, 87, 208, 0.11);
+  --sel-chip-bg: #d3e3fd;
+  --sel-chip-border: transparent;
+  --sel-chip-text: #041e49;
+  --selection-bg: color-mix(in srgb, var(--accent) 14%, transparent);
   --composer-border: #dce3ee;
   --composer-shadow: 0 3px 14px rgba(11, 87, 208, 0.05), 0 1px 2px rgba(0, 0, 0, 0.025);
   --composer-shadow-focus: var(--composer-shadow);
@@ -203,6 +228,17 @@
   --tonal-active-text: #c2e7ff;
   --tonal-active-border: transparent;
   --tonal-active-shadow: none;
+  --sel-seg-bg: #004a77;
+  --sel-seg-text: #c2e7ff;
+  --sel-seg-border: transparent;
+  --sel-seg-shadow: none;
+  --sel-menu-bg: rgba(168, 199, 250, 0.12);
+  --sel-menu-border: transparent;
+  --sel-menu-shadow: none;
+  --sel-nav-bg: rgba(168, 199, 250, 0.14);
+  --sel-chip-bg: #004a77;
+  --sel-chip-border: transparent;
+  --sel-chip-text: #c2e7ff;
   --composer-border: rgba(168, 199, 250, 0.14);
   --composer-shadow: 0 6px 20px rgba(0, 0, 0, 0.34), 0 1px 3px rgba(0, 0, 0, 0.22);
   --composer-shadow-focus: var(--composer-shadow);
@@ -240,6 +276,7 @@
 }
 
 :root[data-style="soft"][data-theme="light"] {
+  --selection-bg: color-mix(in srgb, var(--accent) 15%, transparent);
   --shell-rail-bg: #f4f3ef;
   --shell-card-bg: #ffffff;
   --shell-card-border: rgba(28, 25, 23, 0.055);
@@ -327,9 +364,15 @@
   --tonal-active-text: var(--text);
   --tonal-active-border: var(--border-strong);
   --tonal-active-shadow: none;
+  --sel-seg-bg: var(--bg-elevated);
+  --sel-seg-text: var(--text);
+  --sel-seg-border: var(--border-strong);
+  --sel-seg-shadow: none;
+  --sel-nav-border: var(--border-subtle);
 }
 
 :root[data-style="graphite"][data-theme="light"] {
+  --selection-bg: color-mix(in srgb, var(--accent) 15%, rgba(15, 23, 42, 0.04));
   --shell-rail-bg: #f1f3f5;
   --shell-card-bg: #ffffff;
   --shell-card-border: rgba(15, 23, 42, 0.11);
@@ -466,6 +509,8 @@ h1, h2, h3, h4,
 .composer-popover,
 .composer-plus-menu,
 .ade-usage-popover,
+.ade-u3-popover .ade-u3-card,
+.ade-file-ctx-menu,
 .ade-thread-menu,
 .ade-thread-hover-card,
 .sp-popover,
@@ -518,7 +563,11 @@ h1, h2, h3, h4,
 :root[data-has-wallpaper="chat"] .ade-queue-dock,
 :root[data-has-wallpaper="all"] .ade-queue-dock,
 :root[data-has-wallpaper="chat"] .ade-thread-hover-card,
-:root[data-has-wallpaper="all"] .ade-thread-hover-card {
+:root[data-has-wallpaper="all"] .ade-thread-hover-card,
+:root[data-has-wallpaper="chat"] .ade-file-ctx-menu,
+:root[data-has-wallpaper="all"] .ade-file-ctx-menu,
+:root[data-has-wallpaper="chat"] .ade-u3-popover .ade-u3-card,
+:root[data-has-wallpaper="all"] .ade-u3-popover .ade-u3-card {
   background: color-mix(in srgb, var(--surface-popover, var(--bg-panel)) 92%, transparent);
   backdrop-filter: var(--glass-blur);
 }
@@ -660,7 +709,7 @@ h1, h2, h3, h4,
 .composer-mini-btn,
 .composer-pill-select,
 .model-picker-trigger,
-.sp-trigger,
+.sp-trigger.sp-trigger-pill,
 .ade-wf-nav-item,
 .ade-project-row,
 .ade-thread-item,
@@ -690,10 +739,11 @@ h1, h2, h3, h4,
   border-radius: var(--radius-control) !important;
 }
 
-/* F. All Form Inputs & Search Bars */
+/* F. All Form Inputs, Textareas, Form Selects & Search Bars */
 .input,
 .textarea,
 .select,
+.sp-trigger:not(.sp-trigger-pill),
 .orch-editor-fields .sp-trigger,
 .orch-editor-grid .sp-trigger,
 .ade-search-pill,
@@ -720,35 +770,45 @@ h1, h2, h3, h4,
   border-radius: var(--radius-seg-item);
 }
 
-/* H. Active State Surface Harmonization (Keep sidebar calm rail-tint items across presets) */
+/* H. Active State Surface Harmonization (4-Tier Selection Token Bindings) */
 .ade-nav-item.active,
 .ade-thread-item.active,
 .ade-wf-nav-item.active,
 .ade-pin-row.active,
 .ade-footer-link.active,
 .ade-sys-chip.active {
-  background: color-mix(in srgb, var(--text) 7.5%, transparent) !important;
-  color: var(--text) !important;
-  border-color: transparent !important;
+  background: var(--sel-nav-bg) !important;
+  color: var(--sel-nav-text) !important;
+  border-color: var(--sel-nav-border) !important;
   box-shadow: none !important;
-}
-
-:root[data-theme="dark"] .ade-nav-item.active,
-:root[data-theme="dark"] .ade-thread-item.active,
-:root[data-theme="dark"] .ade-wf-nav-item.active,
-:root[data-theme="dark"] .ade-pin-row.active,
-:root[data-theme="dark"] .ade-footer-link.active,
-:root[data-theme="dark"] .ade-sys-chip.active {
-  background: rgba(255, 255, 255, 0.095) !important;
 }
 
 .ag-seg-opt.active,
 .seg-btn.active,
-.ade-pill-tab.active {
-  background: var(--tonal-active-bg);
-  color: var(--tonal-active-text);
-  border-color: var(--tonal-active-border);
-  box-shadow: var(--tonal-active-shadow);
+.ade-pill-tab.active,
+.ade-usage-seg-btn.active,
+.ade-orch-quick-btn.active {
+  background: var(--sel-seg-bg);
+  color: var(--sel-seg-text);
+  border-color: var(--sel-seg-border);
+  box-shadow: var(--sel-seg-shadow);
+}
+
+/* Nested Field Contrast Harmonization inside Recessed --surface-rail Sub-Cards */
+.ade-orch-scale-card .input,
+.ade-prov-identity-card .input,
+.ade-prov-sandbox-row .input,
+.ade-orch-board-policy .input {
+  background: var(--field-on-rail-bg);
+  border-color: var(--field-on-rail-border);
+}
+
+.ade-orch-scale-card .input:focus,
+.ade-prov-identity-card .input:focus,
+.ade-prov-sandbox-row .input:focus,
+.ade-orch-board-policy .input:focus {
+  border-color: var(--border-focus);
+  box-shadow: var(--focus-ring);
 }
 
 :root[data-theme="dark"]:not([data-style="google"]) .ade-mgr-toggle.on {
@@ -787,9 +847,9 @@ h1, h2, h3, h4,
   pointer-events: none;
   box-sizing: border-box;
   border-radius: var(--radius-seg-item, 999px);
-  background: var(--tonal-active-bg, var(--bg-panel));
-  border: 1px solid var(--tonal-active-border, var(--border));
-  box-shadow: var(--tonal-active-shadow, 0 1px 2px rgba(15, 23, 42, 0.06));
+  background: var(--sel-seg-bg, var(--tonal-active-bg, var(--bg-panel)));
+  border: 1px solid var(--sel-seg-border, var(--tonal-active-border, var(--border)));
+  box-shadow: var(--sel-seg-shadow, var(--tonal-active-shadow, 0 1px 2px rgba(15, 23, 42, 0.06)));
   transition:
     transform 240ms var(--ease-swift, cubic-bezier(0.32, 0.72, 0, 1)),
     width 240ms var(--ease-swift, cubic-bezier(0.32, 0.72, 0, 1)),
@@ -1049,6 +1109,8 @@ h1, h2, h3, h4,
 
 /* L. Directional Multi-Layer Ambient Popovers (Upward vs Downward Light Physics) */
 .sp-popover,
+.ade-file-ctx-menu,
+.ade-u3-popover.is-down .ade-u3-card,
 .ade-cmd-popover,
 .ade-width-popover,
 .ade-branch-popover,
@@ -1067,6 +1129,7 @@ h1, h2, h3, h4,
 
 .composer-plus-menu.is-above,
 .model-picker-popover.is-above,
+.ade-u3-popover.is-up .ade-u3-card,
 .ade-plugin-dock-mgr-popover,
 .ade-plugin-dock-popover .ade-plugin-widget-card {
   border-color: color-mix(in srgb, var(--border) 82%, transparent);
@@ -1078,6 +1141,8 @@ h1, h2, h3, h4,
 }
 
 :root[data-theme="dark"] .sp-popover,
+:root[data-theme="dark"] .ade-file-ctx-menu,
+:root[data-theme="dark"] .ade-u3-popover.is-down .ade-u3-card,
 :root[data-theme="dark"] .ade-cmd-popover,
 :root[data-theme="dark"] .ade-width-popover,
 :root[data-theme="dark"] .ade-branch-popover,
@@ -1095,6 +1160,7 @@ h1, h2, h3, h4,
 
 :root[data-theme="dark"] .composer-plus-menu.is-above,
 :root[data-theme="dark"] .model-picker-popover.is-above,
+:root[data-theme="dark"] .ade-u3-popover.is-up .ade-u3-card,
 :root[data-theme="dark"] .ade-plugin-dock-mgr-popover,
 :root[data-theme="dark"] .ade-plugin-dock-popover .ade-plugin-widget-card {
   box-shadow:
@@ -1210,9 +1276,10 @@ h1, h2, h3, h4,
 }
 
 /* Suppress staggered color/surface transitions during theme or preset switches
-   so every container, card, border, and label updates atomically in one frame. */
-:root[data-theme-switching="1"] *,
-:root[data-theme-switching="1"] *::before,
-:root[data-theme-switching="1"] *::after {
+   so every container, card, border, and label updates atomically in one frame,
+   while preserving GPU-composited sliding pill indicators (.wf-sliding-thumb). */
+:root[data-theme-switching="1"] *:not(.wf-sliding-thumb),
+:root[data-theme-switching="1"] *:not(.wf-sliding-thumb)::before,
+:root[data-theme-switching="1"] *:not(.wf-sliding-thumb)::after {
   transition: none !important;
 }

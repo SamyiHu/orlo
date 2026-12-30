@@ -9,6 +9,7 @@
 //! - `symbol_map_lookup`: linker `.map` symbol address lookup
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -536,6 +537,199 @@ pub fn symbol_map_lookup(map_path: &Path, symbols: &[String]) -> Result<Value, S
     }))
 }
 
+// ---------------------------------------------------------------------------
+// 5. Generic binary / release-directory guard
+// ---------------------------------------------------------------------------
+
+fn parse_hex_pattern(spec: &str) -> Result<Vec<u8>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty hex pattern".to_string());
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("le16:") {
+        let cleaned = rest.trim().trim_start_matches("0x").replace('_', "");
+        let v = u16::from_str_radix(&cleaned, 16)
+            .map_err(|_| format!("invalid le16 hex pattern '{}'", spec))?;
+        return Ok(v.to_le_bytes().to_vec());
+    }
+    if let Some(rest) = low.strip_prefix("be16:") {
+        let cleaned = rest.trim().trim_start_matches("0x").replace('_', "");
+        let v = u16::from_str_radix(&cleaned, 16)
+            .map_err(|_| format!("invalid be16 hex pattern '{}'", spec))?;
+        return Ok(v.to_be_bytes().to_vec());
+    }
+    if let Some(rest) = low.strip_prefix("le32:") {
+        let cleaned = rest.trim().trim_start_matches("0x").replace('_', "");
+        let v = u32::from_str_radix(&cleaned, 16)
+            .map_err(|_| format!("invalid le32 hex pattern '{}'", spec))?;
+        return Ok(v.to_le_bytes().to_vec());
+    }
+    if let Some(rest) = low.strip_prefix("be32:") {
+        let cleaned = rest.trim().trim_start_matches("0x").replace('_', "");
+        let v = u32::from_str_radix(&cleaned, 16)
+            .map_err(|_| format!("invalid be32 hex pattern '{}'", spec))?;
+        return Ok(v.to_be_bytes().to_vec());
+    }
+    let mut hex_chars = String::new();
+    for tok in low.split(|c: char| c.is_whitespace() || c == ',' || c == ':' || c == '-') {
+        let t = tok.trim().trim_start_matches("0x").replace('_', "");
+        hex_chars.push_str(&t);
+    }
+    if hex_chars.is_empty() || hex_chars.len() % 2 != 0 {
+        return Err(format!("hex pattern '{}' must contain an even number of hex digits", spec));
+    }
+    let mut out = Vec::with_capacity(hex_chars.len() / 2);
+    for i in (0..hex_chars.len()).step_by(2) {
+        let b = u8::from_str_radix(&hex_chars[i..i + 2], 16)
+            .map_err(|_| format!("invalid hex byte in '{}'", spec))?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn find_subslice_offsets(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for i in 0..=(haystack.len() - needle.len()) {
+        if &haystack[i..i + needle.len()] == needle {
+            hits.push(i);
+        }
+    }
+    hits
+}
+
+/// Generic binary / artifact hygiene guard:
+/// - Inspects a `.bin` (raw) or `.hex` (Intel HEX) image for SHA256, 24-bit byte sum,
+///   required byte patterns (`must_contain`), and forbidden byte patterns (`forbid`).
+/// - Optionally scans `clean_dir` for disallowed leftover files matching `forbid_globs`.
+pub fn binary_guard(
+    binary_path: Option<&Path>,
+    must_contain: &[String],
+    forbid: &[String],
+    clean_dir: Option<&Path>,
+    forbid_globs: &[String],
+    max_scan_files: usize,
+) -> Result<Value, String> {
+    let mut byte_len: Option<usize> = None;
+    let mut sha256_hex: Option<String> = None;
+    let mut sum24_hex: Option<String> = None;
+    let mut required_hits: Vec<Value> = Vec::new();
+    let mut missing_required: Vec<String> = Vec::new();
+    let mut forbidden_hits: Vec<Value> = Vec::new();
+
+    if let Some(bp) = binary_path {
+        let ext = bp
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let bytes: Vec<u8> = if ext == "hex" || ext == "ihex" {
+            let text = fs::read_to_string(bp)
+                .map_err(|e| format!("failed to read hex '{}': {}", bp.display(), e))?;
+            let (_base, img) = parse_intel_hex(&text)?;
+            img
+        } else {
+            fs::read(bp).map_err(|e| format!("failed to read binary '{}': {}", bp.display(), e))?
+        };
+
+        byte_len = Some(bytes.len());
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let digest = hasher.finalize();
+        let mut hx = String::with_capacity(digest.len() * 2);
+        for b in digest.iter() {
+            hx.push_str(&format!("{:02x}", b));
+        }
+        sha256_hex = Some(hx);
+        let sum24: u32 = bytes.iter().fold(0u32, |acc, &b| acc.wrapping_add(b as u32)) & 0x00FF_FFFF;
+        sum24_hex = Some(format!("0x{:06X}", sum24));
+
+        for spec in must_contain.iter().filter(|s| !s.trim().is_empty()) {
+            let pat = parse_hex_pattern(spec)?;
+            let offsets = find_subslice_offsets(&bytes, &pat);
+            if offsets.is_empty() {
+                missing_required.push(spec.trim().to_string());
+            }
+            required_hits.push(json!({
+                "pattern": spec.trim(),
+                "count": offsets.len(),
+                "first_offset": offsets.first().map(|o| format!("0x{:X}", o)),
+            }));
+        }
+        for spec in forbid.iter().filter(|s| !s.trim().is_empty()) {
+            let pat = parse_hex_pattern(spec)?;
+            let offsets = find_subslice_offsets(&bytes, &pat);
+            if !offsets.is_empty() {
+                forbidden_hits.push(json!({
+                    "pattern": spec.trim(),
+                    "count": offsets.len(),
+                    "first_offset": offsets.first().map(|o| format!("0x{:X}", o)),
+                }));
+            }
+        }
+    }
+
+    let mut forbidden_files: Vec<String> = Vec::new();
+    let mut scanned_files = 0usize;
+    if let Some(dir) = clean_dir {
+        if !forbid_globs.is_empty() {
+            let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+            let limit = max_scan_files.clamp(1, 5000);
+            while let Some(cur) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&cur) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        if matches!(name, ".git" | "node_modules" | "target" | ".venv") {
+                            continue;
+                        }
+                        stack.push(p);
+                    } else if p.is_file() {
+                        scanned_files += 1;
+                        let rel = p
+                            .strip_prefix(dir)
+                            .unwrap_or(&p)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if matched_any(forbid_globs, &rel) {
+                            forbidden_files.push(rel);
+                        }
+                        if scanned_files >= limit {
+                            break;
+                        }
+                    }
+                }
+                if scanned_files >= limit {
+                    break;
+                }
+            }
+            forbidden_files.sort();
+        }
+    }
+
+    let guard_ok = missing_required.is_empty()
+        && forbidden_hits.is_empty()
+        && forbidden_files.is_empty();
+
+    Ok(json!({
+        "guard_ok": guard_ok,
+        "byte_len": byte_len,
+        "sha256": sha256_hex,
+        "sum24": sum24_hex,
+        "required_hits": required_hits,
+        "missing_required": missing_required,
+        "forbidden_hits": forbidden_hits,
+        "scanned_files": scanned_files,
+        "forbidden_files": forbidden_files,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,6 +840,66 @@ mod tests {
         assert_eq!(rep["reviewable_files"], 1);
         assert!(rep["reviewable_changed_lines"].as_u64().unwrap() >= 2);
         assert_eq!(rep["exceeds_limit"], false);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_guard_checks_le_patterns_sum24_and_clean_dir() {
+        let dir = std::env::temp_dir().join(format!("ade_bguard_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("app.bin");
+        // Contains 0x3BD1 in LE (D1 3B) and no 0x39E3 (E3 39)
+        fs::write(&bin, [0x01, 0x02, 0xD1, 0x3B, 0x10]).unwrap();
+        let rep = binary_guard(
+            Some(&bin),
+            &["le16:0x3BD1".to_string()],
+            &["le16:0x39E3".to_string()],
+            Some(&dir),
+            &["build*.log".to_string()],
+            200,
+        )
+        .unwrap();
+        assert_eq!(rep["guard_ok"], true);
+        assert_eq!(rep["byte_len"], 5);
+        assert_eq!(rep["sum24"], "0x00011F");
+        assert!(rep["sha256"].as_str().unwrap().len() == 64);
+
+        // Add forbidden byte + forbidden temp log -> must fail guard
+        fs::write(&bin, [0x01, 0xE3, 0x39, 0x10]).unwrap();
+        fs::write(dir.join("build_tmp.log"), "noisy log").unwrap();
+        let bad = binary_guard(
+            Some(&bin),
+            &["le16:0x3BD1".to_string()],
+            &["le16:0x39E3".to_string()],
+            Some(&dir),
+            &["build*.log".to_string()],
+            200,
+        )
+        .unwrap();
+        assert_eq!(bad["guard_ok"], false);
+        assert_eq!(bad["missing_required"][0], "le16:0x3BD1");
+        assert_eq!(bad["forbidden_hits"].as_array().unwrap().len(), 1);
+        assert_eq!(bad["forbidden_files"][0], "build_tmp.log");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_guard_parses_intel_hex() {
+        let dir = std::env::temp_dir().join(format!("ade_bguard_hex_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let hex_path = dir.join("fw.hex");
+        fs::write(&hex_path, ":0400000090FB0FDC86\n:00000001FF\n").unwrap();
+        let rep = binary_guard(
+            Some(&hex_path),
+            &["le32:0xDC0FFB90".to_string()],
+            &[],
+            None,
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(rep["guard_ok"], true);
+        assert_eq!(rep["byte_len"], 4);
         let _ = fs::remove_dir_all(&dir);
     }
 }

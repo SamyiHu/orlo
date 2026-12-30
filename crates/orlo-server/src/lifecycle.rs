@@ -14,7 +14,7 @@ use orlo_core::store::DbVersionWatcher;
 use orlo_core::supervisor::SupervisorManager;
 use orlo_core::swarm::SwarmEngine;
 use orlo_core::usage::UsageQuotaRegistry;
-use orlo_core::{memory, services};
+use orlo_core::memory;
 use serde_json::{json, Value};
 use std::io;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -319,7 +319,6 @@ pub async fn start_on_listener_with_desktop(
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         ticker.tick().await; // skip t=0
-        let mut last_trim = Instant::now();
         loop {
             tokio::select! {
                 _ = reaper_shutdown_rx.changed() => {
@@ -347,13 +346,7 @@ pub async fn start_on_listener_with_desktop(
                         .reap_idle(Duration::from_secs(15 * 60), Duration::from_secs(20))
                         .await;
                     let sw_r = reaper_swarm.prune_stale_runs(32);
-
-                    let total_reaped = warm_r + sup_r.sessions_reaped + sup_r.pools_reaped + cop_r + br_r + pty_r + sw_r;
-                    let is_quiet = reaper_sup.active_session_count() == 0 && reaper_cop.active_session_count() == 0;
-                    if total_reaped > 0 || (is_quiet && last_trim.elapsed() >= Duration::from_secs(5 * 60)) {
-                        last_trim = Instant::now();
-                        let _ = tokio::task::spawn_blocking(|| services::trim_all_processes(None)).await;
-                    }
+                    let _ = (warm_r, sup_r, cop_r, br_r, pty_r, sw_r);
                 }
             }
         }

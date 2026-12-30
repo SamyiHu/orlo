@@ -13,6 +13,8 @@ const BLOCKING_OVERLAY_SELECTOR = [
   ".ade-qsearch-backdrop",
   ".sp-popover",
   ".model-picker-popover",
+  ".ade-u3-popover",
+  ".ade-file-ctx-menu",
   ".ade-thread-menu",
   ".wf-lightbox-backdrop",
 ].join(", ");

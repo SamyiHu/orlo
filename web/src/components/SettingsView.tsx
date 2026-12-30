@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  BarChart3,
   Bell,
   Bot,
   FileText,
@@ -60,6 +61,7 @@ import { ShortcutsTab } from "../features/settings/ShortcutsTab";
 import { SecurityPrivacyTab } from "../features/settings/SecurityPrivacyTab";
 import { EnvRuntimeTab } from "../features/settings/EnvRuntimeTab";
 import { LogsTab } from "../features/settings/LogsTab";
+import { UsageTab } from "../features/settings/UsageTab";
 import { ProjectSettingsTab } from "../features/settings/ProjectSettingsTab";
 
 const SETTINGS_SEARCH_INDEX: Array<{
@@ -84,6 +86,7 @@ const SETTINGS_SEARCH_INDEX: Array<{
   { id: "notify", labelZh: "桌面通知与飞书/企微 Webhook", labelEn: "Desktop Notifications & Webhooks", keywords: "notify notification desktop webhook feishu wecom 通知 推送 弹窗", tab: "notifications" },
   { id: "defaults", labelZh: "默认 AI 引擎、权限与 Worktree", labelEn: "Default AI Engine, Permissions & Worktree", keywords: "acp engine provider permission worktree multi agent 引擎 权限 审批 分支", tab: "agent" },
   { id: "hooks", labelZh: "确定性 Hooks 护栏与黄金轨迹回归评测", labelEn: "Deterministic Hooks & Golden Trajectory Eval", keywords: "hooks pretooluse postturn premerge eval benchmark golden 评测 护栏 回归", tab: "agent" },
+  { id: "usage", labelZh: "Token 用量看板、热力图、趋势折线与 API 价格折算", labelEn: "Token Usage Board, Heatmap, Trends & API Cost Equivalent", keywords: "token usage quota heatmap trend cost price api claudedesk 用量 额度 热力图 折线 折算 价格 日额度 消耗 看板 费用", tab: "usage" },
   { id: "privacy", labelZh: "隐私模式、敏感词脱敏与拦截记录", labelEn: "Privacy Gate, Redaction Rules & Audit Log", keywords: "privacy redact secret key token audit 隐私 脱敏 密钥 拦截", tab: "security" },
   { id: "cli", labelZh: "本地 CLI 工具、OS 轻沙箱与附加 PATH 目录", labelEn: "Local CLI Tools, OS Light Sandbox & Extra PATH Dirs", keywords: "cli path env node python git rust sandbox job object 环境 目录 探测 沙箱", tab: "env" },
   { id: "storage", labelZh: "性能监控、慢接口阈值与存储位置", labelEn: "Performance Monitor, Slow API Threshold & Storage", keywords: "perf hud slow api cleanup storage db path 性能 清理 路径 存储", tab: "env" },
@@ -140,6 +143,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     "shortcuts",
     "notifications",
     "agent",
+    "usage",
     "security",
     "env",
     "remote",
@@ -930,6 +934,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
         )}
 
+        {subTab === "usage" && (
+          <UsageTab
+            tabPanelAnimClass={tabPanelAnimClass}
+            uiPrefs={uiPrefs}
+            patchUiPrefs={patchUiPrefs}
+            showToast={showToast}
+          />
+        )}
+
         {(subTab === "security" || subTab === "notifications") && (
           <SecurityPrivacyTab
             section={subTab === "notifications" ? "notifications" : "privacy"}
@@ -1163,6 +1176,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   >
                     <Bot size={14} />
                     <span>{t("settings.tab.agent")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`ade-settings-modal-item ${!modalProjectId && subTab === "usage" ? "active" : ""}`}
+                    data-testid="settings-tab-usage"
+                    onClick={() => handleSelectSection("usage")}
+                  >
+                    <BarChart3 size={14} />
+                    <span>{t("settings.tab.usage")}</span>
                   </button>
                   <button
                     type="button"

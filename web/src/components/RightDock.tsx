@@ -29,19 +29,19 @@ export const RightDock: React.FC<{ onCollapse?: () => void }> = ({ onCollapse })
       <div className="dock-tabs">
         <button
           type="button"
-          className={`dock-tab ${rightTab === "copilot" ? "active" : ""}`}
-          onClick={() => setRightTab("copilot")}
-        >
-          <Activity size={13} style={{ color: activeRun ? "var(--emerald)" : "var(--text-muted)" }} />
-          <span>AI 全流程监工</span>
-        </button>
-        <button
-          type="button"
           className={`dock-tab ${rightTab === "inspector" ? "active" : ""}`}
           onClick={() => setRightTab("inspector")}
         >
           <SlidersHorizontal size={13} />
           <span>运行检视</span>
+        </button>
+        <button
+          type="button"
+          className={`dock-tab ${rightTab === "copilot" ? "active" : ""}`}
+          onClick={() => setRightTab("copilot")}
+        >
+          <Activity size={13} style={{ color: activeRun ? "var(--emerald)" : "var(--text-muted)" }} />
+          <span>AI 辅助问答</span>
         </button>
         {onCollapse && (
           <button

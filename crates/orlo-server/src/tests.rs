@@ -6361,3 +6361,201 @@ async fn updater_end_to_end_mock_github_releases_download_verify_and_routes() {
     blob_task.abort();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn plugin_hub_marketplace_install_scaffold_pack_and_bundled_skill_http_routes() {
+    let dir = std::env::temp_dir().join(format!("orlo_srv_phub_{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(dir.join("registry")).unwrap();
+    fs::create_dir_all(dir.join("workflows")).unwrap();
+    fs::write(dir.join(".orlo-test-mode"), "1\n").unwrap();
+    fs::write(
+        dir.join("registry/tools.json"),
+        r#"{"tools":{"orlo-runtime":{"enabled":true,"label":"Orlo Runtime"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("registry/plugins-index.json"),
+        serde_json::to_string_pretty(&json!({
+            "plugins": [
+                {
+                    "id": "logic-probe-ui",
+                    "name": "逻辑分析仪面板",
+                    "version": "1.2.0",
+                    "repo": "acme/logic-probe-ui",
+                    "tags": ["hardware", "ui", "mcp"],
+                    "capabilities": ["ui", "mcp", "skill"]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some("tok-phub".to_string()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: None,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let auth = ("Authorization", "Bearer tok-phub");
+
+    // 1. GET /api/plugins/marketplace reads local `registry/plugins-index.json` without external network in test-mode
+    let cat: Value = client
+        .get(format!("{}/api/plugins/marketplace", base))
+        .header(auth.0, auth.1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cat["ok"], true);
+    assert_eq!(cat["plugins"][0]["id"], "logic-probe-ui");
+    assert_eq!(cat["plugins"][0]["installed"], false);
+
+    // 2. POST /api/plugins/scaffold creates starter plugin, registers it AND adds project + bundled skill
+    let scaf_dir = dir.join("my_dev_plugins");
+    let scaf: Value = client
+        .post(format!("{}/api/plugins/scaffold", base))
+        .header(auth.0, auth.1)
+        .json(&json!({
+            "plugin_id": "spi-sniffer",
+            "label": "SPI 总线嗅探器",
+            "description": "SPI 协议抓取与寄存器解码插件",
+            "template": "fullstack_ui_mcp",
+            "target_dir": scaf_dir.to_string_lossy().to_string(),
+            "register_now": true,
+            "add_as_project": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(scaf["ok"], true);
+    assert_eq!(scaf["plugin_id"], "spi-sniffer");
+    assert_eq!(scaf["project_id"], "plugin-spi-sniffer");
+    let plugin_folder = scaf["target_dir"].as_str().unwrap().to_string();
+
+    // Verify `/api/plugins/spi-sniffer/client.js` serves the generated client bundle
+    let client_js_resp = client
+        .get(format!("{}/api/plugins/spi-sniffer/client.js", base))
+        .header(auth.0, auth.1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(client_js_resp.status(), StatusCode::OK);
+    let client_js_text = client_js_resp.text().await.unwrap();
+    assert!(client_js_text.contains("__ModuleLoader__"));
+
+    // Verify `/api/skills` automatically discovers `plugin:spi-sniffer` bundled skill
+    let skills_resp: Value = client
+        .get(format!("{}/api/skills", base))
+        .header(auth.0, auth.1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let skills_arr = skills_resp["skills"].as_array().unwrap();
+    assert!(
+        skills_arr.iter().any(|s| s["name"] == "spi-sniffer" && s["source"] == "plugin:spi-sniffer"),
+        "bundled SKILL.md must be exposed in /api/skills when plugin is enabled"
+    );
+
+    // 3. POST /api/plugins/pack builds `.zip` archive; then DELETE + POST /api/plugins/install installs from `.zip`
+    let packed: Value = client
+        .post(format!("{}/api/plugins/pack", base))
+        .header(auth.0, auth.1)
+        .json(&json!({ "path": plugin_folder }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(packed["ok"], true);
+    let zip_path = packed["zip_path"].as_str().unwrap().to_string();
+    let zip_sha = packed["sha256"].as_str().unwrap().to_string();
+
+    let del_scaf: Value = client
+        .delete(format!("{}/api/plugins/spi-sniffer", base))
+        .header(auth.0, auth.1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_scaf["ok"], true);
+
+    let inst_zip: Value = client
+        .post(format!("{}/api/plugins/install", base))
+        .header(auth.0, auth.1)
+        .json(&json!({
+            "source": zip_path,
+            "sha256": zip_sha
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inst_zip["ok"], true);
+    assert_eq!(inst_zip["source_kind"], "archive");
+    assert!(dir.join(".state/plugins/spi-sniffer/plugin.json").is_file());
+
+    // Disabling plugin unmounts bundled skill; deleting plugin deletes managed `.state/plugins/spi-sniffer`
+    let _ = client
+        .patch(format!("{}/api/plugins/spi-sniffer", base))
+        .header(auth.0, auth.1)
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+    let skills_disabled: Value = client
+        .get(format!("{}/api/skills", base))
+        .header(auth.0, auth.1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !skills_disabled["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["source"] == "plugin:spi-sniffer"),
+        "disabled plugin must unmount bundled SKILL.md"
+    );
+
+    let _ = client
+        .delete(format!("{}/api/plugins/spi-sniffer", base))
+        .header(auth.0, auth.1)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !dir.join(".state/plugins/spi-sniffer").exists(),
+        "DELETE /api/plugins/{{id}} must remove managed .state/plugins/<id> directory"
+    );
+
+    handle.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

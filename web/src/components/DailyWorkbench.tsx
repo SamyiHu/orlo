@@ -156,7 +156,7 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
 
   const resetLiveBuffers = useCallback(() => {
     if (streamRafRef.current !== null) {
-      cancelAnimationFrame(streamRafRef.current);
+      window.clearTimeout(streamRafRef.current);
       streamRafRef.current = null;
     }
     streamPendingRef.current = "";
@@ -818,46 +818,53 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
 
   const currentPermissionPolicy = detail?.permission_policy || preferredPermissionPolicy;
   const currentPolicyMeta = policyOptions.find((p) => p.value === currentPermissionPolicy);
-  const permissionControl = (
-    <SelectPopover
-      size="pill"
-      preferDirection="up"
-      minMenuWidth={260}
-      maxMenuWidth={296}
-      leadingIcon={<Shield size={13} />}
-      className="composer-perm-pill"
-      title={`${currentPolicyMeta?.label || pick("权限闸门", "Permission Gate")} · ${pick("Workflow 工作台权限闸门（兜底拦截所有 ACP 引擎的敏感路径与越界操作）", "Orlo permission guard for all ACP tool calls")}`}
-      value={currentPermissionPolicy}
-      options={policyOptions.map((p) => ({
-        value: p.value,
-        label: p.label,
-        subtitle: p.description,
-        badge: p.badge,
-      }))}
-      onChange={(val) => {
-        const nextPol = val as
-          | "auto_all"
-          | "auto_workspace_edit"
-          | "auto_safe_all"
-          | "auto_wf_read"
-          | "ask_all";
-        setPreferredPermissionPolicy(nextPol);
-        if (activeThreadId) {
-          void api
-            .setSessionPolicy(activeThreadId, nextPol)
-            .then(() => {
-              setDetail((d) => (d ? { ...d, permission_policy: nextPol } : d));
-              showToast(
-                nextPol === "auto_all"
-                  ? pick("已切换为完全放行（仍保留隐私模式与关键流程人工确认）", "Switched to Allow All (privacy & L2 gates remain active)")
-                  : pick("已更新操作审批策略", "Permission policy updated"),
-                nextPol === "auto_all" ? "info" : "ok"
-              );
-            })
-            .catch((err: any) => showToast(err?.message || t("common.opFailed"), "error"));
-        }
-      }}
-    />
+  const handlePermissionPolicyChange = useCallback(
+    (val: string) => {
+      const nextPol = val as
+        | "auto_all"
+        | "auto_workspace_edit"
+        | "auto_safe_all"
+        | "auto_wf_read"
+        | "ask_all";
+      setPreferredPermissionPolicy(nextPol);
+      if (activeThreadId) {
+        void api
+          .setSessionPolicy(activeThreadId, nextPol)
+          .then(() => {
+            setDetail((d) => (d ? { ...d, permission_policy: nextPol } : d));
+            showToast(
+              nextPol === "auto_all"
+                ? pick("已切换为完全放行（仍保留隐私模式与关键流程人工确认）", "Switched to Allow All (privacy & L2 gates remain active)")
+                : pick("已更新操作审批策略", "Permission policy updated"),
+              nextPol === "auto_all" ? "info" : "ok"
+            );
+          })
+          .catch((err: any) => showToast(err?.message || t("common.opFailed"), "error"));
+      }
+    },
+    [activeThreadId, pick, setPreferredPermissionPolicy, showToast, t]
+  );
+  const permissionControl = useMemo(
+    () => (
+      <SelectPopover
+        size="pill"
+        preferDirection="up"
+        minMenuWidth={260}
+        maxMenuWidth={296}
+        leadingIcon={<Shield size={13} />}
+        className="composer-perm-pill"
+        title={`${currentPolicyMeta?.label || pick("权限闸门", "Permission Gate")} · ${pick("Workflow 工作台权限闸门（兜底拦截所有 ACP 引擎的敏感路径与越界操作）", "Orlo permission guard for all ACP tool calls")}`}
+        value={currentPermissionPolicy}
+        options={policyOptions.map((p) => ({
+          value: p.value,
+          label: p.label,
+          subtitle: p.description,
+          badge: p.badge,
+        }))}
+        onChange={handlePermissionPolicyChange}
+      />
+    ),
+    [currentPermissionPolicy, currentPolicyMeta?.label, handlePermissionPolicyChange, pick, policyOptions]
   );
 
   const activeSplitPlugin = useMemo<PluginInfo | null>(() => {
@@ -934,6 +941,27 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
       );
     },
     [pick, setComposerDraftChips, showToast]
+  );
+
+  const handleForkFromHere = useCallback(
+    (seq: number) => {
+      void handleForkSession(seq);
+    },
+    [handleForkSession]
+  );
+
+  const handleQuoteSelectionToMain = useCallback(
+    (sel: string) => {
+      handleQuoteTextToMainComposer(sel);
+    },
+    [handleQuoteTextToMainComposer]
+  );
+
+  const handleOpenSideQuestionFromSelection = useCallback(
+    (sel: string, excerpt?: string) => {
+      openSideQuestion(sel, excerpt);
+    },
+    [openSideQuestion]
   );
 
   const activeSplitKey = selectedDiffPath
@@ -1387,9 +1415,9 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
               onExpandArtifact={handleExpandArtifact}
               compacting={compacting || Boolean(detail?.compacting)}
               onCompactSession={handleCompactSession}
-              onForkFromHere={(seq) => void handleForkSession(seq)}
-              onQuoteSelectionToMain={(sel) => handleQuoteTextToMainComposer(sel)}
-              onOpenSideQuestionWithSelection={(sel, excerpt) => openSideQuestion(sel, excerpt)}
+              onForkFromHere={handleForkFromHere}
+              onQuoteSelectionToMain={handleQuoteSelectionToMain}
+              onOpenSideQuestionWithSelection={handleOpenSideQuestionFromSelection}
               showToast={showToast}
             />
 
