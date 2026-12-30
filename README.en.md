@@ -22,7 +22,7 @@ A local-first multi-engine AI engineering workbench built in pure Rust + Tauri v
 
 ## Why Orlo
 
-Most AI coding subscriptions today (Claude Code, Codex, Gemini / Antigravity, Trae, CodeBuddy, etc.) **bundle their plan quota tightly with their own proprietary CLI or IDE harness** — alongside pay-as-you-go API engines (such as DeepSeek via OpenCode / DSH). In day-to-day engineering, that creates immediate friction:
+Most AI coding subscriptions today **bundle their plan quota tightly with their own proprietary CLI or IDE harness** — alongside pay-as-you-go API engines (such as DeepSeek via OpenCode / DSH). In day-to-day engineering, that creates immediate friction:
 
 1. **Siloed subscriptions that cannot collaborate**: Paying for two or three plans means juggling separate terminals, copy-pasting context by hand, guessing which quota bucket is about to hit a 5-hour or weekly cap, and having no clean way to pair Engine A for planning or independent review with Engine B for parallel implementation.
 2. **Workflow & asset lock-in**: Model quality fluctuates across releases and rate limits run out mid-task. When your workflows, repo rules, MCP toolchains, and custom UI tools live inside one vendor's harness config, switching subscriptions means rebuilding your setup from scratch.
@@ -105,6 +105,38 @@ One unified local kernel spans four layers of engineering collaboration — from
 | **Governance & Evolution** | Hard L2 Human Gate · Deterministic Hooks · `orlo eval` · Harness² `/evolve` | `PreToolUse / PostTurn / PreMerge` policy checks, lightweight OS sandbox, Privacy Gate redaction, monotonic tool-pack narrowing, and trace-backed harness evolution proposals |
 | **Shared Memory & Theming** | SQLite FTS5 bi-temporal memory · 4 design systems × Light/Dark + Wallpapers | Cross-thread, cross-engine shared engineering memory (one-click distill, active consolidation & scheduled silent extraction), `/theme` natural-language theming, Top-Layer dialogs, and live `en-US / zh-CN` i18n |
 | **Open Protocols & Plugins** | **41 `orlo_*` Stdio MCP tools** · Native multi-surface plugin host | Workflows, memory, swarm board, background tasks, controlled `orlo_code_exec`, browser & desktop automation; supports split-pane, dock, floating, and full workbench surfaces |
+
+---
+
+## ACP Engine Support & Onboarding
+
+Orlo connects to local CLI harnesses over the open **[ACP v1 (Agent Client Protocol)](https://agentclientprotocol.com/)** (JSON-RPC over Stdio). We **only list engines below that have been verified end-to-end on real machines and real engineering tasks**:
+
+| Provider ID | Command | Plan / Billing Model | Status | Verified Capabilities |
+| :--- | :--- | :--- | :---: | :--- |
+| **`agy-acp`** | `agy acp` | Vendor Subscription (`agy login` OAuth) | ✅ **Verified** | Multiplexed pool, Home model/effort/mode pre-select, native `/compact`, 5h & weekly quota monitor, MCP passthrough |
+| **`dsh-acp`** | `dsh --profile acp` | Pay-as-you-go API (auto-syncs DeepSeek & custom providers from DSH Desktop) | ✅ **Verified** | Multiplexed pool, automatic model/key overlay sync, API balance monitor, MCP passthrough |
+| **`opencode-acp`** | `opencode acp` | Pay-as-you-go API / OpenRouter (`opencode auth login`) | ✅ **Verified** | Standard ACP v1 session lifecycle, multi-provider API routing, MCP passthrough |
+| **`mock-acp`** | `orlo mock-acp` | Built-in zero-LLM simulator (no login / zero cost) | ✅ **Built-in** | Reference ACP v1 stub for trying streaming, permission gates, and DAG workflows without an API key |
+
+**Connecting Any Standard ACP v1 CLI / Custom Bridge**: Any CLI or community adapter implementing ACP v1 over Stdio can be added from **`Settings → Engines & Environment`** or declared without code changes in `registry/local.overrides.json` (gitignored and preserved across upgrades):
+
+```json
+{
+  "acp_providers": {
+    "my-custom-acp": {
+      "enabled": true,
+      "label": "My Custom ACP CLI",
+      "command": "my-agent-cli",
+      "args": ["acp"],
+      "multiplex": false,
+      "pass_mcp_servers": true
+    }
+  }
+}
+```
+
+For full field specifications, protocol capability mapping, custom quota sources, and troubleshooting, see **[ACP Engine Support & Onboarding Guide (`docs/ACP_ADAPTER_GUIDE.md`)](docs/ACP_ADAPTER_GUIDE.md)** (and **[Plugin Development Guide (`docs/PLUGIN_DEVELOPMENT_GUIDE.md`)](docs/PLUGIN_DEVELOPMENT_GUIDE.md)** for building custom MCP/UI plugins).
 
 ---
 

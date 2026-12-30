@@ -22,7 +22,7 @@
 
 ## 为什么做 Orlo
 
-现在的 AI 编程会员订阅（如 Claude Code、Codex、Gemini / Antigravity、Trae、CodeBuddy 等）大多把**套餐额度与自家专属 CLI / IDE Harness 强绑定**；再叠加上日常配合使用的按量 API 引擎（如通过 OpenCode / DSH 接入 DeepSeek 等 API），在实际工程里，这很快会带来一连串摩擦：
+现在的 AI 编程会员订阅大多把**套餐额度与自家专属 CLI / IDE Harness 强绑定**；再叠加上日常配合使用的按量计费 API 渠道（如通过 OpenCode / DSH 接入 DeepSeek 等 API），在实际工程里，这很快会带来一连串摩擦：
 
 1. **多份订阅割裂，混用成本极高**：同时订了两三家会员，却要在不同终端和界面间来回切窗口、手动搬运上下文，既没法统一看各家剩余额度，也很难让「A 订阅做架构拆解 / 独立交叉审查、B 订阅并行改代码」。
 2. **工作流与资产被单一 Harness 锁定**：模型能力常随版本波动，周额度或 5 小时窗口也随时可能见底；一旦把自己的工作流、项目规范、MCP 工具链与自定义面板绑死在某家私有配置里，想换订阅就得推倒重配。
@@ -105,6 +105,38 @@
 | **安全治理与演进** | 硬 L2 人工门 · 确定性 Hooks · `orlo eval` · Harness² `/evolve` | `PreToolUse / PostTurn / PreMerge` 规则拦截、轻量 OS 沙箱、Privacy Gate 敏感信息脱敏、工具包单调缩权与基于真实轨迹的闭环演进提案 |
 | **共享大脑与主题系统** | SQLite FTS5 双时态记忆 · 4 套设计语言 × 明暗 + 壁纸 | 跨会话跨引擎共享工程记忆（一键提炼、主动整合与定期静默提取）、`/theme` 自然语言换肤、Top-Layer 弹窗分层与完整中英双语切换 |
 | **开放协议与插件宿主** | **41 个 `orlo_*` Stdio MCP 工具** · 多形态原生插件宿主 | 覆盖工作流、记忆、蜂群留言板、后台任务、受控代码执行 `orlo_code_exec`、浏览器与桌面操控；支持分屏、坞栏、悬浮窗与独立一级工作台扩展 |
+
+---
+
+## 引擎适配支持与接入文档
+
+Orlo 通过标准 **[ACP v1 (Agent Client Protocol)](https://agentclientprotocol.com/)**（JSON-RPC over Stdio）直连本机 CLI 引擎。下表**仅列出已完成实机全链路验证的引擎**（未实机跑通的 CLI 绝不虚标）：
+
+| 引擎 ID | 启动命令 | 渠道形态 | 状态 | 核心已验证能力 |
+| :--- | :--- | :--- | :---: | :--- |
+| **`agy-acp`** | `agy acp` | 官方会员订阅（`agy login`） | ✅ **已实机验证** | 单进程多路复用、首页模型/思考深度/模式预选、原生 `/compact`、5h/周额度盯盘、MCP 挂载 |
+| **`dsh-acp`** | `dsh --profile acp` | 按量 API（自动复用 DSH Desktop 配置的 DeepSeek 等 API） | ✅ **已实机验证** | 单进程多路复用、自动同步自定义模型与密钥、API 余额监控、MCP 挂载 |
+| **`opencode-acp`** | `opencode acp` | 按量 API / OpenRouter 多模型路由（`opencode auth login`） | ✅ **已实机验证** | 标准 ACP 会话、多渠道按量 API 路由、MCP 工具挂载 |
+| **`mock-acp`** | `orlo mock-acp` | 内置零依赖（免登录 / 零额度） | ✅ **内置开箱即用** | 本地协议参考桩，免 API Key 体验流式对话、权限审批与工作流编排 |
+
+**接入其他标准 ACP v1 引擎 / 自定义桥接器**：凡实现 ACP v1 Stdio 协议的 CLI（包括各类社区 ACP 桥接器），均可在 **`设置 → 引擎与环境`** 可视化添加，或在 `registry/local.overrides.json`（已 `.gitignore`，升级不覆盖）中免改代码声明接入：
+
+```json
+{
+  "acp_providers": {
+    "my-custom-acp": {
+      "enabled": true,
+      "label": "My Custom ACP CLI",
+      "command": "my-agent-cli",
+      "args": ["acp"],
+      "multiplex": false,
+      "pass_mcp_servers": true
+    }
+  }
+}
+```
+
+完整协议字段说明、遥测映射、自定义额度脚本与排障清单请参阅 👉 **[ACP 引擎适配支持与接入指南 (`docs/ACP_ADAPTER_GUIDE.md`)](docs/ACP_ADAPTER_GUIDE.md)**（开发自定义插件请参阅 **[插件开发指南 (`docs/PLUGIN_DEVELOPMENT_GUIDE.md`)](docs/PLUGIN_DEVELOPMENT_GUIDE.md)**）。
 
 ---
 

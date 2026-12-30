@@ -132,7 +132,7 @@
   <rect x="158" y="484" width="308" height="92" rx="6" fill="#fafafa" stroke="#d4d4d8"/>
   <text x="176" y="509" class="s h2">Local ACP Engines</text>
   <text x="176" y="528" class="s sub">本机协议热插拔，零额度可直跑</text>
-  <text x="176" y="556" class="m code">Claude · Codex · OpenCode · AGY · mock-acp</text>
+  <text x="176" y="556" class="m code">AGY · DSH · OpenCode · ACP v1 · mock-acp</text>
 
   <!-- Card 4B: Plugin Ecosystem -->
   <rect x="486" y="484" width="314" height="92" rx="6" fill="#fafafa" stroke="#d4d4d8"/>

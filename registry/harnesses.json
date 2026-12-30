@@ -61,33 +61,6 @@
       "pass_mcp_servers": true,
       "startup_timeout_sec": 30
     },
-    "trae-acp": {
-      "enabled": true,
-      "label": "Trae CLI (traecli acp serve)",
-      "description": "本机字节 Trae 官方 CLI 标准 ACP v1 会话（需安装 traecli 并完成 traecli login）",
-      "command": "traecli",
-      "args": [
-        "acp",
-        "serve"
-      ],
-      "env": {},
-      "multiplex": false,
-      "pass_mcp_servers": true,
-      "startup_timeout_sec": 25
-    },
-    "codebuddy-acp": {
-      "enabled": true,
-      "label": "CodeBuddy / WorkBuddy (codebuddy --acp)",
-      "description": "本机腾讯 CodeBuddy / WorkBuddy CLI 标准 ACP v1 会话（@tencent-ai/codebuddy-code）",
-      "command": "codebuddy",
-      "args": [
-        "--acp"
-      ],
-      "env": {},
-      "multiplex": false,
-      "pass_mcp_servers": true,
-      "startup_timeout_sec": 25
-    },
     "opencode-acp": {
       "enabled": true,
       "label": "OpenCode (opencode acp)",
