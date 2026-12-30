@@ -6,8 +6,6 @@ Orlo 通过开放的 **[Agent Client Protocol (ACP v1)](https://agentclientproto
 
 ## 1. 引擎实测支持矩阵（Verified Compatibility Matrix）
 
-> **严谨性原则**：下表**仅列出已在真实机器与真实工程任务中完整跑通全链路测试**的引擎。未在维护者环境中完成实机端到端回归的第三方 CLI 不会列入「已实测」名单；欢迎社区通过 Issue / PR 提交新的实机验证报告。
-
 | 引擎 ID | 对应 CLI / 启动命令 | 计费 / 鉴权形态 | 验证状态 | 多路复用 (`multiplex`) | 首页预选 (`model` / `effort` / `mode`) | MCP 自动挂载 | 原生 `/compact` | 额度 / 余额监控 |
 | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`agy-acp`** | `agy acp` | 官方会员订阅（`agy login` OAuth） | ✅ **已完整实测** | ✅ | ✅ | ✅（自动去重全局同名 MCP） | ✅ | ✅（5h / 周额度） |

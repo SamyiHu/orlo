@@ -110,7 +110,7 @@
 
 ## 引擎适配支持与接入文档
 
-Orlo 通过标准 **[ACP v1 (Agent Client Protocol)](https://agentclientprotocol.com/)**（JSON-RPC over Stdio）直连本机 CLI 引擎。下表**仅列出已完成实机全链路验证的引擎**（未实机跑通的 CLI 绝不虚标）：
+Orlo 通过标准 **[ACP v1 (Agent Client Protocol)](https://agentclientprotocol.com/)**（JSON-RPC over Stdio）直连本机 CLI 引擎，当前已完成实机验证的引擎如下：
 
 | 引擎 ID | 启动命令 | 渠道形态 | 状态 | 核心已验证能力 |
 | :--- | :--- | :--- | :---: | :--- |

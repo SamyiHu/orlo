@@ -110,7 +110,7 @@ One unified local kernel spans four layers of engineering collaboration — from
 
 ## ACP Engine Support & Onboarding
 
-Orlo connects to local CLI harnesses over the open **[ACP v1 (Agent Client Protocol)](https://agentclientprotocol.com/)** (JSON-RPC over Stdio). We **only list engines below that have been verified end-to-end on real machines and real engineering tasks**:
+Orlo connects to local CLI harnesses over the open **[ACP v1 (Agent Client Protocol)](https://agentclientprotocol.com/)** (JSON-RPC over Stdio). Currently verified engines:
 
 | Provider ID | Command | Plan / Billing Model | Status | Verified Capabilities |
 | :--- | :--- | :--- | :---: | :--- |
