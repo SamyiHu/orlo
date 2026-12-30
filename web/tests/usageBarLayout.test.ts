@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
 import {
   ActiveStreamSpeedMeter,
+  classifyBalanceTone,
   classifyCacheHitTone,
+  classifyQuotaTone,
   computeSubagentUsageRollup,
   estimateStreamTokens,
   extractCacheBreakdown,
   formatTokPerSec,
   isColdStartWarmup,
+  makeQuotaBucketKey,
   pickUsageBarTier,
   resolveCacheHitPct,
   resolveCacheWarmupKind,
+  resolveDisplayedQuotaBucket,
 } from "../src/utils/usageBarLayout.ts";
 
 // 1. Cache hit tone classification (healthy calm vs amber caution vs red low alert)
@@ -253,5 +257,66 @@ const rollupPctOnly = computeSubagentUsageRollup(null, [
 assert.ok(rollupPctOnly);
 assert.equal(rollupPctOnly.subAvgCacheHitPct, 54);
 assert.equal(rollupPctOnly.subTotalTokens, 60000);
+
+// 9. Unified quota orb tone & user-pinned bucket selection
+assert.equal(classifyQuotaTone(91), "good");
+assert.equal(classifyQuotaTone(60), "good");
+assert.equal(classifyQuotaTone(31), "default");
+assert.equal(classifyQuotaTone(15), "warn");
+assert.equal(classifyQuotaTone(5), "danger");
+assert.equal(classifyBalanceTone(-1.13), "danger");
+assert.equal(classifyBalanceTone(0.5), "warn");
+assert.equal(classifyBalanceTone(12.5), "good");
+
+const sampleGroups = [
+  {
+    provider_id: "agy",
+    group_id: "gemini",
+    label: "Antigravity · Gemini 模型",
+    buckets: [
+      { id: "weekly", label: "周额度", left_percent: 91 },
+      { id: "5h", label: "5 小时额度", left_percent: 95 },
+    ],
+  },
+  {
+    provider_id: "agy",
+    group_id: "claude",
+    label: "Antigravity · Claude / GPT",
+    buckets: [
+      { id: "weekly", label: "周额度", left_percent: 31 },
+      { id: "5h", label: "5 小时额度", left_percent: 100 },
+    ],
+  },
+  {
+    provider_id: "deepseek",
+    group_id: "api",
+    label: "DeepSeek API 余额",
+    buckets: [{ id: "cny", label: "API 余额 (CNY)", value_text: "¥-1.13", used: -1.13 }],
+  },
+];
+
+// Auto on mock-acp picks lowest pct (31%) with unified tone "default" (same blue as popover!)
+const autoMock = resolveDisplayedQuotaBucket(sampleGroups, "mock-acp", "Mock Fast", "");
+assert.ok(autoMock);
+assert.equal(autoMock.percent, 31);
+assert.equal(autoMock.tone, "default");
+assert.equal(autoMock.isPinned, false);
+assert.equal(autoMock.key, "agy::claude::weekly");
+
+// Explicit user pin overrides auto-match regardless of active provider
+const geminiWeeklyKey = makeQuotaBucketKey(sampleGroups[0], sampleGroups[0].buckets[0]);
+const pinnedGemini = resolveDisplayedQuotaBucket(sampleGroups, "mock-acp", "Mock Fast", geminiWeeklyKey);
+assert.ok(pinnedGemini);
+assert.equal(pinnedGemini.percent, 91);
+assert.equal(pinnedGemini.tone, "good");
+assert.equal(pinnedGemini.isPinned, true);
+
+// Pinning a balance bucket works too
+const pinnedDs = resolveDisplayedQuotaBucket(sampleGroups, "agy-acp", "Gemini Neon", "deepseek::api::cny");
+assert.ok(pinnedDs);
+assert.equal(pinnedDs.kind, "balance");
+assert.equal(pinnedDs.valueText, "¥-1.13");
+assert.equal(pinnedDs.tone, "danger");
+assert.equal(pinnedDs.isPinned, true);
 
 console.log("PASS usageBarLayout.test.ts (all assertions ok)");

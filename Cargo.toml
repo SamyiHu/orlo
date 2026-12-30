@@ -13,6 +13,14 @@ edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/SamyiHu/orlo"
 
+[profile.dev]
+# Keep line numbers for panic backtraces while slashing MSVC PDB & incremental disk writes
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Skip debug symbols for third-party dependencies to avoid multi-GB target/debug bloat
+debug = false
+
 [profile.release]
 opt-level = "s"
 lto = "thin"

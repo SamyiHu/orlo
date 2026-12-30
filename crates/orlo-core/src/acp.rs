@@ -503,8 +503,10 @@ fn python_bin_for_root(data_dir: &Path) -> String {
 }
 
 pub fn expand_vars(raw: &str, data_dir: &Path) -> String {
+    let root_str = data_dir.to_string_lossy();
     raw.replace("${USER_HOME}", &user_home_dir())
-        .replace("${ORLO_ROOT}", &data_dir.to_string_lossy())
+        .replace("${ORLO_ROOT}", &root_str)
+        .replace("${WORKFLOW_ROOT}", &root_str)
         .replace("${PYTHON_BIN}", &python_bin_for_root(data_dir))
 }
 

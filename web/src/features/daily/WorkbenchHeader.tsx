@@ -2,7 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Brain,
   Edit3,
+  GitFork,
   Loader2,
+  MessageSquarePlus,
   PanelRightClose,
   PanelRightOpen,
   RefreshCw,
@@ -68,6 +70,10 @@ export interface WorkbenchHeaderProps {
   extractStatus: MorphButtonStatus;
   extractingMemory: boolean;
   onExtractMemory: () => void;
+  forking?: boolean;
+  onForkThread?: () => void;
+  sideQuestionOpen?: boolean;
+  onToggleSideQuestion?: () => void;
   diffFilesCount: number;
   hasQaOutput: boolean;
   drawerOpen: boolean;
@@ -131,6 +137,10 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
   extractStatus,
   extractingMemory,
   onExtractMemory,
+  forking = false,
+  onForkThread,
+  sideQuestionOpen = false,
+  onToggleSideQuestion,
   diffFilesCount,
   hasQaOutput,
   drawerOpen,
@@ -498,6 +508,36 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
           onRemoveBgTask={onRemoveBgTask}
           onClearFinishedBgTasks={onClearFinishedBgTasks}
         />
+
+        {!framelessTitlebar && activeThreadId && messagesCount >= 1 && onForkThread && (
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost ade-header-icon-btn"
+            data-testid="header-fork-thread-btn"
+            disabled={forking}
+            aria-label={pick("分叉当前会话", "Fork thread")}
+            title={pick("非破坏性分叉出新会话（原会话保持不变）", "Fork into a new thread (keeps original untouched)")}
+            onClick={onForkThread}
+          >
+            <GitFork size={14} strokeWidth={1.85} aria-hidden="true" />
+          </button>
+        )}
+
+        {!framelessTitlebar && onToggleSideQuestion && (
+          <button
+            type="button"
+            className={`btn btn-xs btn-ghost ade-header-icon-btn ${
+              sideQuestionOpen ? "ade-header-toggle-active is-active" : ""
+            }`}
+            data-testid="header-side-question-btn"
+            aria-pressed={sideQuestionOpen}
+            aria-label={pick("侧边提问 (Ctrl+E)", "Side Question (Ctrl+E)")}
+            title={pick("侧边提问 (Ctrl+E) · 不打断主对话发起支线追问", "Side Question (Ctrl+E) · Ask without interrupting main chat")}
+            onClick={onToggleSideQuestion}
+          >
+            <MessageSquarePlus size={14} strokeWidth={1.85} aria-hidden="true" />
+          </button>
+        )}
 
         {!framelessTitlebar && (
           <LayoutPrefsPopoverButton

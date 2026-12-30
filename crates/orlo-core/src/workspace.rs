@@ -136,6 +136,7 @@ fn expand_root_placeholders(raw: &str, data_dir: &Path) -> String {
     let mut out = raw
         .trim()
         .replace("${ORLO_ROOT}", &root_s)
+        .replace("${WORKFLOW_ROOT}", &root_s)
         .replace("${USER_HOME}", &home_s);
     if out.starts_with("~/") || out.starts_with("~\\") {
         out = format!("{}/{}", home_s.trim_end_matches('/'), &out[2..]);

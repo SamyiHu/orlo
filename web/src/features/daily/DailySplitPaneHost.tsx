@@ -6,6 +6,11 @@ import type { DiffFileDetail } from "../../components/DiffReviewPane";
 import { MarkdownSplitPane, type SplitMarkdownDoc } from "../../components/MarkdownSplitPane";
 import { openPluginFloatingWindow } from "../../components/PluginDockBar";
 import { PluginSplitPaneHost } from "../../components/PluginSplitPaneHost";
+import {
+  SideQuestionPane,
+  type SideQuestionProviderOption,
+  type SideQuestionQuote,
+} from "./SideQuestionPane";
 import type {
   BackgroundTaskItem,
   DelegationItem,
@@ -119,6 +124,18 @@ export interface DailySplitPaneHostProps {
   onClearFinishedBgTasks: () => Promise<void>;
   onBgTaskUpdate: (task: BackgroundTaskItem) => void;
 
+  // Side Question split pane (Issue #18)
+  sideQuestionOpen: boolean;
+  sideQuestionLayoutMode: "split" | "full";
+  setSideQuestionLayoutMode: React.Dispatch<React.SetStateAction<"split" | "full">>;
+  sideQuestionPendingQuote: SideQuestionQuote | null;
+  onClearSideQuestionQuote: () => void;
+  onCloseSideQuestion: () => void;
+  sideQuestionProviders: SideQuestionProviderOption[];
+  sideQuestionDefaultProviderId: string;
+  parentThreadTitle?: string;
+  onQuoteSideQuestionToMain: (content: string, label?: string) => void;
+
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
 
@@ -201,6 +218,16 @@ export const DailySplitPaneHost: React.FC<DailySplitPaneHostProps> = ({
   onRemoveBgTask,
   onClearFinishedBgTasks,
   onBgTaskUpdate,
+  sideQuestionOpen,
+  sideQuestionLayoutMode,
+  setSideQuestionLayoutMode,
+  sideQuestionPendingQuote,
+  onClearSideQuestionQuote,
+  onCloseSideQuestion,
+  sideQuestionProviders,
+  sideQuestionDefaultProviderId,
+  parentThreadTitle,
+  onQuoteSideQuestionToMain,
   showToast,
 }) => {
   return (
@@ -425,7 +452,8 @@ export const DailySplitPaneHost: React.FC<DailySplitPaneHostProps> = ({
               !selectedCanvasWfId &&
               !(activeSplitDocId && splitDocs.length > 0) &&
               !previewFileTarget &&
-              !activeSplitPlugin && (
+              !activeSplitPlugin &&
+              !sideQuestionOpen && (
                 <BackgroundTaskSplitPane
                   tasks={commandBgTasks}
                   activeTaskId={selectedBgTaskId}
@@ -474,6 +502,30 @@ export const DailySplitPaneHost: React.FC<DailySplitPaneHostProps> = ({
                       bgTaskLayoutMode === "full"
                     )
                   }
+                />
+              )}
+
+            {sideQuestionOpen &&
+              !selectedDiffPath &&
+              !selectedCanvasWfId &&
+              !(activeSplitDocId && splitDocs.length > 0) &&
+              !previewFileTarget &&
+              !activeSplitPlugin && (
+                <SideQuestionPane
+                  parentThreadId={activeThreadId}
+                  parentThreadTitle={parentThreadTitle}
+                  activeProject={activeProject}
+                  defaultProviderId={sideQuestionDefaultProviderId}
+                  providers={sideQuestionProviders}
+                  pendingQuote={sideQuestionPendingQuote}
+                  onClearPendingQuote={onClearSideQuestionQuote}
+                  layoutMode={sideQuestionLayoutMode}
+                  onToggleLayout={() =>
+                    setSideQuestionLayoutMode((m) => (m === "split" ? "full" : "split"))
+                  }
+                  onClose={onCloseSideQuestion}
+                  onQuoteToMain={onQuoteSideQuestionToMain}
+                  showToast={showToast}
                 />
               )}
           </div>

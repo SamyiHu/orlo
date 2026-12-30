@@ -1,5 +1,6 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { api, appendAuthToken } from "../../api/client";
+import { useI18n } from "../../i18n";
 import { notifyDesktop } from "../../utils/desktopNotify";
 import { formatPermissionNotificationLabel } from "../../utils/toolCallDescribe";
 import { useWorkbenchStore } from "../../stores/workbenchStore";
@@ -138,6 +139,9 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
     patchThreadTitle,
     showToast,
   } = opts;
+  const { pick } = useI18n();
+  const pickRef = useRef(pick);
+  pickRef.current = pick;
 
   useEffect(() => {
     queueRevRef.current = 0;
@@ -384,14 +388,27 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
             return;
           }
           if (msg.event.kind === "session_compacted") {
+            const p = msg.event.payload || {};
             setDetail((d) => {
               if (!d) return d;
-              const nextUsage = { ...(d.usage || {}) };
+              const nextUsage: Record<string, any> = { ...(d.usage || {}) };
               delete nextUsage.used;
               delete nextUsage.last_step_input_tokens;
               delete nextUsage.last_turn_input_tokens;
+              delete nextUsage.last_compacted_after_tokens;
               nextUsage.compacted = true;
-              return { ...d, compacting: false, usage: nextUsage };
+              nextUsage.last_compacted_source =
+                p.model_summarized || p.mode === "handoff" ? "handoff" : "rebuild";
+              if (typeof p.before_tokens === "number" && p.before_tokens > 0) {
+                nextUsage.last_compacted_before_tokens = p.before_tokens;
+              }
+              return {
+                ...d,
+                compacting: false,
+                compaction_stage: null,
+                compaction_mode: null,
+                usage: nextUsage,
+              };
             });
           }
           if (msg.event.kind === "native_compacted") {
@@ -405,11 +422,18 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
               typeof p.after_tokens === "number" && p.after_tokens > 0
                 ? formatCompactTokens(p.after_tokens)
                 : "";
-            const span = b && a ? `（${b} → ${a}）` : b ? `（压缩前 ${b}）` : "";
+            const spanZh = b && a ? `（${b} → ${a}）` : b ? `（压缩前 ${b}）` : "";
+            const spanEn = b && a ? ` (${b} → ${a})` : b ? ` (from ${b})` : "";
             showToast(
               isDetected
-                ? `检测到引擎自动压缩了上下文${span}`
-                : `引擎已完成原生上下文压缩${span}`,
+                ? pickRef.current(
+                    `检测到引擎自动压缩了上下文${spanZh}`,
+                    `Engine auto-compaction detected${spanEn}`
+                  )
+                : pickRef.current(
+                    `引擎已完成原生上下文压缩${spanZh}`,
+                    `Engine completed native context compaction${spanEn}`
+                  ),
               "info"
             );
           }
@@ -418,11 +442,21 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
               Number(msg.event.payload?.used_pct ?? msg.event.payload?.pct ?? 0)
             );
             const th = msg.event.payload?.auto_compact_threshold;
-            const hint =
+            const hintZh =
               typeof th === "number" && th > 0
                 ? `（接近 ${formatCompactTokens(th)} 自动压缩线）`
                 : "";
-            showToast(`上下文占用已达 ${pct}%${hint}，建议输入 /compact 或在底栏上下文面板压缩`, "info");
+            const hintEn =
+              typeof th === "number" && th > 0
+                ? ` (near ~${formatCompactTokens(th)} auto-compact line)`
+                : "";
+            showToast(
+              pickRef.current(
+                `上下文占用已达 ${pct}%${hintZh}，可在底栏上下文面板压缩或输入 /compact 生成高保真交接摘要`,
+                `Context reached ${pct}%${hintEn} — compact from the footer bar or run /compact for a high-fidelity handoff`
+              ),
+              "info"
+            );
           }
           if (msg.event.kind === "hook_blocked") {
             const name = String(msg.event.payload?.hook_name || msg.event.payload?.hook_id || "Hook");
@@ -507,12 +541,42 @@ export function useThreadStream(opts: UseThreadStreamOpts) {
         }
         if (msg.type === "compaction_state") {
           const st = String(msg.status || "");
+          const stage = typeof msg.stage === "string" ? (msg.stage as any) : null;
+          const mode = typeof msg.mode === "string" ? (msg.mode as any) : null;
           const isRunning = st === "in_progress" || st === "started";
-          setDetail((d) => (d ? { ...d, compacting: isRunning } : d));
+          setDetail((d) =>
+            d
+              ? {
+                  ...d,
+                  compacting: isRunning,
+                  compaction_stage: isRunning ? stage : null,
+                  compaction_mode: isRunning ? mode : null,
+                }
+              : d
+          );
           if (isRunning) {
-            showToast("底层 ACP 引擎正在压缩上下文…", "info");
+            if (stage === "summarizing") {
+              showToast(
+                pickRef.current(
+                  "正在由当前热缓存模型提炼高保真交接摘要…",
+                  "Distilling high-fidelity handoff summary from warm session…"
+                ),
+                "info"
+              );
+            } else if (stage !== "rebuilding") {
+              showToast(
+                pickRef.current(
+                  "底层 ACP 引擎正在压缩上下文…",
+                  "ACP engine is compacting context…"
+                ),
+                "info"
+              );
+            }
           } else if (st === "failed") {
-            showToast("底层 ACP 引擎上下文压缩未完成", "error");
+            showToast(
+              pickRef.current("上下文压缩未完成", "Context compaction did not complete"),
+              "error"
+            );
           }
           return;
         }

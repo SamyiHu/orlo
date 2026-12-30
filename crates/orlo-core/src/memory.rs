@@ -1647,20 +1647,30 @@ pub fn build_memory_preamble(
             &MemorySearchInput {
                 query: query.to_string(),
                 project_id: project_id.map(String::from),
-                top_k: max_items,
+                top_k: max_items.saturating_mul(2).max(8),
                 touch: true,
                 ..Default::default()
             },
         ) {
             for cand in matched {
+                if cand["scope"].as_str() == Some("episode")
+                    || cand["kind"].as_str() == Some("episode")
+                {
+                    continue;
+                }
                 push_unique(&mut items, &mut seen, cand);
             }
         }
     }
     if items.len() < max_items {
-        if let Ok(res) = list_memories(data_dir, None, project_id, None, false, max_items) {
+        if let Ok(res) = list_memories(data_dir, None, project_id, None, false, max_items * 2) {
             if let Some(arr) = res["memories"].as_array() {
                 for cand in arr {
+                    if cand["scope"].as_str() == Some("episode")
+                        || cand["kind"].as_str() == Some("episode")
+                    {
+                        continue;
+                    }
                     push_unique(&mut items, &mut seen, cand.clone());
                 }
             }
@@ -1727,6 +1737,9 @@ pub fn build_incremental_memory_sync(
     let since_unix = parse_iso_unix(since_clean);
     let mut fresh: Vec<&Value> = Vec::new();
     for it in arr {
+        if it["scope"].as_str() == Some("episode") || it["kind"].as_str() == Some("episode") {
+            continue;
+        }
         let upd = it["updated_at"].as_str().unwrap_or("").trim();
         if upd.is_empty() {
             continue;
@@ -2168,6 +2181,31 @@ fn resolve_extract_provider_id(
     None
 }
 
+fn strip_attached_context_scaffolding(user_text: &str) -> &str {
+    let trimmed = user_text.trim();
+    if !trimmed.starts_with("【附加聚焦上下文】") {
+        return trimmed;
+    }
+    let after_header = trimmed
+        .strip_prefix("【附加聚焦上下文】")
+        .unwrap_or(trimmed)
+        .trim_start_matches(['\r', '\n']);
+    let mut byte_idx = 0usize;
+    for line in after_header.split_inclusive('\n') {
+        let lt = line.trim();
+        if lt.starts_with("- ") {
+            byte_idx += line.len();
+            continue;
+        }
+        if lt.is_empty() {
+            byte_idx += line.len();
+            break;
+        }
+        break;
+    }
+    after_header[byte_idx..].trim()
+}
+
 fn build_tail_focused_excerpt(lines: &[String], max_chars: usize) -> String {
     if lines.is_empty() {
         return String::new();
@@ -2285,12 +2323,17 @@ pub async fn extract_with_agent(
                 let payload: Value = payload_raw
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_else(|| json!({}));
-                let text = payload
+                let raw_msg_text = payload
                     .get("text")
                     .or_else(|| payload.get("content"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim();
+                let text = if kind == "user_message" {
+                    strip_attached_context_scaffolding(raw_msg_text)
+                } else {
+                    raw_msg_text
+                };
                 if text.is_empty() || is_trivial_greeting_or_ack(text) {
                     continue;
                 }
@@ -3564,6 +3607,87 @@ mod tests {
         assert_eq!(active_arr.len(), 1);
         assert_eq!(active_arr[0]["id"], new_dir["id"]);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_memory_preamble_and_incremental_sync_exclude_ephemeral_episodes() {
+        let dir = std::env::temp_dir().join(format!("ade_mem_no_ep_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("runs")).unwrap();
+        let _durable = add_memory(
+            &dir,
+            MemoryCreateInput {
+                title: "长期架构规范".to_string(),
+                content: "所有跨会话配置必须保持向后兼容 DURABLE_RULE_99".to_string(),
+                scope: Some("project".to_string()),
+                project_id: Some("proj_iso".to_string()),
+                kind: Some("decision".to_string()),
+                auto_dedupe: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ep = add_memory(
+            &dir,
+            MemoryCreateInput {
+                title: "临时会话快照".to_string(),
+                content: "会话 A 的未完成临时排查 EPHEMERAL_EPISODE_LEAK_77".to_string(),
+                scope: Some("episode".to_string()),
+                project_id: Some("proj_iso".to_string()),
+                kind: Some("episode".to_string()),
+                auto_dedupe: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let preamble = build_memory_preamble(
+            &dir,
+            Some("proj_iso"),
+            "EPHEMERAL_EPISODE_LEAK_77 DURABLE_RULE_99",
+            8,
+            2200,
+        );
+        assert!(
+            preamble.contains("DURABLE_RULE_99"),
+            "durable project decision must appear in preamble: {}",
+            preamble
+        );
+        assert!(
+            !preamble.contains("EPHEMERAL_EPISODE_LEAK_77"),
+            "ephemeral episode must never bleed into other sessions' preamble: {}",
+            preamble
+        );
+
+        let inc = build_incremental_memory_sync(&dir, Some("proj_iso"), "2000-01-01T00:00:00Z", 8, 2200);
+        assert!(inc.contains("DURABLE_RULE_99"));
+        assert!(
+            !inc.contains("EPHEMERAL_EPISODE_LEAK_77"),
+            "incremental memory sync must exclude episode records: {}",
+            inc
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_attached_context_scaffolding_excludes_mention_wrapper_and_legacy_root_macro_expands() {
+        let wrapped = "【附加聚焦上下文】\n- 引用历史会话: `thr_8d8b14a5b3` (记住校验代号)\n- 引用文件: `src/main.rs`\n\n请结合引用的会话，告诉我里面记住的校验代号是什么？";
+        assert_eq!(
+            strip_attached_context_scaffolding(wrapped),
+            "请结合引用的会话，告诉我里面记住的校验代号是什么？"
+        );
+        let only_ctx = "【附加聚焦上下文】\n- 引用历史会话: `thr_8d8b14a5b3` (记住校验代号)\n";
+        assert_eq!(strip_attached_context_scaffolding(only_ctx), "");
+        assert_eq!(
+            strip_attached_context_scaffolding("普通用户输入保持不变"),
+            "普通用户输入保持不变"
+        );
+
+        let dir = std::env::temp_dir().join(format!("ade_macro_exp_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let resolved = crate::git::expand_path("${WORKFLOW_ROOT}", &dir);
+        assert!(resolved.is_dir(), "legacy ${{WORKFLOW_ROOT}} must resolve to root_dir");
         let _ = fs::remove_dir_all(&dir);
     }
 }

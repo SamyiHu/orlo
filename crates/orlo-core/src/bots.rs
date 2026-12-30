@@ -399,6 +399,7 @@ fn expand_dir(raw: &str, data_dir: &Path) -> PathBuf {
     let home_s = user_home_dir();
     let s = raw
         .replace("${ORLO_ROOT}", &root_s)
+        .replace("${WORKFLOW_ROOT}", &root_s)
         .replace("${USER_HOME}", &home_s);
     let p = PathBuf::from(s);
     if p.is_absolute() {
@@ -1367,6 +1368,7 @@ impl BotManager {
                             auto_title: Some(false),
                             tool_packs: Vec::new(),
                             allowed_tools: Vec::new(),
+                            config_overrides: HashMap::new(),
                         })
                         .await
                         .map_err(|e| e.message)?;
@@ -1465,6 +1467,7 @@ impl BotManager {
                     auto_title: Some(false),
                     tool_packs: Vec::new(),
                     allowed_tools: Vec::new(),
+                    config_overrides: HashMap::new(),
                 })
                 .await
             {

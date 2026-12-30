@@ -1,5 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  buildConfigOverridesForCreate,
+  cacheProviderConfigOptions,
+  loadProviderConfigCache,
+  loadProviderConfigSelections,
+} from "../../utils/providerConfigPrefs";
 import { api } from "../../api/client";
+import { useI18n } from "../../i18n";
 import type { ConfigOptionItem, ContextChip } from "../../components/AgentComposer";
 import { useWorkbenchStore } from "../../stores/workbenchStore";
 import type {
@@ -114,7 +121,9 @@ export function useThreadActions({
   setPreferredProviderId,
   showToast,
 }: UseThreadActionsParams) {
+  const { pick } = useI18n();
   const [compacting, setCompacting] = useState(false);
+  const [forking, setForking] = useState(false);
   const [lastUserPrompt, setLastUserPrompt] = useState("");
   const [steeringQueueId, setSteeringQueueId] = useState<string | null>(null);
   const [removingQueueId, setRemovingQueueId] = useState<string | null>(null);
@@ -272,6 +281,9 @@ export function useThreadActions({
           : attachments.length > 0
             ? `图片对话 · ${attachments[0].name}`.slice(0, 38)
             : "日常会话";
+      const cachedOpts = loadProviderConfigCache()[pid] || [];
+      const savedSel = loadProviderConfigSelections()[pid];
+      const configOverrides = buildConfigOverridesForCreate(cachedOpts, savedSel);
       const res: any = await api.createThread(
         {
           provider_id: pid,
@@ -287,6 +299,7 @@ export function useThreadActions({
           orchestrator_profile_id: orchProfileId,
           attachments: attachments.length > 0 ? attachments : undefined,
           auto_title: true,
+          config_overrides: configOverrides,
         },
         { signal: ac.signal }
       );
@@ -295,7 +308,9 @@ export function useThreadActions({
       if (sess?.session_id) {
         queueRevRef.current = typeof sess.queue_rev === "number" ? sess.queue_rev : 0;
         setDetail({ ...sess, live: Boolean(sess.is_live ?? true) });
-        setConfigOptions(sess.config_options || []);
+        const nextOpts = sess.config_options || [];
+        setConfigOptions(nextOpts);
+        cacheProviderConfigOptions(sess.provider_id || pid, nextOpts);
         setMessages(res.events ? eventsToMessages(res.events) : []);
         setTurning(true);
         selectThread(sess.session_id);
@@ -330,7 +345,9 @@ export function useThreadActions({
         queueRevRef.current = s.queue_rev;
       }
       setDetail({ ...s, live: Boolean(s.is_live ?? true) });
-      setConfigOptions(s.config_options || []);
+      const resumedOpts = s.config_options || [];
+      setConfigOptions(resumedOpts);
+      cacheProviderConfigOptions(s.provider_id || defaultPid, resumedOpts);
       setMessages(res.events ? eventsToMessages(res.events) : messages);
       setHasMoreEarlier(Boolean(res.has_more_earlier));
       setStreamNonce((n) => n + 1);
@@ -360,6 +377,9 @@ export function useThreadActions({
     if (!sid) {
       setConnecting(true);
       try {
+        const cachedOpts = loadProviderConfigCache()[defaultPid] || [];
+        const savedSel = loadProviderConfigSelections()[defaultPid];
+        const configOverrides = buildConfigOverridesForCreate(cachedOpts, savedSel);
         const created: any = await api.createThread({
           provider_id: defaultPid,
           title: deriveTitle(rawUserText),
@@ -368,13 +388,16 @@ export function useThreadActions({
           supervision_mode: "dev",
           orchestrator_profile_id: orchProfileId,
           auto_title: true,
+          config_overrides: configOverrides,
         });
         const sess = created.session || created;
         if (!sess?.session_id) throw new Error("创建会话失败");
         sid = sess.session_id;
         queueRevRef.current = typeof sess.queue_rev === "number" ? sess.queue_rev : 0;
         setDetail({ ...sess, live: Boolean(sess.is_live ?? true) });
-        setConfigOptions(sess.config_options || []);
+        const nextOpts = sess.config_options || [];
+        setConfigOptions(nextOpts);
+        cacheProviderConfigOptions(sess.provider_id || defaultPid, nextOpts);
         setMessages(created.events ? eventsToMessages(created.events) : []);
         selectThread(sess.session_id);
         void refreshThreads();
@@ -590,16 +613,17 @@ export function useThreadActions({
   };
 
   const handleCompactSession = async (
-    mode: "auto" | "native" | "rebuild" = "auto",
-    note?: string
+    mode: "auto" | "native" | "handoff" | "rebuild" = "auto",
+    note?: string,
+    keepRecentTurns?: number
   ) => {
     if (!activeThreadId || compacting) return;
     setCompacting(true);
     try {
       const cleanNote = note?.trim();
       const res = await api.compactSession(activeThreadId, {
-        keep_recent_turns: 4,
         mode,
+        ...(typeof keepRecentTurns === "number" ? { keep_recent_turns: keepRecentTurns } : {}),
         ...(cleanNote ? { note: cleanNote } : {}),
       });
       if (res?.session) {
@@ -607,12 +631,22 @@ export function useThreadActions({
         if (typeof s.queue_rev === "number" && s.queue_rev >= queueRevRef.current) {
           queueRevRef.current = s.queue_rev;
         }
-        setDetail((d) => ({ ...(d || {}), ...s, live: Boolean(s.is_live ?? true) }));
+        setDetail((d) => ({
+          ...(d || {}),
+          ...s,
+          compacting: false,
+          compaction_stage: null,
+          compaction_mode: null,
+          live: Boolean(s.is_live ?? true),
+        }));
       }
       if (res?.compaction?.mode === "native_acp") {
         showToast(
           res.compaction.summary ||
-            "已向底层 ACP 引擎发送原生 /compact 指令（保留原生会话状态与工具缓存）",
+            pick(
+              "已向底层 ACP 引擎发送原生 /compact 指令（保留原生会话状态与工具缓存）",
+              "Sent native /compact to the ACP engine (preserving session state and tool cache)"
+            ),
           "ok"
         );
       } else {
@@ -620,13 +654,28 @@ export function useThreadActions({
           setMessages(eventsToMessages(res.events));
         }
         setStreamNonce((n) => n + 1);
+        const kept = res?.compaction?.kept_recent_turns ?? 4;
+        const isHandoff = Boolean(
+          res?.compaction?.model_summarized || res?.compaction?.mode === "handoff"
+        );
+        const fallbackNote = res?.compaction?.fallback_reason
+          ? `（${res.compaction.fallback_reason}）`
+          : "";
         showToast(
-          `上下文已记忆压实并重建会话：保留最近 ${res?.compaction?.kept_recent_turns ?? 4} 轮，历史要点已归档至记忆库`,
+          isHandoff
+            ? pick(
+                `高保真交接压缩完成：已由热缓存模型提炼摘要并重建干净会话（保留最近 ${kept} 轮）`,
+                `High-fidelity handoff complete: model-distilled summary applied to a clean session (kept last ${kept} turns)`
+              )
+            : pick(
+                `上下文已本地压实并重建会话（保留最近 ${kept} 轮）${fallbackNote}`,
+                `Context compacted locally into a clean session (kept last ${kept} turns)`
+              ),
           "ok"
         );
       }
     } catch (err: any) {
-      showToast(err?.message || "压缩上下文失败", "error");
+      showToast(err?.message || pick("压缩上下文失败", "Failed to compact context"), "error");
     } finally {
       setCompacting(false);
     }
@@ -812,11 +861,42 @@ export function useThreadActions({
     }
     setComposerDraft(parsed.body);
     setComposerDraftChips(contextItemsToChips(parsed.items));
-    showToast("已回退到该消息，修改后按 Enter 重新发送", "info");
+    showToast(
+      pick("已回退到该消息，修改后按 Enter 重新发送", "Rewound to this message — edit and press Enter to resend"),
+      "info"
+    );
+  };
+
+  const handleForkSession = async (upToSeq?: number | null) => {
+    if (!activeThreadId || forking) return;
+    setForking(true);
+    try {
+      const res = await api.forkSession(activeThreadId, {
+        ...(typeof upToSeq === "number" && Number.isFinite(upToSeq) ? { up_to_seq: upToSeq } : {}),
+      });
+      const nextSid = res?.session?.session_id;
+      await refreshThreads();
+      if (nextSid) {
+        selectThread(nextSid);
+      }
+      const srcTitle = res?.fork?.source_title || detail?.title || "";
+      showToast(
+        pick(
+          `已从「${srcTitle || "当前会话"}」分叉出新会话（原会话保持不变）`,
+          `Forked a new thread from "${srcTitle || "current thread"}" (original untouched)`
+        ),
+        "ok"
+      );
+    } catch (err: any) {
+      showToast(err?.message || pick("分叉会话失败", "Failed to fork thread"), "error");
+    } finally {
+      setForking(false);
+    }
   };
 
   return {
     compacting,
+    forking,
     lastUserPrompt,
     steeringQueueId,
     removingQueueId,
@@ -842,5 +922,6 @@ export function useThreadActions({
     handleSwitchWorktree,
     handleLoadEarlierFromServer,
     handleRewindToUserMessage,
+    handleForkSession,
   };
 }

@@ -23,6 +23,7 @@ import { openSectionGuide, resetAllSectionGuides, SECTION_GUIDES } from "../guid
 import { setUiLocale, useI18n, type UiLocaleChoice } from "../../i18n";
 import { getPermissionOptions, type SettingsSubTab } from "./constants";
 import { HarnessGovernanceSection } from "./HarnessGovernanceSection";
+import { SoftwareUpdateSection } from "./SoftwareUpdateSection";
 
 export interface GeneralTabProps {
   section: "general" | "agent";
@@ -531,6 +532,8 @@ export const GeneralTab: React.FC<GeneralTabProps> = React.memo(({
         </div>
       </section>
     </div>
+
+    <SoftwareUpdateSection showToast={showToast} />
   </div>
   );
 });

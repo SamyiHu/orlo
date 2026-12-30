@@ -130,13 +130,24 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
   }
   if (kind === "session_compacted") {
     const before = Number(payload.before_turns || 0);
-    const kept = Number(payload.kept_recent_turns || 0);
+    const rawKept = Number(payload.kept_recent_turns || 0);
+    const kept = before > 0 ? Math.min(rawKept, before) : rawKept;
     const files = Number(payload.touched_files_count || 0);
+    const mode = String(payload.mode || "");
+    const modelSummarized = Boolean(payload.model_summarized || mode === "handoff");
+    const beforeTok =
+      typeof payload.before_tokens === "number" && payload.before_tokens > 0
+        ? formatCompactTokens(payload.before_tokens)
+        : "";
+    const span = beforeTok ? `（${beforeTok} → 新会话）` : "";
+    const headline = modelSummarized
+      ? `高保真交接压缩${span}`
+      : `上下文已本地压实并重建会话${span}`;
     return {
       id: ev.seq,
       role: "system",
       kind: "session_compacted",
-      content: `上下文已记忆压实并重建会话：保留最近 ${kept} 轮（原 ${before} 轮）${files > 0 ? ` · 追踪 ${files} 个文件` : ""} · 已归档要点至记忆库`,
+      content: `${headline}：保留最近 ${kept} 轮（原 ${before} 轮）${files > 0 ? ` · 追踪 ${files} 个近期文件` : ""}`,
       created_at: ev.created_at,
       meta: payload,
     };
@@ -174,6 +185,18 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
       meta: payload,
     };
   }
+  if (kind === "thread_forked") {
+    const srcTitle = String(payload.source_title || payload.source_session_id || "原会话");
+    const copied = Number(payload.copied_events || 0);
+    return {
+      id: ev.seq,
+      role: "system",
+      kind: "thread_forked",
+      content: `从「${srcTitle}」分叉${copied > 0 ? `（继承 ${copied} 条历史事件）` : ""}`,
+      created_at: ev.created_at,
+      meta: payload,
+    };
+  }
   if (kind === "context_pressure") {
     const pct = Math.round(Number(payload.used_pct ?? payload.pct ?? 0));
     const autoTh =
@@ -184,7 +207,7 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
       id: ev.seq,
       role: "system",
       kind: "context_pressure",
-      content: `上下文窗口占用已达 ${pct}%${autoTh}，可在底栏上下文面板点击压缩或输入 /compact 保持高缓存命中`,
+      content: `上下文窗口占用已达 ${pct}%${autoTh}，可在底栏上下文面板压缩或输入 /compact 生成高保真交接摘要`,
       created_at: ev.created_at,
       meta: payload,
     };

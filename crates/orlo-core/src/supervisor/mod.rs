@@ -134,6 +134,12 @@ const PERMISSION_MAX_PENDING_QUEUE: usize = 12;
 
 const HANDOFF_MAX_CHARS: usize = 36_000;
 
+pub(super) const INTERNAL_CAPTURE_MAX_BYTES: usize = 24_000;
+
+const MAX_COMPACTION_TOUCHED_FILES: usize = 24;
+
+const HANDOFF_SUMMARY_TIMEOUT_SECS: u64 = 75;
+
 const WORKSPACE_SNAPSHOT_MAX_CHARS: usize = 1_200;
 
 const READ_DEDUP_MIN_BYTES: usize = 512;
@@ -180,6 +186,8 @@ pub struct CreateThreadOpts {
     pub tool_packs: Vec<String>,
     #[serde(default)]
     pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub config_overrides: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -285,6 +293,16 @@ pub struct PostTurnContext {
 pub type PostTurnHookCallback =
     Arc<dyn Fn(PostTurnContext) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+pub(super) struct CompactionPacket {
+    pub(super) preamble: String,
+    pub(super) handoff_summary: Option<String>,
+    pub(super) before_turns: usize,
+    pub(super) omitted_items: usize,
+    pub(super) compacted_chars: usize,
+    pub(super) touched_files: Vec<String>,
+    pub(super) summary_preview: String,
+}
+
 struct LiveSessionState {
     pub(super) record: SupervisorSessionRow,
     pub(super) context_preamble: String,
@@ -305,6 +323,8 @@ struct LiveSessionState {
     pub(super) prev_turn_usage_snapshot: Option<(u64, u64, u64)>,
     pub(super) native_slash_commands: Vec<String>,
     pub(super) native_compacting: bool,
+    pub(super) internal_capture_active: bool,
+    pub(super) internal_capture_buf: String,
     pub(super) compaction_summary_buf: String,
     pub(super) compaction_before_tokens: Option<u64>,
     pub(super) pending_explicit_native_compact: Option<Option<u64>>,
@@ -914,6 +934,238 @@ impl SupervisorManager {
         crate::acp::test_provider(&self.data_dir, provider_id).await
     }
 
+    fn provider_config_cache_path(data_dir: &Path) -> PathBuf {
+        data_dir.join("runs").join("provider_config_cache.json")
+    }
+
+    fn load_provider_config_cache(data_dir: &Path, provider_id: &str) -> Option<Value> {
+        let pid = provider_id.trim();
+        if pid.is_empty() {
+            return None;
+        }
+        let text = fs::read_to_string(Self::provider_config_cache_path(data_dir)).ok()?;
+        let parsed: Value = serde_json::from_str(&text).ok()?;
+        let entry = parsed.get(pid)?;
+        let opts = entry.get("config_options").filter(|v| v.is_array())?;
+        if opts.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+            return None;
+        }
+        Some(opts.clone())
+    }
+
+    fn save_provider_config_cache(data_dir: &Path, provider_id: &str, config_options: &Value) {
+        let pid = provider_id.trim();
+        if pid.is_empty() {
+            return;
+        }
+        let Some(arr) = config_options.as_array() else {
+            return;
+        };
+        if arr.is_empty() {
+            return;
+        }
+        let path = Self::provider_config_cache_path(data_dir);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut root = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        root.insert(
+            pid.to_string(),
+            json!({
+                "config_options": config_options,
+                "updated_at": crate::settings::utc_now_iso(),
+            }),
+        );
+        if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(root)) {
+            let _ = fs::write(&path, format!("{}\n", serialized));
+        }
+    }
+
+    /// Returns cached or freshly probed ACP `config_options` (model, reasoning_effort, mode, etc.)
+    /// for a provider so the New Chat Home composer can offer pre-selection before Turn 1.
+    pub async fn get_provider_config_options(
+        &self,
+        provider_id: &str,
+        probe_if_empty: bool,
+        refresh: bool,
+        cwd: Option<&str>,
+    ) -> Value {
+        let pid = provider_id.trim();
+        if pid.is_empty() {
+            return json!({
+                "ok": true,
+                "provider_id": "",
+                "config_options": [],
+                "source": "none",
+            });
+        }
+
+        if !refresh {
+            // 1. Live active sessions for this provider (zero latency, freshest)
+            {
+                let live_map = self.live.lock().await;
+                for live in live_map.values() {
+                    if let Ok(st) = live.state.try_lock() {
+                        if st.record.provider_id == pid
+                            && st
+                                .record
+                                .config_options
+                                .as_array()
+                                .map(|a| !a.is_empty())
+                                .unwrap_or(false)
+                        {
+                            let opts = st.record.config_options.clone();
+                            Self::save_provider_config_cache(&self.data_dir, pid, &opts);
+                            return json!({
+                                "ok": true,
+                                "provider_id": pid,
+                                "config_options": opts,
+                                "source": "live",
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2. Persistent local provider cache (`runs/provider_config_cache.json`)
+            if let Some(cached) = Self::load_provider_config_cache(&self.data_dir, pid) {
+                return json!({
+                    "ok": true,
+                    "provider_id": pid,
+                    "config_options": cached,
+                    "source": "cache",
+                });
+            }
+
+            // 3. Most recent historical session in SQLite for this provider
+            let dir_hist = self.data_dir.clone();
+            let pid_hist = pid.to_string();
+            let from_history = tokio::task::spawn_blocking(move || {
+                store::list_supervisor_sessions(&dir_hist, Some("thread"), None, 40)
+                    .ok()
+                    .and_then(|rows| {
+                        rows.into_iter().find_map(|r| {
+                            if r.provider_id == pid_hist
+                                && r.config_options
+                                    .as_array()
+                                    .map(|a| !a.is_empty())
+                                    .unwrap_or(false)
+                            {
+                                Some(r.config_options)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(opts) = from_history {
+                Self::save_provider_config_cache(&self.data_dir, pid, &opts);
+                return json!({
+                    "ok": true,
+                    "provider_id": pid,
+                    "config_options": opts,
+                    "source": "history",
+                });
+            }
+        }
+
+        if !probe_if_empty && !refresh {
+            return json!({
+                "ok": true,
+                "provider_id": pid,
+                "config_options": [],
+                "source": "none",
+            });
+        }
+
+        // 4. Lightweight on-demand ACP probe using the shared multiplexed connection pool
+        //    (no MCP server launch; immediately closes ephemeral probe session while keeping pool warm).
+        let spec = match self.find_provider_spec(pid) {
+            Ok(s) => s,
+            Err(_) => {
+                return json!({
+                    "ok": true,
+                    "provider_id": pid,
+                    "config_options": [],
+                    "source": "unavailable",
+                });
+            }
+        };
+        let conn = match self.acquire_connection(&spec, "dev").await {
+            Ok(c) => c,
+            Err(_) => {
+                return json!({
+                    "ok": true,
+                    "provider_id": pid,
+                    "config_options": [],
+                    "source": "unavailable",
+                });
+            }
+        };
+        let eff_cwd = cwd
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+            .map(String::from)
+            .unwrap_or_else(|| norm_slash(&self.data_dir));
+        let timeout = Duration::from_secs(spec.startup_timeout_sec.clamp(5, 25));
+        let probe_res = conn
+            .client
+            .new_session(Path::new(&eff_cwd), json!([]), timeout)
+            .await;
+        match probe_res {
+            Ok(res) => {
+                let probe_sid = res
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let opts = res
+                    .get("configOptions")
+                    .filter(|v| v.is_array())
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                if !probe_sid.is_empty() {
+                    let close_conn = Arc::clone(&conn);
+                    tokio::spawn(async move {
+                        close_conn.client.close_session(&probe_sid).await;
+                        if !close_conn.multiplex {
+                            close_conn.client.close().await;
+                        }
+                    });
+                } else if !conn.multiplex {
+                    conn.client.close().await;
+                }
+                if opts.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                    Self::save_provider_config_cache(&self.data_dir, pid, &opts);
+                }
+                json!({
+                    "ok": true,
+                    "provider_id": pid,
+                    "config_options": opts,
+                    "source": "probe",
+                })
+            }
+            Err(_) => {
+                if !conn.multiplex {
+                    conn.client.close().await;
+                }
+                json!({
+                    "ok": true,
+                    "provider_id": pid,
+                    "config_options": [],
+                    "source": "unavailable",
+                })
+            }
+        }
+    }
+
     pub async fn wait_for_turn(
         &self,
         session_id: &str,
@@ -1245,6 +1497,7 @@ impl SupervisorManager {
             && scope_kind != "bot"
             && scope_kind != "copilot"
             && scope_kind != "run_supervisor"
+            && scope_kind != "side_question"
         {
             return Err(SupervisorError::bad_request(format!(
                 "Invalid scope_kind: {}",
@@ -1478,6 +1731,7 @@ impl SupervisorManager {
             .filter(|v| v.is_array())
             .cloned()
             .unwrap_or_else(|| json!([]));
+        Self::save_provider_config_cache(&self.data_dir, &record.provider_id, &record.config_options);
         record.status = "READY".to_string();
         record.error = None;
         store::save_supervisor_session(&self.data_dir, &mut record)
@@ -1507,6 +1761,8 @@ impl SupervisorManager {
                 prev_turn_usage_snapshot: None,
                 native_slash_commands: Vec::new(),
                 native_compacting: false,
+                internal_capture_active: false,
+                internal_capture_buf: String::new(),
                 compaction_summary_buf: String::new(),
                 compaction_before_tokens: None,
                 pending_explicit_native_compact: None,
@@ -1560,6 +1816,53 @@ impl SupervisorManager {
             }),
         );
         self.publish_global_status(&record);
+
+        // Apply any pre-selected config overrides (model / mode / reasoning_effort) BEFORE Turn 1.
+        // Order `model` first so model-dependent options (e.g. reasoning effort) apply against the target model.
+        if !opts.config_overrides.is_empty() {
+            let mut ordered: Vec<(String, String)> = opts
+                .config_overrides
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    let ck = k.trim().to_string();
+                    let cv = v.trim().to_string();
+                    if ck.is_empty() || cv.is_empty() {
+                        None
+                    } else {
+                        Some((ck, cv))
+                    }
+                })
+                .collect();
+            ordered.sort_by(|(ka, _), (kb, _)| {
+                let rank = |k: &str| -> u8 {
+                    if k.eq_ignore_ascii_case("model") {
+                        0
+                    } else if k.eq_ignore_ascii_case("mode") {
+                        1
+                    } else if k.to_ascii_lowercase().contains("effort")
+                        || k.to_ascii_lowercase().contains("thought")
+                    {
+                        2
+                    } else {
+                        3
+                    }
+                };
+                rank(ka).cmp(&rank(kb)).then_with(|| ka.cmp(kb))
+            });
+            for (cid, val) in ordered {
+                if let Err(err) = self.set_config_option(&session_id, &cid, &val).await {
+                    crate::settings::append_log_entry(
+                        &self.data_dir,
+                        "WARNING",
+                        "workflow.supervisor",
+                        &format!(
+                            "Ignored pre-selected config override {}={} on {}: {}",
+                            cid, val, session_id, err.message
+                        ),
+                    );
+                }
+            }
+        }
 
         let has_init_prompt = opts
             .initial_prompt
@@ -1687,6 +1990,7 @@ impl SupervisorManager {
     /// Builds a structured, PrivacyGate-sanitized Semantic Compaction packet from persisted
     /// SQLite history (`Goal / Decisions & Outcomes / Touched Files / Recent Turns`) for
     /// mid-session compaction, ACP switching, worktree switching, or `fresh_continuation` resumes.
+    #[cfg(test)]
     pub(super) fn build_structured_compaction_packet(
         &self,
         rec: &SupervisorSessionRow,
@@ -1695,6 +1999,33 @@ impl SupervisorManager {
         keep_recent_turns: usize,
         operator_note: Option<&str>,
     ) -> (String, usize, usize, usize, Vec<String>, String) {
+        let pkt = self.build_compaction_packet_ex(
+            rec,
+            effective_cwd,
+            from_provider,
+            keep_recent_turns,
+            operator_note,
+            None,
+        );
+        (
+            pkt.preamble,
+            pkt.before_turns,
+            pkt.omitted_items,
+            pkt.compacted_chars,
+            pkt.touched_files,
+            pkt.summary_preview,
+        )
+    }
+
+    pub(super) fn build_compaction_packet_ex(
+        &self,
+        rec: &SupervisorSessionRow,
+        effective_cwd: &Path,
+        from_provider: Option<&str>,
+        keep_recent_turns: usize,
+        operator_note: Option<&str>,
+        llm_handoff_summary: Option<&str>,
+    ) -> CompactionPacket {
         let base_header = match from_provider {
             Some(prev) => format!(
                 "你正在接力 Personal AI Workbench 的进行中会话（scope={}，title={}，由 `{}` 切换至 `{}`）。\n工作目录：`{}`。",
@@ -1743,7 +2074,8 @@ impl SupervisorManager {
                 boundary_idx = Some(idx);
                 if let Some(s) = ev
                     .payload
-                    .get("summary")
+                    .get("handoff_summary")
+                    .or_else(|| ev.payload.get("summary"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1753,7 +2085,8 @@ impl SupervisorManager {
             } else if ev.kind == "native_compacted" {
                 if let Some(s) = ev
                     .payload
-                    .get("summary")
+                    .get("handoff_summary")
+                    .or_else(|| ev.payload.get("summary"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| s.chars().count() >= 20)
@@ -1802,7 +2135,12 @@ impl SupervisorManager {
                         if let Some(ri) = raw_input {
                             for p in crate::supervisor::permissions::extract_candidate_paths(ri) {
                                 let clean_p = gate.sanitize_text(&p);
-                                if !clean_p.is_empty() && !touched_files.contains(&clean_p) && touched_files.len() < 24 {
+                                if !clean_p.is_empty() {
+                                    // Recency-ordered LRU: move re-touched paths to the tail so
+                                    // long threads always retain the most recently active files.
+                                    if let Some(pos) = touched_files.iter().position(|x| x == &clean_p) {
+                                        touched_files.remove(pos);
+                                    }
                                     touched_files.push(clean_p);
                                 }
                             }
@@ -1810,16 +2148,24 @@ impl SupervisorManager {
                         let st = ev.payload.get("status").and_then(|v| v.as_str()).unwrap_or("");
                         if matches!(st, "completed" | "failed")
                             && (title.contains("check") || title.contains("test") || title.contains("build"))
-                            && verified_outcomes.len() < 8
                         {
-                            verified_outcomes.push(format!("[{}] {}", st, gate.sanitize_text(title)));
+                            let entry = format!("[{}] {}", st, gate.sanitize_text(title));
+                            if let Some(pos) = verified_outcomes.iter().position(|x| x == &entry) {
+                                verified_outcomes.remove(pos);
+                            }
+                            verified_outcomes.push(entry);
                         }
                     }
                 }
                 "hook_verification" | "auto_review_result" => {
                     if let Some(sum) = ev.payload.get("summary").and_then(|v| v.as_str()) {
-                        if !sum.trim().is_empty() && verified_outcomes.len() < 8 {
-                            verified_outcomes.push(gate.sanitize_text(sum.trim()));
+                        let trimmed = sum.trim();
+                        if !trimmed.is_empty() {
+                            let entry = gate.sanitize_text(trimmed);
+                            if let Some(pos) = verified_outcomes.iter().position(|x| x == &entry) {
+                                verified_outcomes.remove(pos);
+                            }
+                            verified_outcomes.push(entry);
                         }
                     }
                 }
@@ -1827,6 +2173,18 @@ impl SupervisorManager {
             }
         }
         flush_handoff_tools(&mut pending_tools, &mut items);
+
+        // Keep the most recent 24 files & 8 verified outcomes (newest-first for high-signal recall)
+        if touched_files.len() > MAX_COMPACTION_TOUCHED_FILES {
+            let drop_n = touched_files.len() - MAX_COMPACTION_TOUCHED_FILES;
+            touched_files.drain(0..drop_n);
+        }
+        touched_files.reverse();
+        if verified_outcomes.len() > 8 {
+            let drop_n = verified_outcomes.len() - 8;
+            verified_outcomes.drain(0..drop_n);
+        }
+        verified_outcomes.reverse();
 
         // Tool-heavy long threads can easily pack 600 raw events into 1-3 turns; supplement
         // from message-only SQL query so decisions and recent dialogue remain intact.
@@ -1882,13 +2240,26 @@ impl SupervisorManager {
             2200,
         );
 
-        if items.is_empty() {
+        let sanitized_llm_summary = llm_handoff_summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| gate.sanitize_text(s).chars().take(8000).collect::<String>());
+
+        if items.is_empty() && sanitized_llm_summary.is_none() {
             let mut empty_pkt = static_prefix;
             if !mem_block.is_empty() {
                 empty_pkt.push_str("\n<!-- DYNAMIC_CONTEXT_BOUNDARY -->\n");
                 empty_pkt.push_str(&mem_block);
             }
-            return (empty_pkt, 0, 0, 0, Vec::new(), String::new());
+            return CompactionPacket {
+                preamble: empty_pkt,
+                handoff_summary: None,
+                before_turns: 0,
+                omitted_items: 0,
+                compacted_chars: 0,
+                touched_files: Vec::new(),
+                summary_preview: String::new(),
+            };
         }
 
         let mut decisions: Vec<String> = Vec::new();
@@ -1928,6 +2299,50 @@ impl SupervisorManager {
         let tail_start = items.len().saturating_sub(keep_items);
         let omitted = tail_start;
 
+        // Build the pure semantic snapshot body separately from `static_prefix` and `mem_block`
+        // so Memory Bank archival persists the actual compacted knowledge instead of static rules.
+        let mut snapshot_head = String::new();
+        if let Some(ref model_summary) = sanitized_llm_summary {
+            snapshot_head.push_str("[历史上下文·高保真交接摘要]\n");
+            if let Some(note) = operator_note.map(str::trim).filter(|s| !s.is_empty()) {
+                snapshot_head.push_str(&format!("压实备注：{}\n", gate.sanitize_text(note)));
+            }
+            snapshot_head.push_str(model_summary);
+            snapshot_head.push('\n');
+            if !touched_files.is_empty() {
+                snapshot_head.push_str(&format!(
+                    "\n最近涉及文件（按近期活跃排序）：{}\n",
+                    touched_files.join(", ")
+                ));
+            }
+            if !verified_outcomes.is_empty() {
+                snapshot_head.push_str(&format!(
+                    "已验证检查：{}\n",
+                    verified_outcomes.join("；")
+                ));
+            }
+        } else {
+            snapshot_head.push_str("[历史上下文·语义压实快照]\n");
+            if !goal_text.is_empty() && (omitted > 0 || has_more_earlier) {
+                snapshot_head.push_str(&format!("核心目标：{}\n", goal_text.replace('\n', " ")));
+            }
+            if let Some(note) = operator_note.map(str::trim).filter(|s| !s.is_empty()) {
+                snapshot_head.push_str(&format!("压实备注：{}\n", gate.sanitize_text(note)));
+            }
+            if let Some(bsum) = boundary_summary.as_deref() {
+                snapshot_head.push_str(&format!("上一次压实摘要：{}\n", gate.sanitize_text(bsum)));
+            }
+            if !decisions.is_empty() {
+                snapshot_head.push_str(&format!("关键决策：{}\n", decisions.join("；")));
+            }
+            if !touched_files.is_empty() {
+                snapshot_head.push_str(&format!("涉及文件：{}\n", touched_files.join(", ")));
+            }
+            if !verified_outcomes.is_empty() {
+                snapshot_head.push_str(&format!("已验证检查：{}\n", verified_outcomes.join("；")));
+            }
+        }
+
         let mut packet = String::new();
         packet.push_str(&static_prefix);
         packet.push_str("\n<!-- DYNAMIC_CONTEXT_BOUNDARY -->\n");
@@ -1935,25 +2350,7 @@ impl SupervisorManager {
             packet.push_str(&mem_block);
             packet.push_str("\n\n");
         }
-        packet.push_str("[历史上下文·语义压实快照]\n");
-        if !goal_text.is_empty() && (omitted > 0 || has_more_earlier) {
-            packet.push_str(&format!("核心目标：{}\n", goal_text.replace('\n', " ")));
-        }
-        if let Some(note) = operator_note.map(str::trim).filter(|s| !s.is_empty()) {
-            packet.push_str(&format!("压实备注：{}\n", gate.sanitize_text(note)));
-        }
-        if let Some(bsum) = boundary_summary.as_deref() {
-            packet.push_str(&format!("上一次压实摘要：{}\n", gate.sanitize_text(bsum)));
-        }
-        if !decisions.is_empty() {
-            packet.push_str(&format!("关键决策：{}\n", decisions.join("；")));
-        }
-        if !touched_files.is_empty() {
-            packet.push_str(&format!("涉及文件：{}\n", touched_files.join(", ")));
-        }
-        if !verified_outcomes.is_empty() {
-            packet.push_str(&format!("已验证检查：{}\n", verified_outcomes.join("；")));
-        }
+        packet.push_str(&snapshot_head);
 
         // Select recent records newest-first within budget so the latest dialogue turns are
         // never dropped when earlier kept turns are verbose.
@@ -1972,25 +2369,73 @@ impl SupervisorManager {
         kept_lines_rev.reverse();
         let kept_lines = kept_lines_rev;
         let effective_omitted = items.len().saturating_sub(kept_lines.len());
-        if effective_omitted > 0 {
-            packet.push_str(&format!(
-                "... [已压实此前 {} 条较早记录，保留最近 {} 条] ...\n",
-                effective_omitted,
-                kept_lines.len()
-            ));
+        if !kept_lines.is_empty() {
+            if effective_omitted > 0 {
+                packet.push_str(&format!(
+                    "\n... [已压实此前 {} 条较早记录，以下保留最近 {} 条原文] ...\n",
+                    effective_omitted,
+                    kept_lines.len()
+                ));
+            } else if sanitized_llm_summary.is_some() {
+                packet.push_str("\n[最近对话原文]\n");
+            }
+            packet.push_str(&kept_lines.join("\n"));
         }
-        packet.push_str(&kept_lines.join("\n"));
+
+        let inspectable_summary = if let Some(ref model_summary) = sanitized_llm_summary {
+            Some(model_summary.chars().take(6000).collect::<String>())
+        } else {
+            let mut lines: Vec<String> = Vec::new();
+            if !goal_text.is_empty() {
+                lines.push(format!("- **核心目标**：{}", goal_text.replace('\n', " ")));
+            }
+            if let Some(note) = operator_note.map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("- **压实备注**：{}", gate.sanitize_text(note)));
+            }
+            if !decisions.is_empty() {
+                lines.push(format!("- **关键决策**：{}", decisions.join("；")));
+            }
+            if !touched_files.is_empty() {
+                lines.push(format!("- **最近涉及文件**：{}", touched_files.join(", ")));
+            }
+            if !verified_outcomes.is_empty() {
+                lines.push(format!("- **已验证检查**：{}", verified_outcomes.join("；")));
+            }
+            if lines.is_empty() {
+                None
+            } else {
+                Some(lines.join("\n").chars().take(2400).collect())
+            }
+        };
 
         let handoff_turns = user_turns.len();
         let chars = packet.chars().count();
-        let summary_preview: String = format!(
-            "压实 {} 轮对话（提炼 {} 条决策、{} 个涉及文件、保留最近 {} 条记录）",
-            handoff_turns,
-            decisions.len(),
-            touched_files.len(),
-            kept_lines.len()
-        );
-        (packet, handoff_turns, effective_omitted, chars, touched_files, summary_preview)
+        let summary_preview = if sanitized_llm_summary.is_some() {
+            format!(
+                "高保真交接压缩 {} 轮对话（模型提炼摘要、追踪 {} 个近期文件、保留最近 {} 条记录）",
+                handoff_turns,
+                touched_files.len(),
+                kept_lines.len()
+            )
+        } else {
+            format!(
+                "压实 {} 轮对话（提炼 {} 条决策、{} 个涉及文件、保留最近 {} 条记录）",
+                handoff_turns,
+                decisions.len(),
+                touched_files.len(),
+                kept_lines.len()
+            )
+        };
+
+        CompactionPacket {
+            preamble: packet,
+            handoff_summary: inspectable_summary,
+            before_turns: handoff_turns,
+            omitted_items: effective_omitted,
+            compacted_chars: chars,
+            touched_files,
+            summary_preview,
+        }
     }
 
     pub(super) fn build_handoff_context_preamble(
@@ -2003,9 +2448,58 @@ impl SupervisorManager {
             .get("keep_recent_turns")
             .and_then(|v| v.as_u64())
             .unwrap_or(4) as usize;
-        let (full, turns, omitted, chars, _, _) =
-            self.build_structured_compaction_packet(rec, effective_cwd, from_provider, keep, None);
-        (full, turns, omitted, chars)
+        let pkt =
+            self.build_compaction_packet_ex(rec, effective_cwd, from_provider, keep, None, None);
+        (pkt.preamble, pkt.before_turns, pkt.omitted_items, pkt.compacted_chars)
+    }
+
+    fn build_handoff_summary_prompt(operator_note: Option<&str>) -> String {
+        let mut p = String::from(
+            "[wf_handoff_compact_v1]\n\
+你正在执行一次内部上下文交接压实（类似原生 /compact）。我们即将开启一个干净的新会话来无缝继续当前任务。\n\
+【硬性要求】\n\
+1. 严禁调用任何工具、严禁读写文件或执行命令；只输出纯 Markdown 交接摘要。\n\
+2. 保持与本会话一致的语言（中文会话用中文，英文会话用英文）。\n\
+3. 省略寒暄与过程废话，保留所有不可丢弃的精确信息（文件路径、符号/函数名、配置项、数值、报错根因、已确认结论）。\n\
+4. 请按以下结构输出（空节可省略，总长控制在 600~2200 字）：\n\
+## 任务目标与当前阶段\n\
+## 已确认事实与关键决策\n\
+## 关键文件与变更\n\
+## 验证状态与已知问题\n\
+## 未完成事项与下一步\n\
+## 用户偏好与硬约束\n",
+        );
+        if let Some(note) = operator_note.map(str::trim).filter(|s| !s.is_empty()) {
+            p.push_str(&format!("\n【操作员额外保留重点】\n{}\n", note));
+        }
+        p
+    }
+
+    fn extract_config_selections(config_options: &Value) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let Some(arr) = config_options.as_array() else {
+            return out;
+        };
+        for opt in arr {
+            let Some(id) = opt
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(cur) = opt
+                .get("currentValue")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            out.push((id.to_string(), cur.to_string()));
+        }
+        out
     }
 
     /// Semantically compacts a long-running conversation in place (`mode = "rebuild"`).
@@ -2019,8 +2513,13 @@ impl SupervisorManager {
             .await
     }
 
-    /// Compacts a session using `"auto"` (native ACP `/compact` when advertised by the live harness,
-    /// falling back to semantic memory archival + clean session rebuild), `"native"`, or `"rebuild"`.
+    /// Compacts a session using:
+    /// - `"auto"`: native ACP `/compact` when advertised by the live harness -> else high-fidelity
+    ///   in-session model self-summary handoff (`"handoff"`) -> graceful fallback to `"rebuild"`.
+    /// - `"native"`: engine-native `/compact` only.
+    /// - `"handoff"`: high-fidelity in-session model self-summary + clean session rebuild (graceful
+    ///   fallback to `"rebuild"` if offline or summarization fails).
+    /// - `"rebuild"`: fast zero-LLM deterministic local compaction + clean session rebuild.
     pub async fn compact_session_with_mode(
         &self,
         session_id: &str,
@@ -2028,23 +2527,54 @@ impl SupervisorManager {
         operator_note: Option<&str>,
         mode: Option<&str>,
     ) -> Result<Value, SupervisorError> {
-        let req_mode = mode.unwrap_or("auto").trim().to_ascii_lowercase();
+        let req_mode = match mode.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
+            "native" => "native",
+            "handoff" => "handoff",
+            "rebuild" => "rebuild",
+            _ => "auto",
+        };
         let existing_live_opt = self.live.lock().await.get(session_id).cloned();
 
-        let supports_native = if let Some(ref live) = existing_live_opt {
-            let st = live.state.lock().await;
-            live.conn.client.is_running()
-                && st
-                    .native_slash_commands
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case("compact"))
-        } else {
-            false
-        };
+        let (supports_native, can_summarize_live, old_acp_sid_opt, live_turn_index) =
+            if let Some(ref live) = existing_live_opt {
+                let st = live.state.lock().await;
+                if let Some(ref handle) = st.active_turn {
+                    if !handle.is_finished() {
+                        return Err(SupervisorError::bad_request(
+                            "当前会话正在生成回复，请等待完成或先点击「打断」。",
+                        ));
+                    }
+                }
+                if st.native_compacting || st.internal_capture_active {
+                    return Err(SupervisorError::bad_request(
+                        "当前会话正在压缩上下文，请稍候完成。",
+                    ));
+                }
+                let running = live.conn.client.is_running();
+                let native = running
+                    && st
+                        .native_slash_commands
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case("compact"));
+                let sid_opt = st
+                    .record
+                    .acp_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let has_warm_ctx = st.context_sent
+                    || (!st.context_preamble.contains("[历史上下文·语义压实快照]")
+                        && !st.context_preamble.contains("[历史上下文·高保真交接摘要]"));
+                let can_sum = running && sid_opt.is_some() && has_warm_ctx;
+                (native, can_sum, sid_opt, st.turn_index)
+            } else {
+                (false, false, None, 0)
+            };
 
         if req_mode == "native" && !supports_native {
             return Err(SupervisorError::bad_request(
-                "当前 ACP 引擎未声明原生 /compact 指令，请使用「记忆压实重开」模式",
+                "当前 ACP 引擎未声明原生 /compact 指令，请使用「高保真交接压缩」或「快速本地压实」",
             ));
         }
 
@@ -2063,6 +2593,8 @@ impl SupervisorManager {
                 let _ = live.stream_tx.send(json!({
                     "type": "compaction_state",
                     "status": "in_progress",
+                    "stage": "native_compact",
+                    "mode": "native_acp",
                     "before_tokens": before_tok,
                 }));
             }
@@ -2106,6 +2638,9 @@ impl SupervisorManager {
                 })?
         };
 
+        let prev_before_tok = effective_context_used(&rec.usage).map(|(u, _)| u);
+        let desired_configs = Self::extract_config_selections(&rec.config_options);
+
         let cfg_keep = crate::settings::load_context_compaction_config(&self.data_dir)
             .get("keep_recent_turns")
             .and_then(|v| v.as_u64())
@@ -2124,38 +2659,175 @@ impl SupervisorManager {
             self.data_dir.clone()
         };
 
-        let (packet, before_turns, omitted_items, compacted_chars, touched_files, summary_preview) =
-            self.build_structured_compaction_packet(
-                &rec,
-                &effective_cwd,
-                None,
-                eff_keep,
-                operator_note,
-            );
+        let want_handoff = req_mode == "auto" || req_mode == "handoff";
+        let mut llm_handoff_summary: Option<String> = None;
+        let mut fallback_reason: Option<String> = None;
 
-        if before_turns >= 1 {
-            // Distill structured directives/preferences/decisions before old turns are compacted
-            let _ = crate::memory::extract_from_session(&self.data_dir, &rec.session_id);
-            let _ = crate::memory::add_memory(
-                &self.data_dir,
-                crate::memory::MemoryCreateInput {
-                    title: format!("上下文压实快照：{}", rec.title),
-                    content: packet.chars().take(1600).collect(),
-                    scope: Some("episode".to_string()),
-                    project_id: rec.project_id.clone(),
-                    kind: Some("episode".to_string()),
-                    tags: Some(vec!["semantic-compaction".to_string(), "episode".to_string()]),
-                    confidence: Some(0.9),
-                    importance: Some(3),
-                    source_session_id: Some(rec.session_id.clone()),
-                    auto_dedupe: true,
-                    ..Default::default()
-                },
-            );
+        // Pre-check whether there is substantive conversation to summarize before running a
+        // warm-cache handoff turn on the active ACP session.
+        let has_substantive_history = live_turn_index > 0 || {
+            store::list_recent_supervisor_message_events(&self.data_dir, &rec.session_id, 4)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+        };
+
+        if want_handoff {
+            if can_summarize_live && has_substantive_history {
+                if let (Some(live), Some(old_acp_sid)) =
+                    (existing_live_opt.as_ref(), old_acp_sid_opt.as_deref())
+                {
+                    {
+                        let mut st = live.state.lock().await;
+                        self.flush_buffers(live, &mut st);
+                        st.native_compacting = true;
+                        st.internal_capture_active = true;
+                        st.internal_capture_buf.clear();
+                        st.compaction_before_tokens = prev_before_tok;
+                        let _ = live.stream_tx.send(json!({
+                            "type": "compaction_state",
+                            "status": "in_progress",
+                            "stage": "summarizing",
+                            "mode": "handoff",
+                            "before_tokens": prev_before_tok,
+                        }));
+                    }
+
+                    let handoff_prompt = Self::build_handoff_summary_prompt(operator_note);
+                    let prompt_res = live
+                        .conn
+                        .client
+                        .prompt(
+                            old_acp_sid,
+                            &handoff_prompt,
+                            Some(Duration::from_secs(HANDOFF_SUMMARY_TIMEOUT_SECS)),
+                        )
+                        .await;
+
+                    let (captured_raw, stop_cancelled) = {
+                        let mut st = live.state.lock().await;
+                        let buf = std::mem::take(&mut st.internal_capture_buf);
+                        st.internal_capture_active = false;
+                        st.native_compacting = false;
+                        st.compaction_before_tokens = None;
+                        let mut cancelled = false;
+                        if let Ok(ref val) = prompt_res {
+                            if let Some(usage_obj) = val.get("usage").filter(|v| v.is_object()) {
+                                let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
+                                if merge_acp_usage_with_step_delta(
+                                    &mut next,
+                                    usage_obj,
+                                    true,
+                                    &mut st.prev_turn_usage_snapshot,
+                                ) {
+                                    st.record.usage = Value::Object(next);
+                                }
+                            }
+                            let sr = val
+                                .get("stopReason")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("end_turn")
+                                .to_ascii_lowercase();
+                            if sr.contains("cancel") || sr.contains("stop") || sr.contains("interrupt") {
+                                cancelled = true;
+                            }
+                        }
+                        rec = st.record.clone();
+                        (buf, cancelled)
+                    };
+
+                    match prompt_res {
+                        Ok(val) if !stop_cancelled => {
+                            let direct_text = if !captured_raw.trim().is_empty() {
+                                captured_raw
+                            } else {
+                                val.get("text")
+                                    .or_else(|| val.get("content"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string()
+                            };
+                            let gate = PrivacyGate::from_data_dir(&self.data_dir)
+                                .with_source("高保真上下文交接");
+                            let cleaned = gate.sanitize_text(direct_text.trim());
+                            if cleaned.chars().count() >= 60 {
+                                llm_handoff_summary = Some(cleaned);
+                            } else {
+                                fallback_reason = Some(
+                                    "模型未返回有效交接摘要，已自动回退本地结构化压实".to_string(),
+                                );
+                            }
+                        }
+                        Ok(_) => {
+                            fallback_reason = Some(
+                                "交接摘要生成被中断，已自动回退本地结构化压实".to_string(),
+                            );
+                        }
+                        Err(e) => {
+                            let _ = live.conn.client.cancel(old_acp_sid).await;
+                            fallback_reason = Some(format!(
+                                "模型摘要失败或超时（{}），已自动回退本地结构化压实",
+                                e
+                            ));
+                        }
+                    }
+                }
+            } else if !can_summarize_live {
+                fallback_reason = Some("当前会话未处于活跃热缓存状态，已使用本地结构化压实".to_string());
+            }
         }
 
-        let spec = self.find_provider_spec(&rec.provider_id)?;
-        let conn = self.acquire_connection(&spec, &rec.supervision_mode).await?;
+        let effective_mode = if llm_handoff_summary.is_some() {
+            "handoff"
+        } else {
+            "rebuild"
+        };
+
+        if let Some(ref live) = existing_live_opt {
+            let _ = live.stream_tx.send(json!({
+                "type": "compaction_state",
+                "status": "in_progress",
+                "stage": "rebuilding",
+                "mode": effective_mode,
+                "before_tokens": prev_before_tok,
+            }));
+        }
+
+        // Compaction handoffs are strictly session-local and persisted in this session's
+        // `session_compacted` event (`handoff_summary` + `touched_files`), keeping the
+        // cross-session Memory Bank clean for explicit durable knowledge (`/memory` / `orlo_memory_save`).
+        let pkt = self.build_compaction_packet_ex(
+            &rec,
+            &effective_cwd,
+            None,
+            eff_keep,
+            operator_note,
+            llm_handoff_summary.as_deref(),
+        );
+
+        let spec = match self.find_provider_spec(&rec.provider_id) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(ref live) = existing_live_opt {
+                    let _ = live.stream_tx.send(json!({
+                        "type": "compaction_state",
+                        "status": "failed",
+                    }));
+                }
+                return Err(e);
+            }
+        };
+        let conn = match self.acquire_connection(&spec, &rec.supervision_mode).await {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(ref live) = existing_live_opt {
+                    let _ = live.stream_tx.send(json!({
+                        "type": "compaction_state",
+                        "status": "failed",
+                    }));
+                }
+                return Err(e);
+            }
+        };
         let mcp_servers = if spec.pass_mcp_servers && !spec.is_builtin_mock {
             self.build_mcp_servers(
                 Some(&effective_cwd),
@@ -2169,13 +2841,59 @@ impl SupervisorManager {
             json!([])
         };
         let timeout = Duration::from_secs(spec.startup_timeout_sec.clamp(5, 60));
-        let acp_res = conn
+        let acp_res = match conn
             .client
             .new_session(&effective_cwd, mcp_servers, timeout)
             .await
-            .map_err(|e| SupervisorError::from_acp("语义压实重建会话失败", e))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(ref live) = existing_live_opt {
+                    let _ = live.stream_tx.send(json!({
+                        "type": "compaction_state",
+                        "status": "failed",
+                    }));
+                }
+                return Err(SupervisorError::from_acp("语义压实重建会话失败", e));
+            }
+        };
+
+        let acp_sid = acp_res
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_default();
+
+        // Sync fresh session config options and re-apply user's previous selections (model/effort/mode)
+        // so rebuilding a clean session never silently resets model or thinking level to engine defaults.
+        if let Some(opts) = acp_res.get("configOptions").filter(|v| v.is_array()) {
+            rec.config_options = opts.clone();
+        }
+        let mut config_restored = false;
+        if !acp_sid.is_empty() && !desired_configs.is_empty() {
+            let current_new_configs = Self::extract_config_selections(&rec.config_options);
+            for (cid, desired_val) in &desired_configs {
+                let already_matches = current_new_configs
+                    .iter()
+                    .any(|(nid, nval)| nid == cid && nval == desired_val);
+                if already_matches {
+                    continue;
+                }
+                if let Ok(cfg_res) = conn
+                    .client
+                    .set_config_option(&acp_sid, cid, desired_val, Duration::from_secs(10))
+                    .await
+                {
+                    if let Some(next_opts) = cfg_res.get("configOptions").filter(|v| v.is_array()) {
+                        rec.config_options = next_opts.clone();
+                    }
+                    config_restored = true;
+                }
+            }
+        }
 
         let old_live_opt = self.live.lock().await.remove(session_id);
+        let mut old_session_to_close: Option<(Arc<PooledConnection>, String)> = None;
         let (stream_tx, preserved_queue, preserved_queue_rev, preserved_native_cmds) =
             if let Some(old_live) = old_live_opt {
                 let mut st = old_live.state.lock().await;
@@ -2190,8 +2908,17 @@ impl SupervisorManager {
                 }
                 if let Some(old_acp_sid) = st.record.acp_session_id.as_deref() {
                     old_live.conn.acp_to_sup.lock().await.remove(old_acp_sid);
+                    if !old_acp_sid.is_empty() && old_acp_sid != acp_sid {
+                        old_session_to_close =
+                            Some((Arc::clone(&old_live.conn), old_acp_sid.to_string()));
+                    }
                 }
+                // Preserve updated usage from summarization while keeping restored config_options
+                let restored_cfg = rec.config_options.clone();
                 rec = st.record.clone();
+                if !restored_cfg.is_null() {
+                    rec.config_options = restored_cfg;
+                }
                 (
                     old_live.stream_tx.clone(),
                     std::mem::take(&mut st.prompt_queue),
@@ -2202,17 +2929,17 @@ impl SupervisorManager {
                 (broadcast::channel(512).0, VecDeque::new(), 0, Vec::new())
             };
 
-        let acp_sid = acp_res
-            .get("sessionId")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .unwrap_or_default();
+        if let Some((old_conn, old_sid)) = old_session_to_close {
+            tokio::spawn(async move {
+                old_conn.client.close_session(&old_sid).await;
+            });
+        }
+
         rec.acp_session_id = if acp_sid.is_empty() {
             None
         } else {
             Some(acp_sid.clone())
         };
-        let prev_before_tok = effective_context_used(&rec.usage).map(|(u, _)| u);
         let mut rebuilt_usage = rec.usage.as_object().cloned().unwrap_or_default();
         // Snapshot cumulative totals as base offsets so DSH `session_projcache` (whose
         // new ACP session JSON starts from 0) stays strictly monotonic across rebuilds.
@@ -2249,7 +2976,7 @@ impl SupervisorManager {
         if let Some(before_tok) = prev_before_tok {
             rebuilt_usage.insert("last_compacted_before_tokens".to_string(), json!(before_tok));
         }
-        rebuilt_usage.insert("last_compacted_source".to_string(), json!("rebuild"));
+        rebuilt_usage.insert("last_compacted_source".to_string(), json!(effective_mode));
         rec.usage = Value::Object(rebuilt_usage);
         rec.status = "READY".to_string();
         rec.error = None;
@@ -2262,7 +2989,7 @@ impl SupervisorManager {
             stream_tx,
             state: Mutex::new(LiveSessionState {
                 record: rec.clone(),
-                context_preamble: packet,
+                context_preamble: pkt.preamble,
                 context_sent: false,
                 thought_buf: String::new(),
                 thought_started_at: None,
@@ -2280,6 +3007,8 @@ impl SupervisorManager {
                 prev_turn_usage_snapshot: None,
                 native_slash_commands: preserved_native_cmds,
                 native_compacting: false,
+                internal_capture_active: false,
+                internal_capture_buf: String::new(),
                 compaction_summary_buf: String::new(),
                 compaction_before_tokens: None,
                 pending_explicit_native_compact: None,
@@ -2310,17 +3039,41 @@ impl SupervisorManager {
             .await
             .insert(session_id.to_string(), Arc::clone(&live));
 
+        if config_restored && rec.config_options.is_array() {
+            let _ = live.stream_tx.send(json!({
+                "type": "config_options",
+                "config_options": rec.config_options,
+            }));
+        }
+        let _ = live.stream_tx.send(json!({
+            "type": "usage",
+            "usage": rec.usage,
+        }));
+        let _ = live.stream_tx.send(json!({
+            "type": "compaction_state",
+            "status": "completed",
+            "mode": effective_mode,
+            "before_tokens": prev_before_tok,
+            "after_tokens": Value::Null,
+        }));
+
         self.persist_and_emit(
             &live,
             &rec,
             "session_compacted",
             json!({
-                "before_turns": before_turns,
+                "mode": effective_mode,
+                "model_summarized": llm_handoff_summary.is_some(),
+                "fallback_reason": fallback_reason,
+                "before_turns": pkt.before_turns,
+                "before_tokens": prev_before_tok,
                 "kept_recent_turns": eff_keep,
-                "omitted_items": omitted_items,
-                "compacted_chars": compacted_chars,
-                "touched_files_count": touched_files.len(),
-                "summary": summary_preview,
+                "omitted_items": pkt.omitted_items,
+                "compacted_chars": pkt.compacted_chars,
+                "touched_files_count": pkt.touched_files.len(),
+                "touched_files": pkt.touched_files,
+                "summary": pkt.summary_preview,
+                "handoff_summary": pkt.handoff_summary,
             }),
         );
         self.publish_global_status(&rec);
@@ -2330,12 +3083,17 @@ impl SupervisorManager {
                 "compaction".to_string(),
                 json!({
                     "ok": true,
-                    "before_turns": before_turns,
+                    "mode": effective_mode,
+                    "model_summarized": llm_handoff_summary.is_some(),
+                    "fallback_reason": fallback_reason,
+                    "before_turns": pkt.before_turns,
+                    "before_tokens": prev_before_tok,
                     "kept_recent_turns": eff_keep,
-                    "omitted_items": omitted_items,
-                    "compacted_chars": compacted_chars,
-                    "touched_files_count": touched_files.len(),
-                    "summary": summary_preview,
+                    "omitted_items": pkt.omitted_items,
+                    "compacted_chars": pkt.compacted_chars,
+                    "touched_files_count": pkt.touched_files.len(),
+                    "summary": pkt.summary_preview,
+                    "handoff_summary": pkt.handoff_summary,
                 }),
             );
         }
@@ -2538,6 +3296,8 @@ impl SupervisorManager {
                 prev_turn_usage_snapshot: None,
                 native_slash_commands: Vec::new(),
                 native_compacting: false,
+                internal_capture_active: false,
+                internal_capture_buf: String::new(),
                 compaction_summary_buf: String::new(),
                 compaction_before_tokens: None,
                 pending_explicit_native_compact: None,
@@ -2719,6 +3479,8 @@ impl SupervisorManager {
                 prev_turn_usage_snapshot: None,
                 native_slash_commands: Vec::new(),
                 native_compacting: false,
+                internal_capture_active: false,
+                internal_capture_buf: String::new(),
                 compaction_summary_buf: String::new(),
                 compaction_before_tokens: None,
                 pending_explicit_native_compact: None,
@@ -2966,6 +3728,8 @@ impl SupervisorManager {
                 prev_turn_usage_snapshot: None,
                 native_slash_commands: Vec::new(),
                 native_compacting: false,
+                internal_capture_active: false,
+                internal_capture_buf: String::new(),
                 compaction_summary_buf: String::new(),
                 compaction_before_tokens: None,
                 pending_explicit_native_compact: None,
@@ -3549,6 +4313,31 @@ impl SupervisorManager {
             })
             .collect();
 
+        // Resolve explicit `@<thread>` cross-thread references through PrivacyGate before locking `st`
+        let mut bridged_thread_blocks: Vec<String> = Vec::new();
+        for ref_sid in Self::extract_referenced_thread_ids(clean) {
+            if ref_sid == session_id {
+                continue;
+            }
+            if let Ok(digest_val) = self.build_thread_bridge_digest(&ref_sid, 2800) {
+                let title = digest_val
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&ref_sid);
+                let digest_txt = digest_val
+                    .get("digest")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !digest_txt.is_empty() {
+                    bridged_thread_blocks.push(format!(
+                        "### 引用会话：{} (`{}`)\n{}",
+                        title, ref_sid, digest_txt
+                    ));
+                }
+            }
+        }
+
         let (acp_sid, outbound, serialized, immediate_title_job) = {
             let mut st = live.state.lock().await;
             if let Some(ref handle) = st.active_turn {
@@ -3557,6 +4346,11 @@ impl SupervisorManager {
                         "当前会话正在生成回复，请等待完成或先点击「打断」。",
                     ));
                 }
+            }
+            if st.internal_capture_active {
+                return Err(SupervisorError::bad_request(
+                    "当前会话正在提炼上下文交接摘要，请稍候完成。",
+                ));
             }
             if let Some(sid) = step_id.filter(|s| !s.trim().is_empty()) {
                 st.record.step_id = Some(sid.to_string());
@@ -3656,6 +4450,12 @@ impl SupervisorManager {
                         lines.join("\n")
                     ));
                 }
+            }
+            if !bridged_thread_blocks.is_empty() {
+                body_with_refs.push_str(&format!(
+                    "\n\n[跨会话引用上下文（已脱敏，仅供本轮参考）]\n{}",
+                    bridged_thread_blocks.join("\n\n")
+                ));
             }
             let outbound = if !st.context_sent {
                 st.context_sent = true;
@@ -3945,6 +4745,28 @@ impl SupervisorManager {
                                 "before_tokens": before_tok,
                                 "after_tokens": recorded_after,
                             }));
+                            let native_raw_summary = {
+                                let from_buf = std::mem::take(&mut st.compaction_summary_buf);
+                                if from_buf.trim().chars().count() >= 20 {
+                                    from_buf.trim().to_string()
+                                } else if st.last_assistant_reply.trim().chars().count() >= 20 {
+                                    st.last_assistant_reply.trim().to_string()
+                                } else {
+                                    String::new()
+                                }
+                            };
+                            let (native_summary_preview, native_handoff_summary) =
+                                if native_raw_summary.is_empty() {
+                                    (None, None)
+                                } else {
+                                    let gate = PrivacyGate::from_data_dir(&mgr.data_dir)
+                                        .with_source("原生上下文压缩");
+                                    let safe = gate.sanitize_text(&native_raw_summary);
+                                    (
+                                        Some(safe.chars().take(480).collect::<String>()),
+                                        Some(safe.chars().take(6000).collect::<String>()),
+                                    )
+                                };
                             mgr.persist_and_emit(
                                 &live_turn,
                                 &st.record,
@@ -3953,6 +4775,8 @@ impl SupervisorManager {
                                     "source": "native_acp",
                                     "before_tokens": before_tok,
                                     "after_tokens": recorded_after,
+                                    "summary": native_summary_preview,
+                                    "handoff_summary": native_handoff_summary,
                                 }),
                             );
                         } else {
@@ -4497,6 +5321,7 @@ impl SupervisorManager {
         }
         if let Some(opts) = res.get("configOptions").filter(|v| v.is_array()) {
             st.record.config_options = opts.clone();
+            Self::save_provider_config_cache(&self.data_dir, &st.record.provider_id, opts);
             let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
             let _ = live.stream_tx.send(json!({
                 "type": "config_options",
@@ -4512,6 +5337,616 @@ impl SupervisorManager {
             }));
         }
         Ok(Self::serialize_session(&st.record, Some(&live), Some(&st)))
+    }
+
+    /// Extracts up to 3 referenced thread IDs from explicit `- 引用历史会话: \`<id>\`` context
+    /// bullets generated by `@<thread>` mentions in `AgentComposer`.
+    pub(super) fn extract_referenced_thread_ids(text: &str) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        if !text.starts_with("【附加聚焦上下文】") {
+            return ids;
+        }
+        for line in text.lines().skip(1) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if !trimmed.starts_with("- ") {
+                if trimmed.starts_with("```") || line.starts_with("  ") {
+                    continue;
+                }
+                break;
+            }
+            if let Some(rest) = trimmed
+                .strip_prefix("- 引用历史会话:")
+                .or_else(|| trimmed.strip_prefix("- 引用会话:"))
+            {
+                let rest = rest.trim();
+                if let Some(after_tick) = rest.strip_prefix('`') {
+                    if let Some((raw_id, _)) = after_tick.split_once('`') {
+                        let clean_id = raw_id.trim();
+                        if !clean_id.is_empty()
+                            && clean_id.len() <= 96
+                            && !ids.iter().any(|x| x == clean_id)
+                        {
+                            ids.push(clean_id.to_string());
+                            if ids.len() >= 3 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    /// Builds a bounded, PrivacyGate-sanitized digest of a thread for explicit `@<thread>`
+    /// cross-thread bridging or one-way read-only Side Question context borrowing.
+    pub fn build_thread_bridge_digest(
+        &self,
+        session_id: &str,
+        max_chars: usize,
+    ) -> Result<Value, SupervisorError> {
+        let rec = store::get_supervisor_session(&self.data_dir, session_id)
+            .map_err(SupervisorError::internal)?
+            .ok_or_else(|| {
+                SupervisorError::not_found(format!(
+                    "Supervisor session not found: {}",
+                    session_id
+                ))
+            })?;
+        let budget = max_chars.clamp(600, 8000);
+        let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("跨会话上下文引用");
+        let (events, _, _) =
+            store::list_latest_supervisor_events(&self.data_dir, &rec.session_id, 240)
+                .unwrap_or_default();
+
+        let mut boundary_idx: Option<usize> = None;
+        let mut boundary_summary: Option<String> = None;
+        for (idx, ev) in events.iter().enumerate() {
+            if ev.kind == "session_compacted" || ev.kind == "native_compacted" {
+                if let Some(s) = ev
+                    .payload
+                    .get("handoff_summary")
+                    .or_else(|| ev.payload.get("summary"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| s.chars().count() >= 20)
+                {
+                    boundary_idx = Some(idx);
+                    boundary_summary = Some(gate.sanitize_text(s));
+                }
+            }
+        }
+        let active_events = match boundary_idx {
+            Some(idx) => &events[idx + 1..],
+            None => &events[..],
+        };
+
+        let mut touched_files: Vec<String> = Vec::new();
+        let mut dialogue: Vec<(&'static str, String)> = Vec::new();
+        let mut user_turns = 0usize;
+        for ev in active_events {
+            match ev.kind.as_str() {
+                "user_message" => {
+                    let txt = ev.payload.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let lower = txt.to_ascii_lowercase();
+                    if !txt.is_empty() && lower != "/compact" && !lower.starts_with("/compact ") {
+                        user_turns += 1;
+                        let safe = gate.sanitize_text(txt);
+                        dialogue.push(("用户", safe.chars().take(600).collect()));
+                    }
+                }
+                "assistant_message" => {
+                    let txt = ev.payload.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if !txt.is_empty() {
+                        let safe = gate.sanitize_text(txt);
+                        dialogue.push(("助手", safe.chars().take(900).collect()));
+                    }
+                }
+                "tool_call" => {
+                    let raw_input = ev.payload.get("raw_input").or_else(|| ev.payload.get("rawInput"));
+                    if let Some(ri) = raw_input {
+                        for p in crate::supervisor::permissions::extract_candidate_paths(ri) {
+                            let clean_p = gate.sanitize_text(&p);
+                            if !clean_p.is_empty() {
+                                if let Some(pos) = touched_files.iter().position(|x| x == &clean_p) {
+                                    touched_files.remove(pos);
+                                }
+                                touched_files.push(clean_p);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if touched_files.len() > 12 {
+            let drop_n = touched_files.len() - 12;
+            touched_files.drain(0..drop_n);
+        }
+        touched_files.reverse();
+
+        let goal = store::find_first_substantive_user_goal(&self.data_dir, &rec.session_id)
+            .map(|g| gate.sanitize_text(&g).chars().take(280).collect::<String>());
+
+        let mut sections: Vec<String> = Vec::new();
+        if let Some(ref g) = goal {
+            if !g.trim().is_empty() {
+                sections.push(format!("- 核心目标：{}", g.replace('\n', " ")));
+            }
+        }
+        if let Some(ref bsum) = boundary_summary {
+            sections.push(format!(
+                "- 阶段交接摘要：\n{}",
+                bsum.chars().take(1200).collect::<String>()
+            ));
+        }
+        if !touched_files.is_empty() {
+            sections.push(format!("- 近期涉及文件：{}", touched_files.join(", ")));
+        }
+
+        let head = sections.join("\n");
+        let mut used = head.chars().count();
+        let mut tail_rev: Vec<String> = Vec::new();
+        for (role, body) in dialogue.iter().rev().take(6) {
+            let line = format!("【{}】{}", role, body);
+            let len = line.chars().count() + 1;
+            if used + len > budget && !tail_rev.is_empty() {
+                break;
+            }
+            used += len;
+            tail_rev.push(line);
+        }
+        tail_rev.reverse();
+        let mut digest = head;
+        if !tail_rev.is_empty() {
+            if !digest.is_empty() {
+                digest.push_str("\n\n最近对话摘录：\n");
+            }
+            digest.push_str(&tail_rev.join("\n"));
+        }
+        let digest_clipped: String = digest.chars().take(budget).collect();
+
+        Ok(json!({
+            "ok": true,
+            "session_id": rec.session_id,
+            "title": gate.sanitize_text(&rec.title),
+            "project_id": rec.project_id,
+            "turns_count": user_turns,
+            "touched_files": touched_files,
+            "digest": digest_clipped,
+            "_engine": "rust-native",
+        }))
+    }
+
+    /// Non-destructively forks an existing thread (entire thread or up to `up_to_seq`) into a
+    /// brand-new thread that inherits display history and a PrivacyGate-sanitized handoff
+    /// preamble while leaving the original thread completely untouched.
+    pub async fn fork_session(
+        &self,
+        source_session_id: &str,
+        up_to_seq: Option<i64>,
+        title: Option<&str>,
+        provider_id_override: Option<&str>,
+    ) -> Result<Value, SupervisorError> {
+        let live_opt = self.live.lock().await.get(source_session_id).cloned();
+        let source_rec = if let Some(ref live) = live_opt {
+            live.state.lock().await.record.clone()
+        } else {
+            store::get_supervisor_session(&self.data_dir, source_session_id)
+                .map_err(SupervisorError::internal)?
+                .ok_or_else(|| {
+                    SupervisorError::not_found(format!(
+                        "Supervisor session not found: {}",
+                        source_session_id
+                    ))
+                })?
+        };
+
+        let target_provider_id = match provider_id_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pid) => pid.to_string(),
+            None => source_rec.provider_id.clone(),
+        };
+        let same_provider = target_provider_id == source_rec.provider_id;
+        let desired_configs = if same_provider {
+            Self::extract_config_selections(&source_rec.config_options)
+        } else {
+            Vec::new()
+        };
+
+        let spec = self.find_provider_spec(&target_provider_id)?;
+        let eff_raw = source_rec
+            .worktree_path
+            .as_deref()
+            .or(source_rec.cwd.as_deref())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.data_dir.clone());
+        let effective_cwd = if eff_raw.is_dir() {
+            fs::canonicalize(&eff_raw).unwrap_or(eff_raw)
+        } else {
+            self.data_dir.clone()
+        };
+
+        // Load durable source events up to `up_to_seq` via pagination (max 4000 events)
+        let mut all_source_events = Vec::new();
+        let mut cursor_seq: i64 = 0;
+        loop {
+            let batch = store::list_supervisor_events(
+                &self.data_dir,
+                source_session_id,
+                cursor_seq,
+                1000,
+            )
+            .map_err(SupervisorError::internal)?;
+            if batch.is_empty() {
+                break;
+            }
+            let last_seq = batch.last().map(|e| e.seq).unwrap_or(cursor_seq);
+            let mut reached_cap = false;
+            for ev in batch {
+                if let Some(max_seq) = up_to_seq {
+                    if ev.seq > max_seq {
+                        reached_cap = true;
+                        break;
+                    }
+                }
+                if matches!(
+                    ev.kind.as_str(),
+                    "user_message"
+                        | "assistant_message"
+                        | "thought"
+                        | "tool_call"
+                        | "tool_call_update"
+                        | "session_compacted"
+                        | "native_compacted"
+                        | "provider_switched"
+                        | "worktree_switched"
+                        | "turn_cancelled"
+                        | "thread_forked"
+                ) {
+                    all_source_events.push(ev);
+                }
+            }
+            if reached_cap || all_source_events.len() >= 4000 || last_seq <= cursor_seq {
+                break;
+            }
+            cursor_seq = last_seq;
+        }
+
+        let new_sid = format!("thr_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let new_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(120).collect::<String>())
+            .unwrap_or_else(|| {
+                let base = source_rec.title.trim();
+                let prefix = if base.is_empty() { "分支会话" } else { base };
+                format!("{} · 分支", prefix.chars().take(100).collect::<String>())
+            });
+        let now = now_iso_utc();
+        let mut new_rec = SupervisorSessionRow {
+            session_id: new_sid.clone(),
+            run_id: None,
+            step_id: None,
+            scope_kind: "thread".to_string(),
+            title: new_title,
+            project_id: source_rec.project_id.clone(),
+            cwd: Some(norm_slash(&effective_cwd)),
+            worktree_path: source_rec.worktree_path.clone(),
+            provider_id: target_provider_id.clone(),
+            acp_session_id: None,
+            status: "CONNECTING".to_string(),
+            permission_policy: source_rec.permission_policy.clone(),
+            supervision_mode: source_rec.supervision_mode.clone(),
+            agent_info: json!({}),
+            config_options: json!([]),
+            usage: json!({}),
+            error: None,
+            created_at: now.clone(),
+            updated_at: now,
+            closed_at: None,
+        };
+        store::save_supervisor_session(&self.data_dir, &mut new_rec)
+            .map_err(SupervisorError::internal)?;
+
+        let mut copied_events = 0usize;
+        for ev in &all_source_events {
+            let _ = store::append_supervisor_event(
+                &self.data_dir,
+                &new_sid,
+                ev.run_id.as_deref(),
+                ev.step_id.as_deref(),
+                &ev.kind,
+                &ev.payload,
+            );
+            copied_events += 1;
+        }
+        let fork_note = match up_to_seq {
+            Some(seq) => format!(
+                "从会话「{}」(#{} 处) 非破坏性分叉继续探索，原会话保持不变。",
+                source_rec.title, seq
+            ),
+            None => format!(
+                "从会话「{}」非破坏性分叉继续探索，原会话保持不变。",
+                source_rec.title
+            ),
+        };
+        let _ = store::append_supervisor_event(
+            &self.data_dir,
+            &new_sid,
+            None,
+            None,
+            "thread_forked",
+            &json!({
+                "source_session_id": source_rec.session_id,
+                "source_title": source_rec.title,
+                "up_to_seq": up_to_seq,
+                "copied_events": copied_events,
+            }),
+        );
+
+        let cfg_keep = crate::settings::load_context_compaction_config(&self.data_dir)
+            .get("keep_recent_turns")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(6) as usize;
+        let pkt = self.build_compaction_packet_ex(
+            &new_rec,
+            &effective_cwd,
+            if same_provider {
+                None
+            } else {
+                Some(source_rec.provider_id.as_str())
+            },
+            cfg_keep.max(6),
+            Some(&fork_note),
+            None,
+        );
+
+        let conn = self
+            .acquire_connection(&spec, &new_rec.supervision_mode)
+            .await?;
+        let mcp_servers = if spec.pass_mcp_servers && !spec.is_builtin_mock {
+            self.build_mcp_servers(
+                Some(&effective_cwd),
+                &new_rec.supervision_mode,
+                None,
+                Some(&new_rec.session_id),
+                Some(&spec.provider_id),
+            )
+            .await
+        } else {
+            json!([])
+        };
+        let timeout = Duration::from_secs(spec.startup_timeout_sec.clamp(5, 60));
+        let acp_res = conn
+            .client
+            .new_session(&effective_cwd, mcp_servers, timeout)
+            .await
+            .map_err(|e| SupervisorError::from_acp("分叉创建新会话失败", e))?;
+
+        let acp_sid = acp_res
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_default();
+        new_rec.acp_session_id = if acp_sid.is_empty() {
+            None
+        } else {
+            Some(acp_sid.clone())
+        };
+        new_rec.agent_info = conn.client.agent_info().await;
+        if let Some(opts) = acp_res.get("configOptions").filter(|v| v.is_array()) {
+            new_rec.config_options = opts.clone();
+        }
+        if !acp_sid.is_empty() && !desired_configs.is_empty() {
+            let current_new_configs = Self::extract_config_selections(&new_rec.config_options);
+            for (cid, desired_val) in &desired_configs {
+                if current_new_configs
+                    .iter()
+                    .any(|(nid, nval)| nid == cid && nval == desired_val)
+                {
+                    continue;
+                }
+                if let Ok(cfg_res) = conn
+                    .client
+                    .set_config_option(&acp_sid, cid, desired_val, Duration::from_secs(10))
+                    .await
+                {
+                    if let Some(next_opts) = cfg_res.get("configOptions").filter(|v| v.is_array()) {
+                        new_rec.config_options = next_opts.clone();
+                    }
+                }
+            }
+        }
+        new_rec.status = "READY".to_string();
+        store::save_supervisor_session(&self.data_dir, &mut new_rec)
+            .map_err(SupervisorError::internal)?;
+
+        let (stream_tx, _) = broadcast::channel(512);
+        let live = Arc::new(LiveSession {
+            conn: Arc::clone(&conn),
+            stream_tx,
+            state: Mutex::new(LiveSessionState {
+                record: new_rec.clone(),
+                context_preamble: pkt.preamble,
+                context_sent: false,
+                thought_buf: String::new(),
+                thought_started_at: None,
+                msg_buf: String::new(),
+                tool_calls: HashMap::new(),
+                pending_permissions: HashMap::new(),
+                session_allow_always: HashSet::new(),
+                session_reject_always: HashSet::new(),
+                rejection_streak: HashMap::new(),
+                turn_index: 0,
+                read_file_cache: HashMap::new(),
+                active_turn: None,
+                turn_started_at: None,
+                speed_meter: ActiveStreamSpeedMeter::default(),
+                prev_turn_usage_snapshot: None,
+                native_slash_commands: Vec::new(),
+                native_compacting: false,
+                internal_capture_active: false,
+                internal_capture_buf: String::new(),
+                compaction_summary_buf: String::new(),
+                compaction_before_tokens: None,
+                pending_explicit_native_compact: None,
+                last_context_peak_tokens: 0,
+                cancel_requested_at: None,
+                suppress_autonomous_until: None,
+                last_activity: Instant::now(),
+                auto_title_enabled: false,
+                title_manually_set: true,
+                title_ai_generated: false,
+                title_auto_in_flight: false,
+                first_user_prompt: String::new(),
+                last_assistant_reply: String::new(),
+                last_turn_rationale: None,
+                prompt_queue: VecDeque::new(),
+                queue_rev: 0,
+                steering_in_flight: false,
+            }),
+        });
+        if !acp_sid.is_empty() {
+            conn.acp_to_sup
+                .lock()
+                .await
+                .insert(acp_sid, new_sid.clone());
+        }
+        self.live.lock().await.insert(new_sid.clone(), live);
+        self.publish_global_status(&new_rec);
+
+        let mut detail = self.get_session_detail(&new_sid).await?;
+        if let Some(obj) = detail.as_object_mut() {
+            obj.insert(
+                "fork".to_string(),
+                json!({
+                    "ok": true,
+                    "source_session_id": source_rec.session_id,
+                    "source_title": source_rec.title,
+                    "up_to_seq": up_to_seq,
+                    "copied_events": copied_events,
+                    "handoff_turns": pkt.before_turns,
+                }),
+            );
+        }
+        Ok(detail)
+    }
+
+    /// Creates an ephemeral, read-only Side Question session (`scope_kind = "side_question"`)
+    /// that borrows one-way PrivacyGate-sanitized context from an optional parent thread
+    /// without interrupting the parent's active stream or polluting its history/sidebar.
+    pub async fn create_side_question_session(
+        &self,
+        parent_session_id: Option<&str>,
+        provider_id: Option<&str>,
+        selection_text: Option<&str>,
+        source_message_excerpt: Option<&str>,
+        model: Option<&str>,
+        project_id_override: Option<&str>,
+        cwd_override: Option<&str>,
+    ) -> Result<Value, SupervisorError> {
+        let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("侧边提问上下文");
+        let parent_rec = if let Some(psid) = parent_session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let live_opt = self.live.lock().await.get(psid).cloned();
+            if let Some(live) = live_opt {
+                Some(live.state.lock().await.record.clone())
+            } else {
+                store::get_supervisor_session(&self.data_dir, psid)
+                    .map_err(SupervisorError::internal)?
+            }
+        } else {
+            None
+        };
+
+        let mut side_sections: Vec<String> = vec![
+            "【侧边提问模式（Side Question · 只读支线）】\n\
+你正在回答用户在主对话之外临时发起的侧边追问。\n\
+请遵循以下原则：\n\
+1. 直接、精炼、清晰地回答当前提问（优先解释概念、代码片段、报错细节或参数含义）。\n\
+2. 本支线与主对话隔离：不要假设主对话已被修改，不要修改本地文件或执行写操作。".to_string(),
+        ];
+
+        if let Some(ref prec) = parent_rec {
+            if let Ok(dval) = self.build_thread_bridge_digest(&prec.session_id, 1800) {
+                let dtxt = dval
+                    .get("digest")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !dtxt.is_empty() {
+                    side_sections.push(format!(
+                        "【主对话只读背景（来源：{}）】\n{}",
+                        gate.sanitize_text(&prec.title),
+                        dtxt
+                    ));
+                }
+            }
+        }
+
+        if let Some(excerpt) = source_message_excerpt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let safe: String = gate.sanitize_text(excerpt).chars().take(1600).collect();
+            side_sections.push(format!("【引用所在消息片段】\n{}", safe));
+        }
+
+        if let Some(sel) = selection_text.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe: String = gate.sanitize_text(sel).chars().take(2400).collect();
+            side_sections.push(format!("【用户划词选中片段】\n> {}", safe.replace('\n', "\n> ")));
+        }
+
+        let eff_provider = provider_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| parent_rec.as_ref().map(|r| r.provider_id.clone()));
+        let eff_project_id = project_id_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| parent_rec.as_ref().and_then(|r| r.project_id.clone()));
+        let eff_cwd = cwd_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| parent_rec.as_ref().and_then(|r| r.cwd.clone()));
+        let eff_worktree = parent_rec.as_ref().and_then(|r| r.worktree_path.clone());
+        let sq_sid = format!("sq_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let sq_title = parent_rec
+            .as_ref()
+            .map(|r| format!("侧边提问 · {}", r.title.chars().take(40).collect::<String>()))
+            .unwrap_or_else(|| "侧边提问".to_string());
+
+        let created = self
+            .create_thread_session(CreateThreadOpts {
+                session_id: Some(sq_sid.clone()),
+                provider_id: eff_provider,
+                project_id: eff_project_id,
+                cwd: eff_cwd,
+                worktree_path: eff_worktree,
+                title: Some(sq_title),
+                scope_kind: Some("side_question".to_string()),
+                supervision_mode: Some("triage".to_string()),
+                permission_policy: Some("auto_wf_read".to_string()),
+                auto_title: Some(false),
+                inject_memory: Some(false),
+                extra_preamble: Some(side_sections.join("\n\n")),
+                ..Default::default()
+            })
+            .await?;
+
+        if let Some(target_model) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = self.set_config_option(&sq_sid, "model", target_model).await;
+            return self.get_session_detail(&sq_sid).await;
+        }
+        Ok(created)
     }
 
     pub async fn rewind_session(
@@ -4873,6 +6308,7 @@ impl SupervisorManager {
                 auto_title: Some(false),
                 tool_packs: Vec::new(),
                 allowed_tools: Vec::new(),
+                config_overrides: HashMap::new(),
             })
             .await?;
 
@@ -5009,6 +6445,7 @@ impl SupervisorManager {
                 auto_title: Some(false),
                 tool_packs: tool_packs.to_vec(),
                 allowed_tools: Vec::new(),
+                config_overrides: HashMap::new(),
             })
             .await;
 

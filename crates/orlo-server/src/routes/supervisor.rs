@@ -194,6 +194,8 @@ pub(crate) struct CreateThreadBody {
     tool_packs: Vec<String>,
     #[serde(default)]
     allowed_tools: Vec<String>,
+    #[serde(default)]
+    config_overrides: HashMap<String, String>,
 }
 
 pub(crate) async fn api_create_thread(State(state): State<AppState>, req: Request) -> Response {
@@ -281,6 +283,7 @@ pub(crate) async fn api_create_thread(State(state): State<AppState>, req: Reques
             auto_title: parsed.auto_title,
             tool_packs: parsed.tool_packs,
             allowed_tools: parsed.allowed_tools,
+            config_overrides: parsed.config_overrides,
         })
         .await
     {
@@ -332,6 +335,33 @@ pub(crate) async fn api_delete_thread(
 
 pub(crate) async fn api_list_providers(State(state): State<AppState>) -> Response {
     Json(state.supervisor.list_providers()).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct ProviderConfigOptionsQuery {
+    #[serde(default)]
+    probe: Option<bool>,
+    #[serde(default)]
+    refresh: Option<bool>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+pub(crate) async fn api_get_provider_config_options(
+    State(state): State<AppState>,
+    AxumPath(provider_id): AxumPath<String>,
+    Query(q): Query<ProviderConfigOptionsQuery>,
+) -> Response {
+    let val = state
+        .supervisor
+        .get_provider_config_options(
+            &provider_id,
+            q.probe.unwrap_or(true),
+            q.refresh.unwrap_or(false),
+            q.cwd.as_deref(),
+        )
+        .await;
+    Json(val).into_response()
 }
 
 pub(crate) async fn api_upsert_provider(
@@ -779,6 +809,135 @@ pub(crate) struct CompactSessionBody {
     note: Option<String>,
     #[serde(default)]
     mode: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct ForkSessionBody {
+    #[serde(default)]
+    up_to_seq: Option<i64>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    provider_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct SideQuestionBody {
+    #[serde(default)]
+    provider_id: Option<String>,
+    #[serde(default)]
+    selection_text: Option<String>,
+    #[serde(default)]
+    source_message_excerpt: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct DigestQuery {
+    #[serde(default)]
+    max_chars: Option<usize>,
+}
+
+pub(crate) async fn api_get_supervisor_session_digest(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<String>,
+    Query(q): Query<DigestQuery>,
+) -> Response {
+    match state
+        .supervisor
+        .build_thread_bridge_digest(&session_id, q.max_chars.unwrap_or(3200))
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => supervisor_err_resp(e),
+    }
+}
+
+pub(crate) async fn api_fork_supervisor_session(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let raw = to_bytes(req.into_body(), 256 * 1024).await.unwrap_or_default();
+    let body: ForkSessionBody = if raw.is_empty() {
+        ForkSessionBody::default()
+    } else {
+        serde_json::from_slice(&raw).unwrap_or_default()
+    };
+    match state
+        .supervisor
+        .fork_session(
+            &session_id,
+            body.up_to_seq,
+            body.title.as_deref(),
+            body.provider_id.as_deref(),
+        )
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => supervisor_err_resp(e),
+    }
+}
+
+pub(crate) async fn api_create_side_question_session(
+    State(state): State<AppState>,
+    AxumPath(session_id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let raw = to_bytes(req.into_body(), 256 * 1024).await.unwrap_or_default();
+    let body: SideQuestionBody = if raw.is_empty() {
+        SideQuestionBody::default()
+    } else {
+        serde_json::from_slice(&raw).unwrap_or_default()
+    };
+    match state
+        .supervisor
+        .create_side_question_session(
+            Some(&session_id),
+            body.provider_id.as_deref(),
+            body.selection_text.as_deref(),
+            body.source_message_excerpt.as_deref(),
+            body.model.as_deref(),
+            body.project_id.as_deref(),
+            body.cwd.as_deref(),
+        )
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => supervisor_err_resp(e),
+    }
+}
+
+pub(crate) async fn api_create_standalone_side_question(
+    State(state): State<AppState>,
+    req: Request,
+) -> Response {
+    let raw = to_bytes(req.into_body(), 256 * 1024).await.unwrap_or_default();
+    let body: SideQuestionBody = if raw.is_empty() {
+        SideQuestionBody::default()
+    } else {
+        serde_json::from_slice(&raw).unwrap_or_default()
+    };
+    match state
+        .supervisor
+        .create_side_question_session(
+            None,
+            body.provider_id.as_deref(),
+            body.selection_text.as_deref(),
+            body.source_message_excerpt.as_deref(),
+            body.model.as_deref(),
+            body.project_id.as_deref(),
+            body.cwd.as_deref(),
+        )
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => supervisor_err_resp(e),
+    }
 }
 
 pub(crate) async fn api_compact_supervisor_session(

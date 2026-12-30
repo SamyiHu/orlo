@@ -37,6 +37,7 @@ pub mod swarm;
 pub mod sync;
 pub mod themes;
 pub mod tool_packs;
+pub mod updater;
 pub mod usage;
 pub mod workflows;
 pub mod workspace;

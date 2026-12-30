@@ -256,4 +256,13 @@ describe("migrateUiPrefs (homeLayout backward & forward compatibility)", () => {
     });
     assert.equal(allOff.footerBar.visible, false);
   });
+
+  it("backfills pinnedQuotaKey='' and preserves trimmed custom quota pin key", () => {
+    assert.equal(migrateUiPrefs({}).pinnedQuotaKey, "");
+    assert.equal(migrateUiPrefs({ pinnedQuotaKey: 123 }).pinnedQuotaKey, "");
+    assert.equal(
+      migrateUiPrefs({ pinnedQuotaKey: "  agy::claude::weekly  " }).pinnedQuotaKey,
+      "agy::claude::weekly"
+    );
+  });
 });

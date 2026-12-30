@@ -1379,9 +1379,9 @@ html[data-perf-mode="lite"] .ade-layout-mode-card {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
+  height: 25px;
   padding: 0 9px;
-  border-radius: var(--radius-chip, 999px);
+  border-radius: var(--radius-control, 7px);
   border: 1px solid var(--border);
   background: transparent;
   color: var(--text-muted);
@@ -1400,10 +1400,10 @@ html[data-perf-mode="lite"] .ade-layout-mode-card {
 }
 
 .ade-footer-vis-chip.is-active {
-  border-color: color-mix(in srgb, var(--accent) 44%, transparent);
-  background: color-mix(in srgb, var(--accent) 11%, transparent);
-  color: var(--accent);
-  font-weight: 600;
+  border-color: var(--border-strong, var(--border));
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-weight: 550;
 }
 
 .ade-footer-vis-chip:focus-visible {

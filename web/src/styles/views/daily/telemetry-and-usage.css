@@ -533,13 +533,13 @@ html[data-perf-mode="lite"] .ade-cache-lattice-gleam {
   inset: auto;
   margin: 0;
   width: min(334px, calc(100vw - 24px));
-  max-height: min(560px, 74vh);
+  max-height: min(640px, 82vh);
   overflow-y: auto;
   scrollbar-gutter: stable;
   border-radius: 14px;
   background: var(--surface-popover, var(--bg-elevated, var(--bg-card)));
   border: 1px solid var(--border-elevated, var(--border));
-  padding: 14px 15px;
+  padding: 12px 14px;
   color: var(--text);
   outline: none;
   z-index: 9999;
@@ -1109,32 +1109,80 @@ html[data-perf-mode="lite"] .ade-cache-lattice-gleam {
 .ade-usage-divider {
   height: 1px;
   background: var(--border);
-  margin: 12px 0;
+  margin: 9px 0;
+}
+
+.ade-usage-divider.is-footer-vis {
+  margin: 8px 0 4px;
+}
+
+.ade-quota-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.ade-quota-mode-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-subtle);
 }
 
 .ade-quota-groups {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
 }
 
 .ade-quota-group {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 2px;
 }
 
 .ade-quota-group-title {
-  font-size: 12.5px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--text);
+  padding: 0 6px 2px;
 }
 
 .ade-quota-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
+  width: 100%;
+  padding: 4px 6px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  text-align: left;
+  font-family: inherit;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.ade-quota-row.is-selectable {
+  cursor: pointer;
+}
+
+.ade-quota-row.is-selectable:hover {
+  background: var(--bg-hover);
+}
+
+.ade-quota-row.is-displayed {
+  background: color-mix(in srgb, var(--bg-hover) 68%, transparent);
+  border-color: var(--border);
+}
+
+.ade-quota-row.is-pinned {
+  background: color-mix(in srgb, var(--bg-hover) 82%, transparent);
+  border-color: var(--border-strong, var(--border));
 }
 
 .ade-quota-row-left {
@@ -1144,9 +1192,37 @@ html[data-perf-mode="lite"] .ade-cache-lattice-gleam {
   min-width: 0;
 }
 
+.ade-quota-row-label-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .ade-quota-row-label {
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.ade-quota-active-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1.2;
+}
+
+.ade-quota-active-tag.is-pinned {
+  color: var(--text);
+  border-color: var(--border-strong, var(--border));
 }
 
 .ade-quota-row-sub {
@@ -1169,15 +1245,168 @@ html[data-perf-mode="lite"] .ade-cache-lattice-gleam {
 }
 
 .ade-quota-pct.tone-warn {
-  color: #b45309;
+  color: var(--amber);
 }
 
-[data-theme="dark"] .ade-quota-pct.tone-warn {
-  color: #f59e0b;
+.ade-quota-pct.tone-danger {
+  color: var(--danger);
 }
 
 .ade-quota-pct.tone-good {
   color: var(--text-secondary);
+}
+
+/* Quiet collapsible disclosure & checklist rows for Footer Items inside Context / Quota popover */
+.ade-footer-vis-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ade-footer-vis-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ade-footer-vis-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  margin: 0 -6px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ade-footer-vis-toggle.is-open {
+  flex: 0 1 auto;
+  margin-right: 0;
+}
+
+.ade-footer-vis-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.ade-footer-vis-toggle-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.ade-footer-vis-chevron {
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: transform 140ms ease;
+}
+
+.ade-footer-vis-toggle.is-open .ade-footer-vis-chevron {
+  transform: rotate(90deg);
+}
+
+.ade-footer-vis-count {
+  font-size: 10.5px;
+  font-weight: 450;
+  color: var(--text-subtle);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.ade-footer-vis-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ade-footer-vis-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  height: 25px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-subtle);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 450;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ade-footer-vis-row:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.ade-footer-vis-row.is-active {
+  color: var(--text-secondary);
+}
+
+.ade-footer-vis-row-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ade-footer-vis-row-ico {
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+.ade-footer-vis-row.is-active .ade-footer-vis-row-ico {
+  opacity: 0.92;
+}
+
+.ade-footer-vis-switch {
+  position: relative;
+  width: 26px;
+  height: 15px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-subtle) 26%, transparent);
+  flex-shrink: 0;
+  transition: background-color 140ms ease;
+}
+
+.ade-footer-vis-switch.is-on {
+  background: color-mix(in srgb, var(--text) 78%, transparent);
+}
+
+.ade-footer-vis-switch-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--bg-card, var(--surface-card));
+  transition: transform 140ms ease;
+}
+
+.ade-footer-vis-switch.is-on .ade-footer-vis-switch-thumb {
+  transform: translateX(11px);
 }
 
 .ade-quota-err {

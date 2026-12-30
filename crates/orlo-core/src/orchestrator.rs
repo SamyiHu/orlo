@@ -1523,6 +1523,7 @@ impl OrchestratorManager {
                     auto_title: Some(false),
                     tool_packs: req.tool_packs.clone(),
                     allowed_tools: browser_allowed_tools,
+                    config_overrides: HashMap::new(),
                 })
                 .await
             {
@@ -3028,6 +3029,7 @@ impl OrchestratorManager {
                     auto_title: Some(false),
                     tool_packs: p.tool_packs.clone(),
                     allowed_tools: Vec::new(),
+                    config_overrides: HashMap::new(),
                 })
                 .await
             {

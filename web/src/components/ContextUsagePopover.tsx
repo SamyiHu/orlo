@@ -2,14 +2,20 @@ import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef,
 import { createPortal } from "react-dom";
 import {
   Check,
+  ChevronRight,
+  CircleDot,
   Copy,
   Gauge,
+  Grid3X3,
   Minimize2,
+  PieChart,
+  Pin,
   Play,
   Plus,
   RefreshCw,
   Settings2,
   Sigma,
+  SlidersHorizontal,
   Trash2,
   X,
 } from "lucide-react";
@@ -25,12 +31,17 @@ import {
   type UsageMetricMode,
 } from "../utils/uiPrefs";
 import {
+  classifyBalanceTone,
   classifyCacheHitTone,
   classifyCacheHitToneForUsage,
+  classifyQuotaTone,
   computeSubagentUsageRollup,
   formatTokPerSec,
+  makeQuotaBucketKey,
   pickUsageBarTier,
   resolveCacheWarmupKind,
+  resolveDisplayedQuotaBucket,
+  type QuotaOrbTone,
   type UsageBarMetrics,
   type UsageBarTier,
 } from "../utils/usageBarLayout";
@@ -63,7 +74,8 @@ export interface ContextUsageBarProps {
   compacting?: boolean;
   nativeCompactSupported?: boolean;
   nativeCompacting?: boolean;
-  onCompactSession?: (mode?: "auto" | "native" | "rebuild") => void | Promise<void>;
+  compactionStage?: "summarizing" | "rebuilding" | "native_compact" | null;
+  onCompactSession?: (mode?: "auto" | "native" | "handoff" | "rebuild") => void | Promise<void>;
   centerSlot?: React.ReactNode;
   onShowToast?: (msg: string, kind?: "ok" | "error" | "info") => void;
 }
@@ -257,12 +269,14 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
   compacting = false,
   nativeCompactSupported = false,
   nativeCompacting = false,
+  compactionStage = null,
   onCompactSession,
   centerSlot,
   onShowToast,
 }) => {
   const { locale, pick, t } = useI18n();
   const [openPanel, setOpenPanel] = useState<"context" | "quota" | null>(null);
+  const [footerVisExpanded, setFooterVisExpanded] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
   const [groups, setGroups] = useState<UsageQuotaGroup[]>(() => moduleQuotaCache || []);
   const [providers, setProviders] = useState<UsageQuotaProviderConfig[]>([]);
@@ -274,6 +288,9 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
   );
   const [footerBar, setFooterBar] = useState<FooterBarVisibilityPrefs>(
     () => loadUiPrefs().footerBar || { ...DEFAULT_FOOTER_BAR_VISIBILITY }
+  );
+  const [pinnedQuotaKey, setPinnedQuotaKey] = useState<string>(
+    () => loadUiPrefs().pinnedQuotaKey || ""
   );
   const [barTier, setBarTier] = useState<UsageBarTier>("full");
 
@@ -305,8 +322,29 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
       subscribeUiPrefs((next) => {
         setMetricMode(next.usageMetricMode || "speed");
         setFooterBar(next.footerBar || { ...DEFAULT_FOOTER_BAR_VISIBILITY });
+        setPinnedQuotaKey(next.pinnedQuotaKey || "");
       }),
     []
+  );
+
+  const setPinnedQuota = useCallback(
+    (nextKey: string, labelForToast?: string) => {
+      const clean = nextKey.trim();
+      setPinnedQuotaKey(clean);
+      saveUiPrefs({ pinnedQuotaKey: clean });
+      if (clean && labelForToast) {
+        onShowToast?.(
+          pick(`底栏已固定显示：${labelForToast}`, `Pinned to footer: ${labelForToast}`),
+          "ok"
+        );
+      } else if (!clean) {
+        onShowToast?.(
+          pick("底栏额度已恢复自动匹配当前模型", "Footer quota reset to auto-match"),
+          "info"
+        );
+      }
+    },
+    [onShowToast, pick]
   );
 
   const setUsageMetricMode = useCallback((next: UsageMetricMode) => {
@@ -396,6 +434,10 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
     }, 180_000);
     return () => window.clearInterval(timer);
   }, [loadQuotas]);
+
+  useEffect(() => {
+    setFooterVisExpanded(false);
+  }, [openPanel]);
 
   useEffect(() => {
     if (openPanel !== "quota") return;
@@ -653,12 +695,10 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
   const isCompactingAny = Boolean(compacting || nativeCompacting);
   const contextTone: MiniRingProps["tone"] = metrics.ctx.tone;
 
-  const bucketTone = (left?: number | null): MiniRingProps["tone"] => {
-    if (left === null || left === undefined) return "default";
-    if (left <= 15) return "warn";
-    if (left >= 60) return "good";
-    return "default";
-  };
+  const displayedQuota = useMemo(
+    () => resolveDisplayedQuotaBucket(groups, providerId, modelName, pinnedQuotaKey),
+    [groups, providerId, modelName, pinnedQuotaKey]
+  );
 
   const handleSaveProvider = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1023,49 +1063,75 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
     };
   }, [barContentKey]);
 
-  const renderFooterVisSection = () => (
-    <>
-      <div className="ade-usage-divider" />
-      <div className="ade-usage-sec">
-        <div className="ade-usage-sec-head">
-          <span>{pick("底栏显示项", "Footer Items")}</span>
-          <button
-            type="button"
-            className="ade-usage-text-btn"
-            data-testid="usage-hide-footer-bar-btn"
-            onClick={() => toggleFooterItem("visible", false)}
-          >
-            {pick("隐藏整条底栏", "Hide Footer Bar")}
-          </button>
-        </div>
-        <div className="ade-footer-vis-chips" role="group" aria-label={pick("底栏显示项", "Footer Items")}>
-          {(
-            [
-              { key: "speed", label: pick("速度/消耗", "Speed / Tokens") },
-              { key: "cache", label: pick("缓存", "Cache") },
-              { key: "pluginDock", label: pick("插件小窗", "Plugin Dock") },
-              { key: "quota", label: pick("额度", "Quotas") },
-              { key: "context", label: pick("上下文", "Context") },
-            ] as const
-          ).map((item) => {
-            const active = footerBar[item.key] !== false;
-            return (
+  const renderFooterVisSection = () => {
+    const footerItems = [
+      { key: "speed", label: pick("速度 / 消耗", "Speed / Tokens"), Icon: Gauge },
+      { key: "cache", label: pick("缓存命中", "Cache"), Icon: Grid3X3 },
+      { key: "pluginDock", label: pick("插件小窗", "Plugin Dock"), Icon: SlidersHorizontal },
+      { key: "quota", label: pick("模型额度", "Quotas"), Icon: CircleDot },
+      { key: "context", label: pick("上下文窗口", "Context"), Icon: PieChart },
+    ] as const;
+    const enabledCount = footerItems.filter(({ key }) => footerBar[key] !== false).length;
+
+    return (
+      <>
+        <div className="ade-usage-divider is-footer-vis" />
+        <div className="ade-footer-vis-sec">
+          <div className="ade-footer-vis-head">
+            <button
+              type="button"
+              className={`ade-footer-vis-toggle ${footerVisExpanded ? "is-open" : ""}`}
+              data-testid="usage-footer-vis-toggle"
+              aria-expanded={footerVisExpanded}
+              onClick={() => setFooterVisExpanded((v) => !v)}
+            >
+              <span className="ade-footer-vis-toggle-left">
+                <ChevronRight size={12} className="ade-footer-vis-chevron" aria-hidden="true" />
+                <span>{pick("底栏显示项", "Footer Items")}</span>
+              </span>
+              <span className="ade-footer-vis-count">{enabledCount}/{footerItems.length}</span>
+            </button>
+            {footerVisExpanded && (
               <button
-                key={item.key}
                 type="button"
-                aria-pressed={active}
-                className={`ade-footer-vis-chip ${active ? "is-active" : ""}`}
-                onClick={() => toggleFooterItem(item.key)}
+                className="ade-usage-text-btn"
+                data-testid="usage-hide-footer-bar-btn"
+                onClick={() => toggleFooterItem("visible", false)}
               >
-                {active && <Check size={10} strokeWidth={2.5} />}
-                <span>{item.label}</span>
+                {pick("隐藏底栏", "Hide Bar")}
               </button>
-            );
-          })}
+            )}
+          </div>
+          {footerVisExpanded && (
+            <div className="ade-footer-vis-list" role="group" aria-label={pick("底栏显示项", "Footer Items")}>
+              {footerItems.map(({ key, label, Icon }) => {
+                const active = footerBar[key] !== false;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    role="switch"
+                    aria-checked={active}
+                    data-testid={`usage-footer-vis-row-${key}`}
+                    className={`ade-footer-vis-row ${active ? "is-active" : ""}`}
+                    onClick={() => toggleFooterItem(key)}
+                  >
+                    <span className="ade-footer-vis-row-left">
+                      <Icon size={12.5} className="ade-footer-vis-row-ico" aria-hidden="true" />
+                      <span>{label}</span>
+                    </span>
+                    <span className={`ade-footer-vis-switch ${active ? "is-on" : ""}`} aria-hidden="true">
+                      <span className="ade-footer-vis-switch-thumb" />
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
-      </div>
-    </>
-  );
+      </>
+    );
+  };
 
   if (!barVisible) {
     return null;
@@ -1188,88 +1254,30 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
       {showRight && (
       <div className="ade-usage-bar-right">
         {showQuota && (() => {
-          const validGroups = groups.filter((g) => !g.error && (g.buckets || []).length > 0);
-          const allBuckets = validGroups.flatMap((g) => g.buckets || []);
-          const pctBuckets = allBuckets.filter((b) => typeof b.left_percent === "number");
-          const balBuckets = allBuckets.filter((b) => Boolean(b.value_text));
-
-          const activeKey = `${providerId || ""} ${modelName || ""}`.toLowerCase();
-          const findGroupBuckets = (pred: (g: UsageQuotaGroup) => boolean) =>
-            validGroups.filter(pred).flatMap((g) => g.buckets || []);
-
-          let quotaPrefix = pick("额度 · ", "Quota · ");
-          let quotaValue = pick("配置", "Setup");
-          let quotaTone: "good" | "warn" | "danger" | "idle" = "idle";
-          let quotaPercent = 30;
-          let hasData = pctBuckets.length > 0 || balBuckets.length > 0;
-
-          if (hasData) {
-            // Prefer the quota/balance bucket matching the current active ACP engine/model
-            const dsBuckets = findGroupBuckets(
-              (g) =>
-                g.provider_id.toLowerCase().includes("deepseek") ||
-                g.label.toLowerCase().includes("deepseek")
-            ).filter((b) => Boolean(b.value_text));
-            const claudeBuckets = findGroupBuckets((g) =>
-              g.label.toLowerCase().includes("claude") || g.label.toLowerCase().includes("gpt")
-            ).filter((b) => typeof b.left_percent === "number");
-            const geminiBuckets = findGroupBuckets((g) =>
-              g.label.toLowerCase().includes("gemini")
-            ).filter((b) => typeof b.left_percent === "number");
-
-            const isDeepSeek = activeKey.includes("dsh") || activeKey.includes("deepseek");
-            const isClaudeOrGpt =
-              activeKey.includes("claude") ||
-              activeKey.includes("opus") ||
-              activeKey.includes("sonnet") ||
-              activeKey.includes("gpt");
-            const isGeminiOrAgy =
-              activeKey.includes("agy") ||
-              activeKey.includes("gemini") ||
-              activeKey.includes("neon") ||
-              activeKey.includes("carbon") ||
-              activeKey.includes("hydrogen");
-
-            if (isDeepSeek && dsBuckets.length > 0) {
-              const b = dsBuckets[0];
-              quotaPrefix = pick("余额 ", "Bal ");
-              quotaValue = b.value_text || "";
-              const lowBal = typeof b.used === "number" && b.used <= 1.0;
-              quotaTone = lowBal ? "warn" : "good";
-              quotaPercent = lowBal ? 18 : 76;
-            } else if (isClaudeOrGpt && claudeBuckets.length > 0) {
-              const minP = Math.min(...claudeBuckets.map((b) => Math.round(b.left_percent as number)));
-              quotaPrefix = pick("额度 ", "Quota ");
-              quotaValue = `${minP}%`;
-              quotaTone = minP <= 5 ? "danger" : minP <= 15 ? "warn" : "good";
-              quotaPercent = minP;
-            } else if (isGeminiOrAgy && geminiBuckets.length > 0) {
-              const minP = Math.min(...geminiBuckets.map((b) => Math.round(b.left_percent as number)));
-              quotaPrefix = pick("额度 ", "Quota ");
-              quotaValue = `${minP}%`;
-              quotaTone = minP <= 5 ? "danger" : minP <= 15 ? "warn" : "good";
-              quotaPercent = minP;
-            } else if (pctBuckets.length > 0) {
-              const minP = Math.min(...pctBuckets.map((b) => Math.round(b.left_percent as number)));
-              quotaPrefix = pick("额度 ", "Quota ");
-              quotaValue = `${minP}%`;
-              quotaTone = minP <= 5 ? "danger" : minP <= 15 ? "warn" : "good";
-              quotaPercent = minP;
-            } else if (balBuckets.length > 0) {
-              const b = balBuckets[0];
-              quotaPrefix = pick("余额 ", "Bal ");
-              quotaValue = b.value_text || "";
-              const lowBal = typeof b.used === "number" && b.used <= 1.0;
-              quotaTone = lowBal ? "warn" : "good";
-              quotaPercent = lowBal ? 18 : 76;
-            }
-          }
+          const hasData = Boolean(displayedQuota);
+          const quotaPrefix = displayedQuota
+            ? displayedQuota.kind === "balance"
+              ? pick("余额 ", "Bal ")
+              : pick("额度 ", "Quota ")
+            : pick("额度 · ", "Quota · ");
+          const quotaValue = displayedQuota ? displayedQuota.valueText : pick("配置", "Setup");
+          const quotaTone: QuotaOrbTone = displayedQuota ? displayedQuota.tone : "idle";
+          const quotaPercent = displayedQuota ? displayedQuota.percent : 30;
+          const activeSourceDesc = displayedQuota
+            ? `${displayedQuota.group.label} · ${displayedQuota.bucket.label}: ${displayedQuota.valueText}${
+                displayedQuota.isPinned
+                  ? pick("（已固定）", " (Pinned)")
+                  : pick("（自动匹配）", " (Auto)")
+              }`
+            : "";
 
           return (
             <button
               type="button"
               className={`ade-usage-quota-pill tone-${quotaTone} ${openPanel === "quota" ? "open" : ""}`}
               data-testid="usage-quota-pill"
+              data-quota-tone={quotaTone}
+              data-quota-key={displayedQuota?.key || ""}
               aria-expanded={openPanel === "quota"}
               onClick={() =>
                 hasData
@@ -1279,8 +1287,8 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
               title={
                 hasData
                   ? pick(
-                      `${quotaPrefix}${quotaValue} · 点击查看各模型实时额度、重置倒计时与余额明细`,
-                      `${quotaPrefix}${quotaValue} · Click to view live model quotas, resets, and balances`
+                      `${activeSourceDesc} · 点击查看全部额度并选择底栏显示项`,
+                      `${activeSourceDesc} · Click to inspect quotas or pin a bucket to the footer`
                     )
                   : pick("配置 AGY / DeepSeek / 自定义额度数据源", "Configure AGY / DeepSeek / custom quota sources")
               }
@@ -1307,10 +1315,14 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
               isCompactingAny
                 ? pick("正在压缩上下文…", "Compacting context…")
                 : pick(
-                    `上下文窗口（${metrics.ctx.provenanceLabel}）：${formatTokens(metrics.totalUsed)}${
+                    `上下文窗口${
+                      metrics.ctx.provenanceLabel ? `（${metrics.ctx.provenanceLabel}）` : ""
+                    }：${formatTokens(metrics.totalUsed)}${
                       metrics.contextSize !== null ? ` / ${formatTokens(metrics.contextSize)}` : ""
                     } · 点击查看明细与提示词缓存`,
-                    `Context Window (${metrics.ctx.provenanceLabel}): ${formatTokens(metrics.totalUsed)}${
+                    `Context Window${
+                      metrics.ctx.provenanceLabel ? ` (${metrics.ctx.provenanceLabel})` : ""
+                    }: ${formatTokens(metrics.totalUsed)}${
                       metrics.contextSize !== null ? ` / ${formatTokens(metrics.contextSize)}` : ""
                     } · Click for context & prompt cache details`
                   )
@@ -1351,20 +1363,18 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
             <div className="ade-usage-sec-head">
               <div className="ade-usage-sec-title-group">
                 <span>{pick("上下文窗口", "Context Window")}</span>
-                <span
-                  className={`ade-ctx-source-pill ${
-                    metrics.ctx.hasRealContext
-                      ? "is-real"
-                      : metrics.ctx.justCompacted
-                        ? "is-compacted"
-                        : "is-estimated"
-                  }`}
-                  data-testid="usage-context-source-pill"
-                  data-source={metrics.ctx.usedSource}
-                  title={metrics.ctx.provenanceTooltip}
-                >
-                  {metrics.ctx.provenanceLabel}
-                </span>
+                {metrics.ctx.provenanceLabel && (
+                  <span
+                    className={`ade-ctx-source-pill ${
+                      metrics.ctx.justCompacted ? "is-compacted" : "is-estimated"
+                    }`}
+                    data-testid="usage-context-source-pill"
+                    data-source={metrics.ctx.usedSource}
+                    title={metrics.ctx.provenanceTooltip || undefined}
+                  >
+                    {metrics.ctx.provenanceLabel}
+                  </span>
+                )}
               </div>
               <div className="ade-usage-sec-actions">
                 {canCompact && onCompactSession && (
@@ -1386,8 +1396,8 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                             "Run engine-native /compact (preserves session state and tool cache)"
                           )
                         : pick(
-                            "提炼阶段要点写入长期记忆并重建紧凑上下文，保持高 Prompt 缓存命中",
-                            "Distill takeaways into memory and rebuild a compact session to keep prompt cache warm"
+                            "由当前热缓存模型提炼结构化交接摘要并重开干净会话（离线时自动退回本地规则压实）",
+                            "Distill a structured handoff summary via the warm-cache model and open a clean session (falls back locally if offline)"
                           )
                     }
                     onClick={() => {
@@ -1398,10 +1408,12 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                     <Minimize2 size={11.5} />
                     <span>
                       {isCompactingAny
-                        ? pick("压缩中…", "Compacting…")
+                        ? compactionStage === "summarizing"
+                          ? pick("提炼摘要中…", "Summarizing…")
+                          : pick("压缩中…", "Compacting…")
                         : nativeCompactSupported
                           ? pick("原生 /compact", "Native /compact")
-                          : pick("压缩上下文", "Compact Context")}
+                          : pick("高保真压缩", "Smart Compact")}
                     </span>
                   </button>
                 )}
@@ -1411,7 +1423,22 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
             {isCompactingAny && (
               <div className="ade-ctx-compacting-row" data-testid="usage-compacting-banner">
                 <RefreshCw size={11.5} className="spin" />
-                <span>{pick("引擎正在压缩上下文，完成后将自动刷新占用…", "Engine is compacting context — usage will refresh automatically…")}</span>
+                <span>
+                  {compactionStage === "summarizing"
+                    ? pick(
+                        "正在由当前热缓存模型提炼高保真交接摘要…",
+                        "Distilling high-fidelity handoff summary from warm session…"
+                      )
+                    : compactionStage === "rebuilding"
+                      ? pick(
+                          "正在保存交接摘要并无缝重建干净会话…",
+                          "Saving handoff summary and opening a clean session…"
+                        )
+                      : pick(
+                          "引擎正在压缩上下文，完成后将自动刷新占用…",
+                          "Engine is compacting context — usage will refresh automatically…"
+                        )}
+                </span>
               </div>
             )}
 
@@ -1432,8 +1459,8 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                 title={
                   metrics.ctx.sizeSource === "inferred"
                     ? pick(
-                        "总窗口按当前模型规格推算；底层引擎上报 size 后将自动切换为引擎实报",
-                        "Window size inferred from model spec; switches to engine-reported once available"
+                        "总窗口容量按当前模型规格推算",
+                        "Window size inferred from model spec"
                       )
                     : undefined
                 }
@@ -1537,7 +1564,7 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                   <span className={`ade-ctx-dot used tone-${metrics.ctx.tone}`} />
                   <span className="ade-ctx-legend-label">{pick("当前占用", "Used")}</span>
                   <span className="ade-ctx-legend-val">
-                    {metrics.ctx.justCompacted ? pick("待下轮实报", "Pending next turn") : formatTokens(metrics.totalUsed)}
+                    {metrics.ctx.justCompacted ? pick("待下轮更新", "Pending next turn") : formatTokens(metrics.totalUsed)}
                   </span>
                 </div>
               )}
@@ -1592,18 +1619,22 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                         ? "（原生压缩）"
                         : metrics.ctx.lastCompactedSource === "detected_drop"
                           ? "（检测到自动压缩）"
-                          : metrics.ctx.lastCompactedSource === "rebuild"
-                            ? "（记忆压实重开）"
-                            : ""
+                          : metrics.ctx.lastCompactedSource === "handoff"
+                            ? "（高保真交接）"
+                            : metrics.ctx.lastCompactedSource === "rebuild"
+                              ? "（本地规则压实）"
+                              : ""
                     }`,
                     `Compacted ${metrics.ctx.compactionCount}×${
                       metrics.ctx.lastCompactedSource === "native_acp"
                         ? " (native)"
                         : metrics.ctx.lastCompactedSource === "detected_drop"
                           ? " (auto-compacted)"
-                          : metrics.ctx.lastCompactedSource === "rebuild"
-                            ? " (rebuilt)"
-                            : ""
+                          : metrics.ctx.lastCompactedSource === "handoff"
+                            ? " (handoff)"
+                            : metrics.ctx.lastCompactedSource === "rebuild"
+                              ? " (local rebuild)"
+                              : ""
                     }`
                   )}
                 </span>
@@ -1618,10 +1649,12 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
               </div>
             )}
 
-            {canCompact && onCompactSession && nativeCompactSupported && (
+            {canCompact && onCompactSession && (
               <div className="ade-ctx-rebuild-row">
                 <span className="ade-ctx-rebuild-hint">
-                  {pick("也可归档要点并重开干净会话", "Or archive takeaways into a fresh session")}
+                  {nativeCompactSupported
+                    ? pick("也可由模型提炼摘要并重开干净会话", "Or distill a handoff into a clean session")
+                    : pick("需零等待瞬时压缩？", "Need instant zero-LLM compaction?")}
                 </span>
                 <button
                   type="button"
@@ -1629,11 +1662,13 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                   data-testid="usage-compact-rebuild-btn"
                   disabled={isCompactingAny || isStreaming}
                   onClick={() => {
-                    void onCompactSession("rebuild");
+                    void onCompactSession(nativeCompactSupported ? "handoff" : "rebuild");
                     setOpenPanel(null);
                   }}
                 >
-                  {pick("记忆压实重开", "Rebuild Clean Session")}
+                  {nativeCompactSupported
+                    ? pick("高保真交接重开", "Handoff Rebuild")
+                    : pick("快速本地压实", "Fast Local Rebuild")}
                 </button>
               </div>
             )}
@@ -1856,6 +1891,27 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                 </button>
               </div>
             ) : (
+              <>
+              <div className="ade-quota-mode-bar" data-testid="quota-display-mode-bar">
+                <span className="ade-quota-mode-hint">
+                  {displayedQuota?.isPinned
+                    ? pick(
+                        `底栏固定：${displayedQuota.group.label} · ${displayedQuota.bucket.label}`,
+                        `Footer pinned: ${displayedQuota.group.label} · ${displayedQuota.bucket.label}`
+                      )
+                    : pick("点击任意项可固定到底栏显示", "Click any item to pin to footer")}
+                </span>
+                {displayedQuota?.isPinned && (
+                  <button
+                    type="button"
+                    className="ade-usage-text-btn"
+                    data-testid="quota-reset-auto-btn"
+                    onClick={() => setPinnedQuota("")}
+                  >
+                    {pick("恢复自动", "Auto")}
+                  </button>
+                )}
+              </div>
               <div className="ade-quota-groups">
                 {groups.map((grp) => (
                   <div className="ade-quota-group" key={`${grp.provider_id}:${grp.group_id}`}>
@@ -1866,7 +1922,11 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                       grp.buckets.map((b: QuotaBucket) => {
                         const pct =
                           typeof b.left_percent === "number" ? Math.round(b.left_percent) : null;
-                        const tone = bucketTone(pct);
+                        const tone = classifyQuotaTone(pct);
+                        const rowKey = makeQuotaBucketKey(grp, b);
+                        const isDisplayed = displayedQuota?.key === rowKey;
+                        const isPinned = Boolean(isDisplayed && displayedQuota?.isPinned);
+                        const selectable = pct !== null || Boolean(b.value_text);
                         const subText = b.sub_text
                           ? b.sub_text
                           : b.reset_in
@@ -1876,16 +1936,26 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                             : b.reset_at
                               ? pick(`重置于 ${b.reset_at}`, `Resets at ${b.reset_at}`)
                               : "";
-                        const balTone =
-                          b.value_text && typeof b.used === "number"
-                            ? b.used <= 1.0
-                              ? "warn"
-                              : "good"
-                            : "default";
-                        return (
-                          <div className="ade-quota-row" key={b.id}>
+                        const balTone = b.value_text ? classifyBalanceTone(b.used) : "default";
+                        const rowContent = (
+                          <>
                             <div className="ade-quota-row-left">
-                              <span className="ade-quota-row-label">{b.label}</span>
+                              <span className="ade-quota-row-label-line">
+                                <span className="ade-quota-row-label">{b.label}</span>
+                                {isDisplayed && (
+                                  <span
+                                    className={`ade-quota-active-tag ${isPinned ? "is-pinned" : ""}`}
+                                    data-testid={isPinned ? "quota-row-pinned-tag" : "quota-row-auto-tag"}
+                                  >
+                                    {isPinned && <Pin size={9} aria-hidden="true" />}
+                                    <span>
+                                      {isPinned
+                                        ? pick("已固定", "Pinned")
+                                        : pick("底栏", "Shown")}
+                                    </span>
+                                  </span>
+                                )}
+                              </span>
                               {subText && <span className="ade-quota-row-sub">{subText}</span>}
                             </div>
                             <div className="ade-quota-row-right">
@@ -1908,13 +1978,44 @@ export const ContextUsageBar: React.FC<ContextUsageBarProps> = ({
                                 <span className="ade-quota-pct">--</span>
                               )}
                             </div>
-                          </div>
+                          </>
+                        );
+                        if (!selectable) {
+                          return (
+                            <div className="ade-quota-row" key={b.id}>
+                              {rowContent}
+                            </div>
+                          );
+                        }
+                        return (
+                          <button
+                            type="button"
+                            key={b.id}
+                            className={`ade-quota-row is-selectable ${isDisplayed ? "is-displayed" : ""} ${isPinned ? "is-pinned" : ""}`}
+                            data-testid={`quota-row-${grp.group_id}-${b.id}`}
+                            data-quota-tone={pct !== null ? tone : balTone}
+                            aria-pressed={isPinned}
+                            title={
+                              isPinned
+                                ? pick("点击取消固定，恢复自动匹配", "Click to unpin and return to auto-match")
+                                : pick("点击固定到底栏显示", "Click to pin this item in the footer")
+                            }
+                            onClick={() =>
+                              setPinnedQuota(
+                                isPinned ? "" : rowKey,
+                                `${grp.label} · ${b.label}`
+                              )
+                            }
+                          >
+                            {rowContent}
+                          </button>
                         );
                       })
                     )}
                   </div>
                 ))}
               </div>
+              </>
             )}
           </div>
           {renderFooterVisSection()}

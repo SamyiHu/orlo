@@ -401,6 +401,12 @@ export const useRunStore = create<RunState>((set, get) => ({
             }
             return;
           }
+          if (type === "app_update_state") {
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(new CustomEvent("wf:app_update_state", { detail: payload }));
+            }
+            return;
+          }
           if (type === "swarm_board_message" || type === "swarm_member_state") {
             if (typeof window !== "undefined") {
               window.dispatchEvent(

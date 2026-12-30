@@ -26,7 +26,7 @@ export interface UseSlashCommandsOpts {
   setComposerDraft: React.Dispatch<React.SetStateAction<string>>;
   handleExtractMemory: () => Promise<unknown>;
   handleCompactSession?: (
-    mode?: "auto" | "native" | "rebuild",
+    mode?: "auto" | "native" | "handoff" | "rebuild",
     note?: string
   ) => Promise<unknown>;
   handleEvolveThread?: () => Promise<unknown>;
@@ -165,7 +165,9 @@ export function useSlashCommands(opts: UseSlashCommandsOpts) {
         }
         const trimmed = (args || "").trim();
         const lower = trimmed.toLowerCase();
-        if (lower === "rebuild" || lower.startsWith("rebuild ")) {
+        if (lower === "handoff" || lower.startsWith("handoff ")) {
+          void handleCompactSession?.("handoff", trimmed.slice(7).trim() || undefined);
+        } else if (lower === "rebuild" || lower.startsWith("rebuild ")) {
           void handleCompactSession?.("rebuild", trimmed.slice(7).trim() || undefined);
         } else if (lower === "native" || lower.startsWith("native ")) {
           void handleCompactSession?.("native", trimmed.slice(6).trim() || undefined);

@@ -340,3 +340,33 @@ export async function notifyDesktopAppReady(): Promise<void> {
     // ignore outside desktop shell
   }
 }
+
+export async function openExternalUrl(url: string): Promise<boolean> {
+  const clean = (url || "").trim();
+  if (!clean) return false;
+  const invoke = getTauriInvoke();
+  if (invoke) {
+    try {
+      await invoke("open_external_url", { url: clean });
+      return true;
+    } catch {
+      // fall through
+    }
+  }
+  if (typeof window !== "undefined") {
+    window.open(clean, "_blank", "noopener,noreferrer");
+    return true;
+  }
+  return false;
+}
+
+export async function quitDesktopAppForUpdate(): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return false;
+  try {
+    await invoke("quit_app");
+    return true;
+  } catch {
+    return false;
+  }
+}

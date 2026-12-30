@@ -1991,6 +1991,36 @@ impl SupervisorManager {
             .unwrap_or("");
 
         let mut st = live.state.lock().await;
+        if st.internal_capture_active {
+            match utype {
+                "agent_message_chunk" => {
+                    let text = extract_chunk_text(update);
+                    if !text.is_empty() {
+                        st.last_activity = Instant::now();
+                        let remaining = super::INTERNAL_CAPTURE_MAX_BYTES
+                            .saturating_sub(st.internal_capture_buf.len());
+                        if remaining > 0 {
+                            if text.len() <= remaining {
+                                st.internal_capture_buf.push_str(&text);
+                            } else {
+                                let clipped: String = text
+                                    .char_indices()
+                                    .take_while(|(i, ch)| i + ch.len_utf8() <= remaining)
+                                    .map(|(_, ch)| ch)
+                                    .collect();
+                                st.internal_capture_buf.push_str(&clipped);
+                            }
+                        }
+                    }
+                    return;
+                }
+                "agent_thought_chunk" | "tool_call" | "tool_call_update" => {
+                    st.last_activity = Instant::now();
+                    return;
+                }
+                _ => {}
+            }
+        }
         let has_inflight_prompt = st
             .active_turn
             .as_ref()
@@ -2260,6 +2290,11 @@ impl SupervisorManager {
                         .map(String::from)
                         .unwrap_or_else(|| std::mem::take(&mut st.compaction_summary_buf).trim().to_string());
                     let summary_preview: String = summary_raw.chars().take(480).collect();
+                    let handoff_summary_full: Option<String> = if summary_raw.is_empty() {
+                        None
+                    } else {
+                        Some(summary_raw.chars().take(6000).collect())
+                    };
 
                     let mut next = st.record.usage.as_object().cloned().unwrap_or_default();
                     if let Some(after) = after_tok {
@@ -2307,6 +2342,7 @@ impl SupervisorManager {
                             "before_tokens": before_val,
                             "after_tokens": after_tok,
                             "summary": summary_preview,
+                            "handoff_summary": handoff_summary_full,
                         }),
                     );
                 } else if matches!(status_str.as_str(), "failed" | "error" | "cancelled") {
@@ -2405,6 +2441,23 @@ impl SupervisorManager {
         let Some((sup_sid, live)) = self.resolve_session_for_acp(&conn, &params).await else {
             return Ok(json!({ "outcome": { "outcome": "cancelled" } }));
         };
+
+        // Fail-closed during internal silent handoff summarization: never prompt the user
+        // or allow side-effecting tool execution while distilling context.
+        if live.state.lock().await.internal_capture_active {
+            if method == "session/request_permission" {
+                return Ok(json!({ "outcome": { "outcome": "cancelled" } }));
+            }
+            if matches!(
+                method.as_str(),
+                "fs/write_text_file" | "terminal/create" | "terminal/kill"
+            ) {
+                return Err(
+                    "Tool execution is disabled during internal context handoff summarization"
+                        .to_string(),
+                );
+            }
+        }
 
         match method.as_str() {
             "session/request_permission" => {

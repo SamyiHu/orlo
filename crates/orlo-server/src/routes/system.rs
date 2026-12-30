@@ -254,6 +254,66 @@ pub(crate) async fn api_open_local_dir(
     }
 }
 
+pub(crate) async fn api_updates_status(State(state): State<AppState>) -> Response {
+    let snap = state.updater.status().await;
+    Json(snap).into_response()
+}
+
+pub(crate) async fn api_updates_check(
+    State(state): State<AppState>,
+    body: Option<Json<orlo_core::updater::CheckUpdateOptions>>,
+) -> Response {
+    let opts = body.map(|Json(v)| v).unwrap_or_default();
+    let snap = state.updater.check_for_updates(opts).await;
+    Json(snap).into_response()
+}
+
+pub(crate) async fn api_updates_download(State(state): State<AppState>) -> Response {
+    match state.updater.start_download_background().await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "update_download_error", e),
+    }
+}
+
+pub(crate) async fn api_updates_cancel(State(state): State<AppState>) -> Response {
+    let snap = state.updater.cancel_download().await;
+    Json(snap).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct InstallUpdateBody {
+    #[serde(default)]
+    silent: Option<bool>,
+}
+
+pub(crate) async fn api_updates_install(
+    State(state): State<AppState>,
+    body: Option<Json<InstallUpdateBody>>,
+) -> Response {
+    let silent = body.and_then(|Json(v)| v.silent).unwrap_or(false);
+    match state.updater.install_downloaded(silent).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "update_install_error", e),
+    }
+}
+
+pub(crate) async fn api_updates_reveal(State(state): State<AppState>) -> Response {
+    match state.updater.reveal_downloaded().await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "update_reveal_error", e),
+    }
+}
+
+pub(crate) async fn api_updates_config(
+    State(state): State<AppState>,
+    Json(patch): Json<orlo_core::updater::UpdateConfigPatch>,
+) -> Response {
+    match state.updater.update_config(patch).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => structured_error(StatusCode::BAD_REQUEST, "update_config_error", e),
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub(crate) struct PrivacyAuditQuery {
     limit: Option<usize>,

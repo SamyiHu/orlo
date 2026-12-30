@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertCircle, Check, Info, X } from "lucide-react";
 import { useRunStore, type ToastItem } from "../stores/runStore";
+import { useI18n } from "../i18n";
 
 interface ToastMetrics {
   width: number;
@@ -26,6 +27,7 @@ const ToastCard: React.FC<ToastCardProps> = ({
   onMeasure,
   onDismiss,
 }) => {
+  const { pick } = useI18n();
   const [exiting, setExiting] = useState(false);
   const [selfHover, setSelfHover] = useState(false);
   const [hasFocus, setHasFocus] = useState(false);
@@ -133,7 +135,7 @@ const ToastCard: React.FC<ToastCardProps> = ({
       <button
         type="button"
         className="wf-toast-close"
-        aria-label="关闭通知"
+        aria-label={pick("关闭通知", "Dismiss notification")}
         onClick={() => {
           const hadFocus = Boolean(cardRef.current?.contains(document.activeElement));
           triggerClose(hadFocus);
@@ -152,6 +154,7 @@ const ToastCard: React.FC<ToastCardProps> = ({
  * - Hovering or focusing inside the stack expands multi-toasts and pauses auto-dismiss timers.
  */
 export const ToastHost: React.FC = () => {
+  const { pick } = useI18n();
   const toasts = useRunStore((s) => s.toasts);
   const dismissToast = useRunStore((s) => s.dismissToast);
   const [expanded, setExpanded] = useState(false);
@@ -398,7 +401,7 @@ export const ToastHost: React.FC = () => {
         ref={stackRef}
         {...({ popover: "manual" } as Record<string, string>)}
         role="region"
-        aria-label="系统通知"
+        aria-label={pick("系统通知", "Notifications")}
         className={`wf-toast-stack ${ordered.length === 0 ? "is-empty" : ""} ${expanded ? "is-expanded" : ""} ${ordered.length > 1 ? "has-multiple" : ""}`}
         data-toast-count={ordered.length}
         style={

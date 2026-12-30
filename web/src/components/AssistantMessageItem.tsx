@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Copy,
   FileDiff,
+  GitFork,
   Loader2,
   PanelRightOpen,
   Square,
@@ -58,6 +59,7 @@ export interface AssistantMessageItemProps {
   onRevealTick?: () => void;
   onCopy?: (content: string) => void;
   onOpenSplit?: (msgKey: string, content: string, providerId: string) => void;
+  onForkFromHere?: (seq: number) => void;
   onExpandArtifact?: (artifact: ArtifactPayload, msgKey?: string) => void;
   backgroundTasks?: BackgroundTaskItem[];
   onOpenBackgroundTasks?: (taskId?: string) => void;
@@ -97,6 +99,7 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
     onRevealTick,
     onCopy,
     onOpenSplit,
+    onForkFromHere,
     onExpandArtifact,
     backgroundTasks,
     onOpenBackgroundTasks,
@@ -609,6 +612,18 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
                 >
                   <PanelRightOpen size={13} />
                 </button>
+                {onForkFromHere && typeof dataMsgSeq === "number" && (
+                  <button
+                    type="button"
+                    className="ade-msg-action-btn"
+                    data-testid="msg-fork-btn"
+                    title={pick("从此处分叉出新会话（不改动原会话）", "Fork a new thread from here (non-destructive)")}
+                    aria-label={pick("从此处分叉出新会话", "Fork thread from here")}
+                    onClick={() => onForkFromHere(dataMsgSeq)}
+                  >
+                    <GitFork size={13} />
+                  </button>
+                )}
                 {relTime && <span className="ade-msg-ai-time">{relTime}</span>}
               </div>
             )}

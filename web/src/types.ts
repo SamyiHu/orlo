@@ -444,7 +444,7 @@ export interface ComposerContextChipInput {
   label: string;
   value: string;
   snippet?: string;
-  kind?: "code" | "file" | "browser";
+  kind?: "code" | "file" | "browser" | "thread";
   language?: string;
 }
 
@@ -913,6 +913,8 @@ export interface SupervisorSessionDetail extends SupervisorSessionSummary {
   turning?: boolean;
   native_compact_supported?: boolean;
   compacting?: boolean;
+  compaction_stage?: "summarizing" | "rebuilding" | "native_compact" | null;
+  compaction_mode?: "auto" | "native_acp" | "handoff" | "rebuild" | null;
   queued_count?: number;
   queued_prompts?: QueuedPromptItem[];
   queue_rev?: number;
@@ -1867,18 +1869,45 @@ export interface ConsolidateMemoriesResponse {
   }>;
 }
 
+export interface ForkSessionResponse {
+  session?: SupervisorSessionDetail;
+  events?: any[];
+  fork?: {
+    ok?: boolean;
+    source_session_id?: string;
+    source_title?: string;
+    up_to_seq?: number | null;
+    copied_events?: number;
+    handoff_turns?: number;
+  };
+}
+
+export interface ThreadDigestResponse {
+  ok: boolean;
+  session_id: string;
+  title: string;
+  project_id?: string | null;
+  turns_count: number;
+  touched_files: string[];
+  digest: string;
+}
+
 export interface CompactSessionResponse {
   session?: SupervisorSessionDetail;
   events?: any[];
   compaction?: {
     ok?: boolean;
     mode?: string;
+    model_summarized?: boolean;
+    fallback_reason?: string | null;
     before_turns?: number;
+    before_tokens?: number | null;
     kept_recent_turns?: number;
     omitted_items?: number;
     compacted_chars?: number;
     touched_files_count?: number;
     summary?: string;
+    handoff_summary?: string | null;
   };
 }
 
@@ -1896,4 +1925,85 @@ export interface EvolveThreadResponse {
     hook_failures?: number;
     context_pressures?: number;
   };
+}
+
+export interface AppUpdateAsset {
+  id?: number | null;
+  name: string;
+  size: number;
+  content_type: string;
+  api_url: string;
+  browser_download_url: string;
+  expected_sha256?: string | null;
+  kind: "setup_exe" | "msi" | "cli_exe" | "zip" | "dmg" | "app_tar_gz" | "pkg" | "appimage" | "deb" | "rpm" | "tar_gz" | string;
+}
+
+export interface AppUpdateConfig {
+  auto_check: boolean;
+  auto_download: boolean;
+  include_prerelease: boolean;
+  check_interval_hours: number;
+  repo: string;
+  preferred_asset: "setup_exe" | "msi" | "cli_exe" | string;
+  skipped_version: string;
+  has_custom_token: boolean;
+}
+
+export interface AppUpdateConfigPatch {
+  auto_check?: boolean;
+  auto_download?: boolean;
+  include_prerelease?: boolean;
+  check_interval_hours?: number;
+  repo?: string;
+  preferred_asset?: "setup_exe" | "msi" | "cli_exe";
+  skipped_version?: string;
+  github_token?: string;
+}
+
+export type AppUpdateLifecycleStatus =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "ready"
+  | "installing"
+  | "error";
+
+export interface AppUpdateStatus {
+  status: AppUpdateLifecycleStatus;
+  current_version: string;
+  repo: string;
+  default_repo: string;
+  auth_source: "none" | "token" | "env" | "gh_cli" | string;
+  latest_version?: string | null;
+  release_tag?: string | null;
+  release_name?: string | null;
+  release_notes?: string | null;
+  release_url?: string | null;
+  published_at?: string | null;
+  prerelease: boolean;
+  update_available: boolean;
+  skipped: boolean;
+  asset?: AppUpdateAsset | null;
+  downloaded_bytes: number;
+  total_bytes: number;
+  progress_pct: number;
+  speed_bps: number;
+  downloaded_path?: string | null;
+  verified_sha256?: string | null;
+  checksum_verified: boolean;
+  last_checked_at?: string | null;
+  last_checked_unix?: number | null;
+  error?: string | null;
+  config: AppUpdateConfig;
+}
+
+export interface InstallUpdateResponse {
+  ok: boolean;
+  launched: boolean;
+  path: string;
+  asset_kind: string;
+  should_quit_desktop: boolean;
 }

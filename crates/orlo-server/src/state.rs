@@ -282,6 +282,7 @@ pub struct AppState {
     pub plugin_bridges: Arc<mcp::PluginBridgePool>,
     pub pty: Arc<orlo_core::pty::PtyManager>,
     pub bg_tasks: Arc<orlo_core::background_tasks::BackgroundTaskManager>,
+    pub updater: Arc<orlo_core::updater::UpdateManager>,
     pub usage_registry: Arc<UsageQuotaRegistry>,
     pub cli_probe_cache: Arc<StdMutex<Option<Value>>>,
     pub embedded_browser: Option<Arc<dyn orlo_core::embedded_browser::EmbeddedBrowserHost>>,

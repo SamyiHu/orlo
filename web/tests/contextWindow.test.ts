@@ -38,7 +38,7 @@ const realEngine = deriveContextWindowMetrics({
 });
 assert.equal(realEngine.usedSource, "engine");
 assert.equal(realEngine.hasRealContext, true);
-assert.equal(realEngine.provenanceLabel, "引擎实报");
+assert.equal(realEngine.provenanceLabel, "");
 assert.equal(realEngine.usedPct, 37);
 assert.equal(realEngine.freeTokens, 1_048_576 - 390_000);
 assert.equal(realEngine.hasRealBreakdown, false);
@@ -77,7 +77,7 @@ const apiStep = deriveContextWindowMetrics({
 });
 assert.equal(apiStep.usedSource, "api_step");
 assert.equal(apiStep.hasRealContext, true);
-assert.equal(apiStep.provenanceLabel, "API 实测");
+assert.equal(apiStep.provenanceLabel, "");
 assert.equal(apiStep.totalUsed, 96_000);
 assert.equal(apiStep.contextSize, 128_000);
 assert.equal(apiStep.usedPct, 75);
@@ -118,6 +118,26 @@ assert.equal(compacted.totalUsed, 0);
 assert.equal(compacted.compactionCount, 2);
 assert.equal(compacted.lastCompactedBefore, 485_000);
 assert.equal(compacted.lastCompactedSource, "native_acp");
+
+// 6b. High-fidelity handoff compaction source is surfaced cleanly
+const handoffCompacted = deriveContextWindowMetrics({
+  usage: {
+    compacted: true,
+    size: 1_048_576,
+    compaction_count: 1,
+    last_compacted_before_tokens: 452_000,
+    last_compacted_source: "handoff",
+  },
+  messages: [
+    { role: "system", kind: "session_compacted", content: "高保真交接压缩" },
+  ],
+  modelName: "gemini-4-neon",
+  providerId: "agy-acp",
+});
+assert.equal(handoffCompacted.usedSource, "compacted");
+assert.equal(handoffCompacted.justCompacted, true);
+assert.equal(handoffCompacted.lastCompactedSource, "handoff");
+assert.equal(handoffCompacted.lastCompactedBefore, 452_000);
 
 // 7. Local fallback includes tool payloads + attachments AND respects compaction boundary
 const estWithTools = estimateFullLocalContextTokens({

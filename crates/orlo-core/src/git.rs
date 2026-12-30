@@ -233,6 +233,7 @@ pub fn expand_path(raw: &str, root_dir: &Path) -> PathBuf {
     let home_str = user_home_dir();
     let mut expanded = raw
         .replace("${ORLO_ROOT}", &root_str)
+        .replace("${WORKFLOW_ROOT}", &root_str)
         .replace("${USER_HOME}", &home_str);
     if expanded == "~" {
         expanded = home_str;

@@ -270,6 +270,8 @@ export interface UiPrefs {
   holidayEffects: HolidayEffectsMode;
   holidayTheme: HolidayThemeChoice;
   usageMetricMode: UsageMetricMode;
+  /** Optional user-pinned quota bucket key (`provider_id::group_id::bucket_id`), or `""` for Auto. */
+  pinnedQuotaKey: string;
   footerBar: FooterBarVisibilityPrefs;
   showSidebarPerfHud: boolean;
   sectionGuidesEnabled: boolean;
@@ -316,6 +318,7 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   holidayEffects: "auto",
   holidayTheme: "auto",
   usageMetricMode: "speed",
+  pinnedQuotaKey: "",
   footerBar: { ...DEFAULT_FOOTER_BAR_VISIBILITY },
   showSidebarPerfHud: false,
   sectionGuidesEnabled: true,
@@ -516,6 +519,10 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
     usageMetricMode: VALID_USAGE_METRIC_MODES.has(parsed.usageMetricMode)
       ? parsed.usageMetricMode
       : DEFAULT_UI_PREFS.usageMetricMode,
+    pinnedQuotaKey:
+      typeof parsed?.pinnedQuotaKey === "string"
+        ? parsed.pinnedQuotaKey.trim()
+        : DEFAULT_UI_PREFS.pinnedQuotaKey,
     footerBar: normalizeFooterBarPrefs({
       visible:
         typeof parsed?.footerBar?.visible === "boolean"

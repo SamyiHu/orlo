@@ -599,3 +599,199 @@ export function pickUsageBarTier(
 
   return "wrap";
 }
+
+export type QuotaOrbTone = "good" | "default" | "warn" | "danger" | "idle";
+
+export interface QuotaBucketLike {
+  id: string;
+  label: string;
+  left_percent?: number | null;
+  used?: number | null;
+  limit?: number | null;
+  unit?: string;
+  value_text?: string;
+  sub_text?: string;
+  reset_in?: string;
+  reset_at?: string;
+}
+
+export interface QuotaGroupLike {
+  provider_id: string;
+  group_id: string;
+  label: string;
+  error?: string | null;
+  buckets?: QuotaBucketLike[];
+}
+
+export interface ResolvedQuotaDisplay {
+  group: QuotaGroupLike;
+  bucket: QuotaBucketLike;
+  key: string;
+  isPinned: boolean;
+  kind: "percent" | "balance";
+  percent: number;
+  tone: Exclude<QuotaOrbTone, "idle">;
+  valueText: string;
+}
+
+/**
+ * Single source of truth for quota liquid-orb & readout color across BOTH the bottom bar
+ * and the expanded Usage Quotas popover (eliminates footer-vs-popover color drift).
+ */
+export function classifyQuotaTone(left?: number | null): Exclude<QuotaOrbTone, "idle"> {
+  if (left === null || left === undefined || !Number.isFinite(left)) return "default";
+  if (left <= 5) return "danger";
+  if (left <= 15) return "warn";
+  if (left >= 60) return "good";
+  return "default";
+}
+
+/**
+ * Single source of truth for monetary/balance quota buckets (e.g. DeepSeek API balance).
+ */
+export function classifyBalanceTone(used?: number | null): Exclude<QuotaOrbTone, "idle"> {
+  if (typeof used !== "number" || !Number.isFinite(used)) return "default";
+  if (used <= 0) return "danger";
+  if (used <= 1.0) return "warn";
+  return "good";
+}
+
+export function makeQuotaBucketKey(
+  group: Pick<QuotaGroupLike, "provider_id" | "group_id">,
+  bucket: Pick<QuotaBucketLike, "id">
+): string {
+  return `${group.provider_id}::${group.group_id}::${bucket.id}`;
+}
+
+function buildResolvedQuota(
+  group: QuotaGroupLike,
+  bucket: QuotaBucketLike,
+  isPinned: boolean
+): ResolvedQuotaDisplay | null {
+  if (typeof bucket.left_percent === "number" && Number.isFinite(bucket.left_percent)) {
+    const pct = Math.max(0, Math.min(100, Math.round(bucket.left_percent)));
+    return {
+      group,
+      bucket,
+      key: makeQuotaBucketKey(group, bucket),
+      isPinned,
+      kind: "percent",
+      percent: pct,
+      tone: classifyQuotaTone(pct),
+      valueText: `${pct}%`,
+    };
+  }
+  if (bucket.value_text) {
+    const tone = classifyBalanceTone(bucket.used);
+    return {
+      group,
+      bucket,
+      key: makeQuotaBucketKey(group, bucket),
+      isPinned,
+      kind: "balance",
+      percent: tone === "danger" ? 6 : tone === "warn" ? 18 : 76,
+      tone,
+      valueText: bucket.value_text,
+    };
+  }
+  return null;
+}
+
+/**
+ * Resolves which quota/balance bucket should be displayed in the compact bottom bar:
+ * 1. If the user explicitly pinned a bucket (`pinnedQuotaKey`) and it exists, display it.
+ * 2. Otherwise auto-match the active provider/model (DeepSeek -> balance, Claude/GPT -> lowest
+ *    Claude/GPT pct, Gemini/AGY -> lowest Gemini pct), falling back to the lowest pct or first balance.
+ */
+export function resolveDisplayedQuotaBucket(
+  groups: QuotaGroupLike[],
+  providerId?: string | null,
+  modelName?: string | null,
+  pinnedQuotaKey?: string | null
+): ResolvedQuotaDisplay | null {
+  const validGroups = (groups || []).filter((g) => !g.error && (g.buckets || []).length > 0);
+  if (validGroups.length === 0) return null;
+
+  const entries: Array<{ group: QuotaGroupLike; bucket: QuotaBucketLike; key: string }> = [];
+  for (const group of validGroups) {
+    for (const bucket of group.buckets || []) {
+      if (typeof bucket.left_percent === "number" || Boolean(bucket.value_text)) {
+        entries.push({ group, bucket, key: makeQuotaBucketKey(group, bucket) });
+      }
+    }
+  }
+  if (entries.length === 0) return null;
+
+  const cleanPin = (pinnedQuotaKey || "").trim();
+  if (cleanPin) {
+    const pinned = entries.find((e) => e.key === cleanPin);
+    if (pinned) {
+      return buildResolvedQuota(pinned.group, pinned.bucket, true);
+    }
+  }
+
+  const pickLowestPct = (list: typeof entries) => {
+    let best: (typeof entries)[number] | null = null;
+    let bestPct = Infinity;
+    for (const item of list) {
+      if (typeof item.bucket.left_percent === "number" && Number.isFinite(item.bucket.left_percent)) {
+        const pct = Math.round(item.bucket.left_percent);
+        if (pct < bestPct) {
+          bestPct = pct;
+          best = item;
+        }
+      }
+    }
+    return best;
+  };
+
+  const activeKey = `${providerId || ""} ${modelName || ""}`.toLowerCase();
+  const isDeepSeek = activeKey.includes("dsh") || activeKey.includes("deepseek");
+  const isClaudeOrGpt =
+    activeKey.includes("claude") ||
+    activeKey.includes("opus") ||
+    activeKey.includes("sonnet") ||
+    activeKey.includes("gpt");
+  const isGeminiOrAgy =
+    activeKey.includes("agy") ||
+    activeKey.includes("gemini") ||
+    activeKey.includes("neon") ||
+    activeKey.includes("carbon") ||
+    activeKey.includes("hydrogen");
+
+  if (isDeepSeek) {
+    const ds = entries.find(
+      (e) =>
+        Boolean(e.bucket.value_text) &&
+        (e.group.provider_id.toLowerCase().includes("deepseek") ||
+          e.group.label.toLowerCase().includes("deepseek"))
+    );
+    if (ds) return buildResolvedQuota(ds.group, ds.bucket, false);
+  }
+
+  if (isClaudeOrGpt) {
+    const cg = pickLowestPct(
+      entries.filter(
+        (e) =>
+          e.group.label.toLowerCase().includes("claude") ||
+          e.group.label.toLowerCase().includes("gpt")
+      )
+    );
+    if (cg) return buildResolvedQuota(cg.group, cg.bucket, false);
+  }
+
+  if (isGeminiOrAgy) {
+    const gm = pickLowestPct(
+      entries.filter((e) => e.group.label.toLowerCase().includes("gemini"))
+    );
+    if (gm) return buildResolvedQuota(gm.group, gm.bucket, false);
+  }
+
+  const lowestAny = pickLowestPct(entries);
+  if (lowestAny) return buildResolvedQuota(lowestAny.group, lowestAny.bucket, false);
+
+  const firstBal = entries.find((e) => Boolean(e.bucket.value_text));
+  if (firstBal) return buildResolvedQuota(firstBal.group, firstBal.bucket, false);
+
+  return null;
+}

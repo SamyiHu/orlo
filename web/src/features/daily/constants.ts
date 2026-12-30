@@ -43,8 +43,8 @@ export const THREAD_SLASH_COMMANDS: SlashCommandDef[] = [
   },
   {
     cmd: "compact",
-    label: "语义压缩上下文",
-    desc: "提炼阶段要点写入长期记忆并重建紧凑上下文，恢复高缓存命中",
+    label: "高保真压缩上下文",
+    desc: "优先原生 /compact；否则由热缓存模型提炼交接摘要并重开干净会话（可加 handoff / rebuild / 备注）",
     kind: "action",
   },
   {
@@ -294,7 +294,12 @@ export const THREAD_SLASH_COMMANDS_EN: SlashCommandDef[] = [
     ],
   },
   { cmd: "memory", label: "Extract Memory", desc: "Distill durable knowledge from this thread into Memory", kind: "action" },
-  { cmd: "compact", label: "Compact Context", desc: "Archive takeaways and rebuild a compact high-cache context", kind: "action" },
+  {
+    cmd: "compact",
+    label: "Compact Context",
+    desc: "Run native /compact or distill a warm-cache model handoff into a clean session (optional: handoff / rebuild / note)",
+    kind: "action",
+  },
   { cmd: "evolve", label: "Evolve Playbook", desc: "Generate a sanitized playbook improvement proposal (L2 approval)", kind: "action" },
   {
     cmd: "theme",

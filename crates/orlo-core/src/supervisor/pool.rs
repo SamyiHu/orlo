@@ -458,7 +458,8 @@ impl SupervisorManager {
                 .get("command")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
-                .replace("${ORLO_ROOT}", &root_str);
+                .replace("${ORLO_ROOT}", &root_str)
+                .replace("${WORKFLOW_ROOT}", &root_str);
             if raw_cmd.trim().is_empty() || raw_cmd.contains("${") {
                 continue;
             }
@@ -474,8 +475,11 @@ impl SupervisorManager {
                 .map(|a| {
                     a.iter()
                         .filter_map(|x| {
-                            x.as_str()
-                                .map(|s| json!(s.replace("${ORLO_ROOT}", &root_str)))
+                            x.as_str().map(|s| {
+                                json!(s
+                                    .replace("${ORLO_ROOT}", &root_str)
+                                    .replace("${WORKFLOW_ROOT}", &root_str))
+                            })
                         })
                         .collect()
                 })
@@ -487,7 +491,8 @@ impl SupervisorManager {
                         let val_str = v
                             .as_str()
                             .unwrap_or("")
-                            .replace("${ORLO_ROOT}", &root_str);
+                            .replace("${ORLO_ROOT}", &root_str)
+                            .replace("${WORKFLOW_ROOT}", &root_str);
                         env_pairs.push((k.clone(), val_str));
                     }
                 }

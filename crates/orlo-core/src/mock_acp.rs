@@ -314,7 +314,8 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
         || lower_full.contains("wf_memory_items")
         || lower_full.contains("wf_theme_generate_v1")
         || lower_full.contains("wf_theme_spec")
-        || lower_full.contains("wf_auto_title_v1");
+        || lower_full.contains("wf_auto_title_v1")
+        || lower_full.contains("wf_handoff_compact_v1");
 
     // 1b. Zero-LLM chaos scripts for black-box, physics-sentinel, and FTS5 stress testing
     if !is_structured_internal && lower_user.contains("[chaos:queue_hold]") {
@@ -1257,6 +1258,46 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
             role,
             serde_json::to_string_pretty(&opinion).unwrap_or_default()
         ));
+    } else if lower_full.contains("wf_handoff_compact_v1") {
+        let prior_history: Vec<String> = {
+            let st = state.lock().await;
+            st.sessions
+                .get(&sid)
+                .map(|s| {
+                    let take_len = s.history.len().saturating_sub(1);
+                    s.history[..take_len].to_vec()
+                })
+                .unwrap_or_default()
+        };
+        reply_parts.clear();
+        if lower_full.contains("[chaos:handoff_fail]") {
+            reply_parts.push(String::new());
+        } else {
+            let goal = prior_history
+                .first()
+                .map(|s| s.chars().take(180).collect::<String>())
+                .unwrap_or_else(|| "继续推进当前工程会话任务".to_string());
+            let latest = prior_history
+                .last()
+                .map(|s| s.chars().take(180).collect::<String>())
+                .unwrap_or_else(|| goal.clone());
+            let note_line = full_text
+                .split_once("【操作员额外保留重点】\n")
+                .map(|(_, r)| r.trim())
+                .filter(|s| !s.is_empty());
+            let mut body = format!(
+                "## 任务目标与当前阶段\n- 核心目标：{}\n- 历史轮次：已完成 {} 轮交互，准备以干净上下文无缝接力。\n\n\
+## 已确认事实与关键决策\n- 最新上下文焦点：{}\n- 已保留当前模型与推理档位配置，旧会话关键状态已沉淀至交接摘要。\n\n\
+## 未完成事项与下一步\n- 在新会话中基于本摘要与最近原文直接继续推进。",
+                goal.replace('\n', " "),
+                prior_history.len(),
+                latest.replace('\n', " ")
+            );
+            if let Some(note) = note_line {
+                body.push_str(&format!("\n\n## 用户偏好与硬约束\n- 操作员备注：{}", note));
+            }
+            reply_parts.push(body);
+        }
     } else if lower_full.contains("wf_auto_title_v1") {
         let task_line = full_text
             .lines()

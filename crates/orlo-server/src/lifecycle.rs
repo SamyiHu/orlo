@@ -113,6 +113,10 @@ pub async fn start_on_listener_with_desktop(
         config.data_dir.clone(),
         events_tx.clone(),
     );
+    let updater = orlo_core::updater::UpdateManager::new(
+        config.data_dir.clone(),
+        events_tx.clone(),
+    );
     supervisor.set_bg_tasks(Arc::clone(&bg_tasks));
     let engine = RunEngine::new(
         config.data_dir.clone(),
@@ -163,6 +167,7 @@ pub async fn start_on_listener_with_desktop(
         plugin_bridges: Arc::new(mcp::PluginBridgePool::new()),
         pty: orlo_core::pty::PtyManager::new(config.data_dir.clone()),
         bg_tasks,
+        updater: Arc::clone(&updater),
         usage_registry: Arc::new(UsageQuotaRegistry::new_with_auto_discover(
             config.data_dir.clone(),
             !cfg!(test),
@@ -299,6 +304,9 @@ pub async fn start_on_listener_with_desktop(
             let skills_dir = warm_dir.clone();
             let _ = tokio::task::spawn_blocking(move || orlo_core::skills::discover_skills(&skills_dir)).await;
         });
+
+        // Background GitHub Releases update checker & optional auto-downloader
+        tokio::spawn(Arc::clone(&updater).run_background_loop(shutdown_tx.subscribe()));
     }
 
     let mut reaper_shutdown_rx = shutdown_tx.subscribe();

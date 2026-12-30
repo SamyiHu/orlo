@@ -6,7 +6,7 @@ export const CODE_ONLY_PROMPT_SENTINEL =
   "请结合上述引用内容进行分析。";
 
 export interface ParsedUserContextItem {
-  kind: "file" | "skill" | "workflow" | "node" | "tool" | "code" | "browser";
+  kind: "file" | "skill" | "workflow" | "node" | "tool" | "code" | "browser" | "thread";
   label: string;
   value: string;
   ext?: string;
@@ -114,6 +114,14 @@ function parseContextBullet(line: string): ParsedUserContextItem | null {
       lineRange,
       ext: looksLikeFile ? extOfName(basenameOfPath(rawPath)) : undefined,
     };
+  }
+
+  // - 引用历史会话: `thr_abc` (会话标题)
+  const threadMatch = trimmed.match(/^-\s*引用(?:历史)?会话:\s*`([^`]+)`(?:\s*\((.+)\))?$/);
+  if (threadMatch) {
+    const val = threadMatch[1].trim();
+    const label = (threadMatch[2] || val).trim();
+    return { kind: "thread", label, value: val };
   }
 
   // - 引用网页元素: `https://...` (button#submit)

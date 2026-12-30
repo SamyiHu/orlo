@@ -21,6 +21,7 @@ import {
   ImagePlus,
   Layers,
   Loader2,
+  MessageSquare,
   Palette,
   Play,
   Plus,
@@ -46,6 +47,7 @@ import {
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
+import { useWorkbenchStore } from "../stores/workbenchStore";
 import type { ChatAttachment } from "../types";
 import {
   loadUiPrefs,
@@ -112,7 +114,7 @@ function SlashCmdIcon({ cmd, size = 15 }: { cmd: string; size?: number }) {
 
 export interface ContextChip {
   id: string;
-  kind: "node" | "skill" | "file" | "tool" | "workflow" | "code" | "browser";
+  kind: "node" | "skill" | "file" | "tool" | "workflow" | "code" | "browser" | "thread";
   label: string;
   value: string;
   path?: string;
@@ -1377,6 +1379,10 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     return list;
   }, [autoAttachSelectedNode, chips, dismissedAutoNode, selectedNode]);
 
+  const mentionThreads = useWorkbenchStore((s) => s.threads);
+  const activeMentionThreadId = useWorkbenchStore((s) => s.activeThreadId);
+  const archivedThreadIds = useWorkbenchStore((s) => s.archivedThreadIds);
+
   const mentionCandidates = useMemo(() => {
     const q = menuQuery.toLowerCase();
     const out: Array<{ id: string; kind: ContextChip["kind"]; label: string; value: string; sub: string }> = [];
@@ -1387,7 +1393,31 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         }
       }
     } else {
-      if (projectId && projectId !== "__none__") {
+      const archivedSet = new Set(archivedThreadIds);
+      const hasProj = Boolean(projectId && projectId !== "__none__");
+      const threadMatches = mentionThreads
+        .filter((t) => {
+          if (t.session_id === activeMentionThreadId) return false;
+          if (archivedSet.has(t.session_id)) return false;
+          if (hasProj && (t.project_id || "__none__") !== projectId) return false;
+          if (!q) return true;
+          return (
+            (t.title || "").toLowerCase().includes(q) ||
+            t.session_id.toLowerCase().includes(q)
+          );
+        })
+        .slice(0, 6);
+      for (const t of threadMatches) {
+        const cleanTitle = (t.title || t.session_id).trim();
+        out.push({
+          id: `thread:${t.session_id}`,
+          kind: "thread",
+          label: cleanTitle,
+          value: t.session_id,
+          sub: `${pick("历史会话", "Past Thread")} · ${t.provider_id || "acp"}`,
+        });
+      }
+      if (hasProj) {
         for (const f of projectFiles) {
           out.push({
             id: `file:${f.path}`,
@@ -1415,7 +1445,19 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
       }
     }
     return out.slice(0, 20);
-  }, [activeGraph, contextMode, menuQuery, overview, pick, projectFiles, projectId, skills]);
+  }, [
+    activeGraph,
+    activeMentionThreadId,
+    archivedThreadIds,
+    contextMode,
+    mentionThreads,
+    menuQuery,
+    overview,
+    pick,
+    projectFiles,
+    projectId,
+    skills,
+  ]);
 
   const filteredSlashes = useMemo(() => {
     const q = menuQuery.toLowerCase();
@@ -1561,6 +1603,9 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
       if (c.kind === "file") {
         return `- 关联本地路径: \`${c.value}\``;
       }
+      if (c.kind === "thread") {
+        return `- 引用历史会话: \`${c.value}\` (${c.label})`;
+      }
       if (c.kind === "code" || c.kind === "browser") {
         const prefix =
           c.kind === "browser"
@@ -1704,6 +1749,8 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                       <span className="popover-item-icon">
                         {item.kind === "file" ? (
                           <FileCode2 size={15} strokeWidth={1.7} />
+                        ) : item.kind === "thread" ? (
+                          <MessageSquare size={15} strokeWidth={1.7} />
                         ) : item.kind === "skill" ? (
                           <Sparkles size={15} strokeWidth={1.7} />
                         ) : item.kind === "tool" ? (
@@ -1898,7 +1945,9 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     ? "composer-code-chip"
                     : chip.kind === "browser"
                       ? "composer-browser-chip"
-                      : undefined
+                      : chip.kind === "thread"
+                        ? "composer-thread-chip"
+                        : undefined
                 }
                 title={chipTitle}
               >
@@ -1906,6 +1955,8 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                   <Sparkles size={10} style={{ flexShrink: 0 }} />
                 ) : chip.kind === "browser" ? (
                   <Globe size={10.5} style={{ flexShrink: 0 }} />
+                ) : chip.kind === "thread" ? (
+                  <MessageSquare size={10.5} style={{ flexShrink: 0 }} />
                 ) : chip.kind === "file" || chip.kind === "code" ? (
                   <FileCode2 size={10.5} style={{ flexShrink: 0 }} />
                 ) : (

@@ -6015,3 +6015,349 @@ async fn fs_preview_rich_media_and_capability_asset_guard() {
     handle.signal_shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn updater_end_to_end_mock_github_releases_download_verify_and_routes() {
+    use axum::extract::State as AxState;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    let dir = make_temp_repo();
+    let payload_bytes: Vec<u8> = b"ORLO-MOCK-NSIS-INSTALLER-BINARY-v9.9.9-PAYLOAD".to_vec();
+    let expected_sha = orlo_core::updater::sha256_bytes_hex(&payload_bytes);
+    let tampered_bytes: Vec<u8> = b"CORRUPTED-PAYLOAD-BYTES".to_vec();
+    let required_token = "ghp_test_private_release_secret_987654";
+
+    #[derive(Clone)]
+    struct MockBlobState {
+        bytes: Vec<u8>,
+        hits: Arc<AtomicUsize>,
+        saw_auth_header: Arc<AtomicUsize>,
+    }
+
+    // 1. Separate blob download server bound on `localhost` (different host from `127.0.0.1` API)
+    //    so we verify Authorization header is stripped across redirect hosts.
+    let blob_hits = Arc::new(AtomicUsize::new(0));
+    let blob_saw_auth = Arc::new(AtomicUsize::new(0));
+    let blob_state = MockBlobState {
+        bytes: payload_bytes.clone(),
+        hits: Arc::clone(&blob_hits),
+        saw_auth_header: Arc::clone(&blob_saw_auth),
+    };
+    let blob_app = Router::new()
+        .route(
+            "/blob/Orlo_9.9.9_x64-setup.exe",
+            get(|AxState(st): AxState<MockBlobState>, headers: axum::http::HeaderMap| async move {
+                st.hits.fetch_add(1, AtomicOrdering::SeqCst);
+                if headers.get(header::AUTHORIZATION).is_some() {
+                    st.saw_auth_header.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/octet-stream")],
+                    st.bytes,
+                )
+            }),
+        )
+        .route(
+            "/blob/Orlo_9.9.9_tampered-setup.exe",
+            get({
+                let bad = tampered_bytes.clone();
+                move || {
+                    let b = bad.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/octet-stream")],
+                            b,
+                        )
+                    }
+                }
+            }),
+        )
+        .with_state(blob_state);
+    let blob_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blob_port = blob_listener.local_addr().unwrap().port();
+    let blob_task = tokio::spawn(async move {
+        let _ = axum::serve(blob_listener, blob_app).await;
+    });
+
+    // 2. Mock GitHub Releases API server requiring Bearer auth (simulating private repository)
+    #[derive(Clone)]
+    struct MockGhState {
+        api_base: String,
+        blob_port: u16,
+        expected_sha: String,
+        payload_len: usize,
+        required_token: String,
+        tamper_mode: Arc<AtomicUsize>,
+    }
+
+    let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gh_addr = gh_listener.local_addr().unwrap();
+    let gh_base = format!("http://127.0.0.1:{}", gh_addr.port());
+    let tamper_mode = Arc::new(AtomicUsize::new(0));
+    let gh_state = MockGhState {
+        api_base: gh_base.clone(),
+        blob_port,
+        expected_sha: expected_sha.clone(),
+        payload_len: payload_bytes.len(),
+        required_token: required_token.to_string(),
+        tamper_mode: Arc::clone(&tamper_mode),
+    };
+
+    let gh_app = Router::new()
+        .route(
+            "/repos/acme/orlo-test/releases/latest",
+            get(|AxState(st): AxState<MockGhState>, headers: axum::http::HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth != format!("Bearer {}", st.required_token) {
+                    return (StatusCode::NOT_FOUND, Json(json!({ "message": "Not Found" }))).into_response();
+                }
+                let use_sums_only = st.tamper_mode.load(AtomicOrdering::SeqCst) == 1;
+                let digest_val = if use_sums_only {
+                    Value::Null
+                } else {
+                    json!(format!("sha256:{}", st.expected_sha))
+                };
+                let asset_name = if st.tamper_mode.load(AtomicOrdering::SeqCst) == 2 {
+                    "Orlo_9.9.9_tampered-setup.exe"
+                } else {
+                    "Orlo_9.9.9_x64-setup.exe"
+                };
+                let asset_id = if st.tamper_mode.load(AtomicOrdering::SeqCst) == 2 {
+                    202
+                } else {
+                    101
+                };
+                Json(json!({
+                    "tag_name": "v9.9.9",
+                    "name": "Orlo v9.9.9",
+                    "body": "## Highlights\n- Faster updates\n- Verified checksums",
+                    "html_url": "https://github.com/acme/orlo-test/releases/tag/v9.9.9",
+                    "published_at": "2026-12-30T02:00:00Z",
+                    "prerelease": false,
+                    "draft": false,
+                    "assets": [
+                        {
+                            "id": asset_id,
+                            "name": asset_name,
+                            "size": st.payload_len,
+                            "content_type": "application/x-msdownload",
+                            "url": format!("{}/repos/acme/orlo-test/releases/assets/{}", st.api_base, asset_id),
+                            "browser_download_url": format!("http://localhost:{}/blob/{}", st.blob_port, asset_name),
+                            "digest": digest_val
+                        },
+                        {
+                            "id": 999,
+                            "name": "SHA256SUMS.txt",
+                            "size": 120,
+                            "content_type": "text/plain",
+                            "url": format!("{}/repos/acme/orlo-test/releases/assets/999", st.api_base),
+                            "browser_download_url": format!("{}/repos/acme/orlo-test/releases/assets/999", st.api_base)
+                        }
+                    ]
+                }))
+                .into_response()
+            }),
+        )
+        .route(
+            "/repos/acme/orlo-test/releases/assets/{id}",
+            get(
+                |AxState(st): AxState<MockGhState>,
+                 axum::extract::Path(id): axum::extract::Path<u64>,
+                 headers: axum::http::HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != format!("Bearer {}", st.required_token) {
+                        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                    }
+                    if id == 999 {
+                        let sums = format!(
+                            "{}  Orlo_9.9.9_x64-setup.exe\n{}  Orlo_9.9.9_tampered-setup.exe\n",
+                            st.expected_sha, st.expected_sha
+                        );
+                        return (StatusCode::OK, sums).into_response();
+                    }
+                    let target = if id == 202 {
+                        format!("http://localhost:{}/blob/Orlo_9.9.9_tampered-setup.exe", st.blob_port)
+                    } else {
+                        format!("http://localhost:{}/blob/Orlo_9.9.9_x64-setup.exe", st.blob_port)
+                    };
+                    (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
+                },
+            ),
+        )
+        .with_state(gh_state);
+    let gh_task = tokio::spawn(async move {
+        let _ = axum::serve(gh_listener, gh_app).await;
+    });
+
+    // 3. Test UpdateManager directly against our mock GitHub server
+    let (ev_tx, _ev_rx) = tokio::sync::broadcast::channel(32);
+    let mgr = orlo_core::updater::UpdateManager::new_with_options(
+        dir.clone(),
+        ev_tx,
+        "2.0.19".to_string(),
+        gh_base.clone(),
+        false,
+    );
+
+    // Without token -> private repo returns 404 -> friendly error
+    mgr.update_config(orlo_core::updater::UpdateConfigPatch {
+        repo: Some("acme/orlo-test".to_string()),
+        auto_download: Some(false),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let unauth = mgr
+        .check_for_updates(orlo_core::updater::CheckUpdateOptions::default())
+        .await;
+    assert_eq!(unauth.status, "error");
+
+    // Save custom token, check -> available (via SHA256SUMS.txt fallback mode = 1)
+    tamper_mode.store(1, AtomicOrdering::SeqCst);
+    mgr.update_config(orlo_core::updater::UpdateConfigPatch {
+        github_token: Some(required_token.to_string()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let avail = mgr
+        .check_for_updates(orlo_core::updater::CheckUpdateOptions {
+            auto_download: Some(false),
+            ignore_skipped: Some(true),
+        })
+        .await;
+    assert_eq!(avail.status, "available");
+    assert_eq!(avail.latest_version.as_deref(), Some("9.9.9"));
+    assert_eq!(avail.auth_source, "token");
+    assert_eq!(
+        avail.asset.as_ref().and_then(|a| a.expected_sha256.as_deref()),
+        Some(expected_sha.as_str())
+    );
+
+    // Download & verify SHA-256 across cross-host 302 redirect (localhost != 127.0.0.1)
+    let ready = mgr.download_and_wait().await.unwrap();
+    assert_eq!(ready.status, "ready");
+    assert!(ready.checksum_verified);
+    assert_eq!(ready.verified_sha256.as_deref(), Some(expected_sha.as_str()));
+    assert_eq!(blob_hits.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(
+        blob_saw_auth.load(AtomicOrdering::SeqCst),
+        0,
+        "Authorization header must be stripped on cross-host blob redirect"
+    );
+    let dl_path = PathBuf::from(ready.downloaded_path.as_deref().unwrap());
+    assert!(dl_path.is_file());
+    assert_eq!(fs::read(&dl_path).unwrap(), payload_bytes);
+
+    // Re-checking must reuse the verified cached installer on disk without re-downloading
+    let rechecked = mgr
+        .check_for_updates(orlo_core::updater::CheckUpdateOptions {
+            auto_download: Some(true),
+            ignore_skipped: Some(true),
+        })
+        .await;
+    assert_eq!(rechecked.status, "ready");
+    assert!(rechecked.checksum_verified);
+    assert_eq!(blob_hits.load(AtomicOrdering::SeqCst), 1);
+
+    // Tampered installer must fail SHA-256 verification and clean up .part file
+    tamper_mode.store(2, AtomicOrdering::SeqCst);
+    let tamper_avail = mgr
+        .check_for_updates(orlo_core::updater::CheckUpdateOptions {
+            auto_download: Some(false),
+            ignore_skipped: Some(true),
+        })
+        .await;
+    assert_eq!(tamper_avail.status, "available");
+    let tamper_err = mgr.download_and_wait().await;
+    assert!(tamper_err.is_err(), "tampered package must fail SHA-256 check");
+    let bad_part = dir
+        .join("runs")
+        .join("updates")
+        .join("v9.9.9")
+        .join("Orlo_9.9.9_tampered-setup.exe.part");
+    assert!(!bad_part.exists(), ".part file must be removed on checksum mismatch");
+
+    // 4. Verify Axum HTTP routes & ensure raw GitHub token NEVER leaks in /api/updates/status or /api/settings
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some("tok-upd".to_string()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: None,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let auth = ("Authorization", "Bearer tok-upd");
+
+    let status_text = client
+        .get(format!("{}/api/updates/status", base))
+        .header(auth.0, auth.1)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!status_text.contains(required_token), "token must never appear in /api/updates/status");
+    let status_json: Value = serde_json::from_str(&status_text).unwrap();
+    assert_eq!(status_json["config"]["has_custom_token"], json!(true));
+    assert_eq!(status_json["repo"], json!("acme/orlo-test"));
+
+    let settings_text = client
+        .get(format!("{}/api/settings", base))
+        .header(auth.0, auth.1)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!settings_text.contains(required_token), "token must never appear in /api/settings");
+
+    // Invalid repo rejected with 400
+    let bad_cfg = client
+        .put(format!("{}/api/updates/config", base))
+        .header(auth.0, auth.1)
+        .json(&json!({ "repo": "../bad" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_cfg.status(), StatusCode::BAD_REQUEST);
+
+    // Clearing token & skipping version via PUT /api/updates/config
+    let patched: Value = client
+        .put(format!("{}/api/updates/config", base))
+        .header(auth.0, auth.1)
+        .json(&json!({ "github_token": "", "skipped_version": "v9.9.9" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["config"]["has_custom_token"], json!(false));
+    assert_eq!(patched["config"]["skipped_version"], json!("9.9.9"));
+
+    handle.signal_shutdown();
+    gh_task.abort();
+    blob_task.abort();
+    let _ = fs::remove_dir_all(&dir);
+}

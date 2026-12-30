@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowRight, ChevronDown, Loader2, Pencil, Shield, Trash2 } from "lucide-react";
+import {
+  cacheProviderConfigOptions,
+  saveProviderConfigSelection,
+} from "../../utils/providerConfigPrefs";
 import { api } from "../../api/client";
 import {
   AgentComposer,
@@ -79,7 +83,7 @@ export interface DailyComposerDockProps {
   onStop: () => void;
   activeThreadDelegations: DelegationItem[];
   liveSpeedState: { tps: number | null; streaming: boolean };
-  onCompactSession: (mode?: "auto" | "native" | "rebuild", note?: string) => Promise<void>;
+  onCompactSession: (mode?: "auto" | "native" | "handoff" | "rebuild", note?: string) => Promise<void>;
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
 
@@ -393,11 +397,20 @@ export const DailyComposerDock: React.FC<DailyComposerDockProps> = ({
                   .then((updated: any) => {
                     if (Array.isArray(updated?.config_options)) {
                       setConfigOptions(updated.config_options);
+                      cacheProviderConfigOptions(currentProviderId, updated.config_options);
                     }
+                    saveProviderConfigSelection(currentProviderId, cid, val);
+                    const cidLow = cid.toLowerCase();
+                    const friendlyName =
+                      cidLow === "model"
+                        ? pick("模型", "model")
+                        : cidLow === "mode"
+                          ? pick("模式", "mode")
+                          : cidLow.includes("effort") || cidLow.includes("thought")
+                            ? pick("思考深度", "effort")
+                            : cid;
                     showToast(
-                      cid === "model"
-                        ? pick(`已切换模型：${label || val}`, `Switched model: ${label || val}`)
-                        : pick(`已切换 ${cid}：${label || val}`, `Updated ${cid}: ${label || val}`),
+                      pick(`已切换${friendlyName}：${label || val}`, `Updated ${friendlyName}: ${label || val}`),
                       "ok"
                     );
                   })
@@ -446,6 +459,7 @@ export const DailyComposerDock: React.FC<DailyComposerDockProps> = ({
           compacting={compacting}
           nativeCompactSupported={Boolean(detail?.native_compact_supported)}
           nativeCompacting={Boolean(detail?.compacting)}
+          compactionStage={detail?.compaction_stage ?? null}
           onCompactSession={onCompactSession}
           centerSlot={<PluginDockBar threadKey={threadKey} onShowToast={showToast} />}
           onShowToast={showToast}

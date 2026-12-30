@@ -153,6 +153,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/diagnostics/env", get(api_diagnostics_env))
         .route("/api/settings", get(api_get_settings).put(api_update_settings))
         .route("/api/settings/open-dir", post(api_open_local_dir))
+        // GitHub Releases Update Checker & Package Downloader
+        .route("/api/updates/status", get(api_updates_status))
+        .route("/api/updates/check", post(api_updates_check))
+        .route("/api/updates/download", post(api_updates_download))
+        .route("/api/updates/cancel", post(api_updates_cancel))
+        .route("/api/updates/install", post(api_updates_install))
+        .route("/api/updates/reveal", post(api_updates_reveal))
+        .route("/api/updates/config", put(api_updates_config))
         .route(
             "/api/privacy/audit",
             get(api_get_privacy_audit).delete(api_clear_privacy_audit),
@@ -267,6 +275,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/supervisor/providers", get(api_list_providers))
         .route(
+            "/api/supervisor/providers/{provider_id}/config-options",
+            get(api_get_provider_config_options),
+        )
+        .route(
             "/api/acp/providers",
             get(api_list_providers).post(api_upsert_provider),
         )
@@ -293,6 +305,22 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/supervisor/sessions/{session_id}/compact",
             post(api_compact_supervisor_session),
+        )
+        .route(
+            "/api/supervisor/sessions/{session_id}/digest",
+            get(api_get_supervisor_session_digest),
+        )
+        .route(
+            "/api/supervisor/sessions/{session_id}/fork",
+            post(api_fork_supervisor_session),
+        )
+        .route(
+            "/api/supervisor/sessions/{session_id}/side-question",
+            post(api_create_side_question_session),
+        )
+        .route(
+            "/api/supervisor/side-question",
+            post(api_create_standalone_side_question),
         )
         .route(
             "/api/supervisor/sessions/{session_id}/switch-worktree",

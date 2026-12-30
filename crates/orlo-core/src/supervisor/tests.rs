@@ -2559,6 +2559,7 @@ async fn queued_prompt_steer_jumps_queue_and_remove_works() {
             auto_title: Some(false),
             tool_packs: Vec::new(),
             allowed_tools: Vec::new(),
+            config_overrides: HashMap::new(),
         })
         .await
         .unwrap();
@@ -4553,5 +4554,791 @@ async fn silent_native_compact_defers_after_tokens_until_next_real_turn_without_
             < 50_000
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn compaction_handoff_preserves_config_stays_session_local_and_silent() {
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let created = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("High-Fidelity Handoff Test".to_string()),
+            project_id: Some("self".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+
+    // Switch away from default model & reasoning effort so we verify they survive session rebuild
+    let _ = mgr
+        .set_config_option(&sid, "model", "mock-deep")
+        .await
+        .unwrap();
+    let _ = mgr
+        .set_config_option(&sid, "reasoning_effort", "high")
+        .await
+        .unwrap();
+
+    mgr.send_prompt(
+        &sid,
+        "核心任务 HANDOFF_GOAL_ALPHA_991：验证串口协议与高保真上下文交接",
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        d["session"]["status"] == "READY"
+    })
+    .await;
+
+    // `mode = "auto"` on a live session without native `/compact` runs warm-cache LLM handoff
+    let cmp = mgr
+        .compact_session_with_mode(&sid, None, Some("保留串口校验规则"), Some("auto"))
+        .await
+        .unwrap();
+    assert_eq!(cmp["compaction"]["ok"], true);
+    assert_eq!(cmp["compaction"]["mode"], "handoff");
+    assert_eq!(cmp["compaction"]["model_summarized"], true);
+    assert_eq!(cmp["compaction"]["kept_recent_turns"], 4);
+    let handoff_sum = cmp["compaction"]["handoff_summary"].as_str().unwrap_or("");
+    assert!(
+        handoff_sum.contains("HANDOFF_GOAL_ALPHA_991") && handoff_sum.contains("保留串口校验规则"),
+        "expected model-authored handoff summary, got: {}",
+        handoff_sum
+    );
+    assert_eq!(
+        cmp["session"]["usage"]["last_compacted_source"],
+        "handoff"
+    );
+    assert_eq!(cmp["session"]["usage"]["compaction_count"], 1);
+
+    // 1. Selected model & reasoning effort MUST be preserved on the fresh ACP session
+    let cfg_opts = cmp["session"]["config_options"].as_array().unwrap();
+    let cur_model = cfg_opts
+        .iter()
+        .find(|o| o["id"] == "model")
+        .and_then(|o| o["currentValue"].as_str());
+    let cur_effort = cfg_opts
+        .iter()
+        .find(|o| o["id"] == "reasoning_effort")
+        .and_then(|o| o["currentValue"].as_str());
+    assert_eq!(cur_model, Some("mock-deep"), "model selection must persist across handoff rebuild");
+    assert_eq!(cur_effort, Some("high"), "reasoning effort must persist across handoff rebuild");
+
+    // 2. Silent summarization turn MUST NOT leak into persisted chat events
+    let events = cmp["events"].as_array().unwrap();
+    assert!(
+        !events.iter().any(|e| {
+            matches!(e["kind"].as_str(), Some("user_message" | "assistant_message"))
+                && e["payload"]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("wf_handoff_compact_v1")
+        }),
+        "internal handoff prompt must never leak into chat message stream"
+    );
+    let cmp_ev = events
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "session_compacted")
+        .expect("session_compacted event must exist");
+    assert_eq!(cmp_ev["payload"]["mode"], "handoff");
+    assert_eq!(cmp_ev["payload"]["model_summarized"], true);
+    assert!(cmp_ev["payload"]["handoff_summary"]
+        .as_str()
+        .unwrap_or("")
+        .contains("HANDOFF_GOAL_ALPHA_991"));
+
+    // 3. Compaction MUST stay strictly session-local and NEVER pollute the cross-session Memory Bank
+    let mems = crate::memory::list_memories(&dir, None, None, None, false, 20).unwrap();
+    let leaked_to_memory = mems["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["source_session_id"].as_str() == Some(sid.as_str()));
+    assert!(
+        !leaked_to_memory,
+        "session compaction must not write ephemeral handoffs into the global/project Memory Bank: {:?}",
+        mems["memories"]
+    );
+
+    // 4. Next turn receives the high-fidelity handoff packet
+    mgr.send_prompt(&sid, "echo_context verify handoff", None, false)
+        .await
+        .unwrap();
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        d["session"]["status"] == "READY"
+            && d["events"].as_array().unwrap().iter().any(|e| {
+                e["kind"] == "assistant_message"
+                    && e["payload"]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("[CTX_ECHO")
+            })
+    })
+    .await;
+    let det = mgr.get_session_detail(&sid).await.unwrap();
+    let last_reply = det["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "assistant_message")
+        .and_then(|e| e["payload"]["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        last_reply.contains("高保真交接摘要")
+            && last_reply.contains("HANDOFF_GOAL_ALPHA_991")
+            && last_reply.contains("保留串口校验规则"),
+        "next turn must receive high-fidelity handoff preamble, got: {}",
+        last_reply
+    );
+
+    let _ = mgr.close_session(&sid).await;
+    mgr.shutdown_all_blocking();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn compaction_handoff_gracefully_falls_back_to_local_rebuild_on_empty_summary() {
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let created = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Handoff Fallback Test".to_string()),
+            project_id: Some("self".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+
+    mgr.send_prompt(&sid, "FALLBACK_GOAL_BETA_404：记录关键配置", None, false)
+        .await
+        .unwrap();
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        d["session"]["status"] == "READY"
+    })
+    .await;
+
+    let cmp = mgr
+        .compact_session_with_mode(&sid, None, Some("[chaos:handoff_fail]"), Some("handoff"))
+        .await
+        .unwrap();
+    assert_eq!(cmp["compaction"]["ok"], true);
+    assert_eq!(cmp["compaction"]["mode"], "rebuild");
+    assert_eq!(cmp["compaction"]["model_summarized"], false);
+    assert!(
+        !cmp["compaction"]["fallback_reason"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
+        "fallback_reason must explain why local rebuild was used"
+    );
+    assert_eq!(
+        cmp["session"]["usage"]["last_compacted_source"],
+        "rebuild"
+    );
+
+    let _ = mgr.close_session(&sid).await;
+    mgr.shutdown_all_blocking();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compaction_touched_files_uses_recency_lru_and_inherits_handoff_boundary() {
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(16);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let mut row = store::SupervisorSessionRow {
+        session_id: "thr_cmp_lru".to_string(),
+        scope_kind: "thread".to_string(),
+        run_id: None,
+        project_id: Some("self".to_string()),
+        title: "LRU & Boundary Inheritance".to_string(),
+        provider_id: "mock-acp".to_string(),
+        acp_session_id: None,
+        cwd: Some(norm_slash(&dir)),
+        worktree_path: None,
+        supervision_mode: "dev".to_string(),
+        permission_policy: "auto_safe_all".to_string(),
+        step_id: None,
+        status: "READY".to_string(),
+        agent_info: json!({}),
+        config_options: json!([]),
+        usage: json!({}),
+        error: None,
+        created_at: now_iso_utc(),
+        updated_at: now_iso_utc(),
+        closed_at: None,
+    };
+    store::save_supervisor_session(&dir, &mut row).unwrap();
+
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_lru",
+        None,
+        None,
+        "user_message",
+        &json!({ "text": "扫描全部 30 个源码文件" }),
+    )
+    .unwrap();
+    for i in 0..30 {
+        store::append_supervisor_event(
+            &dir,
+            "thr_cmp_lru",
+            None,
+            None,
+            "tool_call",
+            &json!({
+                "tool_call_id": format!("tc_{}", i),
+                "title": format!("read_file src/file_{:02}.rs", i),
+                "kind": "read",
+                "raw_input": { "path": format!("src/file_{:02}.rs", i) },
+                "status": "completed"
+            }),
+        )
+        .unwrap();
+    }
+    // Re-touch `src/file_01.rs` at the very end -> must be promoted to rank #0 (most recent)
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_lru",
+        None,
+        None,
+        "tool_call",
+        &json!({
+            "tool_call_id": "tc_retouch",
+            "title": "edit_file src/file_01.rs",
+            "kind": "edit",
+            "raw_input": { "path": "src/file_01.rs" },
+            "status": "completed"
+        }),
+    )
+    .unwrap();
+
+    let pkt = mgr.build_compaction_packet_ex(&row, &dir, None, 4, None, None);
+    assert_eq!(pkt.touched_files.len(), 24);
+    assert_eq!(
+        pkt.touched_files[0], "src/file_01.rs",
+        "re-touched file must be promoted to most recent slot"
+    );
+    assert_eq!(
+        pkt.touched_files[1], "src/file_29.rs",
+        "newest untouched file should follow immediately"
+    );
+    assert!(
+        !pkt.touched_files.iter().any(|p| p == "src/file_00.rs" || p == "src/file_02.rs"),
+        "stale earliest files beyond 24-file LRU cap must be evicted: {:?}",
+        pkt.touched_files
+    );
+
+    // Append a session_compacted event carrying a full handoff_summary and verify the next
+    // compaction boundary inherits it cleanly.
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_lru",
+        None,
+        None,
+        "session_compacted",
+        &json!({
+            "mode": "handoff",
+            "model_summarized": true,
+            "summary": "short preview",
+            "handoff_summary": "## 任务目标\n- MULTI_BOUNDARY_CARRYOVER_TOKEN_777"
+        }),
+    )
+    .unwrap();
+    store::append_supervisor_event(
+        &dir,
+        "thr_cmp_lru",
+        None,
+        None,
+        "user_message",
+        &json!({ "text": "继续下一阶段开发" }),
+    )
+    .unwrap();
+
+    let pkt2 = mgr.build_compaction_packet_ex(&row, &dir, None, 4, None, None);
+    assert!(
+        pkt2.preamble.contains("MULTI_BOUNDARY_CARRYOVER_TOKEN_777"),
+        "subsequent compaction must inherit full handoff_summary across boundary"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cross_thread_mention_injects_sanitized_digest_without_bloating_user_message() {
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let a = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Thread A Brainstorm".to_string()),
+            project_id: Some("self".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid_a = a["session"]["session_id"].as_str().unwrap().to_string();
+
+    mgr.send_prompt(
+        &sid_a,
+        "核心结论 BRIDGE_FACT_OMEGA_551：使用双缓冲方案；测试密钥 api_key=super_secret_token_123456 不得泄漏",
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    wait_until(4000, || async {
+        mgr.get_session_detail(&sid_a).await.unwrap()["session"]["status"] == "READY"
+    })
+    .await;
+
+    let digest_val = mgr.build_thread_bridge_digest(&sid_a, 2400).unwrap();
+    let digest_str = digest_val["digest"].as_str().unwrap_or("");
+    assert!(digest_str.contains("BRIDGE_FACT_OMEGA_551"));
+    assert!(!digest_str.contains("super_secret_token_123456"));
+
+    let b = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Thread B Implementation".to_string()),
+            project_id: Some("self".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid_b = b["session"]["session_id"].as_str().unwrap().to_string();
+
+    let mention_prompt = format!(
+        "【附加聚焦上下文】\n- 引用历史会话: `{}` (Thread A Brainstorm)\n\necho_context verify bridge",
+        sid_a
+    );
+    mgr.send_prompt(&sid_b, &mention_prompt, None, false)
+        .await
+        .unwrap();
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sid_b).await.unwrap();
+        d["session"]["status"] == "READY"
+            && d["events"].as_array().unwrap().iter().any(|e| {
+                e["kind"] == "assistant_message"
+                    && e["payload"]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("[CTX_ECHO")
+            })
+    })
+    .await;
+
+    let det_b = mgr.get_session_detail(&sid_b).await.unwrap();
+    let evs_b = det_b["events"].as_array().unwrap();
+    let user_msg = evs_b
+        .iter()
+        .find(|e| e["kind"] == "user_message")
+        .and_then(|e| e["payload"]["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        !user_msg.contains("BRIDGE_FACT_OMEGA_551"),
+        "persisted user_message must stay compact without raw digest dump"
+    );
+    let reply_b = evs_b
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "assistant_message")
+        .and_then(|e| e["payload"]["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        reply_b.contains("跨会话引用上下文")
+            && reply_b.contains("BRIDGE_FACT_OMEGA_551")
+            && !reply_b.contains("super_secret_token_123456"),
+        "ACP outbound prompt must include PrivacyGate-sanitized digest, got: {}",
+        reply_b
+    );
+
+    let _ = mgr.close_session(&sid_a).await;
+    let _ = mgr.close_session(&sid_b).await;
+    mgr.shutdown_all_blocking();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn non_destructive_thread_fork_preserves_original_config_and_branches_cleanly() {
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let src = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Original Thread".to_string()),
+            project_id: Some("self".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid_src = src["session"]["session_id"].as_str().unwrap().to_string();
+
+    let _ = mgr
+        .set_config_option(&sid_src, "model", "mock-deep")
+        .await
+        .unwrap();
+
+    mgr.send_prompt(&sid_src, "FORK_TURN_ONE_ALPHA 初始方案", None, false)
+        .await
+        .unwrap();
+    wait_until(4000, || async {
+        mgr.get_session_detail(&sid_src).await.unwrap()["session"]["status"] == "READY"
+    })
+    .await;
+
+    let det_after_1 = mgr.get_session_detail(&sid_src).await.unwrap();
+    let seq_after_1 = det_after_1["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "assistant_message")
+        .and_then(|e| e["seq"].as_i64())
+        .expect("turn 1 assistant seq");
+
+    mgr.send_prompt(&sid_src, "FORK_TURN_TWO_BETA 后续分支排除项", None, false)
+        .await
+        .unwrap();
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sid_src).await.unwrap();
+        d["session"]["status"] == "READY"
+            && d["events"].as_array().unwrap().iter().any(|e| {
+                e["kind"] == "user_message"
+                    && e["payload"]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("FORK_TURN_TWO_BETA")
+            })
+    })
+    .await;
+
+    let forked = mgr
+        .fork_session(&sid_src, Some(seq_after_1), None, None)
+        .await
+        .unwrap();
+    assert_eq!(forked["fork"]["ok"], true);
+    assert_eq!(forked["fork"]["source_session_id"], sid_src);
+    let sid_fork = forked["session"]["session_id"].as_str().unwrap().to_string();
+    assert_ne!(sid_fork, sid_src);
+    assert_eq!(forked["session"]["scope_kind"], "thread");
+
+    // Inherited model selection
+    let fork_model = forked["session"]["config_options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "model")
+        .and_then(|o| o["currentValue"].as_str());
+    assert_eq!(fork_model, Some("mock-deep"));
+
+    // Forked thread contains Turn 1 + thread_forked divider, but NOT Turn 2
+    let fork_evs = forked["events"].as_array().unwrap();
+    assert!(fork_evs.iter().any(|e| {
+        e["kind"] == "user_message"
+            && e["payload"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("FORK_TURN_ONE_ALPHA")
+    }));
+    assert!(!fork_evs.iter().any(|e| {
+        e["payload"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("FORK_TURN_TWO_BETA")
+    }));
+    assert!(fork_evs.iter().any(|e| e["kind"] == "thread_forked"));
+
+    // Original thread remains completely untouched (still has Turn 1 AND Turn 2)
+    let orig_after = mgr.get_session_detail(&sid_src).await.unwrap();
+    assert!(orig_after["events"].as_array().unwrap().iter().any(|e| {
+        e["kind"] == "user_message"
+            && e["payload"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("FORK_TURN_TWO_BETA")
+    }));
+
+    // Next prompt in forked thread receives Turn 1 context preamble
+    mgr.send_prompt(&sid_fork, "echo_context verify fork", None, false)
+        .await
+        .unwrap();
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sid_fork).await.unwrap();
+        d["session"]["status"] == "READY"
+            && d["events"].as_array().unwrap().iter().any(|e| {
+                e["kind"] == "assistant_message"
+                    && e["payload"]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("[CTX_ECHO")
+            })
+    })
+    .await;
+    let fork_final = mgr.get_session_detail(&sid_fork).await.unwrap();
+    let fork_reply = fork_final["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e["kind"] == "assistant_message")
+        .and_then(|e| e["payload"]["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        fork_reply.contains("FORK_TURN_ONE_ALPHA") && !fork_reply.contains("FORK_TURN_TWO_BETA"),
+        "forked thread preamble must contain Turn 1 only, got: {}",
+        fork_reply
+    );
+
+    let _ = mgr.close_session(&sid_src).await;
+    let _ = mgr.close_session(&sid_fork).await;
+    mgr.shutdown_all_blocking();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn side_question_runs_concurrently_read_only_and_stays_isolated_from_main_thread() {
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    let main = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Main Engineering Thread".to_string()),
+            project_id: Some("self".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let main_sid = main["session"]["session_id"].as_str().unwrap().to_string();
+
+    mgr.send_prompt(&main_sid, "主会话事实 MAIN_FACT_GAMMA_303：采用 CRC16-CCITT 校验", None, false)
+        .await
+        .unwrap();
+    wait_until(4000, || async {
+        mgr.get_session_detail(&main_sid).await.unwrap()["session"]["status"] == "READY"
+    })
+    .await;
+
+    // Start a slow streaming turn on the main thread so it stays actively RUNNING
+    mgr.send_prompt(&main_sid, "slow_cancel_long", None, false)
+        .await
+        .unwrap();
+    wait_until(2000, || async {
+        mgr.get_session_detail(&main_sid).await.unwrap()["session"]["status"] == "RUNNING"
+    })
+    .await;
+
+    // Spawn Side Question concurrently while Main Thread is RUNNING!
+    let sq = mgr
+        .create_side_question_session(
+            Some(&main_sid),
+            Some("mock-acp"),
+            Some("SELECTED_TERM_CRC16_CCITT"),
+            Some("Surrounding message explaining CRC16 polynomial 0x1021"),
+            Some("mock-deep"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let sq_sid = sq["session"]["session_id"].as_str().unwrap().to_string();
+    assert!(sq_sid.starts_with("sq_"));
+    assert_eq!(sq["session"]["scope_kind"], "side_question");
+    assert_eq!(sq["session"]["supervision_mode"], "triage");
+    let sq_model = sq["session"]["config_options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "model")
+        .and_then(|o| o["currentValue"].as_str());
+    assert_eq!(sq_model, Some("mock-deep"));
+
+    // Run 2 consecutive side-question turns while Main Thread is still streaming
+    mgr.send_prompt(&sq_sid, "echo_context 解释一下这个多项式", None, false)
+        .await
+        .unwrap();
+    wait_until(4000, || async {
+        mgr.get_session_detail(&sq_sid).await.unwrap()["session"]["status"] == "READY"
+    })
+    .await;
+    mgr.send_prompt(&sq_sid, "SIDE_FOLLOWUP_TURN_TWO 再举个字节序例子", None, false)
+        .await
+        .unwrap();
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sq_sid).await.unwrap();
+        d["session"]["status"] == "READY"
+            && d["events"].as_array().unwrap().iter().filter(|e| e["kind"] == "assistant_message").count() >= 2
+    })
+    .await;
+
+    let sq_det = mgr.get_session_detail(&sq_sid).await.unwrap();
+    let first_sq_reply = sq_det["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "assistant_message")
+        .and_then(|e| e["payload"]["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        first_sq_reply.contains("SELECTED_TERM_CRC16_CCITT")
+            && first_sq_reply.contains("MAIN_FACT_GAMMA_303"),
+        "side question must receive read-only parent digest and selection snippet, got: {}",
+        first_sq_reply
+    );
+
+    // Main sidebar (`scope_kind = "thread"`) MUST NOT include ephemeral `sq_*` sessions
+    let sidebar_threads = store::list_supervisor_sessions(&dir, Some("thread"), None, 50).unwrap();
+    assert!(
+        !sidebar_threads.iter().any(|t| t.session_id == sq_sid),
+        "side_question sessions must never clutter the main thread sidebar"
+    );
+
+    // Main thread was NOT interrupted by Side Question and has ZERO side-question messages leaked into it
+    let main_det = mgr.get_session_detail(&main_sid).await.unwrap();
+    assert_eq!(main_det["session"]["status"], "RUNNING");
+    assert!(
+        !main_det["events"].as_array().unwrap().iter().any(|e| {
+            e["payload"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SIDE_FOLLOWUP_TURN_TWO")
+        }),
+        "side question turns must never pollute main thread history"
+    );
+
+    let _ = mgr.cancel_turn(&main_sid).await;
+    let _ = mgr.close_session(&sq_sid).await;
+    let _ = mgr.close_session(&main_sid).await;
+    mgr.shutdown_all_blocking();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn provider_config_options_probe_cache_and_turn1_overrides_apply_before_first_prompt() {
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    // 1. Cold provider probe returns config_options (model + reasoning_effort) and persists disk cache
+    let probed = mgr
+        .get_provider_config_options("mock-acp", true, false, None)
+        .await;
+    assert_eq!(probed["ok"], true);
+    assert_eq!(probed["source"], "probe");
+    let probed_opts = probed["config_options"].as_array().unwrap();
+    assert!(probed_opts.iter().any(|o| o["id"] == "model"));
+    assert!(probed_opts.iter().any(|o| o["id"] == "reasoning_effort"));
+
+    // 2. Subsequent call hits persistent disk cache even with probe_if_empty=false
+    let cached = mgr
+        .get_provider_config_options("mock-acp", false, false, None)
+        .await;
+    assert_eq!(cached["ok"], true);
+    assert_eq!(cached["source"], "cache");
+    assert_eq!(cached["config_options"].as_array().unwrap().len(), probed_opts.len());
+
+    // 3. Unknown/unavailable provider degrades gracefully with empty options
+    let missing = mgr
+        .get_provider_config_options("nonexistent-provider-xyz", true, false, None)
+        .await;
+    assert_eq!(missing["ok"], true);
+    assert_eq!(missing["config_options"], json!([]));
+    assert_eq!(missing["source"], "unavailable");
+
+    // 4. Creating a thread with pre-selected config_overrides applies them BEFORE Turn 1 runs,
+    //    and safely ignores unknown/stale keys without blocking creation.
+    let mut overrides = HashMap::new();
+    overrides.insert("model".to_string(), "mock-deep".to_string());
+    overrides.insert("reasoning_effort".to_string(), "high".to_string());
+    overrides.insert("retired_option".to_string(), "legacy_value".to_string());
+
+    let created = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Preselected Model Thread".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            initial_prompt: Some("First turn with pre-selected model".to_string()),
+            config_overrides: overrides,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+    let opts_after = created["session"]["config_options"].as_array().unwrap();
+    let model_val = opts_after
+        .iter()
+        .find(|o| o["id"] == "model")
+        .and_then(|o| o["currentValue"].as_str());
+    let effort_val = opts_after
+        .iter()
+        .find(|o| o["id"] == "reasoning_effort")
+        .and_then(|o| o["currentValue"].as_str());
+    assert_eq!(model_val, Some("mock-deep"));
+    assert_eq!(effort_val, Some("high"));
+
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        d["session"]["status"] == "READY"
+            && d["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "assistant_message")
+    })
+    .await;
+
+    let det = mgr.get_session_detail(&sid).await.unwrap();
+    let reply = det["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "assistant_message")
+        .and_then(|e| e["payload"]["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        reply.contains("mock-deep") || det["session"]["config_options"].to_string().contains("mock-deep"),
+        "Turn 1 must execute with pre-selected model 'mock-deep', reply was: {}",
+        reply
+    );
+
+    let _ = mgr.close_session(&sid).await;
+    mgr.shutdown_all_blocking();
     let _ = fs::remove_dir_all(&dir);
 }

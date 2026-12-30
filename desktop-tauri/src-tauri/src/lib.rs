@@ -652,6 +652,13 @@ fn window_close(app: AppHandle) {
     });
 }
 
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    native_dock::detach_all(&app, false, false);
+    embedded_webview::hide_all_for_host(&app);
+    app.exit(0);
+}
+
 // NOTE: every native_window_dock_* command is `async` and runs its Win32 work via
 // `native_dock::run_serialized` (blocking pool + global op lock). Synchronous Tauri commands
 // execute on the UI thread, and cross-process window calls on the docked (owned) external
@@ -1255,6 +1262,7 @@ pub fn run() {
             window_minimize,
             window_toggle_maximize,
             window_close,
+            quit_app,
             is_frameless_window,
             app_ready,
             get_backend_endpoint,

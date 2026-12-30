@@ -7,12 +7,14 @@ import {
   FileText,
   FolderOpen,
   Globe,
+  MessageSquare,
   Sparkles,
   Workflow,
   Wrench,
 } from "lucide-react";
 import type { ParsedUserContextItem } from "../utils/userMessageContext";
 import { setFileRefDragData } from "../utils/droppedFileRefs";
+import { useWorkbenchStore } from "../stores/workbenchStore";
 import { useI18n } from "../i18n";
 
 const CODE_EXTS = new Set([
@@ -54,6 +56,7 @@ function renderItemIcon(item: ParsedUserContextItem) {
   if (item.kind === "workflow" || item.kind === "node") return <Workflow size={14} />;
   if (item.kind === "tool") return <Wrench size={14} />;
   if (item.kind === "browser") return <Globe size={14} />;
+  if (item.kind === "thread") return <MessageSquare size={14} />;
   if (item.kind === "code") return <FileCode2 size={14} />;
   if (item.isDir) return <FolderOpen size={14} />;
   const ext = item.ext || "";
@@ -73,6 +76,7 @@ function itemBadgeLabel(
   if (item.kind === "node") return pick("节点", "Node");
   if (item.kind === "tool") return pick("工具", "Tool");
   if (item.kind === "browser") return pick("网页", "Web");
+  if (item.kind === "thread") return pick("会话", "Thread");
   if (item.kind === "code") return item.lineRange || pick("代码", "Code");
   if (item.isDir) return pick("文件夹", "Folder");
   if (item.ext) return item.ext.toUpperCase().slice(0, 6);
@@ -92,6 +96,11 @@ export const UserMessageContextChips: React.FC<UserMessageContextChipsProps> = (
   if (!items || items.length === 0) return null;
 
   const handleOpenItem = (item: ParsedUserContextItem) => {
+    if (item.kind === "thread") {
+      if (!item.value) return;
+      useWorkbenchStore.getState().selectThread(item.value);
+      return;
+    }
     if (item.kind === "code") {
       if (!item.path) return;
       window.dispatchEvent(
@@ -125,7 +134,10 @@ export const UserMessageContextChips: React.FC<UserMessageContextChipsProps> = (
   return (
     <div className="ade-msg-user-files" data-testid="user-msg-file-cards">
       {items.map((item, idx) => {
-        const clickable = item.kind === "file" || (item.kind === "code" && Boolean(item.path));
+        const clickable =
+          item.kind === "file" ||
+          item.kind === "thread" ||
+          (item.kind === "code" && Boolean(item.path));
         const tag = itemBadgeLabel(item, pick);
         const displayName =
           item.kind === "node"
@@ -139,15 +151,19 @@ export const UserMessageContextChips: React.FC<UserMessageContextChipsProps> = (
         const tooltip =
           item.kind === "code" || item.kind === "browser"
             ? `${item.value}${snippetPreview}`
-            : item.value;
+            : item.kind === "thread"
+              ? `${item.label} (${item.value})`
+              : item.value;
         const testId =
           item.kind === "code"
             ? "user-msg-code-card"
             : item.kind === "browser"
               ? "user-msg-browser-card"
-              : "user-msg-file-card";
+              : item.kind === "thread"
+                ? "user-msg-thread-card"
+                : "user-msg-file-card";
         if (clickable) {
-          const dragPath = item.path || item.value;
+          const dragPath = item.kind === "thread" ? "" : item.path || item.value;
           return (
             <button
               key={`${item.kind}:${item.value}:${idx}`}
@@ -163,7 +179,11 @@ export const UserMessageContextChips: React.FC<UserMessageContextChipsProps> = (
                   lineTag: item.lineRange,
                 });
               }}
-              title={`${tooltip}\n${pick("点击预览 · 拖拽至输入框引用", "Click to preview · Drag to composer to reference")}`}
+              title={
+                item.kind === "thread"
+                  ? `${tooltip}\n${pick("点击跳转到该历史会话", "Click to open referenced thread")}`
+                  : `${tooltip}\n${pick("点击预览 · 拖拽至输入框引用", "Click to preview · Drag to composer to reference")}`
+              }
               onClick={() => handleOpenItem(item)}
             >
               <span className="ade-msg-user-file-ico">{renderItemIcon(item)}</span>

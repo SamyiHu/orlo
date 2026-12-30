@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import {
   AgentComposer,
+  type ConfigOptionItem,
   type ContextChip,
   type SlashCommandDef,
 } from "../../components/AgentComposer";
@@ -83,6 +84,9 @@ export interface DailyHomeStageProps {
   setConnectError: (err: string) => void;
   defaultPid: string;
   setPreferredProviderId: (pid: string) => void;
+  configOptions?: ConfigOptionItem[];
+  loadingModels?: boolean;
+  onChangeConfig?: (configId: string, value: string, label?: string) => void;
   fallbackProviders: string[];
   isAuthErrorText: (txt: string) => boolean;
   onQuickAuthLogin: (pid: string) => Promise<void>;
@@ -180,6 +184,9 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
   setConnectError,
   defaultPid,
   setPreferredProviderId,
+  configOptions = [],
+  loadingModels = false,
+  onChangeConfig,
   fallbackProviders,
   isAuthErrorText,
   onQuickAuthLogin,
@@ -537,6 +544,9 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
         setPreferredProviderId(pid);
         setConnectError("");
       }}
+      configOptions={configOptions}
+      loadingModels={loadingModels || connecting}
+      onChangeConfig={onChangeConfig}
       extraFooterLeft={permissionControl}
       turning={connecting}
       disabled={connecting}

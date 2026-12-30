@@ -70,6 +70,7 @@ const SETTINGS_SEARCH_INDEX: Array<{
   tab: SettingsSubTab;
 }> = [
   { id: "language", labelZh: "界面语言（跟随系统 / 简体中文 / English）", labelEn: "Display Language (Auto / Chinese / English)", keywords: "language locale english chinese i18n 语言 英语 中文 多语言", tab: "general" },
+  { id: "update", labelZh: "版本与自动更新（检查 Release 并下载安装包）", labelEn: "Software Updates (Check & Auto-Download Releases)", keywords: "update release version download upgrade github sha256 更新 版本 升级 下载 发布包 自动更新", tab: "general" },
   { id: "layout", labelZh: "工作台布局（专注编码 / 完整控制台）", labelEn: "Workspace Layout (Focus Mode / Full Console)", keywords: "layout sidebar focus full 专注 完整 侧边栏 布局", tab: "general" },
   { id: "startup", labelZh: "默认启动页与运行结果视图", labelEn: "Default Landing View & Result Mode", keywords: "startup default tab view 本地 脱敏 启动", tab: "general" },
   { id: "send", labelZh: "发送快捷键与生成中发送方式（队列等待 / 直接发送）", labelEn: "Send Shortcut & Busy Send Mode (Queue / Send Now)", keywords: "enter ctrl send queue steer 发送 换行 快捷键 队列 排队 直接 插队", tab: "general" },

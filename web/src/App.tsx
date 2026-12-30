@@ -29,6 +29,7 @@ import { SkillImportModal } from "./components/SkillImportModal";
 import { QuickGuideModal } from "./components/QuickGuideModal";
 import { SectionGuideFloat } from "./components/SectionGuideFloat";
 import { QuickSearchModal } from "./components/QuickSearchModal";
+import { UpdateModal } from "./components/UpdateModal";
 import { ToastHost } from "./components/ToastHost";
 import { api, isMobileInboxPath } from "./api/client";
 import { resolveLocale, syncBackendLocale, useI18n } from "./i18n";
@@ -63,6 +64,7 @@ import {
   usePluginUiStore,
 } from "./stores/pluginUiStore";
 import { useRunStore } from "./stores/runStore";
+import { useUpdateStore } from "./stores/updateStore";
 import { useWorkbenchStore } from "./stores/workbenchStore";
 import { useWindowStore } from "./stores/windowStore";
 
@@ -446,6 +448,16 @@ const DesktopApp: React.FC = () => {
     };
     window.addEventListener("wf:theme_updated", onThemeUpdated);
 
+    // Hydrate software update state & subscribe to real-time SSE download progress
+    void useUpdateStore.getState().refreshStatus();
+    const onAppUpdateState = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail && typeof detail === "object" && typeof detail.status === "string") {
+        useUpdateStore.getState().applyServerStatus(detail);
+      }
+    };
+    window.addEventListener("wf:app_update_state", onAppUpdateState);
+
     // Top-level listener for proactive AI embedded browser reveal/hide events
     let disposed = false;
     let unlistenEmbedded: (() => void) | null = null;
@@ -544,6 +556,7 @@ const DesktopApp: React.FC = () => {
     return () => {
       disposed = true;
       window.removeEventListener("wf:theme_updated", onThemeUpdated);
+      window.removeEventListener("wf:app_update_state", onAppUpdateState);
       window.removeEventListener("wf:embedded-webview-event", onDomEmbeddedEvent);
       if (unlistenEmbedded) {
         try {
@@ -944,6 +957,7 @@ const DesktopApp: React.FC = () => {
       <FsPickerModal />
       <SectionGuideFloat />
       <QuickGuideModal />
+      <UpdateModal />
       {settingsModalOpen && (
         <Suspense fallback={null}>
           <SettingsView

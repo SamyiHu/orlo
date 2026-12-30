@@ -2,6 +2,7 @@ import React from "react";
 import {
   AlertCircle,
   Copy,
+  GitFork,
   KeyRound,
   RefreshCw,
   RotateCcw,
@@ -30,6 +31,10 @@ import { computeLiveHandoffSeed, type LiveProgressSnapshot } from "../../utils/m
 import type { BusySendMode, TraceDisplayMode } from "../../utils/uiPrefs";
 import { parseUserMessageContent } from "../../utils/userMessageContext";
 import { SystemSwitchDivider } from "./SystemSwitchDivider";
+import { CompactionDivider } from "./CompactionDivider";
+import { SelectionActionBar } from "./SelectionActionBar";
+import { formatCompactTokens } from "../../utils/contextWindow";
+import { useWorkbenchStore } from "../../stores/workbenchStore";
 import { TurnMinimap, type TurnMinimapItem } from "./TurnMinimap";
 import type { DiffFileEntry } from "./useGitDiffContext";
 import { useI18n } from "../../i18n";
@@ -65,6 +70,7 @@ export interface DailyConversationStreamProps {
   turning: boolean;
   connecting: boolean;
   stopping?: boolean;
+  compacting?: boolean;
   permissions?: SupervisorPermission[];
   streamBuf: string;
   thoughtBuf: string;
@@ -113,6 +119,10 @@ export interface DailyConversationStreamProps {
   onReviewChanges: () => void;
   onSelectChangedFile: (relPath: string) => void;
   onExpandArtifact: (art: ArtifactPayload, itemKey?: string) => void;
+  onCompactSession?: (mode?: "auto" | "native" | "handoff" | "rebuild") => void | Promise<void>;
+  onForkFromHere?: (upToSeq: number) => void | Promise<void>;
+  onQuoteSelectionToMain?: (selectedText: string) => void;
+  onOpenSideQuestionWithSelection?: (selectedText: string, messageExcerpt?: string) => void;
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
 
@@ -131,6 +141,7 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
   turning,
   connecting,
   stopping = false,
+  compacting = false,
   permissions = [],
   streamBuf,
   thoughtBuf,
@@ -173,6 +184,10 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
   onReviewChanges,
   onSelectChangedFile,
   onExpandArtifact,
+  onCompactSession,
+  onForkFromHere,
+  onQuoteSelectionToMain,
+  onOpenSideQuestionWithSelection,
   showToast,
 }) => {
   const { isEn, pick } = useI18n();
@@ -363,20 +378,32 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
                               <button
                                 type="button"
                                 className="ade-msg-action-btn"
-                                title="复制消息"
-                                aria-label="复制消息"
+                                title={pick("复制消息", "Copy message")}
+                                aria-label={pick("复制消息", "Copy message")}
                                 onClick={() => {
                                   void navigator.clipboard?.writeText(parsedUser.body || m.content);
-                                  showToast("已复制消息", "ok");
+                                  showToast(pick("已复制消息", "Copied message"), "ok");
                                 }}
                               >
                                 <Copy size={13} />
                               </button>
+                              {onForkFromHere && typeof m.id === "number" && (
+                                <button
+                                  type="button"
+                                  className="ade-msg-action-btn"
+                                  data-testid="user-msg-fork-btn"
+                                  title={pick("从此处分叉出新会话（不改动原会话）", "Fork a new thread from here (non-destructive)")}
+                                  aria-label={pick("从此处分叉出新会话", "Fork thread from here")}
+                                  onClick={() => void onForkFromHere(m.id as number)}
+                                >
+                                  <GitFork size={13} />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="ade-msg-action-btn"
-                                title="撤回并重新编辑 (Alt+Z 撤回最近一条)"
-                                aria-label="撤回并重新编辑"
+                                title={pick("撤回并重新编辑 (Alt+Z 撤回最近一条)", "Rewind & re-edit (Alt+Z for latest)")}
+                                aria-label={pick("撤回并重新编辑", "Rewind & edit")}
                                 onClick={() => void onRewindToUserMessage(m, block.origIdx)}
                               >
                                 <RotateCcw size={13} />
@@ -550,6 +577,90 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
                         </div>
                       );
                     }
+                    if (m.kind === "session_compacted" || m.kind === "native_compacted") {
+                      return (
+                        <CompactionDivider
+                          key={m.id ?? block.origIdx}
+                          message={m}
+                        />
+                      );
+                    }
+                    if (m.kind === "thread_forked") {
+                      const meta = (m.meta || {}) as Record<string, any>;
+                      const srcSid = String(meta.source_session_id || "");
+                      const srcTitle = String(meta.source_title || srcSid || pick("原会话", "Original thread"));
+                      return (
+                        <div
+                          key={m.id ?? block.origIdx}
+                          className="ade-switch-divider-wrap"
+                          data-testid="thread-forked-divider"
+                        >
+                          <div className="ade-switch-divider-row">
+                            <span className="ade-switch-divider-line is-left" aria-hidden="true" />
+                            <button
+                              type="button"
+                              className="ade-switch-divider-btn"
+                              disabled={!srcSid}
+                              title={
+                                srcSid
+                                  ? pick(`点击跳转回原会话「${srcTitle}」`, `Click to jump back to "${srcTitle}"`)
+                                  : undefined
+                              }
+                              onClick={() => {
+                                if (srcSid) useWorkbenchStore.getState().selectThread(srcSid);
+                              }}
+                            >
+                              <GitFork size={11.5} />
+                              <span className="ade-switch-divider-text">
+                                {pick(`从「${srcTitle}」分叉`, `Forked from "${srcTitle}"`)}
+                              </span>
+                            </button>
+                            <span className="ade-switch-divider-line is-right" aria-hidden="true" />
+                          </div>
+                        </div>
+                      );
+                    }
+                    if (m.kind === "context_pressure") {
+                      const meta = (m.meta || {}) as Record<string, any>;
+                      const pct = Math.round(Number(meta.used_pct ?? meta.pct ?? 0));
+                      const th = meta.auto_compact_threshold;
+                      const thText =
+                        typeof th === "number" && th > 0
+                          ? pick(
+                              `（接近约 ${formatCompactTokens(th)} 自动压缩线）`,
+                              ` (near ~${formatCompactTokens(th)} auto-compact line)`
+                            )
+                          : "";
+                      return (
+                        <div
+                          key={m.id ?? block.origIdx}
+                          className="ade-chat-system-divider is-pressure"
+                          data-testid="context-pressure-divider"
+                        >
+                          <RefreshCw size={11.5} />
+                          <span>
+                            {pct > 0
+                              ? pick(
+                                  `上下文占用已达 ${pct}%${thText}，建议压缩或输入 /compact 生成高保真交接摘要`,
+                                  `Context reached ${pct}%${thText} — compact or run /compact for a high-fidelity handoff`
+                                )
+                              : m.content}
+                          </span>
+                          {onCompactSession && (
+                            <button
+                              type="button"
+                              className="ade-pressure-compact-btn"
+                              disabled={turning || compacting}
+                              onClick={() => void onCompactSession("auto")}
+                            >
+                              {compacting
+                                ? pick("压缩中…", "Compacting…")
+                                : pick("立即压缩", "Compact now")}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    }
                     const isBreaker = m.kind === "storm_breaker";
                     return (
                       <div
@@ -650,6 +761,7 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
                       onRevealTick={onLiveRevealScrollTick}
                       onCopy={onCopyAssistantContent}
                       onOpenSplit={onOpenMarkdownInSplit}
+                      onForkFromHere={onForkFromHere ? (seq) => void onForkFromHere(seq) : undefined}
                       backgroundTasks={
                         !showLiveAssistant &&
                         bIdx === lastAssistantBlockIdx &&
@@ -730,6 +842,11 @@ export const DailyConversationStream: React.FC<DailyConversationStreamProps> = (
           })()}
         </div>
       </div>
+      <SelectionActionBar
+        containerRef={scrollRef}
+        onQuoteToMain={onQuoteSelectionToMain}
+        onSideQuestion={onOpenSideQuestionWithSelection}
+      />
     </div>
   );
 };

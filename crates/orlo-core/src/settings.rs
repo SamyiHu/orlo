@@ -165,6 +165,15 @@ fn default_app_settings() -> Value {
             "trigger": "on_failure",
             "provider_id": "",
             "verifier_cmd": ""
+        },
+        "update": {
+            "auto_check": true,
+            "auto_download": true,
+            "include_prerelease": false,
+            "check_interval_hours": 6,
+            "repo": "",
+            "preferred_asset": "setup_exe",
+            "skipped_version": ""
         }
     })
 }
@@ -460,6 +469,62 @@ fn normalize_app_settings(mut val: Value) -> Value {
         evo_obj.insert("provider_id".to_string(), json!(provider_id));
         evo_obj.insert("verifier_cmd".to_string(), json!(verifier_cmd));
     }
+
+    let upd_val = obj
+        .entry("update".to_string())
+        .or_insert_with(|| default_app_settings()["update"].clone());
+    if !upd_val.is_object() {
+        *upd_val = default_app_settings()["update"].clone();
+    }
+    if let Some(upd_obj) = upd_val.as_object_mut() {
+        let auto_check = upd_obj
+            .get("auto_check")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let auto_download = upd_obj
+            .get("auto_download")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let include_prerelease = upd_obj
+            .get("include_prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let check_interval_hours = upd_obj
+            .get("check_interval_hours")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(6)
+            .clamp(1, 168);
+        let repo = upd_obj
+            .get("repo")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let pref_raw = upd_obj
+            .get("preferred_asset")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("setup_exe")
+            .to_ascii_lowercase();
+        let preferred_asset = match pref_raw.as_str() {
+            "msi" => "msi",
+            "cli_exe" => "cli_exe",
+            _ => "setup_exe",
+        };
+        let skipped_version = upd_obj
+            .get("skipped_version")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        upd_obj.insert("auto_check".to_string(), json!(auto_check));
+        upd_obj.insert("auto_download".to_string(), json!(auto_download));
+        upd_obj.insert("include_prerelease".to_string(), json!(include_prerelease));
+        upd_obj.insert("check_interval_hours".to_string(), json!(check_interval_hours));
+        upd_obj.insert("repo".to_string(), json!(repo));
+        upd_obj.insert("preferred_asset".to_string(), json!(preferred_asset));
+        upd_obj.insert("skipped_version".to_string(), json!(skipped_version));
+    }
     val
 }
 
@@ -520,6 +585,13 @@ pub fn load_sandbox_config(data_dir: &Path) -> Value {
         .get("sandbox")
         .cloned()
         .unwrap_or_else(|| default_app_settings()["sandbox"].clone())
+}
+
+pub fn load_update_config(data_dir: &Path) -> Value {
+    load_app_settings(data_dir)
+        .get("update")
+        .cloned()
+        .unwrap_or_else(|| default_app_settings()["update"].clone())
 }
 
 pub fn load_app_settings(data_dir: &Path) -> Value {
@@ -1186,6 +1258,7 @@ pub fn get_settings(
         "general": app_cfg["general"],
         "memory_extraction": app_cfg["memory_extraction"],
         "harness_evolution": app_cfg["harness_evolution"],
+        "update": app_cfg["update"],
         "privacy": privacy_cfg,
         "notifications": { "channels": notif_channels },
         "env_overrides": env_overrides,
@@ -1212,6 +1285,9 @@ pub fn update_settings(
     }
     if let Some(he) = payload.get("harness_evolution").filter(|v| v.is_object()) {
         patch_app.insert("harness_evolution".to_string(), he.clone());
+    }
+    if let Some(up) = payload.get("update").filter(|v| v.is_object()) {
+        patch_app.insert("update".to_string(), up.clone());
     }
     if !patch_app.is_empty() {
         let keys: Vec<String> = patch_app.keys().cloned().collect();

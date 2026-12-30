@@ -34,7 +34,7 @@ export interface ContextWindowMetrics {
   compactionCount: number;
   lastCompactedBefore: number | null;
   lastCompactedAfter: number | null;
-  lastCompactedSource: "native_acp" | "detected_drop" | "rebuild" | null;
+  lastCompactedSource: "native_acp" | "detected_drop" | "handoff" | "rebuild" | null;
 }
 
 export function formatCompactTokens(n?: number | null): string {
@@ -283,34 +283,28 @@ export function deriveContextWindowMetrics(opts: {
 
   const provenanceMeta: Record<ContextUsedSource, { label: string; tooltip: string }> = {
     engine: {
-      label: isEn ? "Engine" : "引擎实报",
-      tooltip: isEn
-        ? "Actual context window usage reported directly by the ACP engine via usage_update"
-        : "底层 ACP 引擎通过 usage_update 直接上报的真实上下文窗口占用",
+      label: "",
+      tooltip: "",
     },
     api_step: {
-      label: isEn ? "API Actual" : "API 实测",
-      tooltip: isEn
-        ? "Measured input tokens from the latest model API step (including instructions, history, and tool results)"
-        : "取自最近一步模型 API 实测输入 token 数（含系统指令、历史与工具结果）",
+      label: "",
+      tooltip: "",
     },
     api_turn: {
-      label: isEn ? "API Actual" : "API 实测",
-      tooltip: isEn
-        ? "Measured input tokens from the latest model API turn"
-        : "取自最近一轮模型 API 实测输入 token 数",
+      label: "",
+      tooltip: "",
     },
     compacted: {
       label: isEn ? "Compacted" : "刚压缩",
       tooltip: isEn
         ? "Context was just compacted and reset; actual usage will update on the next turn"
-        : "上下文已完成压缩并清空旧计数，下一轮对话后将由引擎上报真实新占用",
+        : "上下文已完成压缩并清空旧计数，下一轮对话后将自动更新新占用",
     },
     estimated: {
       label: isEn ? "Estimated" : "本地估算",
       tooltip: isEn
         ? "The ACP engine has not reported usage yet; estimated locally from messages, tool payloads, and attachments"
-        : "当前 ACP 引擎尚未上报上下文占用，基于会话文本、工具载荷与附件进行本地估算",
+        : "当前尚未收到上下文占用数据，基于会话文本、工具载荷与附件进行本地估算",
     },
   };
 
@@ -388,7 +382,10 @@ export function deriveContextWindowMetrics(opts: {
 
   const rawSource = usage?.last_compacted_source;
   const lastCompactedSource: ContextWindowMetrics["lastCompactedSource"] =
-    rawSource === "native_acp" || rawSource === "detected_drop" || rawSource === "rebuild"
+    rawSource === "native_acp" ||
+    rawSource === "detected_drop" ||
+    rawSource === "handoff" ||
+    rawSource === "rebuild"
       ? rawSource
       : null;
 

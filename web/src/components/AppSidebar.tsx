@@ -4,6 +4,7 @@ import {
   Activity,
   Archive,
   ArchiveRestore,
+  ArrowDownToLine,
   Blocks,
   Bot,
   Brain,
@@ -85,6 +86,7 @@ import {
 } from "../stores/graphStore";
 import { resolveWorkbenchVisible, usePluginUiStore } from "../stores/pluginUiStore";
 import { useRunStore } from "../stores/runStore";
+import { useUpdateStore } from "../stores/updateStore";
 import { NO_PROJECT_ID, useWorkbenchStore } from "../stores/workbenchStore";
 import { useWindowStore } from "../stores/windowStore";
 import type { BotInfo, DelegationItem, PluginNavPlacement, ProjectInfo, SupervisorSessionSummary, WorkflowMeta } from "../types";
@@ -327,6 +329,17 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
   const setAddProjectOpen = useWorkbenchStore((s) => s.setAddProjectOpen);
   const showToast = useRunStore((s) => s.showToast);
   const openWindow = useWindowStore((s) => s.openWindow);
+  const updateStatus = useUpdateStore((s) => s.status);
+  const setUpdateModalOpen = useUpdateStore((s) => s.setModalOpen);
+  const showSidebarUpdatePill = Boolean(
+    updateStatus &&
+      updateStatus.update_available &&
+      !updateStatus.skipped &&
+      (updateStatus.status === "ready" ||
+        updateStatus.status === "downloading" ||
+        updateStatus.status === "verifying" ||
+        updateStatus.status === "available")
+  );
   const workbenchBadges = usePluginUiStore((s) => s.workbenchBadges);
   const [showSidebarPerfHud, setShowSidebarPerfHud] = useState<boolean>(() => Boolean(loadUiPrefs().showSidebarPerfHud));
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>(() => loadUiPrefs().sidebarMode || "focus");
@@ -1982,6 +1995,29 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
         </nav>
 
         <div className="ade-sidebar-bottom collapsed">
+          {showSidebarUpdatePill && updateStatus && (
+            <button
+              type="button"
+              className={`ade-icon-btn ade-sidebar-update-icon ${updateStatus.status === "ready" ? "is-ready" : ""}`}
+              data-testid="sidebar-collapsed-update-btn"
+              title={
+                updateStatus.status === "ready"
+                  ? t("update.sidebarReady", { v: updateStatus.latest_version || "" })
+                  : updateStatus.status === "downloading" || updateStatus.status === "verifying"
+                    ? t("update.sidebarDownloading", { pct: Math.round(updateStatus.progress_pct || 0) })
+                    : t("update.sidebarAvailable", { v: updateStatus.latest_version || "" })
+              }
+              tabIndex={sidebarCollapsed ? 0 : -1}
+              onClick={() => setUpdateModalOpen(true)}
+            >
+              {updateStatus.status === "downloading" || updateStatus.status === "verifying" ? (
+                <Loader2 size={14} className="spin" />
+              ) : (
+                <ArrowDownToLine size={14} />
+              )}
+              <span className="ade-sidebar-update-dot" aria-hidden="true" />
+            </button>
+          )}
           <button
             type="button"
             className="ade-icon-btn"
@@ -2832,6 +2868,30 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({
 
         {/* 5. Compact System Footer: Clean Row + Utility Bar */}
         <div className="ade-sidebar-bottom">
+          {showSidebarUpdatePill && updateStatus && (
+            <button
+              type="button"
+              className={`ade-sidebar-update-pill ${updateStatus.status === "ready" ? "is-ready" : ""}`}
+              data-testid="sidebar-update-pill"
+              onClick={() => setUpdateModalOpen(true)}
+            >
+              <span className="ade-sidebar-update-pill-ico" aria-hidden="true">
+                {updateStatus.status === "downloading" || updateStatus.status === "verifying" ? (
+                  <Loader2 size={12.5} className="spin" />
+                ) : (
+                  <ArrowDownToLine size={12.5} />
+                )}
+              </span>
+              <span className="ade-sidebar-update-pill-text">
+                {updateStatus.status === "ready"
+                  ? t("update.sidebarReady", { v: updateStatus.latest_version || "" })
+                  : updateStatus.status === "downloading" || updateStatus.status === "verifying"
+                    ? t("update.sidebarDownloading", { pct: Math.round(updateStatus.progress_pct || 0) })
+                    : t("update.sidebarAvailable", { v: updateStatus.latest_version || "" })}
+              </span>
+              <span className="ade-sidebar-update-dot" aria-hidden="true" />
+            </button>
+          )}
           <div className={`ade-sys-grid ${!showFooterMemoryChip ? "is-single" : ""}`}>
             <div
               className={`ade-sys-memory-slot ${!showFooterMemoryChip ? "is-hidden" : ""}`}

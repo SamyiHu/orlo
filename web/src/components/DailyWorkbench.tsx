@@ -12,6 +12,13 @@ const TerminalDrawer = lazy(() =>
 );
 import { Shield } from "lucide-react";
 import { api } from "../api/client";
+import {
+  applyProviderConfigSelections,
+  cacheProviderConfigOptions,
+  loadProviderConfigCache,
+  loadProviderConfigSelections,
+  saveProviderConfigSelection,
+} from "../utils/providerConfigPrefs";
 import { loadUiPrefs, type TraceDisplayMode } from "../utils/uiPrefs";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
@@ -43,6 +50,7 @@ import { DailyComposerDock } from "../features/daily/DailyComposerDock";
 import { DailyConversationStream } from "../features/daily/DailyConversationStream";
 import { DailyHomeStage } from "../features/daily/DailyHomeStage";
 import { DailySplitPaneHost } from "../features/daily/DailySplitPaneHost";
+import type { SideQuestionQuote } from "../features/daily/SideQuestionPane";
 import { GitContextDrawer } from "../features/daily/GitContextDrawer";
 import { WorkbenchHeader } from "../features/daily/WorkbenchHeader";
 import { useBackgroundTasksAndSwarm } from "../features/daily/useBackgroundTasksAndSwarm";
@@ -233,6 +241,9 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
   const [mdLayoutMode, setMdLayoutMode] = useState<"split" | "full">("split");
   const [previewFileTarget, setPreviewFileTarget] = useState<CodePreviewTarget | null>(null);
   const [codePreviewLayoutMode, setCodePreviewLayoutMode] = useState<"split" | "full">("split");
+  const [sideQuestionOpen, setSideQuestionOpen] = useState<boolean>(false);
+  const [sideQuestionLayoutMode, setSideQuestionLayoutMode] = useState<"split" | "full">("split");
+  const [sideQuestionPendingQuote, setSideQuestionPendingQuote] = useState<SideQuestionQuote | null>(null);
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const drawerRef = useRef<HTMLElement | null>(null);
 
@@ -427,6 +438,7 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
     setSelectedCanvasWfId(null);
     setActiveSplitDocId(null);
     setPreviewFileTarget(null);
+    setSideQuestionOpen(false);
     closePluginSplitPane();
   }, [setSelectedDiffPath, setActiveDiffDetail, closePluginSplitPane]);
 
@@ -576,6 +588,7 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
 
   const {
     compacting,
+    forking,
     lastUserPrompt,
     steeringQueueId,
     removingQueueId,
@@ -601,6 +614,7 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
     handleSwitchWorktree,
     handleLoadEarlierFromServer,
     handleRewindToUserMessage,
+    handleForkSession,
   } = useThreadActions({
     activeThreadId,
     activeDraftKey,
@@ -699,6 +713,78 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
     .map((p) => p.provider_id || p.id || "");
   const isLive = Boolean(detail?.live);
   const workflows = overview?.workflows || [];
+  const { locale, t, pick } = useI18n();
+
+  // Issue #20: Hydrate & probe per-provider config_options (model / reasoning_effort / mode)
+  // on the New Chat Home stage so users can pre-select before Turn 1.
+  const [homeRawConfigOptions, setHomeRawConfigOptions] = useState<ConfigOptionItem[]>(
+    () => loadProviderConfigCache()[defaultPid] || []
+  );
+  const [homeConfigSelections, setHomeConfigSelections] = useState<Record<string, string>>(
+    () => loadProviderConfigSelections()[defaultPid] || {}
+  );
+  const [homeLoadingModels, setHomeLoadingModels] = useState(false);
+
+  useEffect(() => {
+    if (activeThreadId || !defaultPid) return;
+    const cached = loadProviderConfigCache()[defaultPid] || [];
+    setHomeRawConfigOptions(cached);
+    setHomeConfigSelections(loadProviderConfigSelections()[defaultPid] || {});
+
+    const ac = new AbortController();
+    if (cached.length === 0) {
+      setHomeLoadingModels(true);
+    }
+    void api
+      .getProviderConfigOptions(defaultPid, {
+        probe: true,
+        cwd: activeProject?.path || undefined,
+        signal: ac.signal,
+      })
+      .then((res) => {
+        if (ac.signal.aborted) return;
+        const opts = Array.isArray(res?.config_options) ? res.config_options : [];
+        if (opts.length > 0) {
+          cacheProviderConfigOptions(defaultPid, opts);
+          setHomeRawConfigOptions(opts);
+        } else if (cached.length === 0) {
+          setHomeRawConfigOptions([]);
+        }
+      })
+      .catch(() => {
+        // Graceful degradation: never block New Chat Home when provider probe fails
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setHomeLoadingModels(false);
+      });
+    return () => ac.abort();
+  }, [activeThreadId, defaultPid, activeProject?.path]);
+
+  const homeConfigOptions = useMemo(
+    () => applyProviderConfigSelections(homeRawConfigOptions, homeConfigSelections),
+    [homeRawConfigOptions, homeConfigSelections]
+  );
+
+  const handleChangeHomeConfig = useCallback(
+    (cid: string, val: string, label?: string) => {
+      const nextSel = saveProviderConfigSelection(defaultPid, cid, val);
+      setHomeConfigSelections(nextSel);
+      const cidLow = cid.toLowerCase();
+      const friendlyName =
+        cidLow === "model"
+          ? pick("模型", "model")
+          : cidLow === "mode"
+            ? pick("模式", "mode")
+            : cidLow.includes("effort") || cidLow.includes("thought")
+              ? pick("思考深度", "effort")
+              : cid;
+      showToast(
+        pick(`已预选${friendlyName}：${label || val}`, `Pre-selected ${friendlyName}: ${label || val}`),
+        "ok"
+      );
+    },
+    [defaultPid, pick, showToast]
+  );
 
   const openWindow = useWindowStore((s) => s.openWindow);
   const openImageLightbox = useWindowStore((s) => s.openImageLightbox);
@@ -728,7 +814,6 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
   const unpinWidgetInThread = usePluginUiStore((s) => s.unpinWidgetInThread);
   const setBubbleEnabled = usePluginUiStore((s) => s.setBubbleEnabled);
   const setOpenDockPopoverId = usePluginUiStore((s) => s.setOpenDockPopoverId);
-  const { locale, t, pick } = useI18n();
   const policyOptions = getPolicyOptions(locale);
 
   const currentPermissionPolicy = detail?.permission_policy || preferredPermissionPolicy;
@@ -802,7 +887,54 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
     setActiveSplitDocId(null);
     setPreviewFileTarget(null);
     setBgTaskSplitOpen(false);
+    setSideQuestionOpen(false);
   }, [activeSplitPlugin]);
+
+  const openSideQuestion = useCallback(
+    (selectedText?: string, messageExcerpt?: string) => {
+      setSelectedDiffPath(null);
+      setActiveDiffDetail(null);
+      setSelectedCanvasWfId(null);
+      setSplitDocs([]);
+      setActiveSplitDocId(null);
+      setPreviewFileTarget(null);
+      setBgTaskSplitOpen(false);
+      closePluginSplitPane();
+      setSideQuestionLayoutMode("split");
+      setSideQuestionOpen(true);
+      if (selectedText && selectedText.trim()) {
+        setSideQuestionPendingQuote({
+          text: selectedText.trim(),
+          excerpt: messageExcerpt,
+          nonce: Date.now(),
+        });
+      }
+    },
+    [closePluginSplitPane, setActiveDiffDetail, setBgTaskSplitOpen, setSelectedDiffPath]
+  );
+
+  const handleQuoteTextToMainComposer = useCallback(
+    (snippetText: string, customLabel?: string) => {
+      const clean = snippetText.trim();
+      if (!clean) return;
+      const preview = clean.replace(/\s+/g, " ").slice(0, 28);
+      const label = customLabel || `“${preview}${clean.length > 28 ? "…" : ""}”`;
+      const chipId = `code:quote:${Date.now()}`;
+      const chip: ContextChip = {
+        id: chipId,
+        kind: "code",
+        label,
+        value: "quote",
+        snippet: clean.slice(0, 3200),
+      };
+      setComposerDraftChips((prev) => [...prev, chip]);
+      showToast(
+        pick("已引用到主输入框", "Quoted into main composer"),
+        "ok"
+      );
+    },
+    [pick, setComposerDraftChips, showToast]
+  );
 
   const activeSplitKey = selectedDiffPath
     ? `diff:${selectedDiffPath}`
@@ -814,6 +946,8 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
     ? `code:${previewFileTarget.path}:${previewFileTarget.lineTag || ""}`
     : activeSplitPlugin
     ? `plugin:${activeSplitPlugin.tool_id || activeSplitPlugin.id}`
+    : sideQuestionOpen
+    ? "side-question"
     : bgTaskSplitOpen
     ? "bg-tasks"
     : "";
@@ -824,6 +958,7 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
     (Boolean(activeSplitDocId) && splitDocs.length > 0 && mdLayoutMode === "full") ||
     (Boolean(previewFileTarget) && codePreviewLayoutMode === "full") ||
     (Boolean(activeSplitPlugin) && pluginSplitLayoutMode === "full") ||
+    (sideQuestionOpen && sideQuestionLayoutMode === "full") ||
     (bgTaskSplitOpen && bgTaskLayoutMode === "full");
 
   const {
@@ -859,6 +994,44 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
       setActiveDiffDetail(null);
     }, diffLayoutMode === "full");
   }, [requestCloseSplitPane, diffLayoutMode]);
+
+  const handleCloseSideQuestion = useCallback(() => {
+    requestCloseSplitPane(() => {
+      setSideQuestionOpen(false);
+      setSideQuestionPendingQuote(null);
+    }, sideQuestionLayoutMode === "full");
+  }, [requestCloseSplitPane, sideQuestionLayoutMode]);
+
+  // Global Ctrl+E toggle for Side Question when no chat text selection already handled it
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (document.querySelector("dialog[open]")) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== "e") return;
+      e.preventDefault();
+      if (sideQuestionOpen) {
+        handleCloseSideQuestion();
+      } else {
+        openSideQuestion();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleCloseSideQuestion, openSideQuestion, sideQuestionOpen]);
+
+  const sideQuestionProviderOptions = useMemo(
+    () =>
+      providers
+        .map((p) => ({
+          id: String(p.provider_id || p.id || ""),
+          label: p.label || p.name || p.provider_id || p.id,
+          enabled: p.available !== false,
+          available: p.available,
+        }))
+        .filter((p) => Boolean(p.id)),
+    [providers]
+  );
 
   const hasAnySplitMounted = Boolean(activeSplitKey);
   const hasSplitPane = hasAnySplitMounted && !activeSplitIsFull && splitAnimPhase !== "closing";
@@ -1012,6 +1185,16 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
           extractStatus={extractStatus}
           extractingMemory={extractingMemory}
           onExtractMemory={() => void handleExtractMemory()}
+          forking={forking}
+          onForkThread={() => void handleForkSession()}
+          sideQuestionOpen={sideQuestionOpen && splitAnimPhase !== "closing"}
+          onToggleSideQuestion={() => {
+            if (sideQuestionOpen) {
+              handleCloseSideQuestion();
+            } else {
+              openSideQuestion();
+            }
+          }}
           diffFilesCount={diffFiles.length}
           hasQaOutput={Boolean(qaOutput)}
           drawerOpen={drawerOpen}
@@ -1102,6 +1285,9 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
             setConnectError={setConnectError}
             defaultPid={defaultPid}
             setPreferredProviderId={setPreferredProviderId}
+            configOptions={homeConfigOptions}
+            loadingModels={homeLoadingModels}
+            onChangeConfig={handleChangeHomeConfig}
             fallbackProviders={fallbackProviders}
             isAuthErrorText={isAuthErrorText}
             onQuickAuthLogin={handleQuickAuthLogin}
@@ -1199,6 +1385,11 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
               onReviewChanges={handleReviewChanges}
               onSelectChangedFile={handleSelectDiffNav}
               onExpandArtifact={handleExpandArtifact}
+              compacting={compacting || Boolean(detail?.compacting)}
+              onCompactSession={handleCompactSession}
+              onForkFromHere={(seq) => void handleForkSession(seq)}
+              onQuoteSelectionToMain={(sel) => handleQuoteTextToMainComposer(sel)}
+              onOpenSideQuestionWithSelection={(sel, excerpt) => openSideQuestion(sel, excerpt)}
               showToast={showToast}
             />
 
@@ -1361,6 +1552,16 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
         onRemoveBgTask={handleRemoveBgTask}
         onClearFinishedBgTasks={handleClearFinishedBgTasks}
         onBgTaskUpdate={handleBgTaskUpdate}
+        sideQuestionOpen={sideQuestionOpen}
+        sideQuestionLayoutMode={sideQuestionLayoutMode}
+        setSideQuestionLayoutMode={setSideQuestionLayoutMode}
+        sideQuestionPendingQuote={sideQuestionPendingQuote}
+        onClearSideQuestionQuote={() => setSideQuestionPendingQuote(null)}
+        onCloseSideQuestion={handleCloseSideQuestion}
+        sideQuestionProviders={sideQuestionProviderOptions}
+        sideQuestionDefaultProviderId={currentProviderId || defaultPid}
+        parentThreadTitle={detail?.title}
+        onQuoteSideQuestionToMain={(content, label) => handleQuoteTextToMainComposer(content, label)}
         showToast={showToast}
       />
 

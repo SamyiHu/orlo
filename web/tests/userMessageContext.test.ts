@@ -108,4 +108,26 @@ describe("userMessageContext (quoted code chips round-trip)", () => {
     assert.ok(chips[1].id.startsWith("browser:console:"));
     assert.ok(!chips[0].id.startsWith("browser:console:"));
   });
+
+  it("parses and round-trips cross-thread @mention reference bullets cleanly", () => {
+    const raw = [
+      "【附加聚焦上下文】",
+      "- 引用历史会话: `thr_abc1234567` (串口协议方案评审)",
+      "",
+      "基于刚才那场讨论，帮我写出实现方案",
+    ].join("\n");
+
+    const parsed = parseUserMessageContent(raw);
+    assert.equal(parsed.items.length, 1);
+    assert.equal(parsed.items[0].kind, "thread");
+    assert.equal(parsed.items[0].value, "thr_abc1234567");
+    assert.equal(parsed.items[0].label, "串口协议方案评审");
+    assert.equal(parsed.body, "基于刚才那场讨论，帮我写出实现方案");
+
+    const chips = contextItemsToChips(parsed.items);
+    assert.equal(chips[0].id, "thread:thr_abc1234567");
+    assert.equal(chips[0].kind, "thread");
+    assert.equal(chips[0].label, "串口协议方案评审");
+    assert.equal(chips[0].value, "thr_abc1234567");
+  });
 });

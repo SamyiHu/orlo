@@ -1263,10 +1263,49 @@ export const api = {
     }),
   compactSession: (
     sessionId: string,
-    body?: { keep_recent_turns?: number; note?: string; mode?: "auto" | "native" | "rebuild" }
+    body?: {
+      keep_recent_turns?: number;
+      note?: string;
+      mode?: "auto" | "native" | "handoff" | "rebuild";
+    }
   ) =>
     apiFetch<import("../types").CompactSessionResponse>(
       `/api/supervisor/sessions/${encodeURIComponent(sessionId)}/compact`,
+      {
+        method: "POST",
+        body: JSON.stringify(body || {}),
+      }
+    ),
+  getSessionDigest: (sessionId: string, maxChars = 3200) =>
+    apiFetch<import("../types").ThreadDigestResponse>(
+      `/api/supervisor/sessions/${encodeURIComponent(sessionId)}/digest?max_chars=${encodeURIComponent(String(maxChars))}`
+    ),
+  forkSession: (
+    sessionId: string,
+    body?: { up_to_seq?: number; title?: string; provider_id?: string }
+  ) =>
+    apiFetch<import("../types").ForkSessionResponse>(
+      `/api/supervisor/sessions/${encodeURIComponent(sessionId)}/fork`,
+      {
+        method: "POST",
+        body: JSON.stringify(body || {}),
+      }
+    ),
+  createSideQuestion: (
+    parentSessionId: string | null,
+    body?: {
+      provider_id?: string;
+      selection_text?: string;
+      source_message_excerpt?: string;
+      model?: string;
+      project_id?: string;
+      cwd?: string;
+    }
+  ) =>
+    apiFetch<{ session?: import("../types").SupervisorSessionDetail; events?: any[] }>(
+      parentSessionId
+        ? `/api/supervisor/sessions/${encodeURIComponent(parentSessionId)}/side-question`
+        : "/api/supervisor/side-question",
       {
         method: "POST",
         body: JSON.stringify(body || {}),
@@ -2016,6 +2055,7 @@ export const api = {
       disabled_mcp_servers?: string[];
       attachments?: import("../types").ChatAttachment[];
       auto_title?: boolean;
+      config_overrides?: Record<string, string>;
     },
     opts?: { signal?: AbortSignal }
   ) =>
@@ -2029,6 +2069,24 @@ export const api = {
       }),
       signal: opts?.signal,
     }),
+  getProviderConfigOptions: (
+    providerId: string,
+    opts?: { probe?: boolean; refresh?: boolean; cwd?: string; signal?: AbortSignal }
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts?.probe !== undefined) qs.set("probe", opts.probe ? "true" : "false");
+    if (opts?.refresh) qs.set("refresh", "true");
+    if (opts?.cwd) qs.set("cwd", opts.cwd);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<{
+      ok: boolean;
+      provider_id: string;
+      config_options: import("../components/AgentComposer").ConfigOptionItem[];
+      source: string;
+    }>(`/api/supervisor/providers/${encodeURIComponent(providerId)}/config-options${suffix}`, {
+      signal: opts?.signal,
+    });
+  },
   searchThreadMessages: (
     q: string,
     opts?: { projectId?: string; scopeKind?: string; limit?: number; signal?: AbortSignal }
@@ -2169,6 +2227,37 @@ export const api = {
     apiFetch<{ ok: boolean; path: string }>("/api/settings/open-dir", {
       method: "POST",
       body: JSON.stringify({ target }),
+    }),
+  getUpdateStatus: () => apiFetch<import("../types").AppUpdateStatus>("/api/updates/status"),
+  checkForUpdates: (opts?: { auto_download?: boolean; ignore_skipped?: boolean }) =>
+    apiFetch<import("../types").AppUpdateStatus>("/api/updates/check", {
+      method: "POST",
+      body: JSON.stringify(opts || {}),
+    }),
+  downloadUpdate: () =>
+    apiFetch<import("../types").AppUpdateStatus>("/api/updates/download", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  cancelUpdateDownload: () =>
+    apiFetch<import("../types").AppUpdateStatus>("/api/updates/cancel", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  installUpdate: (opts?: { silent?: boolean }) =>
+    apiFetch<import("../types").InstallUpdateResponse>("/api/updates/install", {
+      method: "POST",
+      body: JSON.stringify(opts || {}),
+    }),
+  revealUpdatePackage: () =>
+    apiFetch<{ ok: boolean; path: string }>("/api/updates/reveal", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  updateUpdateConfig: (patch: import("../types").AppUpdateConfigPatch) =>
+    apiFetch<import("../types").AppUpdateStatus>("/api/updates/config", {
+      method: "PUT",
+      body: JSON.stringify(patch),
     }),
   getPrivacyAudit: (limit = 100) =>
     apiFetch<import("../types").PrivacyAuditResponse>(`/api/privacy/audit?limit=${limit}`),

@@ -295,17 +295,18 @@
   opacity: 1;
 }
 
+.ade-usage-quota-pill.tone-default .ade-usage-quota-dot {
+  background: var(--accent);
+  opacity: 1;
+}
+
 .ade-usage-quota-pill.tone-warn .ade-usage-quota-dot {
-  background: #d97706;
+  background: var(--amber);
   opacity: 1;
 }
 
 .ade-usage-quota-pill.tone-warn {
-  color: #b45309;
-}
-
-[data-theme="dark"] .ade-usage-quota-pill.tone-warn {
-  color: #f59e0b;
+  color: var(--amber);
 }
 
 .ade-usage-quota-pill.tone-danger {
