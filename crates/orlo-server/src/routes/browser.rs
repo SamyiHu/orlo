@@ -137,6 +137,8 @@ pub(crate) struct PanelVisibilityBody {
     pub visible: bool,
     #[serde(default)]
     pub tab_id: Option<String>,
+    #[serde(default, alias = "pluginId")]
+    pub plugin_id: Option<String>,
 }
 
 pub(crate) async fn api_browser_status(State(state): State<AppState>) -> Response {
@@ -289,6 +291,26 @@ pub(crate) async fn api_browser_console(
     map_browser_result(host.console(body.tab_id.as_deref(), clear).await)
 }
 
+pub(crate) async fn api_browser_network(
+    State(state): State<AppState>,
+    scope: Option<axum::Extension<BrowserTokenScope>>,
+    Json(body): Json<ConsoleBody>,
+) -> Response {
+    let host = match require_browser(&state) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let clear = body.clear.unwrap_or(false);
+    if clear && matches!(scope, Some(axum::Extension(BrowserTokenScope::ReadOnly))) {
+        return structured_error(
+            StatusCode::FORBIDDEN,
+            "browser_readonly_forbidden",
+            "只读浏览器凭证禁止清空网络日志",
+        );
+    }
+    map_browser_result(host.network(body.tab_id.as_deref(), clear).await)
+}
+
 pub(crate) async fn api_browser_viewport(
     State(state): State<AppState>,
     Json(body): Json<BrowserSetViewportReq>,
@@ -386,8 +408,12 @@ pub(crate) async fn api_browser_panel(
         );
     }
     map_browser_result(
-        host.set_panel_visibility(body.visible, body.tab_id.as_deref())
-            .await,
+        host.set_panel_visibility_for_plugin(
+            body.visible,
+            body.tab_id.as_deref(),
+            body.plugin_id.as_deref(),
+        )
+        .await,
     )
 }
 

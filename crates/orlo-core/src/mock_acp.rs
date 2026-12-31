@@ -803,7 +803,7 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
 
     // 2b. Echo full prompt context for deterministic handoff/switch verification
     if lower_user.contains("echo_context") {
-        let preview: String = full_text.chars().take(1800).collect();
+        let preview: String = full_text.chars().take(4000).collect();
         reply_parts.push(format!(
             "[CTX_ECHO chars={}]\n{}",
             full_text.chars().count(),
@@ -936,6 +936,12 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
             .ok()
             .and_then(|re| re.captures(&full_text).map(|c| c[1].trim().to_string()))
             .unwrap_or_default();
+        let ws_dir_opt = regex::Regex::new(r"WORKSPACE_DIR\s*=\s*([^\r\n]+)")
+            .ok()
+            .and_then(|re| re.captures(&full_text).map(|c| c[1].trim().to_string()))
+            .filter(|s| !s.is_empty());
+        let reply_only_report = lower_full.contains("[mock:report_reply_only]");
+        let stray_ws_report = lower_full.contains("[mock:stray_ws_report]");
         let _ = std::fs::create_dir_all(&out_dir);
         let mut produced = serde_json::Map::new();
         if let Some(cmap) = contract.as_object() {
@@ -945,6 +951,20 @@ async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
                     .and_then(|v| v.as_str())
                     .unwrap_or("string");
                 match stype {
+                    "report_ref" if reply_only_report => {
+                        produced.insert(key.clone(), json!(format!("{}.md", key)));
+                    }
+                    "report_ref" if stray_ws_report => {
+                        let fname = format!("{}.md", key);
+                        if let Some(ref wdir) = ws_dir_opt {
+                            let stray_path = std::path::PathBuf::from(wdir).join(&fname);
+                            let _ = std::fs::write(
+                                &stray_path,
+                                format!("# Stray Report {}\n\nRescued from workspace root.\n", key),
+                            );
+                        }
+                        produced.insert(key.clone(), json!(fname));
+                    }
                     "file_path" | "artifact_ref" | "report_ref" => {
                         let ext = spec
                             .get("accept")

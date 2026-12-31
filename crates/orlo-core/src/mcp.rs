@@ -772,6 +772,7 @@ pub fn resolve_plugin_client_script(data_dir: &Path, tool_id: &str) -> Option<Pa
 
 struct BridgeWorker {
     script_path: PathBuf,
+    env_sig: String,
     child: Child,
     stdin: ChildStdin,
     stdout_lines: Lines<BufReader<ChildStdout>>,
@@ -779,7 +780,12 @@ struct BridgeWorker {
 }
 
 impl BridgeWorker {
-    fn spawn(py_path: &Path, script_path: &Path) -> Result<Self, McpError> {
+    fn spawn(
+        py_path: &Path,
+        script_path: &Path,
+        extra_env: &[(String, String)],
+        env_sig: String,
+    ) -> Result<Self, McpError> {
         let mut cmd = Command::new(py_path);
         cmd.arg(script_path)
             .arg("--serve")
@@ -787,6 +793,9 @@ impl BridgeWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
         #[cfg(target_os = "windows")]
         {
             const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -806,6 +815,7 @@ impl BridgeWorker {
         let stdout_lines = BufReader::new(stdout).lines();
         Ok(Self {
             script_path: script_path.to_path_buf(),
+            env_sig,
             child,
             stdin,
             stdout_lines,
@@ -928,15 +938,46 @@ impl PluginBridgePool {
         tool_id: &str,
         payload: Value,
     ) -> Result<Value, McpError> {
+        self.invoke_with_env(data_dir, tool_id, payload, &[]).await
+    }
+
+    pub async fn invoke_with_env(
+        &self,
+        data_dir: &Path,
+        tool_id: &str,
+        payload: Value,
+        extra_env: &[(String, String)],
+    ) -> Result<Value, McpError> {
         if !payload.is_object() {
             return Err(McpError::bad_request("Bridge request body must be a JSON object"));
         }
+        let timeout_secs = payload
+            .get("timeout_sec")
+            .and_then(|v| v.as_u64())
+            .map(|s| s.clamp(5, 300))
+            .unwrap_or(25);
         let script_path = resolve_plugin_bridge_script(data_dir, tool_id)?;
         let (dirs, _) = augmented_search_dirs(data_dir);
         let py_path = find_executable_in_dirs("python", &dirs)
             .or_else(|| find_executable_in_dirs("python3", &dirs))
             .or_else(|| find_executable_in_dirs("py", &dirs))
             .ok_or_else(|| McpError::internal("Python interpreter not found for external bridge plugin"))?;
+
+        let mut env_pairs: Vec<(String, String)> = vec![
+            ("ORLO_ROOT".to_string(), norm_slash(&fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()))),
+            ("ORLO_PLUGIN_ID".to_string(), tool_id.trim().to_string()),
+        ];
+        for (k, v) in extra_env {
+            if !k.trim().is_empty() {
+                env_pairs.push((k.clone(), v.clone()));
+            }
+        }
+        env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let env_sig = env_pairs
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect::<Vec<_>>()
+            .join("\n");
 
         let req_line = format!(
             "{}\n",
@@ -946,21 +987,21 @@ impl PluginBridgePool {
         let slot = self.slot_for(tool_id).await;
         let mut guard = slot.lock().await;
 
-        // Try warm worker first; if it fails (crashed/closed), respawn once transparently
+        // Try warm worker first; if it fails (crashed/closed/env changed), respawn once transparently
         for attempt in 0..2 {
             let need_spawn = match guard.as_mut() {
-                Some(w) => !(w.script_path == script_path && w.is_alive()),
+                Some(w) => !(w.script_path == script_path && w.env_sig == env_sig && w.is_alive()),
                 None => true,
             };
             if need_spawn {
                 if let Some(mut old) = guard.take() {
                     let _ = old.child.kill().await;
                 }
-                *guard = Some(BridgeWorker::spawn(&py_path, &script_path)?);
+                *guard = Some(BridgeWorker::spawn(&py_path, &script_path, &env_pairs, env_sig.clone())?);
             }
             let worker = guard.as_mut().expect("worker spawned");
             worker.last_used = Instant::now();
-            let res = tokio::time::timeout(Duration::from_secs(25), worker.roundtrip(&req_line)).await;
+            let res = tokio::time::timeout(Duration::from_secs(timeout_secs), worker.roundtrip(&req_line)).await;
             match res {
                 Ok(Ok(line)) => {
                     worker.last_used = Instant::now();
@@ -981,7 +1022,7 @@ impl PluginBridgePool {
                     if let Some(mut hung) = guard.take() {
                         let _ = hung.child.kill().await;
                     }
-                    return Err(McpError::internal("Bridge script timed out (>25s)"));
+                    return Err(McpError::internal(format!("Bridge script timed out (>{}s)", timeout_secs)));
                 }
             }
         }
@@ -1641,7 +1682,15 @@ impl PluginProbeManager {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
         {
-            return Self::probe_visio_bridge(data_dir, script, do_live).await;
+            let outcome = Self::probe_visio_bridge(data_dir, script, do_live).await;
+            if outcome.status == "OFFLINE" && resolve_plugin_client_script(data_dir, tid).is_some() {
+                return ProbeOutcome {
+                    status: "ONLINE".to_string(),
+                    latency_ms: Some(0),
+                    detail: format!("原生模块就绪（{}）", outcome.detail),
+                };
+            }
+            return outcome;
         }
         if resolve_plugin_client_script(data_dir, tid).is_some()
             && cfg.get("web_url").and_then(|v| v.as_str()).map(str::trim).unwrap_or("").is_empty()

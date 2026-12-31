@@ -15,9 +15,11 @@ import { useGraphStore, type StudioTab } from "../stores/graphStore";
 import { usePluginUiStore } from "../stores/pluginUiStore";
 import { useRunStore } from "../stores/runStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
+import { clearNativeSurfaceRect, registerNativeSurfaceRect } from "../utils/overlayOcclusion";
 import type {
   ComposerContextChipInput,
   EmbeddedWebviewConsoleEntry,
+  EmbeddedWebviewNetworkEntry,
   EmbeddedWebviewPickedElement,
   EmbeddedWebviewScreenshotResult,
   EmbeddedWebviewSnapshot,
@@ -293,6 +295,10 @@ function createScopedWindow(onModuleLoad: (mod: any) => void): Window {
   });
 }
 
+// Strictly monotonic across plugin mounts, reloads, and split-pane switches so a newly
+// mounted host never emits a lower `seq` than the previous host's last applied bounds.
+let globalEmbeddedBoundsSyncSeq = 0;
+
 async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<LoadedDshPlugin> {
   await waitForBackendReady();
   const url = appendAuthToken(`/api/plugins/${encodeURIComponent(pluginId)}/client.js`);
@@ -402,6 +408,78 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
           },
         });
       }),
+    pickFile: (opts?: {
+      title?: string;
+      accept?: string[];
+      initialPath?: string;
+    }) =>
+      new Promise<string | null>((resolve) => {
+        let settled = false;
+        const finish = (val: string | null) => {
+          if (settled) return;
+          settled = true;
+          resolve(val);
+        };
+        const unsub = useRunStore.subscribe((state, prev) => {
+          if (prev.fsPicker && !state.fsPicker) {
+            unsub();
+            window.setTimeout(() => finish(null), 0);
+          }
+        });
+        useRunStore.getState().openFsPicker({
+          title: opts?.title || "选择本地文件",
+          initialPath: opts?.initialPath || getActiveWorkspacePath() || undefined,
+          mode: "file",
+          accept: Array.isArray(opts?.accept) && opts.accept.length > 0 ? opts.accept : undefined,
+          onPick: (picked) => {
+            unsub();
+            finish(picked);
+          },
+        });
+      }),
+    readTextFile: async (
+      filePath: string
+    ): Promise<{
+      ok: boolean;
+      path?: string;
+      name?: string;
+      content?: string;
+      is_binary?: boolean;
+      is_truncated?: boolean;
+      error?: string;
+    }> => {
+      const cleanPath = String(filePath || "").trim();
+      if (!cleanPath) return { ok: false, error: "文件路径为空" };
+      const slashNorm = cleanPath.replace(/\\/g, "/");
+      const lastSlash = slashNorm.lastIndexOf("/");
+      const parentDir = lastSlash > 0 ? slashNorm.slice(0, lastSlash) : getActiveWorkspacePath();
+      const qs = new URLSearchParams({ path: cleanPath });
+      if (parentDir) qs.set("cwd", parentDir);
+      const url = resolveApiUrl(`/api/fs/preview?${qs.toString()}`);
+      const headers: Record<string, string> = {};
+      const tok = getAuthToken();
+      if (tok) headers["Authorization"] = `Bearer ${tok}`;
+      try {
+        const resp = await window.fetch(url, { headers });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data?.ok === false) {
+          return {
+            ok: false,
+            error: String(data?.message || data?.error || `HTTP ${resp.status}`),
+          };
+        }
+        return {
+          ok: true,
+          path: data.path,
+          name: data.name,
+          content: typeof data.content === "string" ? data.content : "",
+          is_binary: Boolean(data.is_binary),
+          is_truncated: Boolean(data.is_truncated),
+        };
+      } catch (err: any) {
+        return { ok: false, error: err?.message || String(err) };
+      }
+    },
   };
 
   const activeSubs = new Set<() => void>();
@@ -664,6 +742,7 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
       rect: NativeDockRectInput,
       opts?: { launchIfNeeded?: boolean; locked?: boolean }
     ): Promise<NativeWindowDockStatus> => {
+      registerNativeSurfaceRect(pluginId, rect);
       const invoke = getTauriInvoke();
       if (!invoke) return unsupportedDockStatus(pluginId);
       const { viewportWidth, viewportHeight } = resolveViewportDims(rect);
@@ -683,6 +762,7 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
       rect: NativeDockRectInput | null,
       visible: boolean
     ): Promise<NativeWindowDockStatus> => {
+      if (rect) registerNativeSurfaceRect(pluginId, rect);
       const invoke = getTauriInvoke();
       if (!invoke) return unsupportedDockStatus(pluginId);
       const { viewportWidth, viewportHeight } = resolveViewportDims(rect);
@@ -709,6 +789,7 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
       restoreFocusOrOpts?: boolean | { restoreFocus?: boolean; hideTarget?: boolean },
       hideTargetArg?: boolean
     ): Promise<NativeWindowDockStatus> => {
+      clearNativeSurfaceRect(pluginId);
       const invoke = getTauriInvoke();
       if (!invoke) return unsupportedDockStatus(pluginId);
       const restoreFocus =
@@ -755,7 +836,6 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
     },
   };
 
-  let boundsSyncSeq = 0;
   let boundsInFlight = false;
   let pendingBoundsCall: {
     rect: NativeDockRectInput | null;
@@ -878,6 +958,7 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
       rect: NativeDockRectInput | null,
       visible: boolean
     ): Promise<EmbeddedWebviewState> => {
+      if (rect) registerNativeSurfaceRect(pluginId, rect);
       const invoke = getTauriInvoke();
       if (!invoke) return Promise.resolve(unsupportedEmbeddedWebviewState());
 
@@ -924,8 +1005,8 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
           });
       };
 
-      boundsSyncSeq += 1;
-      const mySeq = boundsSyncSeq;
+      globalEmbeddedBoundsSyncSeq += 1;
+      const mySeq = globalEmbeddedBoundsSyncSeq;
       return new Promise<EmbeddedWebviewState>((resolve, reject) => {
         if (!boundsInFlight) {
           boundsInFlight = true;
@@ -972,6 +1053,9 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
     snapshot: async (opts?: {
       tabId?: string | null;
       maxChars?: number;
+      maxElements?: number;
+      viewportOnly?: boolean;
+      includeFrames?: boolean;
     }): Promise<EmbeddedWebviewSnapshot> => {
       const invoke = getTauriInvoke();
       if (!invoke) {
@@ -981,6 +1065,9 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
         pluginId,
         tabId: opts?.tabId ?? null,
         maxChars: opts?.maxChars ?? null,
+        maxElements: opts?.maxElements ?? null,
+        viewportOnly: opts?.viewportOnly ?? null,
+        includeFrames: opts?.includeFrames ?? null,
       });
     },
     act: async (req: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -992,9 +1079,23 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
           error: "Built-in embedded browser requires Orlo Desktop",
         };
       }
+      const r = req || {};
       return invoke<Record<string, unknown>>("embedded_webview_act", {
         pluginId,
-        ...(req || {}),
+        tabId: (r.tabId ?? r.tab_id ?? null) as string | null,
+        action: (r.action ?? null) as string | null,
+        targetRef: (r.targetRef ?? r.target_ref ?? null) as string | null,
+        selector: (r.selector ?? null) as string | null,
+        text: (r.text ?? null) as string | null,
+        key: (r.key ?? null) as string | null,
+        x: (r.x ?? null) as number | null,
+        y: (r.y ?? null) as number | null,
+        deltaY: (r.deltaY ?? r.delta_y ?? null) as number | null,
+        timeoutMs: (r.timeoutMs ?? r.timeout_ms ?? null) as number | null,
+        idleMs: (r.idleMs ?? r.idle_ms ?? null) as number | null,
+        actions: (r.actions ?? null) as unknown,
+        snapshotAfter: (r.snapshotAfter ?? r.snapshot_after ?? null) as boolean | null,
+        delayMs: (r.delayMs ?? r.delay_ms ?? null) as number | null,
       });
     },
     eval: async (
@@ -1020,6 +1121,22 @@ async function loadDshPlugin(pluginId: string, routePrefix: string): Promise<Loa
       const invoke = getTauriInvoke();
       if (!invoke) return { supported: false, entries: [], error_count: 0 };
       return invoke("embedded_webview_console", {
+        pluginId,
+        tabId: opts?.tabId ?? null,
+        clear: Boolean(opts?.clear),
+      });
+    },
+    network: async (opts?: {
+      tabId?: string | null;
+      clear?: boolean;
+    }): Promise<{
+      supported?: boolean;
+      entries: EmbeddedWebviewNetworkEntry[];
+      count?: number;
+    }> => {
+      const invoke = getTauriInvoke();
+      if (!invoke) return { supported: false, entries: [], count: 0 };
+      return invoke("embedded_webview_network", {
         pluginId,
         tabId: opts?.tabId ?? null,
         clear: Boolean(opts?.clear),
@@ -1287,6 +1404,7 @@ export const DshPluginHost: React.FC<{
       if (entry && entry.ownerToken === token) {
         entry.ownerToken = null;
         entry.runtime = null;
+        clearNativeSurfaceRect(pluginId);
         notifySplitRuntimeListeners(pluginId);
       }
     };

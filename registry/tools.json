@@ -17,8 +17,8 @@
     },
     "ego-browser": {
       "enabled": false,
-      "label": "协同浏览器（内置 / Ego lite）",
-      "description": "双引擎协同浏览器：默认使用桌面端内置浏览器（多标签、独立登录空间、元素点选引用、控制台抓取、orlo_browser_* AI 自动化），也可切换为本机 Ego lite 原生窗口贴合（在 local.overrides.json 中启用并绑定本机 ego-browser）",
+      "label": "内置协同浏览器",
+      "description": "桌面端原生内置协同浏览器：多标签、独立登录空间、元素点选引用、控制台与网络请求抓取、弹窗防卡死接管、单标签独立视口、下载等待以及 orlo_browser_* AI 自动化",
       "web_url": null,
       "bridge_script": null,
       "client_script": "plugins/ego-browser/client.js",
@@ -45,16 +45,6 @@
         "bubble_enabled": false,
         "nav_icon": "globe",
         "tool_prefixes": [
-          "space_open",
-          "code_run",
-          "code_poll",
-          "code_kill",
-          "device_list",
-          "device_rename",
-          "device_skill",
-          "file_upload",
-          "file_download",
-          "ego_",
           "orlo_browser_",
           "wf_browser_"
         ],
@@ -63,29 +53,6 @@
       },
       "embedded_webview": {
         "enabled": true
-      },
-      "native_dock": {
-        "exe_names": [
-          "ego.exe"
-        ],
-        "window_classes": [
-          "Chrome_WidgetWin_1"
-        ],
-        "env_exe_vars": [
-          "EGO_BROWSER_EXE"
-        ],
-        "env_cli_vars": [
-          "EGO_BROWSER_BIN"
-        ],
-        "search_subpaths": [
-          "Citro Labs/ego lite/Application/ego.exe"
-        ],
-        "cli_subpaths": [
-          "Citro Labs/ego lite/Application/Current/ego-browser.exe"
-        ],
-        "cli_versioned_parent": "Citro Labs/ego lite/Application",
-        "cli_exe_name": "ego-browser.exe",
-        "launch_args": []
       },
       "mcp": null
     },

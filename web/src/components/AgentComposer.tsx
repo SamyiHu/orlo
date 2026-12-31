@@ -1328,27 +1328,35 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
 
   const localizeConfigOptionLabel = (val: string, rawName: string): string => {
     const trimmed = (rawName || "").trim();
-    const low = trimmed.toLowerCase();
+    const lowName = trimmed.toLowerCase();
+    const lowVal = (val || "").trim().toLowerCase();
     if (isEn) {
-      if (val === "" && (low === "provider default" || low === "default")) return "Default";
+      if (val === "" && (lowName === "provider default" || lowName === "default")) return "Default";
       return trimmed;
     }
-    if (val === "" && (low === "provider default" || low === "default")) return "默认深度";
+    if (val === "" && (lowName === "provider default" || lowName === "default")) return "默认深度";
     const zhEffortMap: Record<string, string> = {
       "provider default": "默认深度",
       default: "默认",
       auto: "自动",
+      "accept edits": "接受编辑",
+      "accept-edits": "接受编辑",
+      accept_edits: "接受编辑",
+      plan: "规划",
+      "plan mode": "规划",
+      ask: "询问",
       off: "关闭",
       none: "无",
       minimal: "极简",
       low: "低",
       medium: "中",
       high: "高",
+      extra: "超高",
       xhigh: "超高",
       "extra high": "超高",
       max: "最高",
     };
-    return zhEffortMap[low] || trimmed;
+    return zhEffortMap[lowName] || zhEffortMap[lowVal] || trimmed;
   };
 
   const flattenConfigOptions = (opt: ConfigOptionItem): SelectOption[] => {

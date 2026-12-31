@@ -3474,6 +3474,44 @@ fn agent_artifact_preview_roots() -> Vec<PathBuf> {
         .collect()
 }
 
+fn user_media_preview_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let home = crate::paths::user_home_dir();
+    if home != "." && !home.trim().is_empty() {
+        let home_path = PathBuf::from(home);
+        for sub in ["Downloads", "Videos", "Pictures"] {
+            let p = home_path.join(sub);
+            if p.is_dir() {
+                roots.push(canonical_for_compare(&p));
+            }
+        }
+    }
+    if let Ok(od) = std::env::var("OneDrive") {
+        let od_trimmed = od.trim();
+        if !od_trimmed.is_empty() {
+            let od_path = PathBuf::from(od_trimmed);
+            for sub in ["Downloads", "Pictures", "Videos"] {
+                let p = od_path.join(sub);
+                if p.is_dir() {
+                    roots.push(canonical_for_compare(&p));
+                }
+            }
+        }
+    }
+    roots
+}
+
+fn is_safe_readonly_binary_media(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if name.to_ascii_lowercase().ends_with(".svg") {
+        return false;
+    }
+    let (kind, _) = detect_preview_kind_and_mime(name);
+    matches!(kind, "video" | "audio" | "image")
+}
+
 fn resolve_allowed_local_file_with_cwd(
     data_dir: &Path,
     cwd: Option<&Path>,
@@ -3600,9 +3638,18 @@ fn resolve_allowed_local_file_with_cwd(
             readonly_roots.push(canonical_for_compare(c));
         }
         readonly_roots.extend(agent_artifact_preview_roots());
-        readonly_roots
+        let in_readonly_roots = readonly_roots
             .iter()
-            .any(|root| canon_target.starts_with(root))
+            .any(|root| canon_target.starts_with(root));
+        if in_readonly_roots {
+            true
+        } else if is_safe_readonly_binary_media(&canon_target) {
+            user_media_preview_roots()
+                .iter()
+                .any(|root| canon_target.starts_with(root))
+        } else {
+            false
+        }
     } else {
         false
     };
@@ -4546,6 +4593,18 @@ mod tests {
             65536,
         )
         .is_err());
+
+        // Safe read-only media classifier for user Downloads/Videos/Pictures preview:
+        // allows non-SVG binary video/audio/image only, blocking HTML/SVG/text/secrets/scripts.
+        assert!(is_safe_readonly_binary_media(Path::new("clip.mp4")));
+        assert!(is_safe_readonly_binary_media(Path::new("clip.WEBM")));
+        assert!(is_safe_readonly_binary_media(Path::new("frame.png")));
+        assert!(is_safe_readonly_binary_media(Path::new("voice.mp3")));
+        assert!(!is_safe_readonly_binary_media(Path::new("vector.svg")));
+        assert!(!is_safe_readonly_binary_media(Path::new("page.html")));
+        assert!(!is_safe_readonly_binary_media(Path::new("notes.txt")));
+        assert!(!is_safe_readonly_binary_media(Path::new(".env")));
+        assert!(!is_safe_readonly_binary_media(Path::new("run.ps1")));
 
         let _ = fs::remove_dir_all(&base);
     }

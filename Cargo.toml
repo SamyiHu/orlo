@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.4.2"
+version = "1.4.3"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/SamyiHu/orlo"
@@ -29,4 +29,6 @@ panic = "abort"
 strip = true
 
 [profile.release.build-override]
+opt-level = 0
 debug = 2
+strip = false

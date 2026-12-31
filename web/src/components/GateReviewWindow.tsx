@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AutoGrowTextarea } from "./AutoGrowTextarea";
+import { SelectPopover } from "./SelectPopover";
 import {
   Check,
   Copy,
@@ -511,6 +512,8 @@ export const GateReviewWindow: React.FC<GateReviewWindowProps> = ({ windowId, ru
             {editableList.map((k) => {
               const meta = fieldMeta[k] || {};
               const isFileDrop = meta.kind === "file_drop" || meta.kind === "file_path";
+              const isEnum = meta.kind === "enum" && Array.isArray(meta.options) && meta.options.length > 0;
+              const isBool = meta.kind === "boolean";
               const acceptList: string[] = Array.isArray(meta.accept) ? meta.accept : [];
               const acceptAttr = acceptList.join(",");
               const isDragging = dragField === k;
@@ -614,6 +617,42 @@ export const GateReviewWindow: React.FC<GateReviewWindowProps> = ({ windowId, ru
                           <span>浏览本机</span>
                         </button>
                       </div>
+                    </div>
+                  ) : isEnum ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <SelectPopover
+                        size="sm"
+                        value={editedFields[k] ?? String(meta.options[0] ?? "")}
+                        options={meta.options.map((opt: any) => ({
+                          value: String(opt),
+                          label: String(opt),
+                        }))}
+                        onChange={(val) => setEditedFields((s) => ({ ...s, [k]: val }))}
+                        ariaLabel={meta.label || k}
+                      />
+                      {meta.placeholder && (
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                          {meta.placeholder}
+                        </div>
+                      )}
+                    </div>
+                  ) : isBool ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <SelectPopover
+                        size="sm"
+                        value={(editedFields[k] ?? "false").toLowerCase() === "true" ? "true" : "false"}
+                        options={[
+                          { value: "true", label: "true · 开启" },
+                          { value: "false", label: "false · 关闭" },
+                        ]}
+                        onChange={(val) => setEditedFields((s) => ({ ...s, [k]: val }))}
+                        ariaLabel={meta.label || k}
+                      />
+                      {meta.placeholder && (
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                          {meta.placeholder}
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <input

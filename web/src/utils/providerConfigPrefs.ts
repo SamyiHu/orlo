@@ -95,16 +95,47 @@ export function loadProviderConfigCache(): Record<string, ConfigOptionItem[]> {
   }
 }
 
+export function extractActiveModelValue(options: ConfigOptionItem[] | null | undefined): string {
+  if (!Array.isArray(options)) return "";
+  const modelOpt = options.find(
+    (o) =>
+      o &&
+      (String(o.category || "").toLowerCase() === "model" ||
+        String(o.id || "").toLowerCase() === "model")
+  );
+  return typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue.trim() : "";
+}
+
+export function loadProviderConfigCacheForModel(
+  providerId: string | null | undefined,
+  modelId?: string | null
+): ConfigOptionItem[] {
+  const pid = (providerId || "").trim();
+  if (!pid) return [];
+  const cache = loadProviderConfigCache();
+  const mid = (modelId || "").trim();
+  if (mid) {
+    const scoped = cache[`${pid}::model::${mid}`];
+    if (Array.isArray(scoped) && scoped.length > 0) return scoped;
+  }
+  return cache[pid] || [];
+}
+
 export function cacheProviderConfigOptions(
   providerId: string | null | undefined,
-  options: ConfigOptionItem[] | null | undefined
+  options: ConfigOptionItem[] | null | undefined,
+  modelId?: string | null
 ): Record<string, ConfigOptionItem[]> {
   const pid = (providerId || "").trim();
   const current = loadProviderConfigCache();
   if (!pid || !Array.isArray(options) || options.length === 0) {
     return current;
   }
-  const next = { ...current, [pid]: options };
+  const activeModel = extractActiveModelValue(options) || (modelId || "").trim();
+  const next: Record<string, ConfigOptionItem[]> = { ...current, [pid]: options };
+  if (activeModel) {
+    next[`${pid}::model::${activeModel}`] = options;
+  }
   try {
     if (typeof window !== "undefined" && window.localStorage) {
       window.localStorage.setItem(PROVIDER_CONFIG_OPTIONS_CACHE_KEY, JSON.stringify(next));

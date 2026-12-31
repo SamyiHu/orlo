@@ -61,6 +61,7 @@ interface RunState {
   focusBot: (botId: string | null) => void;
 
   refreshOverview: () => Promise<OverviewData | null>;
+  refreshInboxCount: () => Promise<number>;
   refreshRuns: () => Promise<void>;
   refreshBots: () => Promise<void>;
   toggleBotEnabled: (botId: string, enabled: boolean) => Promise<boolean>;
@@ -83,6 +84,7 @@ interface RunState {
 
 let nextToastId = 1;
 let refreshDebounce: ReturnType<typeof setTimeout> | null = null;
+let inboxRefreshDebounce: ReturnType<typeof setTimeout> | null = null;
 let threadRefreshDebounce: ReturnType<typeof setTimeout> | null = null;
 let delegationRefreshDebounce: ReturnType<typeof setTimeout> | null = null;
 let activeEventReconnect: (() => void) | null = null;
@@ -166,6 +168,24 @@ export const useRunStore = create<RunState>((set, get) => ({
     set({ overviewError: msg });
     get().showToast(`加载引擎与插件状态失败：${msg}`, "error");
     return null;
+  },
+
+  refreshInboxCount: async () => {
+    try {
+      const res = await api.getInbox();
+      const nextCount = typeof res.total === "number" ? res.total : (res.items?.length ?? 0);
+      set((s) =>
+        s.overview && s.overview.inbox_count !== nextCount
+          ? { overview: { ...s.overview, inbox_count: nextCount } }
+          : s
+      );
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("wf:inbox-items-synced", { detail: res }));
+      }
+      return nextCount;
+    } catch {
+      return get().overview?.inbox_count || 0;
+    }
   },
 
   refreshRuns: async () => {
@@ -289,6 +309,7 @@ export const useRunStore = create<RunState>((set, get) => ({
       });
       await get().selectRun(runId);
       void get().refreshRuns();
+      void get().refreshInboxCount();
       const label = decision === "approve" ? "已批准放行" : decision === "rework" ? "已打回重做" : "已拒绝中止";
       get().showToast(label, "ok");
       return run;
@@ -314,6 +335,7 @@ export const useRunStore = create<RunState>((set, get) => ({
       await api.cancelRun(runId, "Cancelled from Studio");
       await get().selectRun(runId);
       void get().refreshRuns();
+      void get().refreshInboxCount();
       get().showToast("已请求中止运行", "info");
     } catch (err: any) {
       get().showToast(err?.message || "中止失败", "error");
@@ -336,6 +358,7 @@ export const useRunStore = create<RunState>((set, get) => ({
       await api.deleteRun(runId);
       if (get().activeRun?.run_id === runId) set({ activeRun: null });
       void get().refreshRuns();
+      void get().refreshInboxCount();
       get().showToast(`已删除运行 ${runId}`, "info");
     } catch (err: any) {
       get().showToast(err?.message || "删除失败", "error");
@@ -355,6 +378,38 @@ export const useRunStore = create<RunState>((set, get) => ({
   connectEvents: () => {
     let es: EventSource | null = null;
     let closed = false;
+
+    const scheduleInboxSync = () => {
+      if (inboxRefreshDebounce) clearTimeout(inboxRefreshDebounce);
+      inboxRefreshDebounce = setTimeout(() => {
+        inboxRefreshDebounce = null;
+        if (!closed) void get().refreshInboxCount();
+      }, 60);
+    };
+
+    const onOptimisticInboxDelta = (ev: Event) => {
+      if (closed) return;
+      const detail = (ev as CustomEvent<{ delta?: number; reconcile?: boolean }>)?.detail;
+      const delta = typeof detail?.delta === "number" ? detail.delta : 0;
+      if (delta !== 0) {
+        set((s) =>
+          s.overview
+            ? {
+                overview: {
+                  ...s.overview,
+                  inbox_count: Math.max(0, (s.overview.inbox_count || 0) + delta),
+                },
+              }
+            : s
+        );
+      }
+      if (detail?.reconcile) {
+        scheduleInboxSync();
+      }
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("wf:inbox-optimistic-delta", onOptimisticInboxDelta);
+    }
 
     const openStream = () => {
       if (closed) return;
@@ -407,6 +462,10 @@ export const useRunStore = create<RunState>((set, get) => ({
           }
           if (type === "overview_updated") {
             void get().refreshOverview();
+            return;
+          }
+          if (type === "inbox_updated") {
+            scheduleInboxSync();
             return;
           }
           if (type === "theme_updated") {
@@ -469,6 +528,7 @@ export const useRunStore = create<RunState>((set, get) => ({
                 }
               );
             }
+            scheduleInboxSync();
             scheduleSync(true);
             return;
           }
@@ -481,6 +541,9 @@ export const useRunStore = create<RunState>((set, get) => ({
               useWorkbenchStore.getState().patchThreadStatus(sid, st, title);
             } else if (sid && title) {
               useWorkbenchStore.getState().patchThreadTitle(sid, title);
+            }
+            if ((get().overview?.inbox_count || 0) > 0 && st && st !== "WAITING_PERMISSION") {
+              scheduleInboxSync();
             }
             if (scopeKind === "bot" || sid.startsWith("sub_")) {
               if (delegationRefreshDebounce) clearTimeout(delegationRefreshDebounce);
@@ -516,7 +579,13 @@ export const useRunStore = create<RunState>((set, get) => ({
             return;
           }
           if (type === "workflows_updated" || type === "proposal_updated") {
+            scheduleInboxSync();
             scheduleSync(true);
+            return;
+          }
+          if (type === "bot_run_updated") {
+            scheduleInboxSync();
+            void get().refreshBots();
             return;
           }
           if (type === "external_db_changed") {
@@ -529,6 +598,7 @@ export const useRunStore = create<RunState>((set, get) => ({
               src.startsWith("plugin") ||
               src.startsWith("serialkit") ||
               src.startsWith("workflow");
+            scheduleInboxSync();
             scheduleSync(needsOverview);
           }
         } catch {
@@ -547,6 +617,13 @@ export const useRunStore = create<RunState>((set, get) => ({
 
     return () => {
       closed = true;
+      if (inboxRefreshDebounce) {
+        clearTimeout(inboxRefreshDebounce);
+        inboxRefreshDebounce = null;
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("wf:inbox-optimistic-delta", onOptimisticInboxDelta);
+      }
       if (activeEventReconnect === reconnect) activeEventReconnect = null;
       es?.close();
       es = null;

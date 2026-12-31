@@ -1423,6 +1423,7 @@ async fn main() {
                                 "--space" => { body.insert("space".to_string(), json!(next_flag_val(rest, &mut i, "--space"))); }
                                 "--new-tab" => { body.insert("new_tab".to_string(), json!(true)); }
                                 "--no-reveal" => { body.insert("reveal".to_string(), json!(false)); }
+                                "--plugin-id" => { body.insert("plugin_id".to_string(), json!(next_flag_val(rest, &mut i, "--plugin-id"))); }
                                 other if !other.starts_with("--") && !body.contains_key("url") => {
                                     body.insert("url".to_string(), json!(other));
                                 }
@@ -1438,8 +1439,10 @@ async fn main() {
                     body.insert("visible".to_string(), json!(true));
                     let mut i = 0;
                     while i < rest.len() {
-                        if rest[i] == "--tab" {
-                            body.insert("tab_id".to_string(), json!(next_flag_val(rest, &mut i, "--tab")));
+                        match rest[i].as_str() {
+                            "--tab" => { body.insert("tab_id".to_string(), json!(next_flag_val(rest, &mut i, "--tab"))); }
+                            "--plugin-id" => { body.insert("plugin_id".to_string(), json!(next_flag_val(rest, &mut i, "--plugin-id"))); }
+                            _ => {}
                         }
                         i += 1;
                     }
@@ -1489,6 +1492,13 @@ async fn main() {
                                     body.insert("max_chars".to_string(), json!(n));
                                 }
                             }
+                            "--max-elements" => {
+                                if let Ok(n) = next_flag_val(rest, &mut i, "--max-elements").parse::<u64>() {
+                                    body.insert("max_elements".to_string(), json!(n));
+                                }
+                            }
+                            "--viewport-only" => { body.insert("viewport_only".to_string(), json!(true)); }
+                            "--include-frames" => { body.insert("include_frames".to_string(), json!(true)); }
                             "--no-ax" => { body.insert("include_ax_tree".to_string(), json!(false)); }
                             "--som" => { body.insert("som".to_string(), json!(true)); }
                             _ => {}
@@ -1612,24 +1622,41 @@ async fn main() {
                     }
                     (mcp_stdio::browser_api_call("POST", "/api/browser/console", Some(Value::Object(body)), 15.0).await, true)
                 }
-                "viewport" => {
+                "network" | "net" => {
                     let mut body = Map::new();
                     let mut i = 0;
                     while i < rest.len() {
                         match rest[i].as_str() {
                             "--tab" => { body.insert("tab_id".to_string(), json!(next_flag_val(rest, &mut i, "--tab"))); }
-                            "--mode" => { body.insert("mode".to_string(), json!(next_flag_val(rest, &mut i, "--mode"))); }
-                            "--width" => { if let Ok(n) = next_flag_val(rest, &mut i, "--width").parse::<u32>() { body.insert("width".to_string(), json!(n)); } }
-                            "--height" => { if let Ok(n) = next_flag_val(rest, &mut i, "--height").parse::<u32>() { body.insert("height".to_string(), json!(n)); } }
-                            "--dpr" => { if let Ok(n) = next_flag_val(rest, &mut i, "--dpr").parse::<f64>() { body.insert("device_scale_factor".to_string(), json!(n)); } }
-                            "--mobile" => { body.insert("mobile".to_string(), json!(true)); }
-                            "--no-auto-fit" => { body.insert("auto_fit".to_string(), json!(false)); }
-                            "--reset" => { body.insert("reset".to_string(), json!(true)); }
+                            "--clear" if !readonly => { body.insert("clear".to_string(), json!(true)); }
                             _ => {}
                         }
                         i += 1;
                     }
-                    (mcp_stdio::browser_api_call("POST", "/api/browser/viewport", Some(Value::Object(body)), 20.0).await, false)
+                    (mcp_stdio::browser_api_call("POST", "/api/browser/network", Some(Value::Object(body)), 15.0).await, true)
+                }
+                "viewport" => {
+                    if readonly {
+                        (json!({ "ok": false, "error": "wf browser viewport is blocked in read-only triage mode" }), false)
+                    } else {
+                        let mut body = Map::new();
+                        let mut i = 0;
+                        while i < rest.len() {
+                            match rest[i].as_str() {
+                                "--tab" => { body.insert("tab_id".to_string(), json!(next_flag_val(rest, &mut i, "--tab"))); }
+                                "--mode" => { body.insert("mode".to_string(), json!(next_flag_val(rest, &mut i, "--mode"))); }
+                                "--width" => { if let Ok(n) = next_flag_val(rest, &mut i, "--width").parse::<u32>() { body.insert("width".to_string(), json!(n)); } }
+                                "--height" => { if let Ok(n) = next_flag_val(rest, &mut i, "--height").parse::<u32>() { body.insert("height".to_string(), json!(n)); } }
+                                "--dpr" => { if let Ok(n) = next_flag_val(rest, &mut i, "--dpr").parse::<f64>() { body.insert("device_scale_factor".to_string(), json!(n)); } }
+                                "--mobile" => { body.insert("mobile".to_string(), json!(true)); }
+                                "--no-auto-fit" => { body.insert("auto_fit".to_string(), json!(false)); }
+                                "--reset" => { body.insert("reset".to_string(), json!(true)); }
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        (mcp_stdio::browser_api_call("POST", "/api/browser/viewport", Some(Value::Object(body)), 20.0).await, false)
+                    }
                 }
                 "shot" | "screenshot" => {
                     let mut body = Map::new();
@@ -1651,7 +1678,7 @@ async fn main() {
                     (mcp_stdio::browser_api_call("POST", "/api/browser/screenshot", Some(Value::Object(body)), 25.0).await, want_som)
                 }
                 _ => {
-                    eprintln!("Usage: wf browser <status|open|show|hide|tabs|snap|act|batch|eval|console|viewport|shot> [args]");
+                    eprintln!("Usage: orlo browser <status|open|show|hide|tabs|snap|act|batch|eval|console|network|viewport|shot> [args]");
                     std::process::exit(2);
                 }
             };

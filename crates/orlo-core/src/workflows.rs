@@ -602,7 +602,7 @@ mod tests {
             "overview plugin entries must not expose raw native_dock config"
         );
         if let Some(ego) = plugins.iter().find(|p| p["tool_id"] == "ego-browser") {
-            assert_eq!(ego["has_native_dock"], json!(true));
+            assert_eq!(ego["has_embedded_webview"], json!(true));
         }
     }
 

@@ -1,9 +1,11 @@
 [package]
 name = "orlo-desktop"
 version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Orlo - Local-First AI Engineering Workbench (Tauri v2 Shell)"
 authors = ["Orlo"]
-edition.workspace = true
 
 [lib]
 name = "orlo_lib"

@@ -550,6 +550,20 @@ h1, h2, h3, h4,
     var(--composer-shadow);
 }
 
+.ade-perm-dock-card.is-notif-flash {
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--composer-border, var(--border)));
+  box-shadow:
+    0 0 0 2.5px color-mix(in srgb, var(--accent) 26%, transparent),
+    var(--composer-shadow);
+}
+
+.ade-perm-dock-card.privacy-danger.is-notif-flash {
+  border-color: color-mix(in srgb, var(--danger) 58%, var(--composer-border, var(--border)));
+  box-shadow:
+    0 0 0 2.5px color-mix(in srgb, var(--danger) 22%, transparent),
+    var(--composer-shadow);
+}
+
 :root[data-has-wallpaper="chat"] .ade-perm-dock-card,
 :root[data-has-wallpaper="all"] .ade-perm-dock-card {
   background: color-mix(in srgb, var(--shell-card-bg, var(--bg-panel)) 86%, transparent);

@@ -517,6 +517,21 @@ async fn pure_rust_supervisor_http_and_sse_work_with_sidecar_off() {
     }
     assert!(!perm_id.is_empty(), "Expected pending permission request");
 
+    let ov_before: Value = client
+        .get(format!("{}/api/overview", base))
+        .header(hdr.0, hdr.1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        ov_before["inbox_count"].as_u64().unwrap_or(0) >= 1,
+        "Expected inbox_count >= 1 while permission is pending: {}",
+        ov_before
+    );
+
     let res_p = client
         .post(format!("{}/api/supervisor/sessions/{}/permissions/{}", base, sid, perm_id))
         .header(hdr.0, hdr.1)
@@ -525,6 +540,21 @@ async fn pure_rust_supervisor_http_and_sse_work_with_sidecar_off() {
         .await
         .unwrap();
     assert_eq!(res_p.status(), StatusCode::OK);
+
+    let ov_after: Value = client
+        .get(format!("{}/api/overview", base))
+        .header(hdr.0, hdr.1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ov_after["inbox_count"],
+        json!(0),
+        "Expected inbox_count == 0 immediately after permission resolve"
+    );
 
     // 4. Rewind, close, resume, delete
     let rw = client
@@ -4487,6 +4517,9 @@ impl orlo_core::embedded_browser::EmbeddedBrowserHost for MockEmbeddedBrowser {
         req: orlo_core::embedded_browser::BrowserSnapshotReq,
     ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
         let tid = req.tab_id.unwrap_or_else(|| "tab_1".to_string());
+        let max_elements = req.max_elements.unwrap_or(60);
+        let viewport_only = req.viewport_only.unwrap_or(false);
+        let include_frames = req.include_frames.unwrap_or(false);
         let include_ax = req.include_ax_tree.unwrap_or(true);
         let want_som = req.som.unwrap_or(false);
         Box::pin(async move {
@@ -4494,6 +4527,12 @@ impl orlo_core::embedded_browser::EmbeddedBrowserHost for MockEmbeddedBrowser {
                 "tab_id": tid,
                 "url": "https://example.com",
                 "title": "Example Page",
+                "max_elements": max_elements,
+                "viewport_only": viewport_only,
+                "include_frames": include_frames,
+                "total_elements": 1,
+                "returned_elements": 1,
+                "elements_truncated": false,
                 "include_ax_tree": include_ax,
                 "ax_elements_added": if include_ax { 1 } else { 0 },
                 "text": "Welcome token=sk_browser_secret_99887766",
@@ -4506,6 +4545,13 @@ impl orlo_core::embedded_browser::EmbeddedBrowserHost for MockEmbeddedBrowser {
                     "rect": { "x": 10, "y": 20, "width": 80, "height": 32 }
                 }]
             });
+            if include_frames {
+                out["frame_texts"] = json!([{
+                    "frame_id": "child_f1",
+                    "url": "https://colab.googleusercontent.com/output",
+                    "text": "NVIDIA Tesla T4 15360MiB token=sk_frame_secret_445566"
+                }]);
+            }
             if want_som {
                 out["som_screenshot"] = json!({
                     "ok": true,
@@ -4608,6 +4654,22 @@ impl orlo_core::embedded_browser::EmbeddedBrowserHost for MockEmbeddedBrowser {
                 "cleared": clear,
                 "entries": [{ "level": "error", "message": "HTTP 500 api_key=sk_console_leak_12345678", "source": "fetch", "timestamp": 1 }],
                 "error_count": if clear { 0 } else { 1 }
+            }))
+        })
+    }
+
+    fn network(
+        &self,
+        tab_id: Option<&str>,
+        clear: bool,
+    ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        let tid = tab_id.unwrap_or("tab_1").to_string();
+        Box::pin(async move {
+            Ok(json!({
+                "tab_id": tid,
+                "cleared": clear,
+                "entries": [{ "kind": "fetch", "method": "GET", "url": "https://example.com/api/data", "status": 200, "duration_ms": 42, "content_type": "application/json", "response_excerpt": "{\"ok\":true}", "ts": 1 }],
+                "count": if clear { 0 } else { 1 }
             }))
         })
     }
@@ -4915,6 +4977,19 @@ async fn embedded_browser_http_routes_mcp_tools_privacy_and_capture_guards() {
 
     // 3. MCP orlo_browser_* tools via handle_rpc_message_with_policy (PrivacyGate + readonly triage enforcement)
     let _env_guard = workflow_api_env_lock().lock().await;
+    let saved_browser_env: Vec<(&str, Option<String>)> = [
+        "ORLO_BROWSER_API_URL",
+        "WORKFLOW_BROWSER_API_URL",
+        "ORLO_BROWSER_TOKEN",
+        "WORKFLOW_BROWSER_TOKEN",
+    ]
+    .into_iter()
+    .map(|k| {
+        let prev = std::env::var(k).ok();
+        std::env::remove_var(k);
+        (k, prev)
+    })
+    .collect();
     std::env::set_var("ORLO_API_URL", &base);
     std::env::set_var("ORLO_API_TOKEN", &token);
     let (tx, _) = tokio::sync::broadcast::channel(16);
@@ -5187,7 +5262,7 @@ async fn embedded_browser_http_routes_mcp_tools_privacy_and_capture_guards() {
     assert_eq!(batch_json["executed"], json!(2));
     assert!(batch_json["snapshot"].is_object());
 
-    // orlo_browser_snapshot with include_ax_tree + som
+    // orlo_browser_snapshot with max_elements + viewport_only + include_ax_tree + som
     let snap_som_rpc = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
         &engine,
         &batch_state,
@@ -5197,13 +5272,28 @@ async fn embedded_browser_http_routes_mcp_tools_privacy_and_capture_guards() {
             "jsonrpc": "2.0",
             "id": 14,
             "method": "tools/call",
-            "params": { "name": "orlo_browser_snapshot", "arguments": { "include_ax_tree": true, "som": true } }
+            "params": {
+                "name": "orlo_browser_snapshot",
+                "arguments": {
+                    "max_elements": 35,
+                    "viewport_only": true,
+                    "include_frames": true,
+                    "include_ax_tree": true,
+                    "som": true
+                }
+            }
         }),
     )
     .await
     .unwrap();
     let snap_som_json: Value =
         serde_json::from_str(snap_som_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap_som_json["max_elements"], json!(35));
+    assert_eq!(snap_som_json["viewport_only"], json!(true));
+    assert_eq!(snap_som_json["include_frames"], json!(true));
+    let ft_text = snap_som_json["frame_texts"][0]["text"].as_str().unwrap_or("");
+    assert!(ft_text.contains("NVIDIA Tesla T4"));
+    assert!(!ft_text.contains("sk_frame_secret_445566"), "PrivacyGate must scrub frame_texts");
     assert_eq!(snap_som_json["include_ax_tree"], json!(true));
     assert_eq!(snap_som_json["ax_elements_added"], json!(1));
     assert_eq!(snap_som_json["som_screenshot"]["som"], json!(true));
@@ -5289,8 +5379,49 @@ async fn embedded_browser_http_routes_mcp_tools_privacy_and_capture_guards() {
         json!("/api/browser/captures/cap_fail_01.png")
     );
 
+    // Verify new orlo_browser_network MCP tool works in RO mode and orlo_browser_viewport is RO-blocked
+    let net_rpc = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &ro_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 18,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_network", "arguments": { "clear": true } }
+        }),
+    )
+    .await
+    .unwrap();
+    let net_json: Value =
+        serde_json::from_str(net_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(net_json["cleared"], json!(false));
+    assert_eq!(net_json["untrusted_web_content"], json!(true));
+
+    let blocked_vp = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &ro_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 19,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_viewport", "arguments": { "mode": "fixed", "width": 1280, "height": 800 } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked_vp["result"]["isError"], json!(true));
+
     std::env::remove_var("ORLO_API_URL");
     std::env::remove_var("ORLO_API_TOKEN");
+    for (k, prev) in saved_browser_env {
+        if let Some(v) = prev {
+            std::env::set_var(k, v);
+        }
+    }
     drop(_env_guard);
 
     h1.signal_shutdown();
@@ -5438,6 +5569,17 @@ async fn browser_scoped_tokens_ssrf_and_self_loop_guards() {
     );
     assert_eq!(
         client
+            .post(format!("{}/api/browser/network", base))
+            .bearer_auth(&ro_tok)
+            .json(&json!({ "clear": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
             .post(format!("{}/api/browser/screenshot", base))
             .bearer_auth(&ro_tok)
             .json(&json!({}))
@@ -5463,7 +5605,9 @@ async fn browser_scoped_tokens_ssrf_and_self_loop_guards() {
         ("/api/browser/open", json!({ "url": "http://127.0.0.1:5173/" })),
         ("/api/browser/act", json!({ "action": "click", "target_ref": "@e1" })),
         ("/api/browser/eval", json!({ "script": "1+1" })),
+        ("/api/browser/viewport", json!({ "mode": "fixed", "width": 1280, "height": 800 })),
         ("/api/browser/console", json!({ "clear": true })),
+        ("/api/browser/network", json!({ "clear": true })),
         ("/api/browser/panel", json!({ "visible": false })),
     ] {
         let resp = client

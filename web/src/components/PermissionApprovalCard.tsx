@@ -26,8 +26,96 @@ export interface PermissionApprovalCardProps {
   perm: SupervisorPermission;
   compact?: boolean;
   enableHotkeys?: boolean;
+  highlighted?: boolean;
   onSelectOption?: (optionId: string) => void;
   onSelectPermOption?: (perm: SupervisorPermission, optionId: string, guidance?: string) => void;
+}
+
+export function usePermissionDockFlash(
+  sessionId: string | null | undefined,
+  permissions: SupervisorPermission[],
+  dockRef: React.RefObject<HTMLDivElement | null>
+): string | null {
+  const pendingRef = useRef<{ until: number; sessionId: string; requestId: string }>({
+    until: 0,
+    sessionId: "",
+    requestId: "",
+  });
+  const permissionsRef = useRef(permissions);
+  permissionsRef.current = permissions;
+  const [flashState, setFlashState] = useState<{ id: string; seq: number } | null>(null);
+
+  const triggerFlash = useCallback(
+    (reqId?: string) => {
+      const list = permissionsRef.current;
+      if (!list || list.length === 0) return;
+      const cleanReq = (reqId || "").trim();
+      const matched =
+        (cleanReq && list.find((p) => p.request_id === cleanReq)?.request_id) ||
+        list[0]?.request_id ||
+        null;
+      if (!matched) return;
+      const dockEl = dockRef.current;
+      if (dockEl) {
+        const escapedId =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(matched)
+            : matched.replace(/["\\]/g, "\\$&");
+        const targetCard =
+          dockEl.querySelector<HTMLElement>(`.ade-perm-dock-card[data-request-id="${escapedId}"]`) ||
+          dockEl;
+        targetCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+      setFlashState((prev) => ({ id: matched, seq: (prev?.seq ?? 0) + 1 }));
+    },
+    [dockRef]
+  );
+
+  useEffect(() => {
+    if (!flashState) return;
+    const timer = window.setTimeout(() => setFlashState(null), 1500);
+    return () => window.clearTimeout(timer);
+  }, [flashState]);
+
+  useEffect(() => {
+    const onFocusDock = (ev: Event) => {
+      const detailObj = (ev as CustomEvent<{ sessionId?: string; requestId?: string }>).detail;
+      const targetSid = (detailObj?.sessionId || "").trim();
+      const targetReq = (detailObj?.requestId || "").trim();
+      const curSid = (sessionId || "").trim();
+      if (targetSid && curSid && targetSid !== curSid) {
+        pendingRef.current = { until: Date.now() + 2500, sessionId: targetSid, requestId: targetReq };
+        return;
+      }
+      pendingRef.current = {
+        until: Date.now() + 2500,
+        sessionId: targetSid || curSid,
+        requestId: targetReq,
+      };
+      if (permissionsRef.current.length > 0) {
+        pendingRef.current.until = 0;
+        window.requestAnimationFrame(() => triggerFlash(targetReq));
+      }
+    };
+    window.addEventListener("wf:focus-permission-dock", onFocusDock);
+    return () => window.removeEventListener("wf:focus-permission-dock", onFocusDock);
+  }, [sessionId, triggerFlash]);
+
+  useEffect(() => {
+    const pending = pendingRef.current;
+    const curSid = (sessionId || "").trim();
+    if (
+      permissions.length > 0 &&
+      pending.until > Date.now() &&
+      (!pending.sessionId || !curSid || pending.sessionId === curSid)
+    ) {
+      const reqId = pending.requestId;
+      pending.until = 0;
+      window.requestAnimationFrame(() => triggerFlash(reqId));
+    }
+  }, [permissions.length, sessionId, triggerFlash]);
+
+  return flashState?.id ?? null;
 }
 
 const SUMMARY_KEYS = [
@@ -303,6 +391,7 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
   perm,
   compact = false,
   enableHotkeys = false,
+  highlighted = false,
   onSelectOption,
   onSelectPermOption,
 }) => {
@@ -471,9 +560,10 @@ export const PermissionApprovalCard: React.FC<PermissionApprovalCardProps> = Rea
 
   return (
     <div
+      data-request-id={perm.request_id}
       className={`ade-perm-dock-card ${compact ? "is-compact" : ""} ${
         perm.privacy_warning ? "privacy-danger" : ""
-      }`}
+      } ${highlighted ? "is-notif-flash" : ""}`.trim()}
     >
       <div className="ade-perm-dock-head">
         <div className="ade-perm-dock-title">

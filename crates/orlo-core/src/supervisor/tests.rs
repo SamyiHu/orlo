@@ -122,9 +122,18 @@ async fn full_pure_rust_daily_thread_lifecycle_and_permission_boundaries() {
     let perm_sens = &det_sens["session"]["pending_permissions"][0];
     assert!(perm_sens["privacy_warning"].as_str().unwrap().contains("隐私模式"));
     let req_id_1 = perm_sens["request_id"].as_str().unwrap().to_string();
+    let mut inbox_rx = mgr.events_sender().subscribe();
     mgr.resolve_permission(&sid, &req_id_1, None, true)
         .await
         .unwrap();
+    let mut saw_inbox_updated = false;
+    while let Ok(ev) = inbox_rx.try_recv() {
+        if ev["type"] == "inbox_updated" && ev["reason"] == "permission_resolved" {
+            saw_inbox_updated = true;
+            break;
+        }
+    }
+    assert!(saw_inbox_updated, "resolve_permission must broadcast global inbox_updated SSE event");
     wait_until(4000, || async {
         let d = mgr.get_session_detail(&sid).await.unwrap();
         d["session"]["status"] == "READY"
@@ -3290,6 +3299,92 @@ fn worktree_paths_allowed_while_traversal_and_other_runs_paths_stay_blocked() {
         "registry/local.overrides.json inside worktree must be blocked"
     );
 
+    // 4. resolve_sandboxed_path_for_session for external-bound workflow nodes:
+    //    allows writes strictly to `runs/<run_id>/<step_id>/` and reads from `runs/<run_id>/` & `knowledge/`,
+    //    while blocking sibling steps (on write), sibling runs, runtime.db, and local.overrides.json.
+    let ext_proj = dir.join("external_proj");
+    let run1_dir = dir.join("runs").join("run_alpha_01");
+    let step_coder_dir = run1_dir.join("ai_implement_and_build");
+    let step_plan_dir = run1_dir.join("ai_recon_and_plan");
+    let run2_dir = dir.join("runs").join("run_other_02");
+    let kb_dir = dir.join("knowledge").join("playbooks");
+    fs::create_dir_all(&ext_proj).unwrap();
+    fs::create_dir_all(&step_coder_dir).unwrap();
+    fs::create_dir_all(&step_plan_dir).unwrap();
+    fs::create_dir_all(&run2_dir).unwrap();
+    fs::create_dir_all(&kb_dir).unwrap();
+    fs::write(step_plan_dir.join("recon_plan_report.md"), "# Plan\n").unwrap();
+    fs::write(run2_dir.join("secret_other.md"), "# Other Run\n").unwrap();
+    fs::write(kb_dir.join("rules.md"), "# Playbook\n").unwrap();
+    let ext_cwd = ext_proj.to_string_lossy().to_string();
+
+    assert!(
+        mgr.resolve_sandboxed_path_for_session(
+            &ext_cwd,
+            Some("run_alpha_01"),
+            Some("ai_implement_and_build"),
+            true,
+            &step_coder_dir.join("implement_summary.md").to_string_lossy(),
+        )
+        .is_ok(),
+        "writable node must be allowed to write inside its own OUTPUT_DIR"
+    );
+    assert!(
+        mgr.resolve_sandboxed_path_for_session(
+            &ext_cwd,
+            Some("run_alpha_01"),
+            Some("ai_implement_and_build"),
+            true,
+            &step_plan_dir.join("tamper.md").to_string_lossy(),
+        )
+        .is_err(),
+        "writable node must NOT write into another step's output dir"
+    );
+    assert!(
+        mgr.resolve_sandboxed_path_for_session(
+            &ext_cwd,
+            Some("run_alpha_01"),
+            Some("ai_implement_and_build"),
+            false,
+            &step_plan_dir.join("recon_plan_report.md").to_string_lossy(),
+        )
+        .is_ok(),
+        "workflow node must be able to read upstream report in same run dir"
+    );
+    assert!(
+        mgr.resolve_sandboxed_path_for_session(
+            &ext_cwd,
+            Some("run_alpha_01"),
+            Some("ai_implement_and_build"),
+            false,
+            &kb_dir.join("rules.md").to_string_lossy(),
+        )
+        .is_ok(),
+        "workflow node must be able to read mounted knowledge playbooks"
+    );
+    assert!(
+        mgr.resolve_sandboxed_path_for_session(
+            &ext_cwd,
+            Some("run_alpha_01"),
+            Some("ai_implement_and_build"),
+            false,
+            &run2_dir.join("secret_other.md").to_string_lossy(),
+        )
+        .is_err(),
+        "workflow node must NOT read sibling run directories"
+    );
+    assert!(
+        mgr.resolve_sandboxed_path_for_session(
+            &ext_cwd,
+            Some("run_alpha_01"),
+            Some("ai_implement_and_build"),
+            true,
+            &step_coder_dir.join("runtime.db").to_string_lossy(),
+        )
+        .is_err(),
+        "hard-denied runtime.db must remain blocked even inside step output dir"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -3300,6 +3395,7 @@ fn orlo_browser_tools_permission_classification_triage_and_eval_privacy_scan() {
         "orlo_browser_tabs",
         "orlo_browser_snapshot",
         "orlo_browser_console",
+        "orlo_browser_network",
         "orlo_browser_screenshot",
     ] {
         assert_eq!(normalize_wf_tool_name(tool), Some(tool));
@@ -3326,7 +3422,7 @@ fn orlo_browser_tools_permission_classification_triage_and_eval_privacy_scan() {
         assess_permission_privacy("orlo_browser_tabs", &json!({ "action": "show" }));
     assert!(show_safe);
     assert!(show_warn.is_none());
-    for tool in ["orlo_browser_open", "orlo_browser_act"] {
+    for tool in ["orlo_browser_open", "orlo_browser_act", "orlo_browser_viewport"] {
         assert_eq!(normalize_wf_tool_name(tool), Some(tool));
         assert_eq!(infer_effective_tool_kind("execute", tool), "edit");
         assert!(!is_triage_readonly_tool_allowed(tool, "edit", false));
@@ -5280,6 +5376,81 @@ async fn provider_config_options_probe_cache_and_turn1_overrides_apply_before_fi
     assert_eq!(missing["config_options"], json!([]));
     assert_eq!(missing["source"], "unavailable");
 
+    // 3b. Per-model disk cache (`by_model`) isolates model-dependent secondary options
+    //     (e.g. 3-level thought_level on model-a vs 4-level with xhigh on model-b) without re-probing.
+    let model_a_opts = json!([
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "gemini-4-carbon",
+            "options": [
+                { "value": "gemini-4-carbon", "name": "Gemini Carbon" },
+                { "value": "gemini-4-neon", "name": "Gemini Neon" }
+            ]
+        },
+        {
+            "id": "thought_level",
+            "category": "thought_level",
+            "currentValue": "high",
+            "options": [
+                { "value": "low", "name": "Low" },
+                { "value": "medium", "name": "Medium" },
+                { "value": "high", "name": "High" }
+            ]
+        }
+    ]);
+    let model_b_opts = json!([
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "gemini-4-neon",
+            "options": [
+                { "value": "gemini-4-carbon", "name": "Gemini Carbon" },
+                { "value": "gemini-4-neon", "name": "Gemini Neon" }
+            ]
+        },
+        {
+            "id": "thought_level",
+            "category": "thought_level",
+            "currentValue": "high",
+            "options": [
+                { "value": "low", "name": "Low" },
+                { "value": "medium", "name": "Medium" },
+                { "value": "high", "name": "High" },
+                { "value": "xhigh", "name": "Extra" }
+            ]
+        }
+    ]);
+    SupervisorManager::save_provider_config_cache(&dir, "agy-acp", &model_b_opts);
+    SupervisorManager::save_provider_config_cache(&dir, "agy-acp", &model_a_opts);
+
+    let neon_res = mgr
+        .get_provider_config_options_for_model("agy-acp", false, false, None, Some("gemini-4-neon"))
+        .await;
+    assert_eq!(neon_res["source"], "cache");
+    let neon_thoughts = neon_res["config_options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "thought_level")
+        .and_then(|o| o["options"].as_array())
+        .unwrap();
+    assert_eq!(neon_thoughts.len(), 4);
+    assert!(neon_thoughts.iter().any(|o| o["value"] == "xhigh"));
+
+    let carbon_res = mgr
+        .get_provider_config_options_for_model("agy-acp", false, false, None, Some("gemini-4-carbon"))
+        .await;
+    assert_eq!(carbon_res["source"], "cache");
+    let carbon_thoughts = carbon_res["config_options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "thought_level")
+        .and_then(|o| o["options"].as_array())
+        .unwrap();
+    assert_eq!(carbon_thoughts.len(), 3);
+
     // 4. Creating a thread with pre-selected config_overrides applies them BEFORE Turn 1 runs,
     //    and safely ignores unknown/stale keys without blocking creation.
     let mut overrides = HashMap::new();
@@ -5341,4 +5512,72 @@ async fn provider_config_options_probe_cache_and_turn1_overrides_apply_before_fi
     let _ = mgr.close_session(&sid).await;
     mgr.shutdown_all_blocking();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_daemon_guard_forces_confirmation_even_under_auto_all() {
+    // Explicit daemon / background flags force confirmation
+    let w_daemon = assess_background_daemon_confirm_warning(
+        "run_command",
+        "execute",
+        &json!({ "CommandLine": "cargo run", "IsDaemon": true, "WaitMsBeforeAsync": 500 }),
+    );
+    assert!(w_daemon.is_some());
+    assert_eq!(
+        should_auto_approve("auto_all", false, "execute", w_daemon.as_deref()),
+        None,
+        "daemon command must never silently auto-approve under auto_all"
+    );
+
+    let w_short_async = assess_background_daemon_confirm_warning(
+        "run_command",
+        "execute",
+        &json!({ "CommandLine": "node server.js", "WaitMsBeforeAsync": 500 }),
+    );
+    assert!(w_short_async.is_some());
+
+    // Detached shell daemons & dev servers force confirmation
+    for cmd in [
+        "Start-Job -ScriptBlock { ping localhost }",
+        "nohup python worker.py &",
+        "Start-Process notepad.exe",
+        "cd web; npm run dev -- --port 5173",
+        "pnpm dev",
+        "cargo watch -x test",
+        "python -m http.server 8080",
+        "orlo serve --test-mode --port 8766",
+    ] {
+        let w = assess_background_daemon_confirm_warning(
+            "run_command",
+            "execute",
+            &json!({ "CommandLine": cmd, "WaitMsBeforeAsync": 8000 }),
+        );
+        assert!(w.is_some(), "expected daemon confirmation for: {}", cmd);
+    }
+
+    // Normal sync commands, Start-Process -Wait, git commit messages, and Orlo managed tools stay allowed
+    for cmd in [
+        "cargo test --workspace",
+        "npm run build",
+        "Start-Process setup.exe -ArgumentList '/S' -Wait",
+        "git commit -m \"guard npm run dev and Start-Process\"",
+        "orlo serve --help",
+    ] {
+        let w = assess_background_daemon_confirm_warning(
+            "run_command",
+            "execute",
+            &json!({ "CommandLine": cmd, "WaitMsBeforeAsync": 10000 }),
+        );
+        assert!(w.is_none(), "expected normal command not to trigger daemon warning: {}", cmd);
+    }
+
+    // Orlo's own managed background task tool is never intercepted by the shell daemon guard
+    assert!(
+        assess_background_daemon_confirm_warning(
+            "orlo_bg_run",
+            "execute",
+            &json!({ "command": "npm run dev", "IsDaemon": true }),
+        )
+        .is_none()
+    );
 }

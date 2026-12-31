@@ -279,7 +279,7 @@ fn restore_and_focus_main_window(app: &AppHandle) {
             let _ = win.set_always_on_top(false);
         }
         native_dock::resync_current_bounds_async(app);
-        embedded_webview::resync_current_bounds(app);
+        embedded_webview::resync_current_bounds_async(app);
     }
 }
 
@@ -833,7 +833,7 @@ fn require_embedded_mgr(
 }
 
 #[tauri::command]
-fn embedded_webview_status(
+async fn embedded_webview_status(
     app: AppHandle,
     plugin_id: String,
 ) -> Result<embedded_webview::EmbeddedWebviewState, String> {
@@ -873,7 +873,7 @@ async fn embedded_webview_open_tab(
 }
 
 #[tauri::command]
-fn embedded_webview_switch_tab(
+async fn embedded_webview_switch_tab(
     app: AppHandle,
     plugin_id: String,
     tab_id: String,
@@ -883,7 +883,7 @@ fn embedded_webview_switch_tab(
 }
 
 #[tauri::command]
-fn embedded_webview_close_tab(
+async fn embedded_webview_close_tab(
     app: AppHandle,
     plugin_id: String,
     tab_id: String,
@@ -971,7 +971,7 @@ async fn embedded_webview_sync_bounds(
         }),
         _ => None,
     };
-    Ok(mgr.sync_bounds_with_seq(rect, visible, seq))
+    Ok(mgr.sync_bounds_with_seq(Some(&plugin_id), rect, visible, seq))
 }
 
 #[tauri::command]
@@ -985,7 +985,7 @@ async fn embedded_webview_set_locked(
 }
 
 #[tauri::command]
-fn embedded_webview_hide_all(
+async fn embedded_webview_hide_all(
     app: AppHandle,
     plugin_id: String,
 ) -> Result<embedded_webview::EmbeddedWebviewState, String> {
@@ -1001,11 +1001,15 @@ fn embedded_webview_hide_all(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn embedded_webview_snapshot(
     app: AppHandle,
     plugin_id: String,
     tab_id: Option<String>,
     max_chars: Option<usize>,
+    max_elements: Option<usize>,
+    viewport_only: Option<bool>,
+    include_frames: Option<bool>,
     include_ax_tree: Option<bool>,
     som: Option<bool>,
 ) -> Result<serde_json::Value, String> {
@@ -1013,6 +1017,9 @@ async fn embedded_webview_snapshot(
     mgr.snapshot(orlo_core::embedded_browser::BrowserSnapshotReq {
         tab_id,
         max_chars,
+        max_elements,
+        viewport_only,
+        include_frames,
         include_ax_tree,
         som,
     })
@@ -1025,7 +1032,7 @@ async fn embedded_webview_act(
     app: AppHandle,
     plugin_id: String,
     tab_id: Option<String>,
-    action: String,
+    action: Option<String>,
     target_ref: Option<String>,
     selector: Option<String>,
     text: Option<String>,
@@ -1034,11 +1041,15 @@ async fn embedded_webview_act(
     y: Option<f64>,
     delta_y: Option<f64>,
     timeout_ms: Option<u64>,
+    idle_ms: Option<u64>,
+    actions: Option<Vec<orlo_core::embedded_browser::BrowserActStep>>,
+    snapshot_after: Option<bool>,
+    delay_ms: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     let mgr = require_embedded_mgr(&app, &plugin_id)?;
     mgr.act(orlo_core::embedded_browser::BrowserActReq {
         tab_id,
-        action,
+        action: action.unwrap_or_default(),
         target_ref,
         selector,
         text,
@@ -1047,6 +1058,10 @@ async fn embedded_webview_act(
         y,
         delta_y,
         timeout_ms,
+        idle_ms,
+        actions,
+        snapshot_after,
+        delay_ms,
         ..Default::default()
     })
     .await
@@ -1072,6 +1087,17 @@ async fn embedded_webview_console(
 ) -> Result<serde_json::Value, String> {
     let mgr = require_embedded_mgr(&app, &plugin_id)?;
     mgr.console(tab_id.as_deref(), clear.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn embedded_webview_network(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: Option<String>,
+    clear: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.network(tab_id.as_deref(), clear.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -1230,11 +1256,11 @@ pub fn run() {
                 match event {
                     WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                         native_dock::resync_current_bounds_async(window.app_handle());
-                        embedded_webview::resync_current_bounds(window.app_handle());
+                        embedded_webview::resync_current_bounds_async(window.app_handle());
                     }
                     WindowEvent::Focused(true) => {
                         native_dock::resync_current_bounds_async(window.app_handle());
-                        embedded_webview::resync_current_bounds(window.app_handle());
+                        embedded_webview::resync_current_bounds_async(window.app_handle());
                     }
                     WindowEvent::Destroyed => {
                         native_dock::detach_all(window.app_handle(), false, false);
@@ -1268,7 +1294,7 @@ pub fn run() {
                 let _ = win.show();
                 let _ = win.set_focus();
                 native_dock::resync_current_bounds_async(app);
-                embedded_webview::resync_current_bounds(app);
+                embedded_webview::resync_current_bounds_async(app);
             }
         }))
         .manage(acp_mgr.clone())
@@ -1316,6 +1342,7 @@ pub fn run() {
             embedded_webview_act,
             embedded_webview_eval,
             embedded_webview_console,
+            embedded_webview_network,
             embedded_webview_set_viewport,
             embedded_webview_screenshot,
             embedded_webview_picker,
@@ -1438,7 +1465,7 @@ pub fn run() {
                             let _ = win.show();
                             let _ = win.set_focus();
                             native_dock::resync_current_bounds_async(app);
-                            embedded_webview::resync_current_bounds(app);
+                            embedded_webview::resync_current_bounds_async(app);
                         }
                     }
                 })
@@ -1449,7 +1476,7 @@ pub fn run() {
                             let _ = win.show();
                             let _ = win.set_focus();
                             native_dock::resync_current_bounds_async(app);
-                            embedded_webview::resync_current_bounds(app);
+                            embedded_webview::resync_current_bounds_async(app);
                         }
                     }
                     "quit" => {

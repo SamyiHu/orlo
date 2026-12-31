@@ -253,16 +253,16 @@ impl SupervisorManager {
         std::env::current_exe()
             .ok()
             .and_then(|exe| {
-                let is_wf = exe
+                let is_cli = exe
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .map(|s| s.eq_ignore_ascii_case("wf"))
+                    .map(|s| s.eq_ignore_ascii_case("orlo") || s.eq_ignore_ascii_case("wf"))
                     .unwrap_or(false);
-                if is_wf {
+                if is_cli {
                     return Some(exe);
                 }
                 let parent = exe.parent()?;
-                for name in ["wf.exe", "wf"] {
+                for name in ["orlo.exe", "orlo", "wf.exe", "wf"] {
                     let cand = parent.join(name);
                     if cand.is_file() {
                         return Some(cand);
@@ -276,6 +276,10 @@ impl SupervisorManager {
             })
             .or_else(|| {
                 for rel in [
+                    "target/release/orlo.exe",
+                    "target/debug/orlo.exe",
+                    "target/release/orlo",
+                    "target/debug/orlo",
                     "target/release/wf.exe",
                     "target/debug/wf.exe",
                     "target/release/wf",
@@ -431,6 +435,12 @@ impl SupervisorManager {
             HashMap::new()
         };
         let mut ext_servers: Vec<(String, Value)> = Vec::new();
+        let merged_tools = crate::mcp::load_tools_merged(&self.data_dir);
+        let (search_dirs, _) = crate::settings::augmented_search_dirs(&self.data_dir);
+        let resolved_python_bin = crate::settings::find_executable_in_dirs("python", &search_dirs)
+            .or_else(|| crate::settings::find_executable_in_dirs("python3", &search_dirs))
+            .or_else(|| crate::settings::find_executable_in_dirs("py", &search_dirs))
+            .map(|p| crate::paths::norm_slash(&p));
         for srv in crate::mcp::load_mcp_servers(&self.data_dir) {
             let enabled = srv.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
             let builtin = srv.get("builtin").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -454,12 +464,18 @@ impl SupervisorManager {
             {
                 continue;
             }
-            let raw_cmd = srv
+            let mut raw_cmd = srv
                 .get("command")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .replace("${ORLO_ROOT}", &root_str)
                 .replace("${WORKFLOW_ROOT}", &root_str);
+            if raw_cmd.contains("${PYTHON_BIN}") {
+                let Some(ref py) = resolved_python_bin else {
+                    continue;
+                };
+                raw_cmd = raw_cmd.replace("${PYTHON_BIN}", py);
+            }
             if raw_cmd.trim().is_empty() || raw_cmd.contains("${") {
                 continue;
             }
@@ -484,16 +500,32 @@ impl SupervisorManager {
                         .collect()
                 })
                 .unwrap_or_default();
+            let plugin_has_embedded_webview = merged_tools
+                .get(name)
+                .and_then(|t| t.get("embedded_webview"))
+                .and_then(|ew| ew.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let mut env_pairs: Vec<(String, String)> = Vec::new();
             if let Some(eobj) = srv.get("env").and_then(|v| v.as_object()) {
                 for (k, v) in eobj {
                     if !k.trim().is_empty() {
-                        let val_str = v
+                        let mut val_str = v
                             .as_str()
                             .unwrap_or("")
                             .replace("${ORLO_ROOT}", &root_str)
                             .replace("${WORKFLOW_ROOT}", &root_str);
-                        env_pairs.push((k.clone(), val_str));
+                        if plugin_has_embedded_webview {
+                            if val_str.contains("${ORLO_BROWSER_API_URL}") {
+                                val_str = val_str.replace("${ORLO_BROWSER_API_URL}", &api_url);
+                            }
+                            if val_str.contains("${ORLO_BROWSER_TOKEN}") {
+                                val_str = val_str.replace("${ORLO_BROWSER_TOKEN}", &browser_token);
+                            }
+                        }
+                        if !val_str.contains("${") {
+                            env_pairs.push((k.clone(), val_str));
+                        }
                     }
                 }
             }

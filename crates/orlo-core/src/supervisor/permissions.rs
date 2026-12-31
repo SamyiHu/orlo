@@ -48,8 +48,8 @@ pub const SAFE_WF_READ_TOOLS: &[&str] = &[
     "orlo_browser_tabs",
     "orlo_browser_snapshot",
     "orlo_browser_console",
+    "orlo_browser_network",
     "orlo_browser_screenshot",
-    "orlo_browser_viewport",
     "orlo_desktop_windows",
     "orlo_desktop_snapshot",
     "orlo_desktop_read_text",
@@ -91,6 +91,7 @@ pub const ALL_WF_TOOLS: &[&str] = &[
     "orlo_browser_act",
     "orlo_browser_eval",
     "orlo_browser_console",
+    "orlo_browser_network",
     "orlo_browser_screenshot",
     "orlo_browser_viewport",
     "orlo_desktop_windows",
@@ -127,8 +128,8 @@ pub const TRIAGE_ALLOWED_WF_TOOLS: &[&str] = &[
     "orlo_browser_tabs",
     "orlo_browser_snapshot",
     "orlo_browser_console",
+    "orlo_browser_network",
     "orlo_browser_screenshot",
-    "orlo_browser_viewport",
     "orlo_desktop_windows",
     "orlo_desktop_snapshot",
     "orlo_desktop_read_text",
@@ -386,7 +387,11 @@ pub fn infer_effective_tool_kind(raw_kind: &str, tool_title: &str) -> String {
         }
         if matches!(
             wf_tool,
-            "orlo_batch_edit" | "orlo_browser_open" | "orlo_browser_act" | "orlo_desktop_act"
+            "orlo_batch_edit"
+                | "orlo_browser_open"
+                | "orlo_browser_act"
+                | "orlo_browser_viewport"
+                | "orlo_desktop_act"
         ) {
             return "edit".to_string();
         }
@@ -795,6 +800,185 @@ pub fn assess_permission_privacy_for_policy(
         .map(|t| SAFE_WF_READ_TOOLS.contains(&t))
         .unwrap_or(false);
     (is_safe_read, None)
+}
+
+fn segment_looks_like_daemon_command(raw_cmd: &str) -> Option<&'static str> {
+    for part in raw_cmd.split([';', '\n', '|']).flat_map(|s| s.split("&&")) {
+        let mut seg = part.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        // Strip leading env assignments (`FOO=bar cmd` / `$env:FOO='bar'`)
+        loop {
+            let trimmed = seg.trim_start();
+            if let Some((head, rest)) = trimmed.split_once(char::is_whitespace) {
+                if (head.contains('=') && !head.starts_with('-'))
+                    || head.to_ascii_lowercase().starts_with("$env:")
+                {
+                    seg = rest.trim_start();
+                    continue;
+                }
+            }
+            seg = trimmed;
+            break;
+        }
+        let low = seg.to_ascii_lowercase();
+        if low.is_empty()
+            || low.starts_with("git ")
+            || low.starts_with("echo ")
+            || low.starts_with("write-output ")
+            || low.starts_with("rg ")
+            || low.starts_with("grep ")
+            || low.starts_with("select-string ")
+            || low.starts_with("findstr ")
+        {
+            continue;
+        }
+        if low.contains(" --help") || low.ends_with(" -h") || low.contains(" --version") {
+            continue;
+        }
+        if low == "start-job" || low.starts_with("start-job ") {
+            return Some("PowerShell Start-Job");
+        }
+        if low.starts_with("nohup ") {
+            return Some("nohup 后台进程");
+        }
+        if (low == "start-process" || low.starts_with("start-process "))
+            && !low.contains("-wait")
+        {
+            return Some("未带 -Wait 的 Start-Process 常驻进程");
+        }
+        let normalized_ws = low.split_whitespace().collect::<Vec<_>>().join(" ");
+        let first_bin = normalized_ws
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c| c == '"' || c == '\'' || c == '&');
+        let bin_name = first_bin
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(first_bin)
+            .strip_suffix(".exe")
+            .unwrap_or_else(|| first_bin.rsplit(['/', '\\']).next().unwrap_or(first_bin));
+        let rest_args = normalized_ws
+            .split_once(' ')
+            .map(|(_, r)| r)
+            .unwrap_or("");
+        if matches!(bin_name, "wf" | "orlo")
+            && (rest_args == "serve" || rest_args.starts_with("serve "))
+        {
+            return Some("orlo/wf serve 常驻服务");
+        }
+        if matches!(bin_name, "uvicorn" | "gunicorn") {
+            return Some("Python Web 常驻服务");
+        }
+        if matches!(bin_name, "python" | "python3" | "py")
+            && rest_args.contains("-m http.server")
+        {
+            return Some("python -m http.server 常驻服务");
+        }
+        if bin_name == "cargo" && (rest_args == "watch" || rest_args.starts_with("watch ")) {
+            return Some("cargo watch 常驻监听");
+        }
+        if matches!(bin_name, "npm" | "pnpm" | "yarn" | "bun")
+            && (rest_args == "dev"
+                || rest_args.starts_with("dev ")
+                || rest_args == "run dev"
+                || rest_args.starts_with("run dev ")
+                || rest_args == "run tauri dev"
+                || rest_args.starts_with("run tauri dev ")
+                || rest_args == "tauri dev"
+                || rest_args.starts_with("tauri dev "))
+        {
+            return Some("前端开发常驻服务 (dev server)");
+        }
+        if matches!(bin_name, "vite" | "tauri")
+            && (rest_args == "dev" || rest_args.starts_with("dev "))
+        {
+            return Some("Vite/Tauri 开发常驻服务");
+        }
+    }
+    None
+}
+
+/// Detects shell commands that explicitly spawn detached background daemons or long-running
+/// dev servers and forces human confirmation even under `auto_all` ("完全放行").
+///
+/// Strictly non-invasive: never alters native agent tools or Orlo's own managed MCP tools
+/// (`orlo_bg_run`, `orlo_bg_tasks`, etc.) and never pollutes `PrivacyGate` audit records.
+pub fn assess_background_daemon_confirm_warning(
+    tool_title: &str,
+    tool_kind: &str,
+    raw_input: &Value,
+) -> Option<String> {
+    if normalize_wf_tool_name(tool_title).is_some() {
+        return None;
+    }
+    let kind_low = tool_kind.trim().to_ascii_lowercase();
+    let bare_low = strip_tool_invocation_prefix(tool_title).to_ascii_lowercase();
+    let cmds = extract_candidate_commands(raw_input);
+    let is_shell_tool = matches!(kind_low.as_str(), "execute" | "command")
+        || matches!(
+            bare_low.as_str(),
+            "run_command"
+                | "bash"
+                | "sh"
+                | "powershell"
+                | "pwsh"
+                | "cmd"
+                | "execute"
+                | "terminal"
+                | "command"
+        )
+        || !cmds.is_empty();
+    if !is_shell_tool {
+        return None;
+    }
+
+    if let Some(obj) = raw_input.as_object() {
+        for flag in [
+            "IsDaemon",
+            "is_daemon",
+            "run_in_background",
+            "background",
+            "detached",
+        ] {
+            if obj.get(flag).and_then(|v| v.as_bool()) == Some(true) {
+                return Some(format!(
+                    "后台常驻任务确认：该命令声明了 `{}=true`，将以常驻/后台方式运行。请确认后再放行（也可改由平台托管任务管理）。",
+                    flag
+                ));
+            }
+        }
+        for key in ["WaitMsBeforeAsync", "wait_ms_before_async"] {
+            if let Some(ms) = obj.get(key).and_then(|v| v.as_f64()) {
+                if ms > 0.0 && ms <= 1000.0 {
+                    return Some(format!(
+                        "异步后台任务确认：该命令设置了极短同步等待（{}={}ms），会立即转入后台运行，请确认后再放行。",
+                        key, ms as u64
+                    ));
+                }
+            }
+        }
+    }
+
+    for cmd in &cmds {
+        if let Some(kind_lbl) = segment_looks_like_daemon_command(cmd) {
+            return Some(format!(
+                "后台常驻进程确认：检测到启动 {}，为避免产生失控常驻进程，请确认后再放行。",
+                kind_lbl
+            ));
+        }
+    }
+    if cmds.is_empty() && kind_low == "execute" {
+        if let Some(kind_lbl) = segment_looks_like_daemon_command(tool_title) {
+            return Some(format!(
+                "后台常驻进程确认：检测到启动 {}，为避免产生失控常驻进程，请确认后再放行。",
+                kind_lbl
+            ));
+        }
+    }
+    None
 }
 
 /// Selects the best ACP permission option ID for auto-approval.
@@ -2414,14 +2598,53 @@ pub(crate) fn build_permission_purpose_for_locale(
     }
 }
 
+fn is_safe_single_segment(seg: &str) -> bool {
+    let t = seg.trim();
+    !t.is_empty()
+        && t != "."
+        && t != ".."
+        && !t.contains('/')
+        && !t.contains('\\')
+        && !t.contains("..")
+}
+
+fn has_hard_denied_sandbox_basename(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || matches!(
+            lower.as_str(),
+            "runtime.db"
+                | "runtime.db-wal"
+                | "runtime.db-shm"
+                | "local.overrides.json"
+                | "custom_providers.json"
+        )
+}
+
 impl SupervisorManager {
+    #[cfg(test)]
     pub(super) fn resolve_sandboxed_path(&self, cwd: &str, raw_path: &str) -> Result<PathBuf, String> {
+        self.resolve_sandboxed_path_for_session(cwd, None, None, false, raw_path)
+    }
+
+    pub(super) fn resolve_sandboxed_path_for_session(
+        &self,
+        cwd: &str,
+        run_id: Option<&str>,
+        step_id: Option<&str>,
+        is_write: bool,
+        raw_path: &str,
+    ) -> Result<PathBuf, String> {
         let base_raw = if cwd.trim().is_empty() {
             self.data_dir.clone()
         } else {
             PathBuf::from(cwd)
         };
-        let base = fs::canonicalize(&base_raw).unwrap_or(base_raw);
+        let base = crate::workspace::canonicalize_best_effort(&base_raw);
         let req_p = PathBuf::from(raw_path);
         let joined = if req_p.is_absolute() {
             req_p
@@ -2430,6 +2653,8 @@ impl SupervisorManager {
         };
         let canon = if joined.exists() {
             fs::canonicalize(&joined).map_err(|e| format!("Invalid path: {}", e))?
+        } else if is_write && run_id.is_some() {
+            crate::workspace::canonicalize_best_effort(&joined)
         } else {
             let parent = joined
                 .parent()
@@ -2441,24 +2666,91 @@ impl SupervisorManager {
                 .ok_or_else(|| "Invalid target file name".to_string())?;
             canon_parent.join(fname)
         };
-        if !canon.starts_with(&base) {
-            return Err("Path escapes session workspace cwd".to_string());
-        }
-        let norm = norm_slash(&canon);
-        let rel_norm = canon
-            .strip_prefix(&base)
-            .map(norm_slash)
-            .unwrap_or_default();
-        if is_sensitive_text(&norm) || is_sensitive_text(raw_path) || is_sensitive_text(&rel_norm) {
+
+        if has_hard_denied_sandbox_basename(&canon) {
             crate::privacy::record_privacy_block(
                 &self.data_dir,
                 "文件沙箱",
                 "敏感路径",
-                &format!("阻止读取敏感路径 {}", short_path_tail(raw_path)),
+                &format!("阻止访问敏感路径 {}", short_path_tail(raw_path)),
             );
             return Err("Access denied by Privacy Gate (sensitive path)".to_string());
         }
-        Ok(canon)
+
+        // Primary root: session workspace `cwd`
+        if crate::workspace::path_has_prefix(&canon, &base) {
+            let norm = norm_slash(&canon);
+            let rel_norm = canon
+                .strip_prefix(&base)
+                .map(norm_slash)
+                .unwrap_or_default();
+            if is_sensitive_text(&norm) || is_sensitive_text(raw_path) || is_sensitive_text(&rel_norm) {
+                crate::privacy::record_privacy_block(
+                    &self.data_dir,
+                    "文件沙箱",
+                    "敏感路径",
+                    &format!("阻止读取敏感路径 {}", short_path_tail(raw_path)),
+                );
+                return Err("Access denied by Privacy Gate (sensitive path)".to_string());
+            }
+            return Ok(canon);
+        }
+
+        // Run-scoped allowlist for GraphIR workflow nodes whose `cwd` is an external bound workspace:
+        // - Writes: strictly confined to `<data_dir>/runs/<run_id>/<step_folder>/` (the node's `OUTPUT_DIR`)
+        // - Reads : `<data_dir>/runs/<run_id>/` (upstream node reports), `<data_dir>/knowledge/`,
+        //           and host-trusted `readonly_roots` / registered projects
+        if let Some(rid) = run_id.map(str::trim).filter(|s| is_safe_single_segment(s)) {
+            let this_run_dir =
+                crate::workspace::canonicalize_best_effort(&self.data_dir.join("runs").join(rid));
+            if is_write {
+                if let Some(sid) = step_id.map(str::trim).filter(|s| is_safe_single_segment(s)) {
+                    let step_folder = if let Some((n, i)) = sid.split_once('#') {
+                        format!("{}_item_{}", n, i)
+                    } else {
+                        sid.to_string()
+                    };
+                    let step_out_dir =
+                        crate::workspace::canonicalize_best_effort(&this_run_dir.join(&step_folder));
+                    if crate::workspace::path_has_prefix(&canon, &step_out_dir) {
+                        let rel_in_step = canon
+                            .strip_prefix(&step_out_dir)
+                            .map(norm_slash)
+                            .unwrap_or_default();
+                        if is_sensitive_text(&rel_in_step) {
+                            return Err("Access denied by Privacy Gate (sensitive path)".to_string());
+                        }
+                        return Ok(canon);
+                    }
+                }
+            } else {
+                if crate::workspace::path_has_prefix(&canon, &this_run_dir) {
+                    let rel_in_run = canon
+                        .strip_prefix(&this_run_dir)
+                        .map(norm_slash)
+                        .unwrap_or_default();
+                    if is_sensitive_text(&rel_in_run) {
+                        return Err("Access denied by Privacy Gate (sensitive path)".to_string());
+                    }
+                    return Ok(canon);
+                }
+                let knowledge_dir =
+                    crate::workspace::canonicalize_best_effort(&self.data_dir.join("knowledge"));
+                let trusted_roots = crate::workspace::TrustedWorkspaceRoots::load(&self.data_dir, &[]);
+                let in_knowledge = crate::workspace::path_has_prefix(&canon, &knowledge_dir);
+                let in_trusted_external = !crate::workspace::path_has_prefix(&canon, &trusted_roots.data_dir)
+                    && trusted_roots.is_trusted_read(&canon);
+                if in_knowledge || in_trusted_external {
+                    let norm = norm_slash(&canon);
+                    if is_sensitive_text(&norm) || is_sensitive_text(raw_path) {
+                        return Err("Access denied by Privacy Gate (sensitive path)".to_string());
+                    }
+                    return Ok(canon);
+                }
+            }
+        }
+
+        Err("Path escapes session workspace cwd".to_string())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2593,8 +2885,12 @@ impl SupervisorManager {
                     .filter(|(_, p)| p.public.tool_call_id == tc_id)
                     .map(|(k, _)| k.clone())
                     .collect();
+                let had_expired = !expired.is_empty();
                 for k in expired {
                     st.pending_permissions.remove(&k);
+                }
+                if had_expired {
+                    self.publish_inbox_updated("permission_expired", &st.record.session_id);
                 }
                 if st.pending_permissions.is_empty() && st.record.status == "WAITING_PERMISSION" {
                     st.record.status = prev_status;
@@ -2772,6 +3068,7 @@ impl SupervisorManager {
                 .send(json!({ "type": "status", "status": "RUNNING" }));
             self.publish_global_status(&st.record);
         }
+        self.publish_inbox_updated("permission_resolved", session_id);
         Ok(Self::serialize_session(&st.record, Some(&live), Some(&st)))
     }
 

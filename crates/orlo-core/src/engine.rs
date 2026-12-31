@@ -1399,7 +1399,7 @@ impl RunEngine {
             NodeKind::McpTool => self.exec_mcp_tool(run_id, node, scope).await,
             NodeKind::Condition => self.exec_condition(node, scope),
             NodeKind::Gate => {
-                self.exec_gate(run_id, workflow_id, node, scope, human_approved, human_edited_data, ai_view)
+                self.exec_gate(run_id, workflow_id, graph, node, scope, human_approved, human_edited_data, ai_view)
                     .await
             }
             NodeKind::AgentSkill => {
@@ -3187,44 +3187,13 @@ impl RunEngine {
         &self,
         run_id: &str,
         workflow_id: &str,
+        graph: &GraphIR,
         node: &GraphNode,
         scope: &Value,
         human_approved: bool,
         human_edited_data: &Map<String, Value>,
         ai_view: &Value,
     ) -> NodeExecOutput {
-                if human_approved {
-            let mut merged = Map::new();
-            if let Some(in_map) = scope.get("inputs").and_then(|v| v.as_object()) {
-                for (k, v) in in_map {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
-            for (k, v) in human_edited_data {
-                merged.insert(k.clone(), v.clone());
-            }
-            let mut out_val = json!({
-                "summary": format!("Human L2 gate '{}' approved", node.name),
-                "approved": true,
-                "edited_data": human_edited_data,
-                "outputs": Value::Object(merged.clone()),
-            });
-            if let Some(omap) = out_val.as_object_mut() {
-                for (k, v) in merged {
-                    omap.entry(k).or_insert(v);
-                }
-            }
-            return NodeExecOutput::ok(out_val);
-        }
-        let reason = node
-            .config
-            .get("reason")
-            .or_else(|| node.config.get("prompt"))
-            .or_else(|| node.config.get("description"))
-            .map(|v| resolve_value(v, scope))
-            .and_then(|v| v.as_str().map(String::from))
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("请人工确认门禁节点「{}」后继续执行。", node.name));
         let editable_fields: Vec<String> = node
             .config
             .get("editable_fields")
@@ -3236,6 +3205,78 @@ impl RunEngine {
                     .collect()
             })
             .unwrap_or_default();
+
+        if human_approved {
+            let mut merged = Map::new();
+            if let Some(in_map) = scope.get("inputs").and_then(|v| v.as_object()) {
+                for (k, v) in in_map {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            let params_map = scope.get("params").and_then(|v| v.as_object());
+            let mut coerced_edits = Map::new();
+            let mut param_patch = Map::new();
+            for (k, v) in human_edited_data {
+                let coerced = match (params_map.and_then(|pm| pm.get(k)), v) {
+                    (Some(Value::Bool(_)), Value::String(s)) => {
+                        match s.trim().to_ascii_lowercase().as_str() {
+                            "true" | "1" | "yes" | "on" => Value::Bool(true),
+                            "false" | "0" | "no" | "off" => Value::Bool(false),
+                            _ => v.clone(),
+                        }
+                    }
+                    (Some(Value::Number(existing_n)), Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if existing_n.is_i64() {
+                            trimmed
+                                .parse::<i64>()
+                                .map(|n| json!(n))
+                                .unwrap_or_else(|_| v.clone())
+                        } else {
+                            trimmed
+                                .parse::<f64>()
+                                .ok()
+                                .and_then(serde_json::Number::from_f64)
+                                .map(Value::Number)
+                                .unwrap_or_else(|| v.clone())
+                        }
+                    }
+                    _ => v.clone(),
+                };
+                merged.insert(k.clone(), coerced.clone());
+                coerced_edits.insert(k.clone(), coerced.clone());
+                let is_editable = editable_fields.is_empty() || editable_fields.iter().any(|ef| ef == k);
+                let in_params = params_map.map(|pm| pm.contains_key(k)).unwrap_or(false);
+                if is_editable && (in_params || !editable_fields.is_empty()) {
+                    param_patch.insert(k.clone(), coerced);
+                }
+            }
+            let mut out_val = json!({
+                "summary": format!("Human L2 gate '{}' approved", node.name),
+                "approved": true,
+                "edited_data": Value::Object(coerced_edits),
+                "outputs": Value::Object(merged.clone()),
+            });
+            if let Some(omap) = out_val.as_object_mut() {
+                for (k, v) in merged {
+                    omap.entry(k).or_insert(v);
+                }
+            }
+            let mut out = NodeExecOutput::ok(out_val);
+            if !param_patch.is_empty() {
+                out.param_patch = Some(param_patch);
+            }
+            return out;
+        }
+        let reason = node
+            .config
+            .get("reason")
+            .or_else(|| node.config.get("prompt"))
+            .or_else(|| node.config.get("description"))
+            .map(|v| resolve_value(v, scope))
+            .and_then(|v| v.as_str().map(String::from))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("请人工确认门禁节点「{}」后继续执行。", node.name));
         let max_reworks = node
             .config
             .get("max_reworks")
@@ -3263,6 +3304,18 @@ impl RunEngine {
                     if let Some(v) = in_map.get(k) {
                         preview.insert(k.clone(), v.clone());
                     }
+                }
+            }
+        }
+        // Pre-populate `editable_fields` from current run `params` (or `inputs`) so Gate forms never reset existing params to "".
+        for k in &editable_fields {
+            if !preview.contains_key(k) {
+                if let Some(v) = scope
+                    .get("params")
+                    .and_then(|p| p.get(k))
+                    .or_else(|| scope.get("inputs").and_then(|p| p.get(k)))
+                {
+                    preview.insert(k.clone(), v.clone());
                 }
             }
         }
@@ -3331,8 +3384,78 @@ impl RunEngine {
             "preview": Value::Object(preview),
             "previews": Value::Object(previews),
         });
-        if let Some(fm) = node.config.get("field_meta").filter(|v| v.is_object()) {
-            payload["field_meta"] = fm.clone();
+        let mut merged_field_meta = node
+            .config
+            .get("field_meta")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        if !editable_fields.is_empty() {
+            for input_node in graph.nodes.iter().filter(|n| n.kind == NodeKind::Input) {
+                if let Some(fields) = input_node.config.get("fields").and_then(|v| v.as_array()) {
+                    for f in fields {
+                        let Some(key) = f.get("key").and_then(|v| v.as_str()).map(str::trim) else {
+                            continue;
+                        };
+                        if !editable_fields.iter().any(|ef| ef == key)
+                            || merged_field_meta.contains_key(key)
+                        {
+                            continue;
+                        }
+                        let mut meta = Map::new();
+                        if let Some(lbl) = f.get("label").and_then(|v| v.as_str()) {
+                            meta.insert("label".to_string(), json!(lbl));
+                        }
+                        if let Some(desc) = f.get("description").and_then(|v| v.as_str()) {
+                            meta.insert("placeholder".to_string(), json!(desc));
+                        }
+                        let ftype = f.get("type").and_then(|v| v.as_str()).unwrap_or("string");
+                        if let Some(opts) = f.get("enum_options").and_then(|v| v.as_array()) {
+                            if !opts.is_empty() {
+                                meta.insert("kind".to_string(), json!("enum"));
+                                meta.insert("options".to_string(), Value::Array(opts.clone()));
+                            }
+                        } else if ftype == "boolean" {
+                            meta.insert("kind".to_string(), json!("boolean"));
+                        } else if ftype == "file_path" {
+                            meta.insert("kind".to_string(), json!("file_path"));
+                        }
+                        if let Some(acc) = f.get("accept").and_then(|v| v.as_array()) {
+                            meta.insert("accept".to_string(), Value::Array(acc.clone()));
+                        }
+                        if !meta.is_empty() {
+                            merged_field_meta.insert(key.to_string(), Value::Object(meta));
+                        }
+                    }
+                }
+                for out_port in &input_node.outputs {
+                    let key = out_port.key.trim();
+                    if key.is_empty()
+                        || !editable_fields.iter().any(|ef| ef == key)
+                        || merged_field_meta.contains_key(key)
+                    {
+                        continue;
+                    }
+                    let mut meta = Map::new();
+                    if !out_port.label.trim().is_empty() {
+                        meta.insert("label".to_string(), json!(out_port.label));
+                    }
+                    if !out_port.enum_options.is_empty() {
+                        meta.insert("kind".to_string(), json!("enum"));
+                        meta.insert("options".to_string(), json!(out_port.enum_options));
+                    } else if out_port.port_type == crate::ir::PortType::Boolean {
+                        meta.insert("kind".to_string(), json!("boolean"));
+                    } else if out_port.port_type == crate::ir::PortType::FilePath {
+                        meta.insert("kind".to_string(), json!("file_path"));
+                    }
+                    if !meta.is_empty() {
+                        merged_field_meta.insert(key.to_string(), Value::Object(meta));
+                    }
+                }
+            }
+        }
+        if !merged_field_meta.is_empty() {
+            payload["field_meta"] = Value::Object(merged_field_meta);
         }
         if let Some(links) = node.config.get("action_links").and_then(|v| v.as_array()) {
             let resolved_links: Vec<Value> = links
@@ -3406,7 +3529,32 @@ impl RunEngine {
             .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
             .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "auto" | "role" | "default"));
 
+        let apply_node_overrides = |ov: &mut HashMap<String, String>| {
+            if let Some(model) = cfg
+                .get("model")
+                .map(|v| resolve_value(v, scope))
+                .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "default" | "auto"))
+            {
+                ov.insert("model".to_string(), model);
+            }
+            if let Some(raw_effort) = cfg
+                .get("effort")
+                .map(|v| resolve_value(v, scope))
+                .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "default" | "auto"))
+            {
+                let mapped = match raw_effort.to_ascii_lowercase().as_str() {
+                    "standard" | "fast" | "quick" => "medium".to_string(),
+                    "deep" | "thorough" | "full" => "high".to_string(),
+                    _ => raw_effort,
+                };
+                ov.insert("effort".to_string(), mapped);
+            }
+        };
+
         if let Some(pid) = explicit_pid {
+            apply_node_overrides(&mut overrides);
             return (Some(pid), role_name, None, overrides);
         }
 
@@ -3487,6 +3635,7 @@ impl RunEngine {
                                         overrides.insert("effort".to_string(), effort.to_string());
                                     }
                                 }
+                                apply_node_overrides(&mut overrides);
                                 return (r_pid, role_name, r_sup, overrides);
                             }
                         }
@@ -3503,12 +3652,14 @@ impl RunEngine {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
+                            apply_node_overrides(&mut overrides);
                             return (Some(lead_pid.to_string()), role_name, None, overrides);
                         }
                     }
                 }
             }
         }
+        apply_node_overrides(&mut overrides);
         (None, role_name, None, overrides)
     }
 
@@ -3600,6 +3751,13 @@ impl RunEngine {
         let step_out_dir = run_dir.join(&node.id);
         let _ = fs::create_dir_all(&step_out_dir);
         let contract = cfg.get("output_contract").cloned().unwrap_or_else(|| json!({}));
+        let has_report_ref = contract
+            .as_object()
+            .map(|m| {
+                m.values()
+                    .any(|s| s.get("type").and_then(|v| v.as_str()) == Some("report_ref"))
+            })
+            .unwrap_or(false);
         prompt.push_str(&format!(
             "\n\nOUTPUT_DIR = {}\nOUTPUT_CONTRACT_JSON = {}\n",
             step_out_dir.to_string_lossy().replace('\\', "/"),
@@ -3614,6 +3772,8 @@ impl RunEngine {
         }
         if !effective_writable {
             prompt.push_str("NODE_PERMISSION_GUARD = STRICT_READONLY (严禁调用任何文件写入/编辑工具，连 OUTPUT_DIR 也不要用工具写！请直接把完整报告 Markdown 写在回复正文中，并在 ```wf_node_outputs JSON 里将该 report_ref 字段设为目标文件名如 \"report.md\"，引擎会自动安全落盘到 OUTPUT_DIR)\n");
+        } else if has_report_ref {
+            prompt.push_str("REPORT_OUTPUT_GUARD = ENGINE_MANAGED_REPORT_REF (严禁在 WORKSPACE_DIR 目标工作区内创建任何报告或摘要 .md 文件！所有 type=\"report_ref\" 的报告请直接把完整 Markdown 写在回复正文中，并在 ```wf_node_outputs JSON 里将该字段设为纯文件名如 \"report.md\"，引擎会自动提取并安全落盘到 OUTPUT_DIR，保持目标工作区零报告污染)\n");
         }
         if let Some(fb) = rework_feedback.filter(|s| !s.trim().is_empty()) {
             prompt.push_str(&format!("REWORK_FEEDBACK: {}\n", fb.trim()));
@@ -3621,6 +3781,20 @@ impl RunEngine {
         prompt.push_str("请返回 ```wf_node_outputs JSON 代码块。");
 
         let agent_cwd = ws.agent_cwd(&step_out_dir);
+        let preexisting_ws_entries: HashSet<String> = if effective_writable && has_report_ref {
+            ws.bound_workspace_dir()
+                .filter(|b| !crate::workspace::path_has_prefix(&step_out_dir, b) || crate::paths::norm_slash(b) != crate::paths::norm_slash(&step_out_dir))
+                .and_then(|b| fs::read_dir(b).ok())
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .map(|n| if cfg!(windows) { n.to_ascii_lowercase() } else { n })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let node_packs: Vec<String> = cfg
             .get("tool_packs")
             .and_then(|v| v.as_array())
@@ -3654,6 +3828,21 @@ impl RunEngine {
             .and_then(|v| v.as_str().map(String::from))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let verify_timeout_sec = cfg
+            .get("verify_timeout_sec")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(180)
+            .clamp(5, 1800);
+        let verify_ok_codes: Vec<i32> = cfg
+            .get("verify_ok_exit_codes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_i64().map(|n| n as i32))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![0]);
         let max_verify_retries = cfg
             .get("max_verify_retries")
             .and_then(|v| v.as_u64())
@@ -3734,40 +3923,116 @@ impl RunEngine {
                 .and_then(|m| m.remove("__node_session_id"))
                 .and_then(|v| v.as_str().map(String::from));
 
-            // 1. Engine-side safe materialization of `report_ref` outputs for STRICT_READONLY nodes
-            // (so readonly triage agents never need file-write permission even into OUTPUT_DIR)
-            if !effective_writable {
-                if let (Some(omap), Some(cmap)) = (outputs.as_object_mut(), contract.as_object()) {
-                    let clean_md = if let Some(idx) = reply.rfind("```wf_node_outputs") {
-                        reply[..idx].trim()
-                    } else {
-                        reply.trim()
-                    };
-                    for (k, spec) in cmap {
-                        let ktype = spec.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if ktype != "report_ref" {
-                            continue;
-                        }
-                        let raw_val = omap.get(k).and_then(|v| v.as_str()).unwrap_or("").trim();
-                        let existing_ok = !raw_val.is_empty()
-                            && resolve_confined_under(&step_out_dir, raw_val)
-                                .map(|p| p.is_file())
-                                .unwrap_or(false);
-                        if !existing_ok && !clean_md.is_empty() {
-                            let fname_candidate = Path::new(raw_val)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .filter(|s| !s.is_empty() && s.ends_with(".md"))
-                                .map(String::from)
-                                .unwrap_or_else(|| format!("{}.md", k));
-                            let safe_name: String = fname_candidate
-                                .chars()
-                                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' })
-                                .collect();
-                            let dest = step_out_dir.join(safe_name);
-                            if fs::write(&dest, clean_md).is_ok() {
-                                omap.insert(k.clone(), json!(dest.to_string_lossy().replace('\\', "/")));
+            // 1. Engine-side safe materialization of `report_ref` outputs for BOTH readonly and writable nodes
+            // (so neither triage agents nor writable coding agents ever pollute bound target workspaces with report files)
+            if let (Some(omap), Some(cmap)) = (outputs.as_object_mut(), contract.as_object()) {
+                let clean_md = if let Some(idx) = reply.rfind("```wf_node_outputs") {
+                    reply[..idx].trim()
+                } else {
+                    reply.trim()
+                };
+                for (k, spec) in cmap {
+                    let ktype = spec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if ktype != "report_ref" {
+                        continue;
+                    }
+                    let raw_val = omap.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    if !raw_val.is_empty() {
+                        if let Ok(existing_p) = resolve_confined_under(&step_out_dir, &raw_val) {
+                            if existing_p.is_file() {
+                                omap.insert(k.clone(), json!(crate::paths::norm_slash(&existing_p)));
+                                continue;
                             }
+                        }
+                    }
+
+                    let fname_candidate = Path::new(&raw_val)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty() && s.to_ascii_lowercase().ends_with(".md"))
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("{}.md", k));
+                    let safe_name: String = fname_candidate
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+
+                    // Stray workspace report rescue: if a writable agent still dropped a brand-new
+                    // `.md` report in bound workspace root matching `raw_val`, relocate it into
+                    // `step_out_dir` without ever touching pre-existing repository files.
+                    let mut rescued_stray: Option<String> = None;
+                    if effective_writable {
+                        if let Some(bdir) = ws.bound_workspace_dir() {
+                            let same_dir = crate::paths::norm_slash(bdir).eq_ignore_ascii_case(
+                                &crate::paths::norm_slash(&step_out_dir),
+                            );
+                            if !same_dir {
+                                let mut stray_candidates: Vec<PathBuf> = Vec::new();
+                                if !raw_val.is_empty() {
+                                    let p = Path::new(&raw_val);
+                                    if p.is_absolute() {
+                                        if let Some(parent) = p.parent() {
+                                            if crate::paths::norm_slash(parent)
+                                                .eq_ignore_ascii_case(&crate::paths::norm_slash(bdir))
+                                            {
+                                                stray_candidates.push(p.to_path_buf());
+                                            }
+                                        }
+                                    } else if p.components().count() == 1 {
+                                        stray_candidates.push(bdir.join(p));
+                                    }
+                                }
+                                let by_safe = bdir.join(&safe_name);
+                                if !stray_candidates.iter().any(|c| c == &by_safe) {
+                                    stray_candidates.push(by_safe);
+                                }
+                                for cand in stray_candidates {
+                                    let Some(fname) = cand.file_name().and_then(|s| s.to_str()) else {
+                                        continue;
+                                    };
+                                    if !fname.to_ascii_lowercase().ends_with(".md") || !cand.is_file() {
+                                        continue;
+                                    }
+                                    let key_norm = if cfg!(windows) {
+                                        fname.to_ascii_lowercase()
+                                    } else {
+                                        fname.to_string()
+                                    };
+                                    if preexisting_ws_entries.contains(&key_norm) {
+                                        continue;
+                                    }
+                                    if let Ok(text) = fs::read_to_string(&cand) {
+                                        let _ = fs::remove_file(&cand);
+                                        if !text.trim().is_empty() {
+                                            rescued_stray = Some(text);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let body = match rescued_stray {
+                        Some(ref s) if s.trim().len() >= clean_md.len() => s.trim(),
+                        _ if !clean_md.is_empty() => clean_md,
+                        Some(ref s) => s.trim(),
+                        None => omap
+                            .get("summary")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or(""),
+                    };
+                    if !body.is_empty() {
+                        let dest = step_out_dir.join(&safe_name);
+                        if fs::write(&dest, body).is_ok() {
+                            omap.insert(k.clone(), json!(crate::paths::norm_slash(&dest)));
                         }
                     }
                 }
@@ -3826,10 +4091,21 @@ impl RunEngine {
                 return NodeExecOutput::failed(last_err);
             }
 
-            // 2. Optional deterministic `verify_cmd` Completion Gate with auto-retry feedback
+            // 3. Optional deterministic `verify_cmd` Completion Gate with auto-retry feedback
             let mut verify_passed = None;
             if let Some(ref vcmd) = verify_cmd_opt {
-                let vcwd = ws.shell_cwd(cfg, scope).unwrap_or_else(|_| step_out_dir.clone());
+                let has_explicit_cwd = cfg
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                let vcwd = if has_explicit_cwd {
+                    ws.shell_cwd(cfg, scope).unwrap_or_else(|_| agent_cwd.clone())
+                } else if cfg.get("use_workspace_cwd").and_then(|v| v.as_bool()) == Some(false) {
+                    self.data_dir.clone()
+                } else {
+                    agent_cwd.clone()
+                };
                 let (prog, pargs) = if cfg!(windows) {
                     (
                         "powershell",
@@ -3838,29 +4114,91 @@ impl RunEngine {
                 } else {
                     ("sh", vec!["-c".to_string(), vcmd.clone()])
                 };
-                match crate::process_guard::run_sandboxed_command(
-                    prog,
-                    &pargs,
-                    &vcwd,
-                    &[("CI", "1".to_string())],
-                    30,
-                    512,
-                )
-                .await
-                {
-                    Ok(vout) if !vout.timed_out && vout.exit_code == Some(0) => {
+                let extra_env = vec![
+                    ("CI", "1".to_string()),
+                    ("WF_RUN_ID", run_id.to_string()),
+                    ("WF_NODE_ID", node.id.clone()),
+                    ("WF_OUTPUT_DIR", crate::paths::norm_slash(run_dir)),
+                    ("WF_STEP_DIR", crate::paths::norm_slash(&step_out_dir)),
+                    ("WF_WORKSPACE_DIR", crate::paths::norm_slash(&agent_cwd)),
+                ];
+                let exec_res: Result<(Option<i32>, bool, String, String), String> = if !effective_writable {
+                    crate::process_guard::run_sandboxed_command(
+                        prog,
+                        &pargs,
+                        &vcwd,
+                        &extra_env,
+                        verify_timeout_sec,
+                        512,
+                    )
+                    .await
+                    .map(|v| (v.exit_code, v.timed_out, v.stdout, v.stderr))
+                } else {
+                    let mut cmd = Command::new(prog);
+                    cmd.args(&pargs)
+                        .current_dir(&vcwd)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true);
+                    #[cfg(target_os = "windows")]
+                    {
+                        const CREATE_NO_WINDOW: u32 = 0x08000000;
+                        cmd.creation_flags(CREATE_NO_WINDOW);
+                    }
+                    let allow = HashSet::new();
+                    crate::process_guard::apply_sandbox_env(&mut cmd, &allow);
+                    for (k, v) in &extra_env {
+                        cmd.env(k, v);
+                    }
+                    match tokio::time::timeout(
+                        Duration::from_secs(verify_timeout_sec),
+                        cmd.output(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(out)) => Ok((
+                            out.status.code(),
+                            false,
+                            String::from_utf8_lossy(&out.stdout).to_string(),
+                            String::from_utf8_lossy(&out.stderr).to_string(),
+                        )),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Ok((
+                            None,
+                            true,
+                            String::new(),
+                            format!("verify_cmd timed out after {}s", verify_timeout_sec),
+                        )),
+                    }
+                };
+                match exec_res {
+                    Ok((exit_code, timed_out, _stdout, _stderr))
+                        if !timed_out
+                            && exit_code.map(|c| verify_ok_codes.contains(&c)).unwrap_or(false) =>
+                    {
                         verify_passed = Some(true);
                     }
-                    Ok(vout) => {
-                        let diag: String = format!("{}\n{}", vout.stderr.trim(), vout.stdout.trim())
+                    Ok((exit_code, timed_out, stdout, stderr)) => {
+                        let combined = format!("{}\n{}", stderr.trim(), stdout.trim())
                             .trim()
-                            .chars()
-                            .take(600)
-                            .collect();
-                        last_err = format!(
-                            "verify_cmd failed (exit={:?}): {}",
-                            vout.exit_code, diag
-                        );
+                            .to_string();
+                        let total_chars = combined.chars().count();
+                        let diag: String = if total_chars <= 2400 {
+                            combined
+                        } else {
+                            let head: String = combined.chars().take(400).collect();
+                            let tail: String = combined
+                                .chars()
+                                .skip(total_chars.saturating_sub(2000))
+                                .collect();
+                            format!("{}\n... (truncated {} chars) ...\n{}", head, total_chars - 2400, tail)
+                        };
+                        last_err = if timed_out {
+                            format!("verify_cmd timed out after {}s: {}", verify_timeout_sec, diag)
+                        } else {
+                            format!("verify_cmd failed (exit={:?}): {}", exit_code, diag)
+                        };
                         if attempt < max_attempts {
                             retry_feedback = Some(last_err.clone());
                             continue;
@@ -4538,8 +4876,10 @@ mod tests {
                 "ignored": "skip-me"
             }
         });
+        let empty_graph: GraphIR =
+            serde_json::from_value(json!({ "id": "wf_test", "name": "wf_test" })).unwrap();
         let out = engine
-            .exec_gate("run_g1", "wf_test", &node, &scope, false, &Map::new(), &json!({}))
+            .exec_gate("run_g1", "wf_test", &empty_graph, &node, &scope, false, &Map::new(), &json!({}))
             .await;
         assert_eq!(out.status, "WAITING_HUMAN");
         assert_eq!(out.suspend_payload["reason"].as_str(), Some("Check deliverable before publish"));
@@ -4600,8 +4940,10 @@ mod tests {
         let scope = json!({
             "inputs": { "portal_url": "https://example.com/tool" }
         });
+        let empty_graph: GraphIR =
+            serde_json::from_value(json!({ "id": "wf_test", "name": "wf_test" })).unwrap();
         let out = engine
-            .exec_gate("run_gm", "wf_test", &node, &scope, false, &Map::new(), &json!({}))
+            .exec_gate("run_gm", "wf_test", &empty_graph, &node, &scope, false, &Map::new(), &json!({}))
             .await;
         assert_eq!(out.suspend_payload["field_meta"]["clip_path"]["kind"], "file_drop");
         assert_eq!(

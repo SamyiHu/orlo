@@ -37,6 +37,7 @@ const READONLY_BLOCKED_TOOLS: &[&str] = &[
     "orlo_browser_open",
     "orlo_browser_act",
     "orlo_browser_eval",
+    "orlo_browser_viewport",
     "orlo_desktop_act",
 ];
 
@@ -649,7 +650,8 @@ fn tool_definitions() -> Value {
                     "space": { "type": "string", "description": "Persistent profile Space name ([a-zA-Z0-9_-]{1,32}, default 'default')." },
                     "url": { "type": "string", "description": "Target http(s):// URL or about:blank." },
                     "new_tab": { "type": "boolean" },
-                    "reveal": { "type": "boolean", "description": "Whether to automatically expand the desktop browser split pane (default true; pass false for silent background loading before offscreen screenshots)." }
+                    "reveal": { "type": "boolean", "description": "Whether to automatically expand the desktop browser split pane (default true; pass false for silent background loading before offscreen screenshots)." },
+                    "plugin_id": { "type": "string", "description": "Optional embedded-webview plugin id to reveal in the split pane instead of the default browser." }
                 }
             }
         },
@@ -664,18 +666,22 @@ fn tool_definitions() -> Value {
                         "enum": ["list", "switch", "close", "switch_space", "show", "hide"]
                     },
                     "tab_id": { "type": "string" },
-                    "space": { "type": "string" }
+                    "space": { "type": "string" },
+                    "plugin_id": { "type": "string", "description": "Optional embedded-webview plugin id for action=show." }
                 }
             }
         },
         {
             "name": "orlo_browser_snapshot",
-            "description": "Capture a deep interactive DOM snapshot (piercing open Shadow DOM & same-origin iframes as @e1, @e2, ...), optionally merged with CDP Accessibility.getFullAXTree interactive nodes (@a1, @a2, ...) and a numbered Set-of-Marks (SoM) screenshot.",
+            "description": "Capture a deep interactive DOM snapshot (piercing open Shadow DOM & same-origin iframes as @e1, @e2, ...), prioritized by current viewport visibility and capped by max_elements (default 60), optionally merged with CDP Accessibility.getFullAXTree interactive nodes (@a1, @a2, ...) and a numbered Set-of-Marks (SoM) screenshot.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tab_id": { "type": "string" },
-                    "max_chars": { "type": "integer" },
+                    "max_chars": { "type": "integer", "description": "Maximum text characters to return (default 8000, range 500..24000)." },
+                    "max_elements": { "type": "integer", "description": "Maximum interactive elements to return, prioritized by current viewport visibility (default 60, range 10..240)." },
+                    "viewport_only": { "type": "boolean", "description": "Only return interactive elements currently visible within the viewport (default false)." },
+                    "include_frames": { "type": "boolean", "description": "Also extract innerText from cross-origin child iframes (e.g. Google Colab cell outputs) into frame_texts (default false)." },
                     "include_ax_tree": { "type": "boolean", "description": "Merge CDP Accessibility.getFullAXTree interactive nodes as @aN refs (default true)." },
                     "som": { "type": "boolean", "description": "Also capture a numbered Set-of-Marks annotated screenshot (default false)." }
                 }
@@ -690,7 +696,7 @@ fn tool_definitions() -> Value {
                     "tab_id": { "type": "string" },
                     "action": {
                         "type": "string",
-                        "enum": ["click", "double_click", "hover", "fill", "type", "press", "select", "scroll", "wait_for", "wait_for_network_idle", "wait", "back", "forward", "reload"]
+                        "enum": ["click", "double_click", "hover", "fill", "type", "press", "select", "upload_file", "scroll", "wait_for", "wait_for_network_idle", "wait_for_download", "set_dialog_policy", "wait", "back", "forward", "reload"]
                     },
                     "actions": {
                         "type": "array",
@@ -723,13 +729,14 @@ fn tool_definitions() -> Value {
                     "idle_ms": { "type": "integer", "description": "Quiet window in ms for wait_for_network_idle (default 500, range 100..=5000)." },
                     "delay_ms": { "type": "integer", "description": "Delay between batch steps in ms (default 45, max 2000)." },
                     "snapshot_after": { "type": "boolean", "description": "If true, capture and return a refreshed DOM snapshot right after executing." },
-                    "reveal": { "type": "boolean", "description": "Whether to expand the desktop browser split pane if closed (default true; pass false to act silently)." }
+                    "reveal": { "type": "boolean", "description": "Whether to expand the desktop browser split pane if closed (default true; pass false to act silently)." },
+                    "plugin_id": { "type": "string", "description": "Optional embedded-webview plugin id to reveal when acting." }
                 }
             }
         },
         {
             "name": "orlo_browser_eval",
-            "description": "Evaluate a JavaScript expression in the built-in browser tab and return structured JSON.",
+            "description": "Evaluate a JavaScript expression or async statement block in the built-in browser tab via CDP Runtime.evaluate (bypasses page CSP, awaits Promises) and return structured JSON.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -742,6 +749,17 @@ fn tool_definitions() -> Value {
         {
             "name": "orlo_browser_console",
             "description": "Read captured console.*, window.onerror, unhandledrejection, and failed fetch/XHR entries from the built-in browser tab.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string" },
+                    "clear": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "orlo_browser_network",
+            "description": "Read recent captured fetch/XHR network requests (method, url, status, duration_ms, content_type, response_excerpt) from the built-in browser tab.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -993,6 +1011,34 @@ async fn orchestrator_api_call(
     }
 }
 
+fn shared_local_http_client() -> reqwest::Client {
+    use std::collections::HashMap;
+    use std::sync::{Mutex as StdMutex, OnceLock};
+    static CLIENTS: OnceLock<StdMutex<HashMap<tokio::runtime::Id, reqwest::Client>>> =
+        OnceLock::new();
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_default();
+    };
+    let rt_id = handle.id();
+    let map = CLIENTS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = guard.get(&rt_id) {
+        return c.clone();
+    }
+    if guard.len() >= 8 {
+        guard.clear();
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_default();
+    guard.insert(rt_id, client.clone());
+    client
+}
+
 pub async fn browser_api_call(
     method: &str,
     path: &str,
@@ -1002,7 +1048,9 @@ pub async fn browser_api_call(
     let base = match std::env::var("ORLO_BROWSER_API_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("WORKFLOW_BROWSER_API_URL").ok().filter(|v| !v.trim().is_empty()))
         .or_else(|| std::env::var("ORLO_API_URL").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| std::env::var("WORKFLOW_API_URL").ok().filter(|v| !v.trim().is_empty()))
     {
         Some(v) => v.trim().trim_end_matches('/').to_string(),
         None => {
@@ -1016,18 +1064,17 @@ pub async fn browser_api_call(
     let token = std::env::var("ORLO_BROWSER_TOKEN")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var("ORLO_API_TOKEN").ok())
+        .or_else(|| std::env::var("WORKFLOW_BROWSER_TOKEN").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| std::env::var("ORLO_API_TOKEN").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| std::env::var("WORKFLOW_API_TOKEN").ok())
         .unwrap_or_default();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs_f64(timeout_sec.clamp(5.0, 60.0)))
-        .build()
-        .unwrap_or_default();
+    let client = shared_local_http_client();
     let url = format!("{}{}", base, path);
     let mut req = match method {
         "GET" => client.get(&url),
         _ => client.post(&url).json(&payload.unwrap_or_else(|| json!({}))),
-    };
+    }
+    .timeout(Duration::from_secs_f64(timeout_sec.clamp(5.0, 60.0)));
     if !token.trim().is_empty() {
         req = req.bearer_auth(token.trim());
     }
@@ -1153,14 +1200,18 @@ pub async fn desktop_api_call(
     let base_opt = std::env::var("ORLO_DESKTOP_API_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var("ORLO_API_URL").ok().filter(|v| !v.trim().is_empty()));
+        .or_else(|| std::env::var("WORKFLOW_DESKTOP_API_URL").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| std::env::var("ORLO_API_URL").ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| std::env::var("WORKFLOW_API_URL").ok().filter(|v| !v.trim().is_empty()));
 
     if let Some(raw_base) = base_opt {
         let base = raw_base.trim().trim_end_matches('/').to_string();
         let token = std::env::var("ORLO_DESKTOP_TOKEN")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .or_else(|| std::env::var("ORLO_API_TOKEN").ok())
+            .or_else(|| std::env::var("WORKFLOW_DESKTOP_TOKEN").ok().filter(|v| !v.trim().is_empty()))
+            .or_else(|| std::env::var("ORLO_API_TOKEN").ok().filter(|v| !v.trim().is_empty()))
+            .or_else(|| std::env::var("WORKFLOW_API_TOKEN").ok())
             .unwrap_or_default();
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -1948,6 +1999,9 @@ pub async fn call_mcp_tool_with_policy(
             if let Some(rev) = a.get("reveal").or_else(|| a.get("show")).and_then(|v| v.as_bool()) {
                 body.insert("reveal".to_string(), json!(rev));
             }
+            if let Some(pid) = a.get("plugin_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                body.insert("plugin_id".to_string(), json!(pid));
+            }
             let val = browser_api_call("POST", "/api/browser/open", Some(Value::Object(body)), 25.0).await;
             Ok(finalize_browser_ai_result(&gate, &val, true))
         }
@@ -1994,6 +2048,9 @@ pub async fn call_mcp_tool_with_policy(
                     if let Some(tid) = a.get("tab_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
                         body.insert("tab_id".to_string(), json!(tid));
                     }
+                    if let Some(pid) = a.get("plugin_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                        body.insert("plugin_id".to_string(), json!(pid));
+                    }
                     browser_api_call("POST", "/api/browser/panel", Some(Value::Object(body)), 15.0).await
                 }
                 "hide" => {
@@ -2010,6 +2067,15 @@ pub async fn call_mcp_tool_with_policy(
             }
             if let Some(mc) = a.get("max_chars").and_then(|v| v.as_u64()) {
                 body.insert("max_chars".to_string(), json!(mc));
+            }
+            if let Some(me) = a.get("max_elements").and_then(|v| v.as_u64()) {
+                body.insert("max_elements".to_string(), json!(me));
+            }
+            if let Some(vp) = a.get("viewport_only").and_then(|v| v.as_bool()) {
+                body.insert("viewport_only".to_string(), json!(vp));
+            }
+            if let Some(inc_f) = a.get("include_frames").and_then(|v| v.as_bool()) {
+                body.insert("include_frames".to_string(), json!(inc_f));
             }
             if let Some(ax) = a.get("include_ax_tree").and_then(|v| v.as_bool()) {
                 body.insert("include_ax_tree".to_string(), json!(ax));
@@ -2074,7 +2140,23 @@ pub async fn call_mcp_tool_with_policy(
             let val = browser_api_call("POST", "/api/browser/console", Some(Value::Object(body)), 15.0).await;
             Ok(finalize_browser_ai_result(&gate, &val, true))
         }
+        "orlo_browser_network" => {
+            let mut body = Map::new();
+            if let Some(tid) = a.get("tab_id").and_then(|v| v.as_str()) {
+                body.insert("tab_id".to_string(), json!(tid));
+            }
+            let clear = !policy.readonly && a.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+            body.insert("clear".to_string(), json!(clear));
+            let val = browser_api_call("POST", "/api/browser/network", Some(Value::Object(body)), 15.0).await;
+            Ok(finalize_browser_ai_result(&gate, &val, true))
+        }
         "orlo_browser_viewport" => {
+            if policy.readonly {
+                return (
+                    gate.sanitize_json(&json!({ "error": "orlo_browser_viewport is blocked in read-only triage mode" })),
+                    true,
+                );
+            }
             let mut body = Map::new();
             for key in ["tab_id", "mode", "width", "height", "device_scale_factor", "mobile", "auto_fit", "reset"] {
                 if let Some(v) = a.get(key) {

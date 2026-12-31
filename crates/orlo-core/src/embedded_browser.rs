@@ -18,8 +18,9 @@ pub const BROWSER_RW_TOKEN_PREFIX: &str = "wfb_rw_";
 pub const BROWSER_RO_TOKEN_PREFIX: &str = "wfb_ro_";
 
 /// Server-side allowlist for `wfb_ro_*` scoped browser tokens.
-/// Handlers for `/api/browser/console` and `/api/browser/panel` additionally reject
-/// `clear: true` and `visible: false` when the request carries `ReadOnly` scope.
+/// Handlers for `/api/browser/console`, `/api/browser/network`, and `/api/browser/panel`
+/// additionally reject `clear: true` and `visible: false` when the request carries `ReadOnly` scope.
+/// Note: `/api/browser/viewport` mutates browser emulation/zoom state and is excluded from read-only scope.
 pub fn is_browser_readonly_route_allowed(method: &str, path: &str) -> bool {
     let m = method.trim().to_ascii_uppercase();
     match (m.as_str(), path) {
@@ -27,7 +28,7 @@ pub fn is_browser_readonly_route_allowed(method: &str, path: &str) -> bool {
         ("GET", p) if p.starts_with("/api/browser/captures/") => true,
         ("POST", "/api/browser/snapshot") => true,
         ("POST", "/api/browser/console") => true,
-        ("POST", "/api/browser/viewport") => true,
+        ("POST", "/api/browser/network") => true,
         ("POST", "/api/browser/screenshot") => true,
         ("POST", "/api/browser/panel") => true,
         _ => false,
@@ -46,6 +47,8 @@ pub struct BrowserOpenTabReq {
     pub activate: Option<bool>,
     #[serde(default, alias = "show")]
     pub reveal: Option<bool>,
+    #[serde(default, alias = "pluginId")]
+    pub plugin_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -97,6 +100,8 @@ pub struct BrowserActReq {
     pub idle_ms: Option<u64>,
     #[serde(default, alias = "show")]
     pub reveal: Option<bool>,
+    #[serde(default, alias = "pluginId")]
+    pub plugin_id: Option<String>,
     #[serde(default)]
     pub actions: Option<Vec<BrowserActStep>>,
     #[serde(default, alias = "snapshotAfter")]
@@ -179,10 +184,104 @@ pub struct BrowserSnapshotReq {
     pub tab_id: Option<String>,
     #[serde(default)]
     pub max_chars: Option<usize>,
+    #[serde(default, alias = "maxElements")]
+    pub max_elements: Option<usize>,
+    #[serde(default, alias = "viewportOnly")]
+    pub viewport_only: Option<bool>,
+    #[serde(default, alias = "includeFrames")]
+    pub include_frames: Option<bool>,
     #[serde(default, alias = "includeAxTree")]
     pub include_ax_tree: Option<bool>,
     #[serde(default)]
     pub som: Option<bool>,
+}
+
+/// Validates local file path(s) supplied to `orlo_browser_act(action="upload_file")` (`DOM.setFileInputFiles`).
+/// Blocks sensitive runtime/secret files and strips Windows `\\?\` verbatim prefixes for Chromium compatibility.
+pub fn validate_browser_upload_paths(raw_text: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for line in raw_text.lines() {
+        let trimmed = line.trim().trim_matches('"').trim_matches('\'');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if out.len() >= 8 {
+            return Err("单次最多上传 8 个本地文件".to_string());
+        }
+        let p = std::path::Path::new(trimmed);
+        if !p.exists() || !p.is_file() {
+            return Err(format!("待上传的本地文件不存在: {}", trimmed));
+        }
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let fname = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ext = canon
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let blocked_name = fname == ".env"
+            || fname.starts_with(".env.")
+            || matches!(
+                fname.as_str(),
+                "runtime.db"
+                    | "runtime.db-wal"
+                    | "runtime.db-shm"
+                    | "memory.db"
+                    | "memory.db-wal"
+                    | "memory.db-shm"
+                    | "local.overrides.json"
+                    | "custom_providers.json"
+                    | "compute_providers.json"
+                    | "cookies"
+                    | "cookies-journal"
+                    | "login data"
+                    | "login data for account"
+                    | "web data"
+                    | "local state"
+                    | "credentials"
+                    | "credentials.json"
+                    | ".git-credentials"
+                    | ".npmrc"
+                    | ".pypirc"
+                    | ".netrc"
+                    | "id_rsa"
+                    | "id_ed25519"
+                    | "id_ecdsa"
+                    | "id_dsa"
+            )
+            || matches!(ext.as_str(), "pem" | "key" | "pfx" | "p12" | "kdbx" | "ppk");
+        let norm_low = canon.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        let blocked_dir = norm_low.contains("/runs/runtime.db")
+            || norm_low.contains("/runs/memory.db")
+            || norm_low.contains("/runs/browser_profiles/")
+            || norm_low.contains("/ebwebview/")
+            || norm_low.contains("/.ssh/")
+            || norm_low.contains("/.aws/")
+            || norm_low.contains("/.gnupg/")
+            || norm_low.contains("/.kube/")
+            || norm_low.contains("/.azure/")
+            || norm_low.contains("/.config/gcloud/")
+            || norm_low.contains("/.docker/config.json")
+            || norm_low.contains("local.overrides.json")
+            || norm_low.contains("custom_providers.json")
+            || norm_low.contains("compute_providers.json");
+        if blocked_name || blocked_dir {
+            return Err(format!("安全护栏已拦截敏感文件上传: {}", fname));
+        }
+        let mut final_str = canon.to_string_lossy().to_string();
+        if let Some(stripped) = final_str.strip_prefix(r"\\?\") {
+            final_str = stripped.to_string();
+        }
+        out.push(final_str);
+    }
+    if out.is_empty() {
+        return Err("upload_file 需要在 text 中提供至少一个本机文件路径".to_string());
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -393,9 +492,22 @@ pub trait EmbeddedBrowserHost: Send + Sync {
     fn act(&self, req: BrowserActReq) -> BrowserFuture<'_>;
     fn eval(&self, tab_id: Option<&str>, script: &str) -> BrowserFuture<'_>;
     fn console(&self, tab_id: Option<&str>, clear: bool) -> BrowserFuture<'_>;
+    fn network(&self, _tab_id: Option<&str>, _clear: bool) -> BrowserFuture<'_> {
+        Box::pin(async {
+            Err(BrowserErrorCode::Unsupported.err("当前浏览器宿主暂不支持网络日志抓包"))
+        })
+    }
     fn set_viewport(&self, req: BrowserSetViewportReq) -> BrowserFuture<'_>;
     fn screenshot(&self, req: BrowserScreenshotReq) -> BrowserFuture<'_>;
     fn set_panel_visibility(&self, visible: bool, tab_id: Option<&str>) -> BrowserFuture<'_>;
+    fn set_panel_visibility_for_plugin(
+        &self,
+        visible: bool,
+        tab_id: Option<&str>,
+        _plugin_id: Option<&str>,
+    ) -> BrowserFuture<'_> {
+        self.set_panel_visibility(visible, tab_id)
+    }
 }
 
 /// Validates and normalizes an embedded browser URL.
@@ -1139,7 +1251,7 @@ mod tests {
         assert!(is_browser_readonly_route_allowed("get", "/api/browser/captures/cap_1.png"));
         assert!(is_browser_readonly_route_allowed("POST", "/api/browser/snapshot"));
         assert!(is_browser_readonly_route_allowed("POST", "/api/browser/console"));
-        assert!(is_browser_readonly_route_allowed("POST", "/api/browser/viewport"));
+        assert!(is_browser_readonly_route_allowed("POST", "/api/browser/network"));
         assert!(is_browser_readonly_route_allowed("POST", "/api/browser/screenshot"));
         assert!(is_browser_readonly_route_allowed("POST", "/api/browser/panel"));
         for denied in [
@@ -1148,6 +1260,7 @@ mod tests {
             ("POST", "/api/browser/history"),
             ("POST", "/api/browser/act"),
             ("POST", "/api/browser/eval"),
+            ("POST", "/api/browser/viewport"),
             ("POST", "/api/browser/tabs/switch"),
             ("POST", "/api/browser/tabs/close"),
             ("POST", "/api/browser/spaces/switch"),
@@ -1280,12 +1393,67 @@ mod tests {
         // SnapshotReq, ScreenshotReq.som, ActReq.idle_ms, AXTree parser, quad_to_rect
         let snap_req: BrowserSnapshotReq = serde_json::from_value(serde_json::json!({
             "tab_id": "tab_1",
+            "maxElements": 45,
+            "viewportOnly": true,
             "includeAxTree": false,
             "som": true
         }))
         .unwrap();
+        assert_eq!(snap_req.max_elements, Some(45));
+        assert_eq!(snap_req.viewport_only, Some(true));
         assert_eq!(snap_req.include_ax_tree, Some(false));
         assert_eq!(snap_req.som, Some(true));
+
+        let snap_req_snake: BrowserSnapshotReq = serde_json::from_value(serde_json::json!({
+            "max_chars": 3000,
+            "max_elements": 60,
+            "viewport_only": false,
+            "include_frames": true
+        }))
+        .unwrap();
+        assert_eq!(snap_req_snake.max_chars, Some(3000));
+        assert_eq!(snap_req_snake.max_elements, Some(60));
+        assert_eq!(snap_req_snake.viewport_only, Some(false));
+        assert_eq!(snap_req_snake.include_frames, Some(true));
+
+        let tmp_up = std::env::temp_dir().join(format!("ade_br_up_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_up).unwrap();
+        let ok_file = tmp_up.join("frame_01.png");
+        let ok_cu = tmp_up.join("kernel.cu");
+        let bad_env = tmp_up.join(".env");
+        let bad_ov = tmp_up.join("local.overrides.json");
+        let bad_db = tmp_up.join("runtime.db");
+        std::fs::write(&ok_file, b"png").unwrap();
+        std::fs::write(&ok_cu, b"__global__ void k(){}").unwrap();
+        std::fs::write(&bad_env, b"SECRET=1").unwrap();
+        std::fs::write(&bad_ov, b"{}").unwrap();
+        std::fs::write(&bad_db, b"sqlite").unwrap();
+        let valid = validate_browser_upload_paths(&format!(
+            "{}\n{}",
+            ok_file.to_string_lossy(),
+            ok_cu.to_string_lossy()
+        ))
+        .unwrap();
+        assert_eq!(valid.len(), 2);
+        assert!(!valid[0].starts_with(r"\\?\"));
+        assert!(validate_browser_upload_paths(&bad_env.to_string_lossy()).is_err());
+        assert!(validate_browser_upload_paths(&bad_ov.to_string_lossy()).is_err());
+        assert!(validate_browser_upload_paths(&bad_db.to_string_lossy()).is_err());
+        let bad_profile_dir = tmp_up.join("runs").join("browser_profiles").join("default");
+        std::fs::create_dir_all(&bad_profile_dir).unwrap();
+        let bad_cookie = bad_profile_dir.join("Cookies");
+        let bad_profile_txt = bad_profile_dir.join("note.txt");
+        let bad_ssh_dir = tmp_up.join(".ssh");
+        std::fs::create_dir_all(&bad_ssh_dir).unwrap();
+        let bad_ssh_cfg = bad_ssh_dir.join("config");
+        std::fs::write(&bad_cookie, b"sqlite").unwrap();
+        std::fs::write(&bad_profile_txt, b"secret").unwrap();
+        std::fs::write(&bad_ssh_cfg, b"Host *").unwrap();
+        assert!(validate_browser_upload_paths(&bad_cookie.to_string_lossy()).is_err());
+        assert!(validate_browser_upload_paths(&bad_profile_txt.to_string_lossy()).is_err());
+        assert!(validate_browser_upload_paths(&bad_ssh_cfg.to_string_lossy()).is_err());
+        assert!(validate_browser_upload_paths(&tmp_up.join("missing.png").to_string_lossy()).is_err());
+        let _ = std::fs::remove_dir_all(&tmp_up);
 
         let shot_req: BrowserScreenshotReq =
             serde_json::from_value(serde_json::json!({ "som": true })).unwrap();

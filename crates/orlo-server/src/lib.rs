@@ -78,6 +78,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/browser/act", post(api_browser_act))
         .route("/api/browser/eval", post(api_browser_eval))
         .route("/api/browser/console", post(api_browser_console))
+        .route("/api/browser/network", post(api_browser_network))
         .route("/api/browser/viewport", post(api_browser_viewport))
         .route("/api/browser/screenshot", post(api_browser_screenshot))
         .route("/api/browser/panel", post(api_browser_panel))

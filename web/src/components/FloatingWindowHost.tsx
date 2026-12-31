@@ -40,24 +40,10 @@ import {
   shouldFloatingLayerHandleEscape,
 } from "../utils/floatingLayer";
 import { formatRunLogTime, normalizeRunLogEntry } from "../utils/runLogs";
-
-function hasFloatingOverlayOcclusion(winId: string, winZ: number, minimized: boolean): boolean {
-  if (minimized) return true;
-  if (typeof document === "undefined") return false;
-  if (document.querySelector("dialog[open]")) return true;
-  const openPopovers = document.querySelectorAll("[popover]:popover-open");
-  for (const el of openPopovers) {
-    if (
-      !el.classList.contains("wf-toast-stack") &&
-      !el.classList.contains("ade-thread-hover-card") &&
-      !el.classList.contains("floating-layer")
-    ) {
-      return true;
-    }
-  }
-  const wins = useWindowStore.getState().windows;
-  return wins.some((w) => w.id !== winId && !w.minimized && w.z > winZ);
-}
+import {
+  notifyFloatingOverlayGeometryChanged,
+  useNativeSurfaceOcclusion,
+} from "../utils/overlayOcclusion";
 
 const PluginConsoleWindow: React.FC<{
   win: FloatingWindowItem;
@@ -77,40 +63,21 @@ const PluginConsoleWindow: React.FC<{
   const hasDshBundle = Boolean(plugin?.has_client_bundle && pluginId);
   const canNative = hasDshBundle || hasNativePluginRenderer(plugin);
 
+  const consoleRef = useRef<HTMLDivElement | null>(null);
   const [zoom, setZoom] = useState(saved?.zoom ?? 0.9);
   const [reloadKey, setReloadKey] = useState(0);
   const [viewMode, setViewMode] = useState<"native" | "web">(
     saved?.viewMode ? saved.viewMode : canNative && !url ? "native" : canNative ? "native" : "web"
   );
-  const [overlayOccluded, setOverlayOccluded] = useState<boolean>(() =>
-    hasFloatingOverlayOcclusion(win.id, win.z, win.minimized)
-  );
-
-  useEffect(() => {
-    if (!hasDshBundle || !plugin?.has_embedded_webview || typeof document === "undefined") {
-      setOverlayOccluded(Boolean(win.minimized));
-      return;
-    }
-    let rafId = 0;
-    const syncOccluded = () => {
-      const next = hasFloatingOverlayOcclusion(win.id, win.z, win.minimized);
-      setOverlayOccluded((prev) => (prev === next ? prev : next));
-    };
-    const schedule = () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(syncOccluded);
-    };
-    const unsubWins = useWindowStore.subscribe(schedule);
-    document.addEventListener("toggle", schedule, true);
-    document.addEventListener("close", schedule, true);
-    syncOccluded();
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      unsubWins();
-      document.removeEventListener("toggle", schedule, true);
-      document.removeEventListener("close", schedule, true);
-    };
-  }, [hasDshBundle, plugin?.has_embedded_webview, win.id, win.z, win.minimized]);
+  const overlayOccluded = useNativeSurfaceOcclusion({
+    enabled: hasDshBundle,
+    surface: "floating",
+    hostBodyRef: consoleRef,
+    pluginId,
+    selfWinId: win.id,
+    selfWinZ: win.z,
+    minimized: win.minimized,
+  });
 
   const floatingSurfaceRuntime = React.useMemo<SplitPaneRuntimeBridge>(
     () => ({
@@ -141,7 +108,7 @@ const PluginConsoleWindow: React.FC<{
   const showToolbar = Boolean(url) || (canNative && Boolean(url));
 
   return (
-    <div className="ade-plugin-console">
+    <div ref={consoleRef} className="ade-plugin-console">
       {showToolbar && (
         <div className="ade-plugin-console-bar">
           {canNative && url && (
@@ -348,6 +315,7 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
       if (el) {
         el.style.transform = `translate3d(${curDx}px, ${curDy}px, 0)`;
       }
+      notifyFloatingOverlayGeometryChanged();
     };
 
     const onMove = (ev: PointerEvent) => {
@@ -399,6 +367,7 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
         }
         moveWindow(win.id, finalX, finalY);
         setIsDragging(false);
+        notifyFloatingOverlayGeometryChanged();
         if (win.kind === "plugin_console" && win.pluginId) {
           usePluginUiStore.getState().saveWindowRect(win.pluginId, {
             x: finalX,
@@ -444,6 +413,7 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
         el.style.width = `${curW}px`;
         el.style.height = `${curH}px`;
       }
+      notifyFloatingOverlayGeometryChanged();
     };
 
     const onMove = (ev: PointerEvent) => {
@@ -481,6 +451,7 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
       if (moved) {
         resizeWindow(win.id, curW, curH);
         setIsDragging(false);
+        notifyFloatingOverlayGeometryChanged();
         if (win.kind === "plugin_console" && win.pluginId) {
           usePluginUiStore.getState().saveWindowRect(win.pluginId, {
             x: win.x,
@@ -530,6 +501,8 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
     <div
       ref={winRef}
       className={`float-win ${isDragging ? "is-dragging" : ""}`}
+      data-win-id={win.id}
+      data-win-z={String(win.z)}
       role="dialog"
       aria-label={win.title}
       style={{

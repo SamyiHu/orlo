@@ -317,6 +317,7 @@ export interface PluginUiConfig {
   split_pane_enabled?: boolean;
   split_pane_title?: string;
   split_pane_default_width?: number;
+  url_patterns?: string[];
   tool_prefixes?: string[];
   default_width?: number;
   default_height?: number;
@@ -354,6 +355,32 @@ export interface EmbeddedWebviewTab {
   /** Reported by newer desktop hosts; `undefined` means unknown (keep history buttons enabled). */
   can_go_back?: boolean;
   can_go_forward?: boolean;
+  viewport?: EmbeddedWebviewViewport;
+}
+
+export interface EmbeddedWebviewDialog {
+  seq: number;
+  tab_id: string;
+  kind: "alert" | "confirm" | "prompt" | "beforeunload" | string;
+  url: string;
+  message: string;
+  default_text?: string;
+  accepted: boolean;
+  response_text?: string | null;
+  ts: number;
+}
+
+export interface EmbeddedWebviewNetworkEntry {
+  kind: "fetch" | "xhr" | string;
+  method: string;
+  url: string;
+  status: number;
+  ok: boolean;
+  duration_ms?: number;
+  content_type?: string;
+  response_excerpt?: string;
+  error?: string;
+  ts?: number;
 }
 
 export interface EmbeddedWebviewDownload {
@@ -390,6 +417,9 @@ export interface EmbeddedWebviewState {
   console_error_count: number;
   viewport?: EmbeddedWebviewViewport;
   last_download?: EmbeddedWebviewDownload | null;
+  downloads?: EmbeddedWebviewDownload[];
+  recent_dialogs?: EmbeddedWebviewDialog[];
+  dialog_policy?: "auto" | "accept" | "dismiss" | string;
 }
 
 export interface EmbeddedWebviewSnapshotElement {
@@ -408,6 +438,16 @@ export interface EmbeddedWebviewSnapshot {
   title: string;
   text: string;
   elements: EmbeddedWebviewSnapshotElement[];
+  frame_texts?: Array<{ frame_index?: number; frame_id?: string; url?: string; text?: string }>;
+  frame_images?: Array<{
+    frame_index?: number;
+    frame_id?: string;
+    url?: string;
+    kind?: string;
+    width?: number;
+    height?: number;
+    data_url: string;
+  }>;
 }
 
 export interface EmbeddedWebviewConsoleEntry {

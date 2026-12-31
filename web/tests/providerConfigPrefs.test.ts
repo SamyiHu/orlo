@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
   applyProviderConfigSelections,
   buildConfigOverridesForCreate,
+  cacheProviderConfigOptions,
   extractValidConfigValues,
+  loadProviderConfigCacheForModel,
 } from "../src/utils/providerConfigPrefs.ts";
 import type { ConfigOptionItem } from "../src/components/AgentComposer.tsx";
 
@@ -75,5 +77,91 @@ describe("providerConfigPrefs (Issue #20 Home composer pre-selection)", () => {
     });
 
     assert.equal(buildConfigOverridesForCreate(SAMPLE_OPTIONS, {}), undefined);
+  });
+
+  it("isolates per-model cached options and clamps model-specific thought levels safely", () => {
+    const store = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    };
+    try {
+      const neonOpts: ConfigOptionItem[] = [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          currentValue: "gemini-4-neon",
+          options: [
+            { value: "gemini-4-carbon", name: "Gemini Carbon" },
+            { value: "gemini-4-neon", name: "Gemini Neon" },
+          ],
+        },
+        {
+          id: "thought_level",
+          name: "Thinking",
+          category: "thought_level",
+          currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra" },
+          ],
+        },
+      ];
+      const carbonOpts: ConfigOptionItem[] = [
+        {
+          ...neonOpts[0],
+          currentValue: "gemini-4-carbon",
+        },
+        {
+          id: "thought_level",
+          name: "Thinking",
+          category: "thought_level",
+          currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+          ],
+        },
+      ];
+
+      cacheProviderConfigOptions("agy-acp", neonOpts);
+      cacheProviderConfigOptions("agy-acp", carbonOpts);
+
+      const loadedNeon = loadProviderConfigCacheForModel("agy-acp", "gemini-4-neon");
+      const loadedCarbon = loadProviderConfigCacheForModel("agy-acp", "gemini-4-carbon");
+      assert.deepEqual([...extractValidConfigValues(loadedNeon[1])], ["low", "medium", "high", "xhigh"]);
+      assert.deepEqual([...extractValidConfigValues(loadedCarbon[1])], ["low", "medium", "high"]);
+
+      // Selecting xhigh persists on Neon, and safely clamps back to Carbon's default when switching to Carbon
+      const neonApplied = applyProviderConfigSelections(loadedNeon, {
+        model: "gemini-4-neon",
+        thought_level: "xhigh",
+      });
+      assert.equal(neonApplied[1].currentValue, "xhigh");
+
+      const carbonApplied = applyProviderConfigSelections(loadedCarbon, {
+        model: "gemini-4-carbon",
+        thought_level: "xhigh",
+      });
+      assert.equal(carbonApplied[1].currentValue, "high");
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
   });
 });

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useRef } from "react";
 import { ArrowRight, ChevronDown, Loader2, Pencil, Shield, Trash2 } from "lucide-react";
 import {
   cacheProviderConfigOptions,
@@ -13,7 +13,10 @@ import {
 } from "../../components/AgentComposer";
 import { ContextUsageBar } from "../../components/ContextUsagePopover";
 import { HolidayComposerDecor } from "../../components/HolidaySnowLayer";
-import { PermissionApprovalCard } from "../../components/PermissionApprovalCard";
+import {
+  PermissionApprovalCard,
+  usePermissionDockFlash,
+} from "../../components/PermissionApprovalCard";
 import { PluginDockBar, openPluginFloatingWindow } from "../../components/PluginDockBar";
 import { PluginWidgetCard } from "../../components/PluginMiniWidget";
 import { useI18n } from "../../i18n";
@@ -139,45 +142,7 @@ export const DailyComposerDock: React.FC<DailyComposerDockProps> = React.memo(({
 }) => {
   const { t, pick } = useI18n();
   const permDockRef = useRef<HTMLDivElement | null>(null);
-  const pendingFlashUntilRef = useRef<number>(0);
-  const [permDockFlashing, setPermDockFlashing] = useState(false);
-
-  const triggerPermDockFocus = () => {
-    const el = permDockRef.current;
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
-    setPermDockFlashing(true);
-  };
-
-  useEffect(() => {
-    if (!permDockFlashing) return;
-    const timer = window.setTimeout(() => setPermDockFlashing(false), 1350);
-    return () => window.clearTimeout(timer);
-  }, [permDockFlashing]);
-
-  useEffect(() => {
-    const onFocusDock = (ev: Event) => {
-      const detailObj = (ev as CustomEvent<{ sessionId?: string; requestId?: string }>).detail;
-      if (detailObj?.sessionId && activeThreadId && detailObj.sessionId !== activeThreadId) {
-        pendingFlashUntilRef.current = Date.now() + 2000;
-        return;
-      }
-      pendingFlashUntilRef.current = Date.now() + 2000;
-      if (permissions.length > 0) {
-        window.requestAnimationFrame(triggerPermDockFocus);
-      }
-    };
-    window.addEventListener("wf:focus-permission-dock", onFocusDock);
-    return () => window.removeEventListener("wf:focus-permission-dock", onFocusDock);
-  }, [activeThreadId, permissions.length]);
-
-  useEffect(() => {
-    if (permissions.length > 0 && pendingFlashUntilRef.current > Date.now()) {
-      pendingFlashUntilRef.current = 0;
-      window.requestAnimationFrame(triggerPermDockFocus);
-    }
-  }, [permissions.length, activeThreadId]);
+  const flashingPermId = usePermissionDockFlash(activeThreadId, permissions, permDockRef);
 
   return (
     <div className="ade-composer-dock">
@@ -185,9 +150,7 @@ export const DailyComposerDock: React.FC<DailyComposerDockProps> = React.memo(({
         {permissions.length > 0 && (
           <div
             ref={permDockRef}
-            className={`ade-perm-dock ${permissions.length > 1 ? "is-multi" : ""} ${
-              permDockFlashing ? "is-notif-flash" : ""
-            }`.trim()}
+            className={`ade-perm-dock ${permissions.length > 1 ? "is-multi" : ""}`.trim()}
             role="region"
             aria-label={t("nav.inbox")}
           >
@@ -235,6 +198,7 @@ export const DailyComposerDock: React.FC<DailyComposerDockProps> = React.memo(({
                 key={perm.request_id}
                 perm={perm}
                 enableHotkeys={idx === 0}
+                highlighted={flashingPermId === perm.request_id}
                 onSelectPermOption={onSelectPermissionOption}
               />
             ))}

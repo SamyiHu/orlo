@@ -1832,6 +1832,15 @@ impl SupervisorManager {
         }));
     }
 
+    pub(super) fn publish_inbox_updated(&self, reason: &str, session_id: &str) {
+        let _ = self.global_events_tx.send(json!({
+            "type": "inbox_updated",
+            "reason": reason,
+            "session_id": session_id,
+            "source": "rust-native",
+        }));
+    }
+
     pub(super) fn persist_and_emit(
         &self,
         live: &LiveSession,
@@ -2676,6 +2685,12 @@ impl SupervisorManager {
                         &format!("{} — {}", tool_title, warn),
                     );
                 }
+                let daemon_warning = if privacy_warning.is_none() {
+                    assess_background_daemon_confirm_warning(&tool_title, &tool_kind, &raw_input)
+                } else {
+                    None
+                };
+                let effective_warning = privacy_warning.or(daemon_warning);
 
                 let find_allow_opt = || select_allow_option_id(&options);
                 let find_reject_opt = || {
@@ -2692,7 +2707,7 @@ impl SupervisorManager {
                 // 1. Check session-level allow_always / reject_always / policy / anti-storm circuit-breaker
                 let pre_decision: Option<(&'static str, Value, String)> = {
                     let st = live.state.lock().await;
-                    if privacy_warning.is_none() && st.session_allow_always.contains(&perm_key) {
+                    if effective_warning.is_none() && st.session_allow_always.contains(&perm_key) {
                         find_allow_opt().map(|oid| {
                             (
                                 "session_allow_always",
@@ -2713,7 +2728,7 @@ impl SupervisorManager {
                         &policy,
                         is_safe_wf_read,
                         &tool_kind,
-                        privacy_warning.as_deref(),
+                        effective_warning.as_deref(),
                     ) {
                         find_allow_opt().map(|oid| {
                             (
@@ -2722,7 +2737,7 @@ impl SupervisorManager {
                                 oid,
                             )
                         })
-                    } else if privacy_warning.is_none()
+                    } else if effective_warning.is_none()
                         && st.record.scope_kind == "bot"
                         && matches!(policy.as_str(), "auto_safe_all" | "auto_workspace_edit")
                         && normalize_wf_tool_name(&tool_title) == Some("orlo_board_post")
@@ -2795,7 +2810,7 @@ impl SupervisorManager {
                                 "tool_kind": tool_kind,
                                 "raw_input": raw_input,
                                 "options": options,
-                                "privacy_warning": privacy_warning,
+                                "privacy_warning": effective_warning,
                                 "auto_approved": false,
                             }),
                         );
@@ -2832,7 +2847,7 @@ impl SupervisorManager {
                         tool_kind,
                         raw_input,
                         options,
-                        privacy_warning,
+                        effective_warning,
                         tc_content,
                     )
                     .await;
@@ -2848,15 +2863,25 @@ impl SupervisorManager {
                     .get("path")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "Missing path".to_string())?;
-                let cwd = {
+                let (cwd, run_id, step_id) = {
                     let st = live.state.lock().await;
-                    st.record
-                        .worktree_path
-                        .clone()
-                        .or_else(|| st.record.cwd.clone())
-                        .unwrap_or_else(|| self.data_dir.to_string_lossy().to_string())
+                    (
+                        st.record
+                            .worktree_path
+                            .clone()
+                            .or_else(|| st.record.cwd.clone())
+                            .unwrap_or_else(|| self.data_dir.to_string_lossy().to_string()),
+                        st.record.run_id.clone(),
+                        st.record.step_id.clone(),
+                    )
                 };
-                let target = self.resolve_sandboxed_path(&cwd, raw_path)?;
+                let target = self.resolve_sandboxed_path_for_session(
+                    &cwd,
+                    run_id.as_deref(),
+                    step_id.as_deref(),
+                    false,
+                    raw_path,
+                )?;
                 let start_line = params
                     .get("line")
                     .and_then(|v| v.as_u64())
@@ -2951,7 +2976,7 @@ impl SupervisorManager {
                     .get("content")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "Missing content".to_string())?;
-                let (cwd, mode, policy) = {
+                let (cwd, mode, policy, run_id, step_id) = {
                     let st = live.state.lock().await;
                     (
                         st.record
@@ -2961,12 +2986,20 @@ impl SupervisorManager {
                             .unwrap_or_else(|| self.data_dir.to_string_lossy().to_string()),
                         st.record.supervision_mode.clone(),
                         st.record.permission_policy.clone(),
+                        st.record.run_id.clone(),
+                        st.record.step_id.clone(),
                     )
                 };
                 if mode == "triage" {
                     return Err("Write operations are disabled in triage mode".to_string());
                 }
-                let target = self.resolve_sandboxed_path(&cwd, raw_path)?;
+                let target = self.resolve_sandboxed_path_for_session(
+                    &cwd,
+                    run_id.as_deref(),
+                    step_id.as_deref(),
+                    true,
+                    raw_path,
+                )?;
                 let write_perm_key = permission_approval_key("edit", "write_file");
                 let auto_write = policy == "auto_all"
                     || policy == "auto_workspace_edit"
@@ -3034,10 +3067,14 @@ impl SupervisorManager {
             if let Some(live) = live_opt {
                 let mut st = live.state.lock().await;
                 self.flush_buffers(&live, &mut st);
+                let had_perms = !st.pending_permissions.is_empty();
                 for (_, mut perm) in st.pending_permissions.drain() {
                     if let Some(tx) = perm.tx.take() {
                         let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
                     }
+                }
+                if had_perms {
+                    self.publish_inbox_updated("process_exited", &st.record.session_id);
                 }
                 if st.record.status != "CLOSED" {
                     let abnormal = !matches!(rc, None | Some(0));

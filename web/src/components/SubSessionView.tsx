@@ -43,7 +43,7 @@ import { AssistantMessageItem } from "./AssistantMessageItem";
 import { MiniRing } from "./ContextUsagePopover";
 import { HarnessAvatar } from "./HarnessAvatar";
 import { CacheIndicator } from "./MiniCacheMeter";
-import { PermissionApprovalCard } from "./PermissionApprovalCard";
+import { PermissionApprovalCard, usePermissionDockFlash } from "./PermissionApprovalCard";
 import { TurnTraceGroup } from "./TurnTraceGroup";
 import { UserMessageContextChips } from "./UserMessageContextChips";
 import { ChatOverlayScrollbar } from "../features/daily/ChatOverlayScrollbar";
@@ -200,6 +200,8 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
   const [detail, setDetail] = useState<SupervisorSessionDetail | null>(null);
   const [messages, setMessages] = useState<SupervisorMessage[]>([]);
   const [permissions, setPermissions] = useState<SupervisorPermission[]>([]);
+  const subPermDockRef = useRef<HTMLDivElement | null>(null);
+  const flashingPermId = usePermissionDockFlash(subSessionId, permissions, subPermDockRef);
   const [liveThought, setLiveThought] = useState("");
   const [liveMessage, setLiveMessage] = useState("");
   const [loading, setLoading] = useState(true);
@@ -1328,12 +1330,16 @@ export const SubSessionView: React.FC<SubSessionViewProps> = ({
           <div className="ade-composer-dock ade-subsession-composer-dock">
             <div className="ade-composer-dock-inner">
               {permissions.length > 0 && (
-                <div className={`ade-perm-dock ${permissions.length > 1 ? "is-multi" : ""}`.trim()}>
+                <div
+                  ref={subPermDockRef}
+                  className={`ade-perm-dock ${permissions.length > 1 ? "is-multi" : ""}`.trim()}
+                >
                   {permissions.map((perm, idx) => (
                     <PermissionApprovalCard
                       key={perm.request_id}
                       perm={perm}
                       enableHotkeys={idx === 0}
+                      highlighted={flashingPermId === perm.request_id}
                       onSelectPermOption={handleResolvePermission}
                     />
                   ))}

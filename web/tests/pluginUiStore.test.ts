@@ -465,5 +465,105 @@ describe("pluginUiStore declarative surface resolvers", () => {
     for (const k of ["tabs_changed", "page_load", "navigation", "picker_changed", "download", "history_changed"]) {
       assert.equal(applyEmbeddedBrowserHostEvent({ kind: k }, deps()), "ignored");
     }
+
+    // 7. Specialized embedded-webview plugins (google-flow / google-colab) are NOT hijacked to ego-browser
+    const egoBrowser: PluginInfo = {
+      id: "ego-browser",
+      tool_id: "ego-browser",
+      enabled: true,
+      has_embedded_webview: true,
+      ui: { split_pane_enabled: true },
+    };
+    const googleFlow: PluginInfo = {
+      id: "google-flow",
+      tool_id: "google-flow",
+      enabled: true,
+      has_embedded_webview: true,
+      ui: { split_pane_enabled: true },
+    };
+    activeTab = "threads";
+    usePluginUiStore.getState().openPluginSplitPane("google-flow", {
+      flowPrompt: "cyberpunk rain dolly in",
+      flowMode: "text",
+    });
+    assert.equal(
+      applyEmbeddedBrowserHostEvent(
+        { kind: "ai_reveal", reveal: true, force: true, reason: "act", tab_id: "t-flow" },
+        deps([egoBrowser, googleFlow])
+      ),
+      "revealed"
+    );
+    assert.equal(usePluginUiStore.getState().activeSplitPluginId, "google-flow");
+    assert.equal(
+      usePluginUiStore.getState().splitPluginLaunchParams?.flowPrompt,
+      "cyberpunk rain dolly in"
+    );
+
+    // ai_hide closes the currently active embedded-webview plugin (google-flow)
+    assert.equal(
+      applyEmbeddedBrowserHostEvent(
+        { kind: "ai_hide", reveal: false, force: true },
+        deps([egoBrowser, googleFlow])
+      ),
+      "hidden"
+    );
+    assert.equal(usePluginUiStore.getState().activeSplitPluginId, null);
+
+    // When no embedded-webview plugin is active, ego-browser is preferred even if google-flow appears first
+    assert.equal(
+      applyEmbeddedBrowserHostEvent(
+        { kind: "ai_reveal", reveal: true, force: true, reason: "open_tab", tab_id: "t-gen" },
+        deps([googleFlow, egoBrowser])
+      ),
+      "revealed"
+    );
+    assert.equal(usePluginUiStore.getState().activeSplitPluginId, "ego-browser");
+
+    // 8. Declarative `ui.url_patterns` routes matching URLs directly to the owning plugin
+    const customWebPlugin: PluginInfo = {
+      id: "custom-workbench",
+      tool_id: "custom-workbench",
+      enabled: true,
+      has_embedded_webview: true,
+      ui: {
+        split_pane_enabled: true,
+        url_patterns: ["compute.example.org", "labs.example.org/app/studio"],
+      },
+    };
+    usePluginUiStore.getState().closePluginSplitPane(false);
+    assert.equal(
+      applyEmbeddedBrowserHostEvent(
+        {
+          kind: "ai_reveal",
+          reveal: true,
+          force: true,
+          reason: "open_tab",
+          tab_id: "t-wb",
+          url: "https://compute.example.org/notebook#create=true",
+        },
+        deps([egoBrowser, customWebPlugin])
+      ),
+      "revealed"
+    );
+    assert.equal(usePluginUiStore.getState().activeSplitPluginId, "custom-workbench");
+
+    // 9. Explicit `plugin_id` takes precedence over URL or generic fallback
+    usePluginUiStore.getState().closePluginSplitPane(false);
+    assert.equal(
+      applyEmbeddedBrowserHostEvent(
+        {
+          kind: "ai_reveal",
+          reveal: true,
+          force: true,
+          reason: "open_tab",
+          tab_id: "t-exp",
+          plugin_id: "google-flow",
+          url: "https://unrelated.example.com/",
+        },
+        deps([egoBrowser, googleFlow, customWebPlugin])
+      ),
+      "revealed"
+    );
+    assert.equal(usePluginUiStore.getState().activeSplitPluginId, "google-flow");
   });
 });

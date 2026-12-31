@@ -51,9 +51,11 @@ pub(super) fn format_static_session_preamble(
     };
     if scope_kind == "thread" {
         if is_en {
+            base.push_str("\n\n[Built-In Sub-Session Delegation]\nWhen delegating research, code edits, code review, or parallel investigations, prefer Orlo's native MCP tools `orlo_acp_delegate` / `orlo_acp_fanout` (they create visible child sub-sessions in the sidebar with live streaming thoughts/tool calls, independent permission cards, and live `orlo_acp_steer` intervention/cancellation). Keep using engine-native specialized subagents when specifically needed (e.g., vendor-exclusive capabilities such as image generation).");
             base.push_str("\n\n[Built-In Browser Automation]\nThe desktop built-in browser expands automatically with a visible AI cursor whenever navigated or acted upon (pass reveal=false for silent background loading/offscreen screenshots). For multi-step or high-frequency clicking/browsing, prefer delegating to a fast Flash low-thinking browser sub-agent via `orlo_acp_delegate(role=\"browser\", async_mode=true, ...)` so browsing runs full-duplex in parallel; intervene anytime with `orlo_acp_steer(sub_session_id, mode=\"steer\"|\"queue\"|\"cancel\")` or take over directly. You may use either MCP `orlo_browser_*` tools (supporting batch `actions: [...]` + `snapshot_after: true`) or the direct CLI tool `wf browser <open|snap|act|batch|shot|show|hide>`.");
             base.push_str("\n\n[Built-In Desktop Computer-Use]\nTo inspect, screenshot, read output logs, or operate local Windows engineering desktop apps (EDA/PCB/IDE/MCU programmers/oscilloscopes), use MCP `orlo_desktop_windows`, `orlo_desktop_snapshot`, `orlo_desktop_read_text`, `orlo_desktop_screenshot`, `orlo_desktop_act` OR CLI `wf desktop <windows|bind|snap|text|shot|act|batch>`. Coordinates use window-relative `[0..1000]` normalized space; screenshots save under `runs/desktop_captures/` and support `--som`, `--grid`, and `--crop x,y,w,h` ROI zoom.");
         } else {
+            base.push_str("\n\n【原生子会话委派指南】\n需要派发调研（research）、代码修改、独立审查或并行排查子代理时，优先调用 Orlo 挂载的 `orlo_acp_delegate` / `orlo_acp_fanout`（会自动创建左侧可视化子会话树，支持点进实时观看流式思考与工具调用、独立权限审批及 `orlo_acp_steer` 中途插话/停止）；仅在需要引擎专有内置能力（如原生生图等）时再使用引擎内置子代理。");
             base.push_str("\n\n【内置浏览器协同指南】\n桌面端内置浏览器会在打开/导航/操作时自动展开右侧分栏并显示 AI 可视化光标（后台静默预加载或离屏截图可传 reveal=false）。对于多步或高频点击浏览任务，建议优先派发独立极速浏览器子代理：`orlo_acp_delegate(role=\"browser\", async_mode=true, ...)`（默认自动选用各家 Flash/Fast 模型 + 最低思考档 + Warm 复用），实现全双工并行；主 Agent 可随时通过 `orlo_acp_steer(sub_session_id, mode=\"steer\"|\"queue\"|\"cancel\")` 实时干预或中止并亲自接管。浏览器操作既可走 MCP 口 `orlo_browser_*`（支持 `actions: [...]` 批量动作与 `snapshot_after: true`），也可直接走命令行工具口 `wf browser <open|snap|act|batch|shot|show|hide>`。");
             base.push_str("\n\n【内置桌面软件协同指南】\n如需查看、截屏核对、读取编译/烧录日志或操控本机 Windows 工程桌面软件（如嘉立创 EDA、Keil、MCU 烧录/测试上位机、示波器等），既可调用 MCP 工具 `orlo_desktop_windows` / `orlo_desktop_snapshot` / `orlo_desktop_read_text` / `orlo_desktop_screenshot` / `orlo_desktop_act`，也可直接调用命令行 `wf desktop <windows|bind|snap|text|shot|act|batch>`。支持窗口相对归一化 `[0..1000]` 坐标、`--som` 控件编号框、`--grid` 标尺网格与 `--crop x,y,w,h` 局部放大截图（图片保存于 `runs/desktop_captures/`）。");
         }
@@ -71,12 +73,13 @@ use auto_title::{
 #[allow(unused_imports)]
 pub(crate) use auto_title::sanitize_generated_title;
 pub use permissions::{
-    assess_permission_privacy, assess_permission_privacy_for_policy,
-    assess_permission_privacy_with_cwd, cap_permission_for_supervision_mode,
-    infer_effective_tool_kind, is_triage_readonly_tool_allowed, normalize_wf_tool_name,
-    permission_approval_key, select_allow_option_id, should_auto_approve, ALL_WF_TOOLS,
-    SAFE_ACP_EDIT_KINDS, SAFE_ACP_READ_KINDS, SAFE_ACP_TRIAGE_KINDS, SAFE_WF_READ_TOOLS,
-    TRIAGE_ALLOWED_WF_TOOLS, VALID_PERMISSION_POLICIES,
+    assess_background_daemon_confirm_warning, assess_permission_privacy,
+    assess_permission_privacy_for_policy, assess_permission_privacy_with_cwd,
+    cap_permission_for_supervision_mode, infer_effective_tool_kind,
+    is_triage_readonly_tool_allowed, normalize_wf_tool_name, permission_approval_key,
+    select_allow_option_id, should_auto_approve, ALL_WF_TOOLS, SAFE_ACP_EDIT_KINDS,
+    SAFE_ACP_READ_KINDS, SAFE_ACP_TRIAGE_KINDS, SAFE_WF_READ_TOOLS, TRIAGE_ALLOWED_WF_TOOLS,
+    VALID_PERMISSION_POLICIES,
 };
 #[allow(unused_imports)]
 use permissions::{
@@ -952,7 +955,11 @@ impl SupervisorManager {
         data_dir.join("runs").join("provider_config_cache.json")
     }
 
-    fn load_provider_config_cache(data_dir: &Path, provider_id: &str) -> Option<Value> {
+    fn load_provider_config_cache_for_model(
+        data_dir: &Path,
+        provider_id: &str,
+        model: Option<&str>,
+    ) -> Option<Value> {
         let pid = provider_id.trim();
         if pid.is_empty() {
             return None;
@@ -960,6 +967,24 @@ impl SupervisorManager {
         let text = fs::read_to_string(Self::provider_config_cache_path(data_dir)).ok()?;
         let parsed: Value = serde_json::from_str(&text).ok()?;
         let entry = parsed.get(pid)?;
+        if let Some(want_m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(opts) = entry
+                .get("by_model")
+                .and_then(|m| m.get(want_m))
+                .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false))
+            {
+                return Some(opts.clone());
+            }
+            if let Some(opts) = entry
+                .get("config_options")
+                .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false))
+            {
+                if store::extract_active_model_id(opts, &json!({})) == want_m {
+                    return Some(opts.clone());
+                }
+            }
+            return None;
+        }
         let opts = entry.get("config_options").filter(|v| v.is_array())?;
         if opts.as_array().map(|a| a.is_empty()).unwrap_or(true) {
             return None;
@@ -987,13 +1012,23 @@ impl SupervisorManager {
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
-        root.insert(
-            pid.to_string(),
-            json!({
-                "config_options": config_options,
-                "updated_at": crate::settings::utc_now_iso(),
-            }),
-        );
+        let mut by_model = root
+            .get(pid)
+            .and_then(|e| e.get("by_model"))
+            .and_then(|m| m.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let active_model = store::extract_active_model_id(config_options, &json!({}));
+        if !active_model.is_empty() {
+            by_model.insert(active_model, config_options.clone());
+        }
+        let mut entry = serde_json::Map::new();
+        entry.insert("config_options".to_string(), config_options.clone());
+        if !by_model.is_empty() {
+            entry.insert("by_model".to_string(), Value::Object(by_model));
+        }
+        entry.insert("updated_at".to_string(), json!(crate::settings::utc_now_iso()));
+        root.insert(pid.to_string(), Value::Object(entry));
         if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(root)) {
             let _ = fs::write(&path, format!("{}\n", serialized));
         }
@@ -1008,6 +1043,20 @@ impl SupervisorManager {
         refresh: bool,
         cwd: Option<&str>,
     ) -> Value {
+        self.get_provider_config_options_for_model(provider_id, probe_if_empty, refresh, cwd, None)
+            .await
+    }
+
+    /// Model-aware variant of `get_provider_config_options` that resolves model-dependent
+    /// secondary options (such as per-model `thought_level` choices).
+    pub async fn get_provider_config_options_for_model(
+        &self,
+        provider_id: &str,
+        probe_if_empty: bool,
+        refresh: bool,
+        cwd: Option<&str>,
+        model: Option<&str>,
+    ) -> Value {
         let pid = provider_id.trim();
         if pid.is_empty() {
             return json!({
@@ -1017,6 +1066,7 @@ impl SupervisorManager {
                 "source": "none",
             });
         }
+        let want_model = model.map(str::trim).filter(|s| !s.is_empty());
 
         if !refresh {
             // 1. Live active sessions for this provider (zero latency, freshest)
@@ -1032,21 +1082,29 @@ impl SupervisorManager {
                                 .map(|a| !a.is_empty())
                                 .unwrap_or(false)
                         {
-                            let opts = st.record.config_options.clone();
-                            Self::save_provider_config_cache(&self.data_dir, pid, &opts);
-                            return json!({
-                                "ok": true,
-                                "provider_id": pid,
-                                "config_options": opts,
-                                "source": "live",
-                            });
+                            let matches_model = want_model
+                                .map(|wm| {
+                                    store::extract_active_model_id(&st.record.config_options, &json!({}))
+                                        == wm
+                                })
+                                .unwrap_or(true);
+                            if matches_model {
+                                let opts = st.record.config_options.clone();
+                                Self::save_provider_config_cache(&self.data_dir, pid, &opts);
+                                return json!({
+                                    "ok": true,
+                                    "provider_id": pid,
+                                    "config_options": opts,
+                                    "source": "live",
+                                });
+                            }
                         }
                     }
                 }
             }
 
-            // 2. Persistent local provider cache (`runs/provider_config_cache.json`)
-            if let Some(cached) = Self::load_provider_config_cache(&self.data_dir, pid) {
+            // 2. Persistent local provider cache (`runs/provider_config_cache.json`, model-aware)
+            if let Some(cached) = Self::load_provider_config_cache_for_model(&self.data_dir, pid, want_model) {
                 return json!({
                     "ok": true,
                     "provider_id": pid,
@@ -1055,11 +1113,12 @@ impl SupervisorManager {
                 });
             }
 
-            // 3. Most recent historical session in SQLite for this provider
+            // 3. Most recent historical session in SQLite for this provider (and requested model)
             let dir_hist = self.data_dir.clone();
             let pid_hist = pid.to_string();
+            let want_hist = want_model.map(String::from);
             let from_history = tokio::task::spawn_blocking(move || {
-                store::list_supervisor_sessions(&dir_hist, Some("thread"), None, 40)
+                store::list_supervisor_sessions(&dir_hist, None, None, 120)
                     .ok()
                     .and_then(|rows| {
                         rows.into_iter().find_map(|r| {
@@ -1069,7 +1128,18 @@ impl SupervisorManager {
                                     .map(|a| !a.is_empty())
                                     .unwrap_or(false)
                             {
-                                Some(r.config_options)
+                                let matches_model = want_hist
+                                    .as_deref()
+                                    .map(|wm| {
+                                        store::extract_active_model_id(&r.config_options, &json!({}))
+                                            == wm
+                                    })
+                                    .unwrap_or(true);
+                                if matches_model {
+                                    Some(r.config_options)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -1140,11 +1210,53 @@ impl SupervisorManager {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let opts = res
+                let mut opts = res
                     .get("configOptions")
                     .filter(|v| v.is_array())
                     .cloned()
                     .unwrap_or_else(|| json!([]));
+                if opts.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                    Self::save_provider_config_cache(&self.data_dir, pid, &opts);
+                }
+                // If caller requested a specific model whose secondary options (e.g. thought_level)
+                // differ from the session default, switch model on the ephemeral probe session once.
+                if let Some(wm) = want_model {
+                    if !probe_sid.is_empty()
+                        && store::extract_active_model_id(&opts, &json!({})) != wm
+                    {
+                        let model_opt_id = opts
+                            .as_array()
+                            .and_then(|arr| {
+                                arr.iter().find(|item| {
+                                    item.get("category")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.eq_ignore_ascii_case("model"))
+                                        .unwrap_or(false)
+                                        || item
+                                            .get("id")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s.eq_ignore_ascii_case("model"))
+                                            .unwrap_or(false)
+                                })
+                            })
+                            .and_then(|item| item.get("id").and_then(|v| v.as_str()))
+                            .unwrap_or("model")
+                            .to_string();
+                        if let Ok(set_res) = conn
+                            .client
+                            .set_config_option(&probe_sid, &model_opt_id, wm, Duration::from_secs(10))
+                            .await
+                        {
+                            if let Some(updated_opts) = set_res
+                                .get("configOptions")
+                                .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false))
+                            {
+                                opts = updated_opts.clone();
+                                Self::save_provider_config_cache(&self.data_dir, pid, &opts);
+                            }
+                        }
+                    }
+                }
                 if !probe_sid.is_empty() {
                     let close_conn = Arc::clone(&conn);
                     tokio::spawn(async move {
@@ -1155,9 +1267,6 @@ impl SupervisorManager {
                     });
                 } else if !conn.multiplex {
                     conn.client.close().await;
-                }
-                if opts.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
-                    Self::save_provider_config_cache(&self.data_dir, pid, &opts);
                 }
                 json!({
                     "ok": true,
@@ -2915,10 +3024,14 @@ impl SupervisorManager {
                 if let Some(handle) = st.active_turn.take() {
                     handle.abort();
                 }
+                let had_perms = !st.pending_permissions.is_empty();
                 for (_, mut perm) in st.pending_permissions.drain() {
                     if let Some(tx) = perm.tx.take() {
                         let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
                     }
+                }
+                if had_perms {
+                    self.publish_inbox_updated("session_rebuilt", &st.record.session_id);
                 }
                 if let Some(old_acp_sid) = st.record.acp_session_id.as_deref() {
                     old_live.conn.acp_to_sup.lock().await.remove(old_acp_sid);
@@ -3427,10 +3540,14 @@ impl SupervisorManager {
             if let Some(handle) = st.active_turn.take() {
                 handle.abort();
             }
+            let had_perms = !st.pending_permissions.is_empty();
             for (_, mut perm) in st.pending_permissions.drain() {
                 if let Some(tx) = perm.tx.take() {
                     let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
                 }
+            }
+            if had_perms {
+                self.publish_inbox_updated("provider_switched", &st.record.session_id);
             }
             if let Some(old_acp_sid) = st.record.acp_session_id.as_deref() {
                 old_live.conn.acp_to_sup.lock().await.remove(old_acp_sid);
@@ -3679,10 +3796,14 @@ impl SupervisorManager {
             if let Some(handle) = st.active_turn.take() {
                 handle.abort();
             }
+            let had_perms = !st.pending_permissions.is_empty();
             for (_, mut perm) in st.pending_permissions.drain() {
                 if let Some(tx) = perm.tx.take() {
                     let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
                 }
+            }
+            if had_perms {
+                self.publish_inbox_updated("session_rewound", &st.record.session_id);
             }
             if let Some(old_acp_sid) = st.record.acp_session_id.as_deref() {
                 old_live.conn.acp_to_sup.lock().await.remove(old_acp_sid);
@@ -4689,6 +4810,7 @@ impl SupervisorManager {
                                 }),
                             );
                         }
+                        mgr.publish_inbox_updated("turn_ended", &st.record.session_id);
                     }
                     let stop_reason = val
                         .get("stopReason")
@@ -5010,6 +5132,7 @@ impl SupervisorManager {
                                 }),
                             );
                         }
+                        mgr.publish_inbox_updated("turn_error", &st.record.session_id);
                     }
                     mgr.persist_and_emit(
                         &live_turn,
@@ -5091,6 +5214,7 @@ impl SupervisorManager {
             let mut st = live.state.lock().await;
             let entries: Vec<(String, PendingPermissionEntry)> =
                 st.pending_permissions.drain().collect();
+            let had_perms = !entries.is_empty();
             for (req_id, mut perm) in entries {
                 if let Some(tx) = perm.tx.take() {
                     let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
@@ -5107,6 +5231,9 @@ impl SupervisorManager {
                         "actor": "human_cancel",
                     }),
                 );
+            }
+            if had_perms {
+                self.publish_inbox_updated("session_cancelled", &st.record.session_id);
             }
             let inflight = st
                 .active_turn
@@ -6042,10 +6169,14 @@ impl SupervisorManager {
         let live_opt = self.live.lock().await.remove(session_id);
         let mut rec = if let Some(ref live) = live_opt {
             let mut st = live.state.lock().await;
+            let had_perms = !st.pending_permissions.is_empty();
             for (_, mut perm) in st.pending_permissions.drain() {
                 if let Some(tx) = perm.tx.take() {
                     let _ = tx.send(json!({ "outcome": { "outcome": "cancelled" } }));
                 }
+            }
+            if had_perms {
+                self.publish_inbox_updated("session_closed", &st.record.session_id);
             }
             if let Some(handle) = st.active_turn.take() {
                 handle.abort();

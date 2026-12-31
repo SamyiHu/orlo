@@ -1152,4 +1152,90 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn discovers_bundled_skills_only_for_enabled_plugins() {
+        let dir = std::env::temp_dir().join(format!("orlo_plugin_skills_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("registry")).unwrap();
+        fs::write(
+            dir.join("registry").join("tools.json"),
+            serde_json::to_string_pretty(&json!({
+                "tools": {
+                    "sample-media": {
+                        "enabled": false,
+                        "label": "Sample Media Plugin",
+                        "client_script": "plugins/sample-media/client.js"
+                    },
+                    "sample-compute": {
+                        "enabled": false,
+                        "label": "Sample Compute Plugin",
+                        "client_script": "plugins/sample-compute/client.js"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let dst_media = dir
+            .join("plugins")
+            .join("sample-media")
+            .join("skills")
+            .join("sample-media-skill");
+        let dst_compute = dir
+            .join("plugins")
+            .join("sample-compute")
+            .join("skills")
+            .join("sample-compute-skill");
+        fs::create_dir_all(&dst_media).unwrap();
+        fs::create_dir_all(&dst_compute).unwrap();
+        fs::write(
+            dst_media.join("SKILL.md"),
+            "---\nname: sample-media-skill\ndescription: Bundled skill for sample media plugin\n---\n# Media Skill\n",
+        )
+        .unwrap();
+        fs::write(
+            dst_compute.join("SKILL.md"),
+            "---\nname: sample-compute-skill\ndescription: Bundled skill for sample compute plugin\n---\n# Compute Skill\n",
+        )
+        .unwrap();
+
+        // Disabled by default in registry/tools.json -> plugin skills must NOT be discovered yet.
+        let before = discover_skills_for_workspace(&dir, &[]);
+        assert!(
+            !before.iter().any(|s| s["source"] == "plugin:sample-media"),
+            "disabled plugin skill should not appear while plugin is disabled"
+        );
+        assert!(
+            !before.iter().any(|s| s["source"] == "plugin:sample-compute"),
+            "disabled plugin skill should not appear while plugin is disabled"
+        );
+
+        // Enable both via local.overrides.json -> both bundled skills must be discovered.
+        fs::write(
+            dir.join("registry").join("local.overrides.json"),
+            serde_json::to_string_pretty(&json!({
+                "tools": {
+                    "sample-media": { "enabled": true },
+                    "sample-compute": { "enabled": true }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let after = discover_skills_for_workspace(&dir, &[]);
+        let found_media = after
+            .iter()
+            .find(|s| s["name"] == "sample-media-skill" && s["source"] == "plugin:sample-media")
+            .expect("expected sample-media-skill when sample-media is enabled");
+        let found_compute = after
+            .iter()
+            .find(|s| s["name"] == "sample-compute-skill" && s["source"] == "plugin:sample-compute")
+            .expect("expected sample-compute-skill when sample-compute is enabled");
+        assert!(!found_media["description"].as_str().unwrap_or("").is_empty());
+        assert!(!found_compute["description"].as_str().unwrap_or("").is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

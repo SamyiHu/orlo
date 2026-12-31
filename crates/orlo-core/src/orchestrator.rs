@@ -34,6 +34,7 @@ pub(crate) const BROWSER_ROLE_ALLOWED_TOOLS: &[&str] = &[
     "orlo_browser_act",
     "orlo_browser_eval",
     "orlo_browser_console",
+    "orlo_browser_network",
     "orlo_browser_viewport",
     "orlo_browser_screenshot",
 ];

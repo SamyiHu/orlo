@@ -590,19 +590,98 @@ export interface EmbeddedBrowserHostEventPayload {
   force?: boolean;
   reason?: string;
   tab_id?: string | null;
+  url?: string | null;
+  plugin_id?: string | null;
+  status?: {
+    active_tab_id?: string | null;
+    tabs?: Array<{ tab_id?: string; url?: string }>;
+  } | null;
+}
+
+export function matchesPluginUrlPatterns(
+  url?: string | null,
+  patterns?: string[] | null
+): boolean {
+  const raw = (url || "").trim();
+  if (!raw || !Array.isArray(patterns) || patterns.length === 0) return false;
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const hostPath = `${host}${parsed.pathname.toLowerCase()}`;
+  for (const pat of patterns) {
+    const clean = String(pat || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, "")
+      .replace(/\/+$/, "");
+    if (!clean) continue;
+    if (clean.includes("/")) {
+      if (hostPath === clean || hostPath.startsWith(`${clean}/`) || hostPath.startsWith(`${clean}?`) || hostPath.startsWith(clean)) {
+        return true;
+      }
+    } else if (host === clean || host.endsWith(`.${clean}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveEmbeddedEventUrl(
+  payload?: EmbeddedBrowserHostEventPayload | null
+): string | null {
+  const direct = (payload?.url || "").trim();
+  if (direct) return direct;
+  const tabs = payload?.status?.tabs;
+  if (!Array.isArray(tabs) || tabs.length === 0) return null;
+  const targetTid = (payload?.tab_id || payload?.status?.active_tab_id || "").trim();
+  if (targetTid) {
+    const hit = tabs.find((t) => t?.tab_id === targetTid && (t.url || "").trim());
+    if (hit?.url) return hit.url.trim();
+  }
+  return null;
 }
 
 export function findEmbeddedBrowserPlugin(
-  plugins?: PluginInfo[] | null
+  plugins?: PluginInfo[] | null,
+  preferredPluginId?: string | null,
+  targetPluginId?: string | null,
+  targetUrl?: string | null
 ): PluginInfo | null {
   if (!Array.isArray(plugins)) return null;
+  const eligible = plugins.filter(
+    (p) =>
+      Boolean(p.enabled) &&
+      Boolean(p.has_embedded_webview) &&
+      resolveSplitPaneEnabled(p)
+  );
+  if (eligible.length === 0) return null;
+  // 1. Explicit caller-requested plugin_id takes highest priority
+  const explicit = (targetPluginId || "").trim();
+  if (explicit) {
+    const explicitMatch = eligible.find((p) => (p.tool_id || p.id) === explicit);
+    if (explicitMatch) return explicitMatch;
+  }
+  // 2. Declarative `ui.url_patterns` route (zero hardcoded plugin IDs/domains)
+  if (targetUrl) {
+    const urlMatch = eligible.find((p) =>
+      matchesPluginUrlPatterns(targetUrl, p.ui?.url_patterns)
+    );
+    if (urlMatch) return urlMatch;
+  }
+  // 3. Keep currently mounted embedded-webview plugin if active
+  const pref = (preferredPluginId || "").trim();
+  if (pref) {
+    const activeMatch = eligible.find((p) => (p.tool_id || p.id) === pref);
+    if (activeMatch) return activeMatch;
+  }
+  // 4. Default generic browser fallback
   return (
-    plugins.find(
-      (p) =>
-        Boolean(p.enabled) &&
-        Boolean(p.has_embedded_webview) &&
-        resolveSplitPaneEnabled(p)
-    ) ?? null
+    eligible.find((p) => (p.tool_id || p.id) === "ego-browser") ??
+    eligible[0]
   );
 }
 
@@ -622,7 +701,13 @@ export function applyEmbeddedBrowserHostEvent(
 ): "revealed" | "hidden" | "ignored" {
   const kind = payload?.kind;
   if (kind !== "ai_reveal" && kind !== "ai_hide") return "ignored";
-  const plugin = findEmbeddedBrowserPlugin(deps.plugins);
+  const eventUrl = resolveEmbeddedEventUrl(payload);
+  const plugin = findEmbeddedBrowserPlugin(
+    deps.plugins,
+    deps.activeSplitPluginId,
+    payload?.plugin_id,
+    eventUrl
+  );
   if (!plugin) return "ignored";
   const pid = plugin.tool_id || plugin.id || "";
   if (!pid) return "ignored";
@@ -643,6 +728,11 @@ export function applyEmbeddedBrowserHostEvent(
     } else {
       return "ignored";
     }
+  }
+  // If a specialized embedded-webview plugin (declaring url_patterns or non-generic) is
+  // already mounted in the split pane, keep it active without clobbering its launch params.
+  if (deps.activeSplitPluginId === pid && pid !== "ego-browser") {
+    return "revealed";
   }
   deps.openPluginSplitPane(pid, {
     engine: "embedded",

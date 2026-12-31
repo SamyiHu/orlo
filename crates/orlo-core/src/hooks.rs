@@ -110,20 +110,24 @@ pub struct HookExecResult {
 pub fn default_builtin_hooks() -> Vec<HookRule> {
     vec![HookRule {
         id: "builtin_block_destructive_git".to_string(),
-        name: "拦截破坏性 Git / 删库命令".to_string(),
+        name: "拦截破坏性 Git / 删库 / 系统盘清空命令".to_string(),
         event: "pre_tool_use".to_string(),
         enabled: true,
         project_id: None,
-        tool_pattern: None,
+        tool_pattern: Some(
+            r"(?i)\b(?:execute|command|run_command|bash|sh|powershell|pwsh|cmd|terminal|shell|sql|query|orlo_run_checks|orlo_bg_run|orlo_code_exec)\b"
+                .to_string(),
+        ),
         match_pattern: Some(
-            r"(?i)\b(?:git\s+push\s+(?:--force|-f)\b|git\s+reset\s+--hard\s+origin/|rm\s+-rf\s+/(?:\s|$))".to_string(),
+            r#"(?i)(?:\bgit\s+push\b[^\n|;]*\s(?:--force|-f)(?:['"\s;]|$)|\bgit\s+reset\s+--hard\s+origin/|\brm\s+-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*\s+(?:/(?:['"\s;]|$)|[a-z]:[/\\]{1,2}(?:['"\s;]|$))|\b(?:remove-item|ri)\b[^\n|;]*(?:-recurse\b[^\n|;]*-force\b|-force\b[^\n|;]*-recurse\b)[^\n|;]*(?:['"]?[a-z]:[/\\]{1,2}(?:['"\s;]|$)|\$env:(?:userprofile|systemroot|windir)[/\\]{0,2}(?:['"\s;]|$))|\b(?:remove-item|ri)\s+['"]?(?:[a-z]:[/\\]{1,2}(?:['"\s;]|$)|\$env:(?:userprofile|systemroot|windir)[/\\]{0,2}(?:['"\s;]|$))[^\n|;]*-recurse\b|\b(?:rd|rmdir)\s+(?:/s\s+/q|/q\s+/s)\s+['"]?[a-z]:[/\\]{1,2}(?:['"\s;]|$)|\bformat(?:\.com)?\s+[a-z]:(?:['"\s;]|$)|\bdiskpart\b|\bdrop\s+(?:database|schema)\b)"#
+                .to_string(),
         ),
         action: "block_if_match".to_string(),
         command: None,
         timeout_sec: 5,
         blocking: true,
         only_when_diff: false,
-        reason: "Deterministic PreToolUse Hook 拦截了破坏性强制推送或根目录删除指令。".to_string(),
+        reason: "Deterministic PreToolUse Hook 拦截了高危破坏性命令（强制推送、根目录/系统盘递归删除、磁盘格式化或删库）。".to_string(),
         extra: BTreeMap::new(),
     }]
 }
@@ -742,6 +746,67 @@ mod tests {
             &json!({ "command": "git status --short" }),
         );
         assert!(safe.is_none());
+
+        // Windows root/home wipes, disk format, and SQL DROP DATABASE/SCHEMA are blocked
+        for dangerous in [
+            "Remove-Item -Recurse -Force C:\\",
+            "Remove-Item 'C:\\' -Recurse -Force",
+            "ri -Force -Recurse $env:USERPROFILE",
+            "rd /s /q C:\\",
+            "rm -rf /",
+            "rm -fr D:/",
+            "format D:",
+            "diskpart /s wipe.txt",
+            "psql -c \"DROP DATABASE prod;\"",
+            "DROP SCHEMA public CASCADE",
+            "git push origin main --force",
+        ] {
+            let hit = evaluate_pre_tool_hooks(
+                &dir,
+                None,
+                "run_command",
+                "execute",
+                &json!({ "command": dangerous }),
+            );
+            assert!(
+                hit.is_some(),
+                "expected builtin destructive hook to block: {}",
+                dangerous
+            );
+        }
+
+        // Normal workspace cleanup, safe subdirs, and edit_file docs mentioning keywords stay allowed
+        for allowed in [
+            "Remove-Item -Recurse -Force .\\dist",
+            "Remove-Item -Recurse -Force \"$env:USERPROFILE\\AppData\\Local\\Temp\\orlo_tmp\"",
+            "rm -rf ./target/tmp",
+            "git push origin main",
+            "git push --force-with-lease origin feat",
+        ] {
+            let hit = evaluate_pre_tool_hooks(
+                &dir,
+                None,
+                "run_command",
+                "execute",
+                &json!({ "command": allowed }),
+            );
+            assert!(
+                hit.is_none(),
+                "expected normal command to stay allowed: {}",
+                allowed
+            );
+        }
+        assert!(
+            evaluate_pre_tool_hooks(
+                &dir,
+                None,
+                "edit_file",
+                "edit",
+                &json!({ "replacement": "Document: never run DROP DATABASE or git push -f" }),
+            )
+            .is_none(),
+            "editing docs mentioning destructive keywords must not be blocked"
+        );
 
         upsert_hook(
             &dir,

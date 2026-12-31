@@ -2,6 +2,8 @@
 name = "orlo-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Orlo standalone pure-Rust CLI (`orlo`)"
 
 [[bin]]

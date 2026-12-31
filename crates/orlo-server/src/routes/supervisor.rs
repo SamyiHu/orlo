@@ -345,6 +345,8 @@ pub(crate) struct ProviderConfigOptionsQuery {
     refresh: Option<bool>,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 pub(crate) async fn api_get_provider_config_options(
@@ -354,11 +356,12 @@ pub(crate) async fn api_get_provider_config_options(
 ) -> Response {
     let val = state
         .supervisor
-        .get_provider_config_options(
+        .get_provider_config_options_for_model(
             &provider_id,
             q.probe.unwrap_or(true),
             q.refresh.unwrap_or(false),
             q.cwd.as_deref(),
+            q.model.as_deref(),
         )
         .await;
     Json(val).into_response()

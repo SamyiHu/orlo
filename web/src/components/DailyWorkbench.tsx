@@ -15,7 +15,7 @@ import { api } from "../api/client";
 import {
   applyProviderConfigSelections,
   cacheProviderConfigOptions,
-  loadProviderConfigCache,
+  loadProviderConfigCacheForModel,
   loadProviderConfigSelections,
   saveProviderConfigSelection,
 } from "../utils/providerConfigPrefs";
@@ -717,19 +717,55 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
 
   // Issue #20: Hydrate & probe per-provider config_options (model / reasoning_effort / mode)
   // on the New Chat Home stage so users can pre-select before Turn 1.
-  const [homeRawConfigOptions, setHomeRawConfigOptions] = useState<ConfigOptionItem[]>(
-    () => loadProviderConfigCache()[defaultPid] || []
+  const [homeConfigState, setHomeConfigState] = useState<{
+    pid: string;
+    selections: Record<string, string>;
+  }>(() => ({
+    pid: defaultPid,
+    selections: loadProviderConfigSelections()[defaultPid] || {},
+  }));
+  const homeConfigSelections = useMemo(
+    () =>
+      homeConfigState.pid === defaultPid
+        ? homeConfigState.selections
+        : loadProviderConfigSelections()[defaultPid] || {},
+    [homeConfigState, defaultPid]
   );
-  const [homeConfigSelections, setHomeConfigSelections] = useState<Record<string, string>>(
-    () => loadProviderConfigSelections()[defaultPid] || {}
-  );
+  const [homeRawConfigOptions, setHomeRawConfigOptions] = useState<ConfigOptionItem[]>(() => {
+    const sel = loadProviderConfigSelections()[defaultPid] || {};
+    return loadProviderConfigCacheForModel(defaultPid, sel.model || undefined);
+  });
   const [homeLoadingModels, setHomeLoadingModels] = useState(false);
+
+  const selectedHomeModel = useMemo(() => {
+    const direct = (homeConfigSelections.model || "").trim();
+    if (direct) return direct;
+    const modelOpt = homeRawConfigOptions.find(
+      (o) =>
+        String(o.category || "").toLowerCase() === "model" ||
+        String(o.id || "").toLowerCase() === "model"
+    );
+    if (modelOpt && typeof homeConfigSelections[modelOpt.id] === "string") {
+      return homeConfigSelections[modelOpt.id].trim();
+    }
+    return "";
+  }, [homeConfigSelections, homeRawConfigOptions]);
 
   useEffect(() => {
     if (activeThreadId || !defaultPid) return;
-    const cached = loadProviderConfigCache()[defaultPid] || [];
-    setHomeRawConfigOptions(cached);
-    setHomeConfigSelections(loadProviderConfigSelections()[defaultPid] || {});
+    setHomeConfigState({
+      pid: defaultPid,
+      selections: loadProviderConfigSelections()[defaultPid] || {},
+    });
+  }, [activeThreadId, defaultPid]);
+
+  useEffect(() => {
+    if (activeThreadId || !defaultPid) return;
+    const targetModel = selectedHomeModel || undefined;
+    const cached = loadProviderConfigCacheForModel(defaultPid, targetModel);
+    if (cached.length > 0) {
+      setHomeRawConfigOptions(cached);
+    }
 
     const ac = new AbortController();
     if (cached.length === 0) {
@@ -739,6 +775,7 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
       .getProviderConfigOptions(defaultPid, {
         probe: true,
         cwd: activeProject?.path || undefined,
+        model: targetModel,
         signal: ac.signal,
       })
       .then((res) => {
@@ -758,7 +795,7 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
         if (!ac.signal.aborted) setHomeLoadingModels(false);
       });
     return () => ac.abort();
-  }, [activeThreadId, defaultPid, activeProject?.path]);
+  }, [activeThreadId, defaultPid, activeProject?.path, selectedHomeModel]);
 
   const homeConfigOptions = useMemo(
     () => applyProviderConfigSelections(homeRawConfigOptions, homeConfigSelections),
@@ -768,7 +805,7 @@ export const DailyWorkbench: React.FC<DailyWorkbenchProps> = ({ framelessTitleba
   const handleChangeHomeConfig = useCallback(
     (cid: string, val: string, label?: string) => {
       const nextSel = saveProviderConfigSelection(defaultPid, cid, val);
-      setHomeConfigSelections(nextSel);
+      setHomeConfigState({ pid: defaultPid, selections: nextSel });
       const cidLow = cid.toLowerCase();
       const friendlyName =
         cidLow === "model"

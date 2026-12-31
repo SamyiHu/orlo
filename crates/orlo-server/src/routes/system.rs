@@ -810,12 +810,40 @@ pub(crate) async fn api_plugin_frame_proxy(
     proxy_plugin_request(&state, tool_id, subpath, req).await
 }
 
+fn build_plugin_bridge_env(state: &AppState, tool_id: &str) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    let has_ew = mcp::load_tools_merged(&state.data_dir)
+        .get(tool_id.trim())
+        .and_then(|t| t.get("embedded_webview"))
+        .and_then(|ew| ew.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if has_ew && state.embedded_browser.is_some() && state.local_port > 0 {
+        env.push((
+            "ORLO_BROWSER_API_URL".to_string(),
+            format!("http://127.0.0.1:{}", state.local_port),
+        ));
+        if !state.browser_rw_token.is_empty() {
+            env.push((
+                "ORLO_BROWSER_TOKEN".to_string(),
+                state.browser_rw_token.clone(),
+            ));
+        }
+    }
+    env
+}
+
 pub(crate) async fn api_plugin_bridge(
     State(state): State<AppState>,
     AxumPath(tool_id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    match state.plugin_bridges.invoke(&state.data_dir, &tool_id, body).await {
+    let extra_env = build_plugin_bridge_env(&state, &tool_id);
+    match state
+        .plugin_bridges
+        .invoke_with_env(&state.data_dir, &tool_id, body, &extra_env)
+        .await
+    {
         Ok(val) => Json(val).into_response(),
         Err(e) => mcp_err_resp(e),
     }
@@ -959,7 +987,12 @@ pub(crate) async fn api_plugin_dsh_op(
     if tool_id.trim() == "computer-use" {
         return crate::routes::desktop::handle_computer_use_dsh_op(&state, body).await;
     }
-    match state.plugin_bridges.invoke(&state.data_dir, &tool_id, body).await {
+    let extra_env = build_plugin_bridge_env(&state, &tool_id);
+    match state
+        .plugin_bridges
+        .invoke_with_env(&state.data_dir, &tool_id, body, &extra_env)
+        .await
+    {
         Ok(val) => Json(val).into_response(),
         Err(e) => mcp_err_resp(e),
     }

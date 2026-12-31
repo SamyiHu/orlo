@@ -1383,11 +1383,23 @@ export const api = {
     }),
   closeSession: (sessionId: string) =>
     apiFetch<any>(`/api/supervisor/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" }),
-  resolvePermission: (sessionId: string, requestId: string, optionId?: string, cancelled = false) =>
-    apiFetch<any>(
+  resolvePermission: (sessionId: string, requestId: string, optionId?: string, cancelled = false) => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("wf:inbox-optimistic-delta", { detail: { delta: -1, reconcile: false } })
+      );
+    }
+    return apiFetch<any>(
       `/api/supervisor/sessions/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(requestId)}`,
       { method: "POST", body: JSON.stringify({ option_id: optionId, cancelled }) }
-    ),
+    ).finally(() => {
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("wf:inbox-optimistic-delta", { detail: { delta: 0, reconcile: true } })
+        );
+      }
+    });
+  },
   setSessionConfig: (sessionId: string, configId: string, value: string) =>
     apiFetch<any>(`/api/supervisor/sessions/${encodeURIComponent(sessionId)}/config`, {
       method: "POST",
@@ -2160,12 +2172,13 @@ export const api = {
     }),
   getProviderConfigOptions: (
     providerId: string,
-    opts?: { probe?: boolean; refresh?: boolean; cwd?: string; signal?: AbortSignal }
+    opts?: { probe?: boolean; refresh?: boolean; cwd?: string; model?: string; signal?: AbortSignal }
   ) => {
     const qs = new URLSearchParams();
     if (opts?.probe !== undefined) qs.set("probe", opts.probe ? "true" : "false");
     if (opts?.refresh) qs.set("refresh", "true");
     if (opts?.cwd) qs.set("cwd", opts.cwd);
+    if (opts?.model) qs.set("model", opts.model);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return apiFetch<{
       ok: boolean;

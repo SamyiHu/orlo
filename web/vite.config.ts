@@ -13,7 +13,15 @@ export default defineConfig({
     outDir: path.resolve(realRoot, "../desktop-tauri/dist"),
     emptyOutDir: true,
     sourcemap: false,
+    chunkSizeWarningLimit: 1600,
     rollupOptions: {
+      onwarn(warning, warn) {
+        const src = warning.id || warning.loc?.file || "";
+        if (warning.code === "INVALID_ANNOTATION" && src.includes("node_modules")) {
+          return;
+        }
+        warn(warning);
+      },
       output: {
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;

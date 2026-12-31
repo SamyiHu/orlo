@@ -2456,12 +2456,6 @@ body.ade-resizing iframe {
   gap: 10px;
   margin-bottom: 12px;
   overflow: visible;
-  border-radius: var(--radius-card);
-  transition: box-shadow 220ms ease;
-}
-
-.ade-perm-dock.is-notif-flash {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .ade-perm-dock.is-multi {
@@ -3303,7 +3297,7 @@ html[data-perf-mode="lite"] .ade-switch-divider-caret {
   border: 1px solid var(--composer-border, var(--border));
   background: var(--shell-card-bg, var(--bg-panel));
   box-shadow: var(--shadow-md);
-  transition: border-color 140ms ease, background-color 140ms ease;
+  transition: border-color 180ms ease, background-color 180ms ease, box-shadow 220ms ease;
 }
 
 .ade-perm-dock-card.is-compact {
@@ -3316,6 +3310,20 @@ html[data-perf-mode="lite"] .ade-switch-divider-caret {
   border-color: color-mix(in srgb, var(--danger) 30%, var(--composer-border, var(--border)));
   box-shadow:
     0 0 0 3px color-mix(in srgb, var(--danger) 7%, transparent),
+    var(--composer-shadow, var(--shadow-md));
+}
+
+.ade-perm-dock-card.is-notif-flash {
+  border-color: color-mix(in srgb, var(--accent) 58%, var(--composer-border, var(--border)));
+  box-shadow:
+    0 0 0 2.5px color-mix(in srgb, var(--accent) 26%, transparent),
+    var(--composer-shadow, var(--shadow-md));
+}
+
+.ade-perm-dock-card.privacy-danger.is-notif-flash {
+  border-color: color-mix(in srgb, var(--danger) 58%, var(--composer-border, var(--border)));
+  box-shadow:
+    0 0 0 2.5px color-mix(in srgb, var(--danger) 22%, transparent),
     var(--composer-shadow, var(--shadow-md));
 }
 

@@ -10,6 +10,7 @@ import {
   Cpu,
   Database,
   ExternalLink,
+  Film,
   FolderKanban,
   GitBranch,
   Globe,
@@ -26,6 +27,7 @@ import {
   SquareTerminal,
   Wrench,
   X,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -177,6 +179,13 @@ export function renderPluginIcon(
       return <GitBranch size={size} className={className} />;
     case "activity":
       return <Activity size={size} className={className} />;
+    case "film":
+    case "video":
+    case "clapperboard":
+      return <Film size={size} className={className} />;
+    case "zap":
+    case "flame":
+      return <Zap size={size} className={className} />;
     case "serial":
       return <SerialGlyph size={size} className={className} />;
     case "visio":
@@ -186,6 +195,12 @@ export function renderPluginIcon(
   }
 
   const low = (pluginId || "").toLowerCase();
+  if (low.includes("flow") || low.includes("video")) {
+    return <Film size={size} className={className} />;
+  }
+  if (low.includes("colab")) {
+    return <Cpu size={size} className={className} />;
+  }
   if (low.includes("serial") || low.includes("uart")) {
     return <SerialGlyph size={size} className={className} />;
   }

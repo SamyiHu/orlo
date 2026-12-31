@@ -32,7 +32,6 @@ const KIND_RISK: Record<string, { badge: string; risk: "critical" | "high" | "in
 export const InboxView: React.FC = () => {
   const { t, pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
-  const refreshOverview = useRunStore((s) => s.refreshOverview);
   const refreshRuns = useRunStore((s) => s.refreshRuns);
   const selectRun = useRunStore((s) => s.selectRun);
 
@@ -97,13 +96,19 @@ export const InboxView: React.FC = () => {
         api.getInbox(),
         api.listProposals().catch(() => [] as ProposalRecord[]),
       ]);
-      setItems(res.items || []);
+      const nextItems = res.items || [];
+      setItems(nextItems);
+      const nextCount = typeof res.total === "number" ? res.total : nextItems.length;
+      useRunStore.setState((s) =>
+        s.overview && s.overview.inbox_count !== nextCount
+          ? { overview: { ...s.overview, inbox_count: nextCount } }
+          : s
+      );
       const pMap: Record<string, ProposalRecord> = {};
       for (const p of proposals) {
         if (p?.proposal_id) pMap[p.proposal_id] = p;
       }
       setProposalMap(pMap);
-      void refreshOverview();
     } finally {
       setLoading(false);
     }
@@ -111,6 +116,17 @@ export const InboxView: React.FC = () => {
 
   useEffect(() => {
     void load();
+  }, []);
+
+  useEffect(() => {
+    const onSynced = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ items?: InboxItem[] }>)?.detail;
+      if (Array.isArray(detail?.items)) {
+        setItems(detail.items);
+      }
+    };
+    window.addEventListener("wf:inbox-items-synced", onSynced);
+    return () => window.removeEventListener("wf:inbox-items-synced", onSynced);
   }, []);
 
   const handleGate = async (runId: string, approve: boolean) => {

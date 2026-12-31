@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ExternalLink,
@@ -9,8 +9,8 @@ import {
 } from "lucide-react";
 import { isLocalHttpUrl, resolveLocalizedPluginTitle, usePluginUiStore } from "../stores/pluginUiStore";
 import { useI18n } from "../i18n";
-import { useWindowStore } from "../stores/windowStore";
 import type { PluginInfo } from "../types";
+import { useNativeSurfaceOcclusion } from "../utils/overlayOcclusion";
 import {
   DshPluginHost,
   invalidateDshPluginCache,
@@ -29,24 +29,6 @@ export interface PluginSplitPaneHostProps {
   onOpenFloating: () => void;
   onRequestMinWidth?: (minLogicalPx: number) => boolean;
   onShowToast?: (msg: string, tone?: "ok" | "error" | "info") => void;
-}
-
-function hasBlockingTopLayerOverlay(): boolean {
-  if (typeof document === "undefined") return false;
-  if (document.querySelector("dialog[open]")) return true;
-  const openPopovers = document.querySelectorAll("[popover]:popover-open");
-  for (const el of openPopovers) {
-    if (
-      !el.classList.contains("wf-toast-stack") &&
-      !el.classList.contains("ade-thread-hover-card")
-    ) {
-      return true;
-    }
-  }
-  const wins = useWindowStore.getState().windows;
-  if (wins.some((w) => !w.minimized)) return true;
-  if (document.querySelector(".float-win")) return true;
-  return false;
 }
 
 export const PluginSplitPaneHost: React.FC<PluginSplitPaneHostProps> = ({
@@ -72,9 +54,13 @@ export const PluginSplitPaneHost: React.FC<PluginSplitPaneHostProps> = ({
   const setSplitPluginBadge = usePluginUiStore((s) => s.setSplitPluginBadge);
 
   const [reloadKey, setReloadKey] = useState(0);
-  const [overlayOccluded, setOverlayOccluded] = useState<boolean>(() =>
-    hasBlockingTopLayerOverlay()
-  );
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const overlayOccluded = useNativeSurfaceOcclusion({
+    enabled: hasClient,
+    surface: "split_pane",
+    hostBodyRef: bodyRef,
+    pluginId: pid,
+  });
 
   // Clear stale runtime badge when switching plugin or unmounting split pane
   useEffect(() => {
@@ -82,97 +68,6 @@ export const PluginSplitPaneHost: React.FC<PluginSplitPaneHostProps> = ({
       if (pid) setSplitPluginBadge(pid, null);
     };
   }, [pid, setSplitPluginBadge]);
-
-  // Lightweight top-layer overlay occlusion detector:
-  // - Captures native [popover] toggle & <dialog> close events on document
-  // - Subscribes to floating window store changes
-  // - Observes ONLY direct document.body childList + direct <dialog> `open` attributes (zero subtree style/class churn)
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    let rafId = 0;
-    const syncOccluded = () => {
-      const next = hasBlockingTopLayerOverlay();
-      setOverlayOccluded((prev) => (prev === next ? prev : next));
-    };
-    const scheduleCheck = () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(syncOccluded);
-    };
-
-    const dialogObservers = new Map<HTMLDialogElement, MutationObserver>();
-    const watchDialog = (dlg: HTMLDialogElement) => {
-      if (dialogObservers.has(dlg) || typeof MutationObserver === "undefined") return;
-      const obs = new MutationObserver(scheduleCheck);
-      obs.observe(dlg, { attributes: true, attributeFilter: ["open"] });
-      dialogObservers.set(dlg, obs);
-    };
-    const unwatchDialog = (dlg: HTMLDialogElement) => {
-      const obs = dialogObservers.get(dlg);
-      if (obs) {
-        obs.disconnect();
-        dialogObservers.delete(dlg);
-      }
-    };
-
-    for (const child of Array.from(document.body.children)) {
-      if (child instanceof HTMLDialogElement) {
-        watchDialog(child);
-      }
-    }
-
-    const bodyMo =
-      typeof MutationObserver !== "undefined"
-        ? new MutationObserver((mutations) => {
-            let relevant = false;
-            for (const m of mutations) {
-              for (const node of Array.from(m.addedNodes)) {
-                if (node instanceof HTMLDialogElement) {
-                  watchDialog(node);
-                  relevant = true;
-                } else if (
-                  node instanceof Element &&
-                  (node.matches("[popover], .ade-floating-window") ||
-                    node.querySelector("dialog"))
-                ) {
-                  relevant = true;
-                }
-              }
-              for (const node of Array.from(m.removedNodes)) {
-                if (node instanceof HTMLDialogElement) {
-                  unwatchDialog(node);
-                  relevant = true;
-                } else if (
-                  node instanceof Element &&
-                  (node.matches("[popover], .ade-floating-window") ||
-                    node.querySelector("dialog"))
-                ) {
-                  relevant = true;
-                }
-              }
-            }
-            if (relevant) scheduleCheck();
-          })
-        : null;
-
-    if (bodyMo && document.body) {
-      bodyMo.observe(document.body, { childList: true });
-    }
-
-    const unsubWins = useWindowStore.subscribe(scheduleCheck);
-    document.addEventListener("toggle", scheduleCheck, true);
-    document.addEventListener("close", scheduleCheck, true);
-    syncOccluded();
-
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      bodyMo?.disconnect();
-      for (const obs of dialogObservers.values()) obs.disconnect();
-      dialogObservers.clear();
-      unsubWins();
-      document.removeEventListener("toggle", scheduleCheck, true);
-      document.removeEventListener("close", scheduleCheck, true);
-    };
-  }, []);
 
   const handleReload = useCallback(() => {
     if (hasClient) {
@@ -262,7 +157,7 @@ export const PluginSplitPaneHost: React.FC<PluginSplitPaneHostProps> = ({
         </div>
       </div>
 
-      <div className="ade-canvas-split-body ade-plugin-split-body">
+      <div ref={bodyRef} className="ade-canvas-split-body ade-plugin-split-body">
         {hasClient ? (
           <DshPluginHost
             key={`${pid}-${reloadKey}`}

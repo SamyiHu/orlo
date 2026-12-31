@@ -10,12 +10,13 @@
 
 use crate::git::resolve_repo_cwd;
 use crate::paths::norm_slash;
+use crate::privacy::PrivacyGate;
 use crate::store::now_iso_utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -76,7 +77,13 @@ fn is_daemon_command(cmd_lower: &str) -> bool {
     [
         "wf serve",
         "wf.exe serve",
+        "orlo serve",
+        "orlo.exe serve",
         "npm run dev",
+        "pnpm dev",
+        "pnpm run dev",
+        "yarn dev",
+        "bun dev",
         "vite dev",
         "tauri dev",
         "uvicorn",
@@ -84,6 +91,7 @@ fn is_daemon_command(cmd_lower: &str) -> bool {
         "python -m http.server",
         "node server",
         "start-process",
+        "cargo watch",
         "watch",
     ]
     .iter()
@@ -200,6 +208,40 @@ fn extract_one_shot_schedule(title: &str, raw_input: &Value) -> Option<(u64, Str
     Some((secs, prompt))
 }
 
+fn extract_native_subagent_launch(title: &str, raw_input: &Value) -> Option<(String, String)> {
+    let bare = strip_tool_verb_prefix_lower(title);
+    if !matches!(bare.as_str(), "invoke_subagent" | "dispatch_agent" | "spawn_agent") {
+        return None;
+    }
+    let role = raw_input
+        .get("Role")
+        .or_else(|| raw_input.get("role"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let type_name = raw_input
+        .get("TypeName")
+        .or_else(|| raw_input.get("type_name"))
+        .or_else(|| raw_input.get("subagent_type"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let prompt = raw_input
+        .get("Prompt")
+        .or_else(|| raw_input.get("prompt"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let label = match (role, type_name) {
+        (Some(r), Some(t)) if !r.eq_ignore_ascii_case(t) => format!("子智能体 · {} ({})", r, t),
+        (Some(r), _) => format!("子智能体 · {}", r),
+        (None, Some(t)) => format!("子智能体 · {}", t),
+        (None, None) => "原生子智能体".to_string(),
+    };
+    Some((truncate_line(&label, 64), truncate_line(&prompt, 400)))
+}
+
 fn is_promotable_inflight_tool(title: &str, tool_kind: &str, raw_input: &Value) -> bool {
     let k = tool_kind.trim().to_ascii_lowercase();
     matches!(k.as_str(), "execute" | "command")
@@ -244,6 +286,381 @@ fn extract_external_task_id(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn is_allowed_transcript_file(path: &Path) -> bool {
+    let name_ok = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| matches!(s, "transcript.jsonl" | "transcript_full.jsonl"))
+        .unwrap_or(false);
+    name_ok && path.is_file()
+}
+
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_file_uri_to_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '}'));
+    let after_scheme = if let Some(rest) = trimmed.strip_prefix("file:///") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("file://localhost/") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("file://") {
+        rest
+    } else {
+        return None;
+    };
+    let decoded = percent_decode_path(after_scheme);
+    let bytes = decoded.as_bytes();
+    let normalized = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        decoded
+    } else if decoded.starts_with('/') {
+        decoded
+    } else {
+        format!("/{}", decoded)
+    };
+    Some(PathBuf::from(normalized))
+}
+
+fn is_uuid_v4_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn default_subagent_brain_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    if let Some(h) = home {
+        for rel in [
+            ".gemini/antigravity/brain",
+            ".gemini/antigravity-cli/brain",
+        ] {
+            let p = h.join(rel);
+            if p.is_dir() {
+                roots.push(p);
+            }
+        }
+    }
+    roots
+}
+
+fn extract_subagent_transcript_path(text: &str, brain_roots: &[PathBuf]) -> Option<PathBuf> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Direct JSON object fields (`logAbsoluteUri`, `transcript_path`, `conversationId`)
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        let mut uris = Vec::new();
+        for key in ["logAbsoluteUri", "log_absolute_uri", "transcriptPath", "transcript_path"] {
+            if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                uris.push(s.to_string());
+            }
+            if let Some(s) = v.get("result").and_then(|r| r.get(key)).and_then(|x| x.as_str()) {
+                uris.push(s.to_string());
+            }
+        }
+        for u in uris {
+            let cand = parse_file_uri_to_path(&u).unwrap_or_else(|| PathBuf::from(u.trim()));
+            if is_allowed_transcript_file(&cand) {
+                return Some(cand);
+            }
+        }
+        for key in ["conversationId", "conversation_id"] {
+            if let Some(cid) = v
+                .get(key)
+                .or_else(|| v.get("result").and_then(|r| r.get(key)))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| is_uuid_v4_like(s))
+            {
+                for root in brain_roots {
+                    let cand = root.join(cid).join(".system_generated").join("logs").join("transcript.jsonl");
+                    if is_allowed_transcript_file(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan plain-text / embedded JSON tokens for `file://...transcript.jsonl` or local paths
+    for tok in trimmed.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',')) {
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.contains("transcript.jsonl") || tok.contains("transcript_full.jsonl") {
+            let cand = parse_file_uri_to_path(tok).unwrap_or_else(|| PathBuf::from(tok));
+            if is_allowed_transcript_file(&cand) {
+                return Some(cand);
+            }
+        }
+        if is_uuid_v4_like(tok) {
+            for root in brain_roots {
+                let cand = root.join(tok).join(".system_generated").join("logs").join("transcript.jsonl");
+                if is_allowed_transcript_file(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Passively discovers a newly created local subagent `transcript.jsonl` when the upstream
+/// ACP harness omits `conversationId` / `logAbsoluteUri` on `tool_call_update`.
+/// Strictly read-only, bounded to <= 8 recently modified files (first 24 KB each).
+fn discover_recent_subagent_transcript(
+    prompt: &str,
+    started_at_ms: i64,
+    brain_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let needle: String = first_line.chars().take(36).collect();
+    if needle.chars().count() < 8 {
+        return None;
+    }
+    let escaped_needle = serde_json::to_string(&needle)
+        .ok()
+        .map(|s| s.trim_matches('"').to_string())
+        .unwrap_or_else(|| needle.clone());
+    let min_mtime_ms = started_at_ms.saturating_sub(15_000);
+
+    let mut candidates: Vec<(i64, PathBuf)> = Vec::new();
+    for root in brain_roots {
+        let Ok(rd) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let tp = entry
+                .path()
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            if !is_allowed_transcript_file(&tp) {
+                continue;
+            }
+            let mtime_ms = fs::metadata(&tp)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            if mtime_ms >= min_mtime_ms {
+                candidates.push((mtime_ms, tp));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, path) in candidates.into_iter().take(8) {
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let mut buf = Vec::with_capacity(24 * 1024);
+        if file.take(24 * 1024).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let head = String::from_utf8_lossy(&buf);
+        if head.contains(&needle) || head.contains(&escaped_needle) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn unquote_nested_json_str(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        if let Ok(inner) = serde_json::from_str::<String>(t) {
+            return inner;
+        }
+    }
+    t.to_string()
+}
+
+fn summarize_transcript_tool_call(tc: &Value) -> Option<String> {
+    let name = tc
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let mut detail = String::new();
+    if let Some(args) = tc.get("args").and_then(|v| v.as_object()) {
+        for key in [
+            "toolSummary",
+            "Path",
+            "path",
+            "CommandLine",
+            "command",
+            "query",
+            "Description",
+            "Role",
+        ] {
+            if let Some(val) = args.get(key) {
+                let s = match val {
+                    Value::String(raw) => unquote_nested_json_str(raw),
+                    other => other.to_string(),
+                };
+                let cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !cleaned.is_empty() {
+                    detail = if matches!(key, "Path" | "path") {
+                        cleaned
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(&cleaned)
+                            .to_string()
+                    } else {
+                        cleaned
+                    };
+                    break;
+                }
+            }
+        }
+    }
+    if detail.is_empty() {
+        Some(format!("[工具] {}", name))
+    } else {
+        Some(format!("[工具] {}: {}", name, truncate_line(&detail, 96)))
+    }
+}
+
+/// Strictly read-only, bounded, PrivacyGate-sanitized summarizer for local subagent `transcript.jsonl`.
+fn summarize_subagent_transcript_lines(
+    path: &Path,
+    gate: &PrivacyGate,
+    max_lines: usize,
+) -> Option<(Vec<String>, Option<String>)> {
+    if !is_allowed_transcript_file(path) {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok().map(|m| m.len()).unwrap_or(0);
+    const MAX_TAIL_BYTES: u64 = 512 * 1024;
+    let skipped_head = file_len > MAX_TAIL_BYTES;
+    if skipped_head {
+        let _ = file.seek(SeekFrom::Start(file_len - MAX_TAIL_BYTES));
+    }
+    let mut raw = String::new();
+    let _ = file.read_to_string(&mut raw);
+    let mut raw_lines = raw.lines();
+    if skipped_head {
+        let _ = raw_lines.next();
+    }
+
+    let mut steps: Vec<String> = Vec::new();
+    let mut model_name: Option<String> = None;
+    let mut step_count: usize = 0;
+
+    for line in raw_lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let src = v.get("source").and_then(|x| x.as_str()).unwrap_or("");
+        let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        if matches!(src, "SYSTEM" | "SYSTEM_SDK") || typ == "SYSTEM_MESSAGE" {
+            continue;
+        }
+        step_count += 1;
+        if let Some(m) = v.get("model").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            model_name = Some(m.to_string());
+        }
+        if let Some(th) = v
+            .get("thinking")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let compact = th.split_whitespace().collect::<Vec<_>>().join(" ");
+            steps.push(format!("[思考] {}", truncate_line(&compact, 140)));
+        }
+        if let Some(tcs) = v.get("tool_calls").and_then(|x| x.as_array()) {
+            for tc in tcs.iter().take(6) {
+                if let Some(summary) = summarize_transcript_tool_call(tc) {
+                    steps.push(summary);
+                }
+            }
+        }
+        if typ != "GENERIC" {
+            let reply = v
+                .get("content")
+                .or_else(|| v.get("text"))
+                .or_else(|| v.get("response"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(r) = reply {
+                let compact = r.split_whitespace().collect::<Vec<_>>().join(" ");
+                steps.push(format!("[输出] {}", truncate_line(&compact, 180)));
+            }
+        }
+    }
+
+    if steps.is_empty() && step_count == 0 {
+        return None;
+    }
+
+    let sanitized_steps: Vec<String> = steps
+        .into_iter()
+        .map(|s| gate.sanitize_text(&s))
+        .collect();
+    let latest = sanitized_steps
+        .last()
+        .map(|s| truncate_line(s, MAX_LAST_OUTPUT_CHARS));
+
+    let mut out = Vec::new();
+    let header = match model_name {
+        Some(m) => format!("[子代理轨迹] 模型 {} · 已执行 {} 步", m, step_count),
+        None => format!("[子代理轨迹] 已执行 {} 步", step_count),
+    };
+    out.push(gate.sanitize_text(&header));
+    let body_cap = max_lines.saturating_sub(1).max(1);
+    let start = sanitized_steps.len().saturating_sub(body_cap);
+    out.extend(sanitized_steps[start..].iter().cloned());
+    Some((out, latest))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,13 +714,18 @@ struct InternalBgTask {
     kill_tx: Option<oneshot::Sender<()>>,
     external_id: Option<String>,
     auto_complete_on_wake: bool,
+    min_wake_age_ms: i64,
     expires_at_ms: Option<i64>,
+    is_native_subagent: bool,
+    subagent_prompt: String,
+    transcript_path: Option<PathBuf>,
 }
 
 pub struct BackgroundTaskManager {
     data_dir: PathBuf,
     events_tx: broadcast::Sender<Value>,
     tasks: StdMutex<HashMap<String, InternalBgTask>>,
+    brain_roots_override: StdMutex<Option<Vec<PathBuf>>>,
 }
 
 impl BackgroundTaskManager {
@@ -312,7 +734,24 @@ impl BackgroundTaskManager {
             data_dir,
             events_tx,
             tasks: StdMutex::new(HashMap::new()),
+            brain_roots_override: StdMutex::new(None),
         })
+    }
+
+    fn effective_brain_roots(&self) -> Vec<PathBuf> {
+        if let Ok(guard) = self.brain_roots_override.lock() {
+            if let Some(ref custom) = *guard {
+                return custom.clone();
+            }
+        }
+        default_subagent_brain_roots()
+    }
+
+    #[cfg(test)]
+    fn set_brain_roots_for_test(&self, roots: Vec<PathBuf>) {
+        if let Ok(mut guard) = self.brain_roots_override.lock() {
+            *guard = Some(roots);
+        }
     }
 
     fn emit_update(&self, rec: &BackgroundTaskRecord) {
@@ -482,7 +921,11 @@ impl BackgroundTaskManager {
                     kill_tx: Some(kill_tx),
                     external_id: None,
                     auto_complete_on_wake: false,
+                    min_wake_age_ms: 0,
                     expires_at_ms: None,
+                    is_native_subagent: false,
+                    subagent_prompt: String::new(),
+                    transcript_path: None,
                 },
             );
             Self::prune_locked(&mut guard);
@@ -813,8 +1256,13 @@ impl BackgroundTaskManager {
         let is_build = is_build_command(&lower_cmd);
         let has_async_hint = has_async_exec_hint(raw_input);
         let one_shot_schedule = extract_one_shot_schedule(title, raw_input);
+        let native_subagent = extract_native_subagent_launch(title, raw_input);
         let status_lower = status.to_ascii_lowercase();
         let active_status = matches!(status_lower.as_str(), "in_progress" | "pending" | "running");
+        let failed_or_stopped = matches!(
+            status_lower.as_str(),
+            "failed" | "error" | "cancelled" | "canceled" | "stopped"
+        );
 
         let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let already_tracked = guard.contains_key(&key);
@@ -823,6 +1271,7 @@ impl BackgroundTaskManager {
             || flag_bg
             || text_bg
             || one_shot_schedule.is_some()
+            || (native_subagent.is_some() && !failed_or_stopped)
             || (active_status && (is_daemon || is_build || has_async_hint));
         if !should_track {
             return None;
@@ -832,14 +1281,33 @@ impl BackgroundTaskManager {
             "failed".to_string()
         } else if matches!(status_lower.as_str(), "cancelled" | "canceled" | "stopped") {
             "stopped".to_string()
-        } else if text_bg || one_shot_schedule.is_some() || active_status {
+        } else if text_bg
+            || one_shot_schedule.is_some()
+            || native_subagent.is_some()
+            || active_status
+        {
             "running".to_string()
         } else {
             "completed".to_string()
         };
 
         let ext_id = extract_external_task_id(result_text);
-        let (effective_title, effective_cmd, auto_complete_on_wake, expires_at_ms) =
+        let is_native_sub = native_subagent.is_some();
+        let brain_roots = if is_native_sub {
+            self.effective_brain_roots()
+        } else {
+            Vec::new()
+        };
+        let detected_transcript = if is_native_sub {
+            extract_subagent_transcript_path(result_text, &brain_roots)
+        } else {
+            None
+        };
+        let sub_prompt_raw = native_subagent
+            .as_ref()
+            .map(|(_, p)| p.clone())
+            .unwrap_or_default();
+        let (effective_title, effective_cmd, auto_complete_on_wake, min_wake_age_ms, expires_at_ms) =
             if let Some((secs, ref prompt)) = one_shot_schedule {
                 let t = if prompt.is_empty() {
                     format!("定时等待 ({}s)", secs)
@@ -852,7 +1320,11 @@ impl BackgroundTaskManager {
                     truncate_line(prompt, 400)
                 };
                 let exp = now_epoch_ms().saturating_add((secs as i64).saturating_mul(1000));
-                (t, c, true, Some(exp))
+                (t, c, true, 0, Some(exp))
+            } else if let Some((ref sub_title, ref sub_prompt)) = native_subagent {
+                // Native async subagents return immediately, then the parent emits a brief
+                // closing message before waiting; require >=2.5s elapsed before wake-completing.
+                (sub_title.clone(), sub_prompt.clone(), true, 2500, None)
             } else {
                 let summary_title = raw_input
                     .get("toolSummary")
@@ -864,11 +1336,14 @@ impl BackgroundTaskManager {
                     infer_title(Some(summary_title), &cmd_str, is_daemon),
                     truncate_line(&cmd_str, 400),
                     false,
+                    0,
                     None,
                 )
             };
         let rec_kind = if is_daemon {
             "daemon".to_string()
+        } else if is_native_sub {
+            "delegation".to_string()
         } else if is_build {
             "build".to_string()
         } else {
@@ -886,9 +1361,23 @@ impl BackgroundTaskManager {
             entry.record.is_daemon = entry.record.is_daemon || is_daemon;
             if entry.record.is_daemon {
                 entry.record.kind = "daemon".to_string();
+            } else if is_native_sub {
+                entry.record.kind = "delegation".to_string();
+            }
+            if is_native_sub {
+                entry.is_native_subagent = true;
+                if !sub_prompt_raw.is_empty() {
+                    entry.subagent_prompt = sub_prompt_raw;
+                }
+            }
+            if let Some(tp) = detected_transcript {
+                entry.transcript_path = Some(tp);
             }
             if auto_complete_on_wake {
                 entry.auto_complete_on_wake = true;
+                if min_wake_age_ms > entry.min_wake_age_ms {
+                    entry.min_wake_age_ms = min_wake_age_ms;
+                }
                 if entry.expires_at_ms.is_none() {
                     entry.expires_at_ms = expires_at_ms;
                 }
@@ -914,7 +1403,11 @@ impl BackgroundTaskManager {
         } else {
             let mut ring = VecDeque::new();
             if !effective_cmd.is_empty() {
-                ring.push_back(format!("$ {}", effective_cmd));
+                if is_native_sub {
+                    ring.push_back(format!("[任务] {}", effective_cmd));
+                } else {
+                    ring.push_back(format!("$ {}", effective_cmd));
+                }
             }
             let mut last_output = String::new();
             if !result_text.trim().is_empty() {
@@ -962,7 +1455,11 @@ impl BackgroundTaskManager {
                     kill_tx: None,
                     external_id: ext_id,
                     auto_complete_on_wake,
+                    min_wake_age_ms,
                     expires_at_ms,
+                    is_native_subagent: is_native_sub,
+                    subagent_prompt: sub_prompt_raw,
+                    transcript_path: detected_transcript,
                 },
             );
             Self::prune_locked(&mut guard);
@@ -1002,9 +1499,13 @@ impl BackgroundTaskManager {
             let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::new();
             for entry in guard.values_mut() {
+                let wake_eligible = entry.auto_complete_on_wake
+                    && (entry.min_wake_age_ms <= 0
+                        || now_ms.saturating_sub(entry.record.started_at_ms)
+                            >= entry.min_wake_age_ms);
                 if entry.record.status == "running"
                     && entry.record.session_id.as_deref() == Some(session_id)
-                    && (entry.auto_complete_on_wake
+                    && (wake_eligible
                         || entry
                             .expires_at_ms
                             .map(|exp| now_ms >= exp)
@@ -1172,7 +1673,11 @@ impl BackgroundTaskManager {
                         kill_tx: None,
                         external_id: sub_session_id.map(String::from),
                         auto_complete_on_wake: false,
+                        min_wake_age_ms: 0,
                         expires_at_ms: None,
+                        is_native_subagent: false,
+                        subagent_prompt: String::new(),
+                        transcript_path: None,
                     },
                 );
                 Self::prune_locked(&mut guard);
@@ -1192,16 +1697,27 @@ impl BackgroundTaskManager {
 
     pub fn list_tasks(&self, session_id: Option<&str>) -> Vec<BackgroundTaskRecord> {
         let filter = session_id.map(str::trim).filter(|s| !s.is_empty());
-        let (items, expired) = {
+        let (mut items, expired, native_probes) = {
             let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             let expired = Self::sweep_expired_locked(&mut guard, now_epoch_ms());
+            let mut probes: Vec<(String, String, i64, Option<PathBuf>)> = Vec::new();
             let mut items: Vec<BackgroundTaskRecord> = guard
                 .values()
                 .filter(|t| match filter {
                     Some(sid) => t.record.session_id.as_deref() == Some(sid),
                     None => true,
                 })
-                .map(|t| t.record.clone())
+                .map(|t| {
+                    if t.is_native_subagent && t.record.status == "running" {
+                        probes.push((
+                            t.record.task_id.clone(),
+                            t.subagent_prompt.clone(),
+                            t.record.started_at_ms,
+                            t.transcript_path.clone(),
+                        ));
+                    }
+                    t.record.clone()
+                })
                 .collect();
             items.sort_by(|a, b| {
                 let ra = if a.status == "running" { 0 } else { 1 };
@@ -1209,8 +1725,39 @@ impl BackgroundTaskManager {
                 (ra, std::cmp::Reverse(a.started_at_ms))
                     .cmp(&(rb, std::cmp::Reverse(b.started_at_ms)))
             });
-            (items, expired)
+            (items, expired, probes)
         };
+        if !native_probes.is_empty() {
+            let roots = self.effective_brain_roots();
+            let gate = PrivacyGate::from_data_dir(&self.data_dir).with_source("Subagent Transcript");
+            let mut discovered: Vec<(String, PathBuf, Option<String>)> = Vec::new();
+            for (tid, prompt, started_ms, tp_opt) in native_probes {
+                let tp = tp_opt.or_else(|| discover_recent_subagent_transcript(&prompt, started_ms, &roots));
+                if let Some(p) = tp {
+                    let latest = summarize_subagent_transcript_lines(&p, &gate, 16)
+                        .and_then(|(_, last)| last);
+                    discovered.push((tid, p, latest));
+                }
+            }
+            if !discovered.is_empty() {
+                let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+                for (tid, p, latest) in discovered {
+                    if let Some(entry) = guard.get_mut(&tid) {
+                        if entry.transcript_path.is_none() {
+                            entry.transcript_path = Some(p);
+                        }
+                        if let Some(ref l) = latest {
+                            entry.record.last_output = l.clone();
+                        }
+                    }
+                    if let Some(item) = items.iter_mut().find(|r| r.task_id == tid) {
+                        if let Some(l) = latest {
+                            item.last_output = l;
+                        }
+                    }
+                }
+            }
+        }
         for rec in &expired {
             self.emit_update(rec);
         }
@@ -1219,13 +1766,19 @@ impl BackgroundTaskManager {
 
     pub fn get_logs(&self, task_id: &str, tail_lines: usize) -> Result<Value, String> {
         let lim = tail_lines.clamp(10, 400);
-        let (rec, ring_lines) = {
+        let (mut rec, ring_lines, is_native_sub, sub_prompt, mut transcript_path) = {
             let guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = guard.get(task_id) else {
                 return Err(format!("Background task not found: {}", task_id));
             };
             let lines: Vec<String> = entry.log_lines.iter().cloned().collect();
-            (entry.record.clone(), lines)
+            (
+                entry.record.clone(),
+                lines,
+                entry.is_native_subagent,
+                entry.subagent_prompt.clone(),
+                entry.transcript_path.clone(),
+            )
         };
         let mut lines = ring_lines;
         if let Some(ref lp) = rec.log_path {
@@ -1239,10 +1792,44 @@ impl BackgroundTaskManager {
                 }
             }
         }
+        if is_native_sub {
+            if transcript_path.is_none() {
+                let roots = self.effective_brain_roots();
+                if let Some(found) =
+                    discover_recent_subagent_transcript(&sub_prompt, rec.started_at_ms, &roots)
+                {
+                    transcript_path = Some(found.clone());
+                    let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = guard.get_mut(task_id) {
+                        entry.transcript_path = Some(found);
+                    }
+                }
+            }
+            if let Some(ref tp) = transcript_path {
+                let gate =
+                    PrivacyGate::from_data_dir(&self.data_dir).with_source("Subagent Transcript");
+                if let Some((summary_lines, latest_opt)) =
+                    summarize_subagent_transcript_lines(tp, &gate, lim)
+                {
+                    lines.extend(summary_lines);
+                    if let Some(latest) = latest_opt {
+                        rec.last_output = latest.clone();
+                        let mut guard = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = guard.get_mut(task_id) {
+                            entry.record.last_output = latest;
+                        }
+                    }
+                }
+            }
+        }
         let start = lines.len().saturating_sub(lim);
         let mut tail = lines[start..].to_vec();
         if rec.source == "acp_tool" && rec.status == "running" && tail.len() <= 1 {
-            tail.push("[状态] ACP 后台任务运行中，等待进程输出或完成通知…".to_string());
+            tail.push(if is_native_sub {
+                "[状态] 原生子智能体运行中，等待轨迹日志或完成唤醒…".to_string()
+            } else {
+                "[状态] ACP 后台任务运行中，等待进程输出或完成通知…".to_string()
+            });
         }
         Ok(json!({
             "ok": true,
@@ -1658,6 +2245,159 @@ mod tests {
         assert_eq!(woken.len(), 1);
         assert_eq!(woken[0].task_id, sched.task_id);
         assert_eq!(woken[0].status, "completed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tracks_native_subagent_across_immediate_post_launch_message_and_settles() {
+        let dir = mk_temp_dir();
+        let (tx, _rx) = broadcast::channel(32);
+        let mgr = BackgroundTaskManager::new(dir.clone(), tx);
+
+        // Native ACP `invoke_subagent` immediately returns completed with empty result_text,
+        // then the parent emits a brief closing message (~1s later) before waiting for results.
+        let sub = mgr
+            .upsert_acp_tool_task(
+                "thr_sub_nat",
+                None,
+                None,
+                "call_sub_1",
+                "Run invoke_subagent",
+                "other",
+                &json!({
+                    "Role": "Visual UI Auditor",
+                    "TypeName": "research",
+                    "Prompt": "Inspect 5 screenshots"
+                }),
+                "completed",
+                "",
+            )
+            .unwrap();
+        assert_eq!(sub.status, "running");
+        assert_eq!(sub.title, "子智能体 · Visual UI Auditor (research)");
+        assert!(!sub.can_stop);
+
+        // Immediate wake (<2.5s) from the parent's post-launch closing sentence must NOT settle it
+        let too_early = mgr.complete_wake_tasks_for_session("thr_sub_nat");
+        assert!(too_early.is_empty());
+
+        // Turn end / settle transitions it cleanly to completed
+        let settled = mgr.settle_non_daemon_acp_tasks("thr_sub_nat", "completed");
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].task_id, sub.task_id);
+        assert_eq!(settled[0].status, "completed");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_subagent_reads_local_transcript_summary_by_uri_and_passive_discovery() {
+        let dir = mk_temp_dir();
+        let brain_root = dir.join("mock_brain");
+        let cid_uri = "11111111-2222-4333-8444-555555555555";
+        let cid_auto = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let log_dir_uri = brain_root.join(cid_uri).join(".system_generated").join("logs");
+        let log_dir_auto = brain_root.join(cid_auto).join(".system_generated").join("logs");
+        fs::create_dir_all(&log_dir_uri).unwrap();
+        fs::create_dir_all(&log_dir_auto).unwrap();
+
+        let tp_uri = log_dir_uri.join("transcript.jsonl");
+        let tp_auto = log_dir_auto.join("transcript.jsonl");
+
+        let sample_jsonl = |prompt_marker: &str| {
+            [
+                json!({"step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "startup"}).to_string(),
+                json!({"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": format!("[Message] content={}", prompt_marker)}).to_string(),
+                json!({
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "thinking": "Inspecting UI screenshots for contrast and layout alignment.",
+                    "tool_calls": [
+                        {"name": "read_file", "args": {"Path": "\"E:\\\\repo\\\\web\\\\src\\\\App.tsx\""}},
+                        {"name": "mcp_agy-fast_fast_batch_search", "args": {"toolSummary": "\"Search layout tokens\""}}
+                    ]
+                }).to_string(),
+                json!({
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "GENERIC",
+                    "content": "giant raw tool output that should not flood summary"
+                }).to_string(),
+                json!({
+                    "step_index": 4,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-neon-high",
+                    "content": "Audit complete: all 5 screenshots pass P0 checks."
+                }).to_string(),
+            ]
+            .join("\n")
+        };
+        fs::write(&tp_uri, sample_jsonl("URI_SUBAGENT_PROMPT_MARKER_901")).unwrap();
+        fs::write(&tp_auto, sample_jsonl("AUTO_DISCOVER_SUBAGENT_MARKER_902 inspect diff")).unwrap();
+
+        let (tx, _rx) = broadcast::channel(32);
+        let mgr = BackgroundTaskManager::new(dir.clone(), tx);
+        mgr.set_brain_roots_for_test(vec![brain_root.clone()]);
+
+        // Case 1: `result_text` contains `conversationId` -> direct lookup
+        let sub1 = mgr
+            .upsert_acp_tool_task(
+                "thr_sub_tr1",
+                None,
+                None,
+                "call_tr_1",
+                "Run invoke_subagent",
+                "other",
+                &json!({
+                    "Role": "UI Auditor",
+                    "TypeName": "research",
+                    "Prompt": "URI_SUBAGENT_PROMPT_MARKER_901"
+                }),
+                "completed",
+                &json!({ "conversationId": cid_uri }).to_string(),
+            )
+            .unwrap();
+        assert_eq!(sub1.kind, "delegation");
+        let logs1 = mgr.get_logs(&sub1.task_id, 80).unwrap();
+        let txt1 = logs1["text"].as_str().unwrap_or("");
+        assert!(txt1.contains("[子代理轨迹] 模型 gemini-4-neon-high"), "got: {}", txt1);
+        assert!(txt1.contains("[思考] Inspecting UI screenshots"), "got: {}", txt1);
+        assert!(txt1.contains("[工具] read_file: App.tsx"), "got: {}", txt1);
+        assert!(txt1.contains("[工具] mcp_agy-fast_fast_batch_search: Search layout tokens"), "got: {}", txt1);
+        assert!(txt1.contains("[输出] Audit complete: all 5 screenshots pass P0 checks."), "got: {}", txt1);
+        assert!(!txt1.contains("giant raw tool output"), "GENERIC raw dump must not flood summary");
+
+        // Case 2: `result_text` is empty -> passive discovery matches recent transcript by prompt
+        let sub2 = mgr
+            .upsert_acp_tool_task(
+                "thr_sub_tr2",
+                None,
+                None,
+                "call_tr_2",
+                "Run invoke_subagent",
+                "other",
+                &json!({
+                    "Role": "Code Reviewer",
+                    "TypeName": "research",
+                    "Prompt": "AUTO_DISCOVER_SUBAGENT_MARKER_902 inspect diff"
+                }),
+                "completed",
+                "",
+            )
+            .unwrap();
+        let listed = mgr.list_tasks(Some("thr_sub_tr2"));
+        assert_eq!(listed.len(), 1);
+        assert!(
+            listed[0].last_output.contains("Audit complete"),
+            "list_tasks must refresh live transcript summary into last_output, got: {}",
+            listed[0].last_output
+        );
+        let logs2 = mgr.get_logs(&sub2.task_id, 80).unwrap();
+        assert!(logs2["text"].as_str().unwrap_or("").contains("[工具] read_file: App.tsx"));
 
         let _ = fs::remove_dir_all(&dir);
     }
